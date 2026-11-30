@@ -10,8 +10,8 @@ import { observationReference } from './observation-reference.js'
 import { record } from '../shared/json-record.js'
 
 export function installObservationTools(ctx: Context, binding: Binding, ensure: (exec: ToolRunContext) => string): void {
-  const text = (description: string) => ({ type: 'string' as const, description, required: true })
-  const integer = (description: string) => ({ type: 'integer' as const, description, required: true })
+  const text = (description: string) => ({ type: 'string' as const, description, required: true as const })
+  const integer = (description: string) => ({ type: 'integer' as const, description, required: true as const })
   const queries = [
     { name: 'recall_observation', query: 'observation', description: '按完整带时区的时间点或时间区间回顾当前语音运行周期的画面和已完成的程序音转写。',
       parameters: { at: text('时间点；区间查询时为空字符串'), start: text('完整起始时间；时间点查询时为空字符串'),
@@ -30,8 +30,8 @@ export function installObservationTools(ctx: Context, binding: Binding, ensure: 
           // 原始字幕只从请求租约快照进入本轮；历史工具块仅保留时间索引。
           const assets = Array.isArray(result.assets) ? result.assets.map(raw => {
             const row = record(raw)
-            return { asset_id: row.asset_id ?? '', bytes: row.bytes ?? 0, sha256: row.sha256 ?? '',
-              from: row.from ?? 0, to: row.to ?? 0 }
+            return { asset_id: String(row.asset_id ?? ''), bytes: Number(row.bytes ?? 0), sha256: String(row.sha256 ?? ''),
+              from: Number(row.from ?? 0), to: Number(row.to ?? 0) }
           }) : []
           const reference = { cycle_id: result.cycle_id, assets }
           return [{ type: 'text' as const, text: JSON.stringify({ cycle_id: result.cycle_id,

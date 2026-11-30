@@ -9,18 +9,16 @@ import { createBridgeRoute } from './http.js'
 import { stopRuntimeReminder } from './context.js'
 import { ownedBinding, registerExtendedActivity } from './runtime-details.js'
 import { NativeApprovalTools } from './native-approval-tools.js'
-import { registerVoiceContextProjection } from './image-history.js'
-import { taskDeliveryProjection } from './task-delivery.js'
-import { voiceBoundaryProjection } from './session-lifecycle.js'
+import { registerVoiceProjections } from './projections.js'
 import { registerVoiceImageSummaryGuard } from './images.js'
 import { VoiceObservationRuntime } from './observation-runtime.js'
 import type { Binding, Config, RetiredBinding } from './contracts.js'
 import { VoiceSessionContexts } from '../shared/voice-session-context.js'
 export type { Config } from './contracts.js'
 export const name = BRIDGE_NAME
-export const inject = ['webServer', 'agents', 'sessions', 'sessionPersistence', 'sessionProjections', 'agentPresets', 'agentDefaultModel', 'llm', 'attachments', 'sessionTitle', 'settings', 'credentials', 'workspaceRegistry', 'loader', 'approval', 'jobs', 'tools', 'deviceControl']
+export const inject = ['webServer', 'agents', 'sessions', 'sessionPersistence', 'sessionProjections', 'agentPresets', 'agentDefaultModel', 'llm', 'attachments', 'sessionTitle', 'settings', 'credentials', 'workspaceRegistry', 'loader', 'approval', 'jobs', 'tools', 'deviceControl', 'subagents']
 
-export function apply(ctx: Context, config: Config): void {
+export async function apply(ctx: Context, config: Config): Promise<void> {
   ctx.provide('voiceSessionContexts', new VoiceSessionContexts())
   if (!TOKEN) throw new Error('VOICE_DSH_BRIDGE_TOKEN is required')
   if (!CALLBACK_ORIGIN.startsWith('http://127.0.0.1:')) throw new Error('VOICE_DSH_CALLBACK_ORIGIN must be loopback HTTP')
@@ -35,9 +33,7 @@ export function apply(ctx: Context, config: Config): void {
   })
   const observationRoot = process.env.VOICE_DSH_OBSERVATION_ROOT
   const observations = observationRoot ? new VoiceObservationRuntime(ctx, bindings, observationRoot) : undefined
-  registerVoiceContextProjection(ctx)
-  ctx.sessionProjections.register(taskDeliveryProjection)
-  ctx.sessionProjections.register(voiceBoundaryProjection)
+  await registerVoiceProjections(ctx)
   registerVoiceImageSummaryGuard(ctx, bindings)
   let startupError: unknown
   const settingsReady = initializeVoiceTerminalSettings(ctx, config).catch((error) => {
@@ -51,14 +47,16 @@ export function apply(ctx: Context, config: Config): void {
 
   registerSessionEvents(ctx, bindings)
   registerExtendedActivity(ctx, bindings, nativeTools)
-  ctx.on('agent/created', ({ agent }) => {
+  ctx.on('subagent/start', info => {
+    const agent = ctx.agents.get(info.id)
+    if (!agent) return
     const binding = ownedBinding(ctx, bindings, agent)
     if (binding && binding.handle?.agent !== agent) {
       nativeTools.install(agent, binding)
       binding.approvalJobs?.installResultTool(agent.ctx)
     }
-    return undefined
   })
+
   const route = createBridgeRoute(ctx, config, bindings, settingsReady, () => startupError, retiredBindings, nativeTools, observations)
   ctx.effect(() => {
     const dispose = ctx.webServer.register(route)

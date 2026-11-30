@@ -8,10 +8,11 @@ import { authorized } from '../shared/protocol.js'
 import { record } from '../shared/json-record.js'
 import { voiceApi } from './voice-api.js'
 import { TaskService } from './task-service.js'
+import { isPrivateResearchAgent } from '../shared/voice-session-context.js'
 import { voiceScope } from '../shared/voice-scope.js'
 
 export const name = 'voice-terminal-wake-tasks'
-export const inject = ['agents', 'webServer']
+export const inject = ['agents', 'webServer', 'subagents']
 
 const MAX_REFERENCE_CHARS = 100_000
 const cronInputSchema = {
@@ -359,7 +360,9 @@ export function apply(ctx: Context): void {
   const attached = new WeakMap<object, () => Promise<void>>()
   const detachers: Array<() => Promise<void>> = []
   const install = (agent: Agent): void => {
-    if (!agent || !ctx.agents.roots().includes(agent) || installed.has(agent)) return
+    if (!agent || isPrivateResearchAgent(agent) || installed.has(agent)) return
+    // Delegated creation is announced before runtime ownership is published; it is not a root.
+    try { if (ctx.subagents.rootOf(agent) !== agent) return } catch { return }
     installed.add(agent)
     const detach = ctx.effect(
       () => agent.ctx.effect(() => installAgentTools(agent.ctx, agent, service)),

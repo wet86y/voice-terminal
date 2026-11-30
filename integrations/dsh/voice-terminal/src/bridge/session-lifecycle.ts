@@ -42,7 +42,7 @@ export const voiceBoundaryProjection = {
 } satisfies ProjectionDefinition<'voiceSessionBoundary', VoiceBoundary | null>
 
 export function sessionBoundary(ctx: Context, binding: Binding): VoiceBoundary | null {
-  const parsed = boundarySchema.safeParse(ctx.sessionProjections.stateOf(binding.handle!.agent.session, 'voiceSessionBoundary'))
+  const parsed = boundarySchema.safeParse(ctx.voiceProjections.boundary.stateOf(binding.handle!.agent.session))
   return parsed.success ? parsed.data : null
 }
 

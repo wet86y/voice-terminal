@@ -83,7 +83,7 @@ export class ResearchAdapter extends LlmAdapter {
   override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     if (!this.sessions.has(String(options.sessionId)) || options.model !== 'deepseek-flash'
       || options.tools?.some(tool => tool.name !== 'research_cards')) {
-      throw new LlmError('仅限研究工作会话，只允许受限卡片工具。', 'RESEARCH_SCOPE_REJECTED')
+      throw LlmError.fromFailure({ message: '仅限研究工作会话，只允许受限卡片工具。', code: 'RESEARCH_SCOPE_REJECTED' })
     }
     const messages: Array<{ role: string; content: unknown[] }> = [], system: string[] = []
     const latestText = options.messages.flatMap(message => message.role === 'user' ? message.content : [])
@@ -183,7 +183,7 @@ export class ResearchAdapter extends LlmAdapter {
       if (!response.ok) {
         const detail = (await response.text()).slice(0, 4000)
         if (response.status === 400 && /client tools.*only.*deepseek_web_search.*thinking mode/iu.test(detail)) {
-          throw new LlmError('官方托管搜索只允许在开启思考时同时声明卡片工具；关闭思考须分阶段执行。', 'RESEARCH_CLIENT_TOOL_THINKING_REQUIRED')
+          throw LlmError.fromFailure({ message: '官方托管搜索只允许在开启思考时同时声明卡片工具；关闭思考须分阶段执行。', code: 'RESEARCH_CLIENT_TOOL_THINKING_REQUIRED' })
         }
         if ([400, 404, 422].includes(response.status) && /file|document/iu.test(detail)
           && /expired|not.found|invalid.file|file.*invalid|已过期|不存在/iu.test(detail)) this.invalidFiles.add(String(options.sessionId))
@@ -193,7 +193,7 @@ export class ResearchAdapter extends LlmAdapter {
           this.combinedUnsupported.add(String(options.sessionId))
           throw new CombinedUnsupported('服务明确不支持文件与联网组合。')
         }
-        throw new LlmError(`官方研究接口失败（HTTP ${response.status}）。`, `RESEARCH_HTTP_${response.status}`)
+        throw LlmError.fromFailure({ message: `官方研究接口失败（HTTP ${response.status}）。`, code: `RESEARCH_HTTP_${response.status}`, status: response.status })
       }
       if (!response.body) throw new Error('官方研究接口缺少响应流。')
       const reader = response.body.getReader(), decoder = new TextDecoder()
@@ -330,7 +330,7 @@ export class ResearchAdapter extends LlmAdapter {
       if (searchExpired && !options.signal?.aborted) {
         this.searchTimeouts.add(session)
         if (reportedUsage && !usageSent) yield { type: 'usage', usage: reportedUsage }
-        throw new LlmError('研究已达到5分钟搜索上限，保留已接收资料待断网收尾。', 'RESEARCH_SEARCH_TIMEOUT')
+        throw LlmError.fromFailure({ message: '研究已达到5分钟搜索上限，保留已接收资料待断网收尾。', code: 'RESEARCH_SEARCH_TIMEOUT' })
       }
       throw error
     } finally { clearTimeout(timer!); clearTimeout(deadlineTimer); controller.abort() }

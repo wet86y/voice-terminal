@@ -288,5 +288,5 @@ export function computerResult(name: string, value: Row, args: Row = {}): Row {
       if (name === 'device_task_query' && !value.task) return { status: '未找到原任务' }
       if (value.task) return { device_id: value.device_id ?? args.device_id!, task_id: value.request_id ?? args.task_id!,
         ...(value.terminal_id ? { terminal_id: value.terminal_id } : {}), ...taskSummary(row(value.task)) }
-      return taskData(value)
+      return row(taskData(value))
 }

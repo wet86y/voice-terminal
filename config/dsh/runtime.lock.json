@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
   "repository": "https://github.com/deepseek-ai/deepseek-harness.git",
-  "tag": "dsh-v0.2.1-rc.5",
-  "commit": "b830ec950faba0a46dda564be3e2d854afed94f1",
-  "version": "0.2.1-rc.5",
+  "tag": "dsh-v0.2.2-rc.5",
+  "commit": "9c2670d3bce5275e0d1610272958121af87787bb",
+  "version": "0.2.2-rc.5",
   "package_manager": "pnpm@11.28.5",
-  "minimum_node_version": "22.19.0",
+  "minimum_node_version": "24.9.0",
   "supported_platforms": [
     "win32-x64"
   ],
@@ -14,7 +14,7 @@
     "adapter": "npm_cli_v1",
     "package_name": "@deepseek-ai/dsh",
     "registry_url": "https://registry.npmjs.org",
-    "node_version_range": "^22.19.0 || >=24.0.0",
+    "node_version_range": ">=24.9.0",
     "bridge_protocol": "2.0",
     "entry": "dsh-bootstrap.mjs",
     "modules": "node_modules",

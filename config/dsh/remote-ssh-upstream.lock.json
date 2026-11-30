@@ -4,8 +4,8 @@
   "commit": "b640f268c1e1ee1134e6fa5b51f15736b2bab26b",
   "version": "0.1.1",
   "license": "MIT",
-  "target_dsh_version": "0.2.1-rc.5",
-  "adaptation_revision": 1,
+  "target_dsh_version": "0.2.2-rc.5",
+  "adaptation_revision": 2,
   "imported_files": [
     {
       "source": "src/observe.ts",

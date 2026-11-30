@@ -37,10 +37,10 @@ export class VoiceObservationFiles extends DeepSeekFileStore {
   private closed = false
 
   constructor(private readonly root: string, private readonly attachments: VoiceObservationStore,
-    private readonly fetchImpl?: typeof fetch) {
+    private readonly observationFetch?: typeof fetch) {
     super({ index: new DeepSeekUploadIndex(join(root, 'unused-index.json')) })
     if (!isAbsolute(root) || resolve(root) !== root) throw new Error('观察回收目录必须为规范化绝对路径')
-    this.fallback = new DeepSeekFileStore(fetchImpl === undefined ? {} : { fetch: fetchImpl })
+    this.fallback = new DeepSeekFileStore(observationFetch === undefined ? {} : { fetch: observationFetch })
   }
 
   acquire(cycleId: string, frozen = false): () => Promise<void> {
@@ -49,7 +49,7 @@ export class VoiceObservationFiles extends DeepSeekFileStore {
     if (cycle === undefined) {
       const index = new DeepSeekUploadIndex(join(this.root, `${keyOf(cycleId)}.json`))
       cycle = { index, store: new OwnedFileStore({ index,
-        ...this.fetchImpl === undefined ? {} : { fetch: this.fetchImpl } }), leases: 0, retired: this.retired.has(cycleId) }
+        ...this.observationFetch === undefined ? {} : { fetch: this.observationFetch } }), leases: 0, retired: this.retired.has(cycleId) }
       this.cycles.set(cycleId, cycle)
     }
     cycle.leases++
@@ -135,7 +135,7 @@ export class VoiceObservationFiles extends DeepSeekFileStore {
         for (let attempt = 0; !removed && attempt < 3; attempt++) {
           try {
             const client = new DeepSeekFilesClient({ ...connection,
-              ...this.fetchImpl === undefined ? {} : { fetch: this.fetchImpl } })
+              ...this.observationFetch === undefined ? {} : { fetch: this.observationFetch } })
             await client.delete(DeepSeekFileId(row.fileId), AbortSignal.timeout(5000))
             removed = true
           } catch { if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 800 * 2 ** attempt)) }

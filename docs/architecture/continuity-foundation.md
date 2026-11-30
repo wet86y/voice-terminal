@@ -2,7 +2,7 @@
 
 ## 任务工具与投递目标
 
-DSH（代理执行宿主）的原生 `schedule_create/list/update/delete`（创建、列出、更新、删除会话定时任务工具）绑定当前 DSH Session（代理会话），由宿主自身的定时服务管理。项目 `wake_task_create/list/update/delete`（创建、列出、更新、取消语音链路任务工具）使用独立项目存储，任务到期时投递给当前 Voice（语音）主线关联的 DSH 会话。创建或维护任务前先根据投递目标选择工具，同一提醒不应分别登记到两套系统。
+DSH（代理执行宿主）的官方 `schedule_create/list/view/edit`（创建、列出、查看、编辑自动化任务工具）由宿主统一管理，可投递到已有或新建对话。项目 `wake_task_create/list/update/delete`（创建、列出、更新、取消语音链路任务工具）使用独立项目存储，任务到期时投递给当前 Voice（语音）主线关联的 DSH 会话。创建或维护任务前先根据投递目标选择工具，同一提醒不应分别登记到两套系统。
 
 ## 一小时共同静默
 
@@ -137,13 +137,9 @@ DSH（后台代理）的原始完整事件由宿主继续保存在其会话目�
 
 ## DSH 原生定时任务与项目唤醒任务
 
-两套定时任务分别服务于 DSH 会话和 Voice（语音）链路，使用不同工具名、存储及投递目标，可以同时启用，互不导入。两套工具、存储和投递路径的自动化回归见[测试、启动与现场验收入口](../testing/operations-and-quality.md#区域与测试入口)。
+两套定时任务分别服务于官方自动化和 Voice（语音）链路，使用不同工具名、存储及投递目标，可以同时使用，互不导入。两套工具、存储和投递路径的自动化回归见[测试、启动与现场验收入口](../testing/operations-and-quality.md#区域与测试入口)。
 
-DSH 原生 Schedule（会话定时任务）由可选官方 Automation Bundle（自动化功能包）
-`@deepseek-ai/dsh-experimental-schedule-bundle` 提供。该 Bundle（功能包）默认关闭，用户可在 Web（网页）侧栏的
-Plugins（插件）页面启用；启用后提供 `schedule_create/list/update/delete`（创建、列出、更新、删除会话任务工具）及原生任务页。
-每项原生任务绑定创建它的 DSH Session（会话），由官方调度器在该会话中投递；其数据留在 DSH 自己的 Schedule
-存储中，不进入项目唤醒任务目录。
+目标 RC 的官方 Web profile（网页配置）自带宿主 Schedule（自动化任务）服务与自动化任务页，标准预设和项目预设提供 `schedule_create/list/view/edit`（创建、列出、查看、编辑）。`schedule_edit` 同时处理暂停、恢复和删除；任务采用 RRULE（重复时间规则），可投递到已有对话、首次创建后复用的新对话，或每次创建的新对话。官方工具拒绝被委派子代理调用。官方任务保存在宿主自身存储，不进入项目唤醒任务目录；不再要求启用旧版实验自动化功能包。
 
 统一插件中的 `voice-terminal-wake-tasks`（保留的唤醒任务加载行）组件独立保存并调度项目任务。任意 DSH 根会话均可用
 `wake_task_create/list/update/delete`（创建、列出、更新、删除语音链路任务工具）管理项目任务，快捷工具
@@ -166,12 +162,12 @@ Plugins（插件）页面启用；启用后提供 `schedule_create/list/update/d
 - 任务 `status`（任务状态）只表示调度状态，如 `pending`（待触发）、`archived`（已归档）和 `cancelled`（已取消）；`delivery_history`（投递历史）只表示任务消息已持久投递。这两者都不表示执行成功、失败或运行中。任务存储 `schema_version`（结构版本）保持不变。未来如需展示单次执行结果，应使用独立的执行记录。
 - Voice terminal tool（语音终端工具）在 Voice 确认结果已收下后调用 `exec.concludeTurn`（结束当前回合）。Bridge（桥接层）只清理该工具开始时捕获、且仍与当前相同的 `activation_id`（语音激活标识）；普通 `tool/result`（工具结果）不会取消 DSH Agent（代理）。显式 `session.cancel`（取消会话）、`session.reset`（同会话上下文重置）、旧事务的 `session.retire`（退役会话）及原绑定失效处理会取消并结算整个 DSH Agent（代理）。
 
-项目插件提供 `schedule_wake`（创建简易唤醒任务）、`cancel_wake`（取消简易唤醒任务）、`read_wake_reference`（读取冻结参考）、`wake_task_create`（创建项目任务）、`wake_task_list`（列出项目任务）、`wake_task_update`（更新项目任务）、`wake_task_delete`（取消项目任务）及 `publish_voice_event`（投递语音事件）。原生 `schedule_create/list/update/delete`（创建、列出、更新、删除会话任务工具）属于官方 Bundle（功能包），处理 DSH 会话任务；两套工具名不同。
+项目插件提供 `schedule_wake`（创建简易唤醒任务）、`cancel_wake`（取消简易唤醒任务）、`read_wake_reference`（读取冻结参考）、`wake_task_create`（创建项目任务）、`wake_task_list`（列出项目任务）、`wake_task_update`（更新项目任务）、`wake_task_delete`（取消项目任务）及 `publish_voice_event`（投递语音事件）。官方 `schedule_create/list/view/edit`（创建、列出、查看、编辑自动化任务工具）处理宿主自动化任务；两套工具名不同。
 
-项目任务存储位于 DSH home（DSH 用户数据目录）的 `storages/voice-terminal-wake-tasks.json`（项目任务文件）。插件迁移旧 Voice `wake-tasks.json`（旧语音任务文件）中的可转换项目任务，并保持已有项目任务和历史不变；它不导入官方 Schedule（会话定时任务），也不改写 DSH 的原生任务存储。安装及构建会保留用户已启用的官方 Automation Bundle（自动化功能包）。Voice Terminal（语音终端）的“唤醒任务”页只展示项目任务。
+项目任务存储位于 DSH home（DSH 用户数据目录）的 `storages/voice-terminal-wake-tasks.json`（项目任务文件）。插件迁移旧 Voice `wake-tasks.json`（旧语音任务文件）中的可转换项目任务，并保持已有项目任务和历史不变；它不导入官方 Schedule（自动化任务），也不改写 DSH 的原生任务存储。更新保留用户已有官方功能选择，旧版仅记录在会话日志中的官方提醒按官方迁移方式处理。Voice Terminal（语音终端）的“唤醒任务”页只展示项目任务。
 
 间隔规则使用现有项目任务计时与投递流程，范围为 1 分钟至 24 小时并按整分钟设置。`loop`（是否持续循环）缺省时为持续循环；有限任务用 `trigger_count`（总触发次数）设定包含首次在内的成功投递次数。次数达到后任务归档；失败重试不消耗次数。新字段为可选存储成员，旧间隔任务仍按持续循环读取，`schema_version`（存储结构版本）保持不变。
 
 ## 安装
 
-停止当前 Voice Server（语音服务端）及其受管 DSH 进程后，运行 `scripts/setup-dsh.ps1`（DSH 安装脚本），然后按项目日常方式重新启动 Voice Server。安装脚本复用生产运行目录与唯一代理数据目录，构建统一插件并同步 Web profile（网页配置）；重要持久数据按唯一滚动备份规则保护；用户已启用的官方 Automation Bundle（自动化功能包）会保留。
+项目插件随正式程序更新，DSH 宿主升级通过正式程序的组件卡片执行，复用生产运行目录及唯一代理数据目录。组件任务准备并验证候选后事务启用；重要持久数据按唯一滚动备份规则保护。源码维护与状态校验见[插件维护手册](../guides/dsh-plugin-maintenance.md#构建与项目安装)，不使用源码维护脚本代替正式组件升级。

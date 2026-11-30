@@ -36,8 +36,7 @@ function fixture() {
     agentPresets: { resolve: async () => ({ id: 'shadow-agent' }) },
     agentDefaultModel: { currentSelection: () => ({ provider: 'test', model: 'test' }) },
     sessionTitle: { rename() {} }, sessions: { flush: async () => flush },
-    sessionProjections: { stateOf: (_session, key) => key === 'voiceSessionBoundary'
-      ? session.snapshotEvents().reduce((state, event) => voiceBoundaryProjection.apply(state, event), null) : undefined },
+    voiceProjections: { boundary: { stateOf: () => session.snapshotEvents().reduce((state, event) => voiceBoundaryProjection.apply(state, event), null) } },
     workspaceRegistry: { archivedSessionIds: archived, resolveByPath: async () => workspace },
     get: key => key === 'sessionPersistence' ? { stat: async () => {
       if (statError) throw statError

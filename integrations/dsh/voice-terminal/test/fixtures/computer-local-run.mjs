@@ -1,3 +1,4 @@
+import { executeTool } from './execute-tool.mjs'
 import { approvalHarness } from './approval-harness.mjs'
 // 本机端到端工具测试。固定宿主真实调度；目标窗口、附件库和任务台账均属于本轮夹具。
 import assert from 'node:assert/strict'
@@ -81,9 +82,11 @@ try {
   assert.equal(ready.ready, true)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(Tools)
+  await ctx.plugin(await load(toolRequire, 'dsh-tool-executor-native'))
   await ctx.plugin(Attachments, { dshHome: join(work, 'dsh') })
   await ctx.plugin(devicePlugin)
-  const agent = { id: 'fixture-root', options: {}, ctx, session: { id: 'fixture-dsh', header: { delegationDepth: 0 } } }
+  const agent = { id: 'fixture-root', options: {}, model: { current: () => ({ provider: 'fixture', model: 'fixture' }) },
+    ctx, session: { id: 'fixture-dsh', header: { delegationDepth: 0 } } }
   const binding = { handle: { agent }, state: 'active', activationId: 'fixture-active', dshSessionId: 'fixture-dsh',
     voiceSessionId: 'fixture-voice', epoch: 1, revision: 1, attachments: ctx.attachments }
   const approvalJobs = approvalHarness(binding, async request => { approvals.push(request.toolName); return holdApproval ? null : allow ? 'allowed-once' : 'rejected' }, ApprovalJobs)
@@ -106,11 +109,11 @@ try {
   let sequence = 0
   async function dispatch(name, args, expectedError) {
     const begin = performance.now(), cursor = operations.length
-    let result = await ctx.tools.execute({ callId: 'local-' + (++sequence), name, arguments: args, agent, signal: AbortSignal.timeout(55000) })
+    let result = await executeTool(ctx.tools, { callId: 'local-' + (++sequence), name, arguments: args, agent, signal: AbortSignal.timeout(55000) })
     if (!result.isError && result.value?.job_id) {
       try {
         await approvalJobs.finish(result.value, { agent, signal: AbortSignal.timeout(55000) })
-        const completed = await ctx.tools.execute({ callId: 'result-' + sequence, name: 'approval_job_result',
+        const completed = await executeTool(ctx.tools, { callId: 'result-' + sequence, name: 'approval_job_result',
           arguments: { job_id: result.value.job_id }, agent, signal: AbortSignal.timeout(55000) })
         result = { ...completed, value: completed.value?.outcome }
       } catch (error) { result = { ...result, isError: true, content: [{ type: 'text', text: String(error) }] } }
@@ -364,7 +367,7 @@ try {
     holdApproval = true
     const args = { target: control(v, 'Fixture note'), action: { type: '待批后执行-73' } }
     try {
-      const pending = await ctx.tools.execute({ callId: 'pending-live', name: 'device_control', arguments: args,
+      const pending = await executeTool(ctx.tools, { callId: 'pending-live', name: 'device_control', arguments: args,
         agent, signal: AbortSignal.timeout(55000) })
       assert.equal(pending.isError, false)
       assert.equal(pending.value.status, 'waiting_approval')

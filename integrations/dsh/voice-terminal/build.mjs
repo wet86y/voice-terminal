@@ -57,10 +57,10 @@ const pluginPeers = Object.entries(manifest.peerDependencies)
 if (sourcePackage.version !== hostLock.version
   || pluginPeers.some(([name, version]) => name.startsWith('@deepseek-ai/dsh-') && version !== hostLock.version)
   || manifest.engines?.dsh !== hostLock.version
-  || manifest.peerDependencies['@deepseek-ai/cordis'] !== '~4.0.5'
-  || manifest.dependencies['@deepseek-ai/schemastery'] !== '~3.18.5'
+  || manifest.peerDependencies['@deepseek-ai/cordis'] !== '~4.1.0'
+  || manifest.dependencies['@deepseek-ai/schemastery'] !== '~3.19.0'
   || manifest.dependencies.zod !== hostZod.version
-  || manifest.devDependencies['@deepseek-ai/cordis-plugin-loader'] !== '~1.0.6') {
+  || manifest.devDependencies['@deepseek-ai/cordis-plugin-loader'] !== '~1.1.0') {
   throw new Error('插件源码、兼容范围或 DSH（代理宿主）依赖尚未同步至目标版本')
 }
 await compile(resolve(here, 'src'))

@@ -186,9 +186,9 @@ class ObservationAlias extends LlmAdapter {
   private configuration() {
     const ctx = this.owner.ctx
     const route = ctx.llm.listConfigurableProviders().find(item => item.provider === ORIGINAL_PROVIDER)
-    if (route === undefined) throw new LlmError('原DeepSeek配置目录不可用', 'UNKNOWN_PROVIDER')
+    if (route === undefined) throw new LlmError('原DeepSeek配置目录不可用', 'NO_ADAPTER')
     const descriptor = ctx.settings.describe({ redactSecrets: false }).find(item => item.ns === route.settingsNs)
-    if (descriptor === undefined) throw new LlmError('原DeepSeek设置不可用', 'UNKNOWN_PROVIDER')
+    if (descriptor === undefined) throw new LlmError('原DeepSeek设置不可用', 'NO_ADAPTER')
     let value: unknown = descriptor.value
     for (const segment of route.settingsPath) value = record(value)[segment]
     // 官方公开resolver负责再次校验字段；原始设置及凭据从不进入日志或接口返回值。
@@ -207,7 +207,7 @@ class ObservationAlias extends LlmAdapter {
       const connection = snapshot.connection
       const saved = connection.models.find(item => item.id === model)
       const selected = { ...saved, id: model, name: info.name,
-        ...info.inputModalities === undefined ? {} : { inputModalities: info.inputModalities },
+        ...info.inputModalities === undefined ? {} : { inputModalities: [...info.inputModalities] },
         ...info.context === undefined ? {} : { contextWindow: info.context.contextWindow },
         ...info.defaultMaxTokens === undefined ? {} : { maxTokens: info.defaultMaxTokens },
         ...info.systemPromptUpdate === undefined ? {} : { systemPromptUpdate: info.systemPromptUpdate },

@@ -106,9 +106,9 @@ def test_legacy_status_is_fast_but_import_keeps_full_hash_validation(runtime, mo
     (root / 'untracked.txt').write_text('extra', 'utf-8')
     assert manager._dsh_state(manager.catalog.get('dsh'))['state'] == 'incomplete'
 
-@pytest.mark.parametrize('version,allowed', [('22.18.0', False), ('22.19.0', True), ('22.20.1', True), ('23.0.0', False), ('24.0.0', True), ('24.9.1', True), ('26.0.0', True)])
+@pytest.mark.parametrize('version,allowed', [('22.19.0', False), ('23.0.0', False), ('24.0.0', False), ('24.8.9', False), ('24.9.0', True), ('24.9.1', True), ('26.0.0', True)])
 def test_node_requirements_come_from_configuration(version, allowed):
-    assert adapter.node_version_matches(version, '^22.19.0 || >=24.0.0') == allowed
+    assert adapter.node_version_matches(version, adapter.target_spec(ROOT)['node_version_range']) == allowed
 
 def test_npm_export_import_preserves_files_and_user_data(runtime, tmp_path):
     program, root, spec = runtime
@@ -178,7 +178,8 @@ def test_tool_requirement_change_requires_update_and_data_stays_in_place(runtime
     ({'version': '22.18.0', 'platform': 'win32', 'arch': 'x64'}, True, False),
     ({'version': '24.0.0', 'platform': 'win32', 'arch': 'arm64'}, True, False),
     ({'version': '24.0.0', 'platform': 'win32', 'arch': 'x64'}, False, False),
-    ({'version': '24.0.0', 'platform': 'win32', 'arch': 'x64'}, True, True)])
+    ({'version': '24.0.0', 'platform': 'win32', 'arch': 'x64'}, True, False),
+    ({'version': '24.9.0', 'platform': 'win32', 'arch': 'x64'}, True, True)])
 def test_actual_node_and_npm_probe(identity, npm_ready, allowed, tmp_path, monkeypatch):
     from types import SimpleNamespace
     import subprocess
@@ -202,5 +203,5 @@ def test_actual_node_and_npm_probe(identity, npm_ready, allowed, tmp_path, monke
     # 重新检测必须重新找文件，安装正确依赖后无需重启探测对象。
     npm.parent.mkdir(parents=True, exist_ok=True)
     npm.write_bytes(b'probe')
-    monkeypatch.setattr(subprocess, 'run', lambda args, **kwargs: SimpleNamespace(stdout=json.dumps({'version': '24.0.0', 'platform': 'win32', 'arch': 'x64'}) if '-p' in args else '11.17.0'))
+    monkeypatch.setattr(subprocess, 'run', lambda args, **kwargs: SimpleNamespace(stdout=json.dumps({'version': '24.9.0', 'platform': 'win32', 'arch': 'x64'}) if '-p' in args else '11.17.0'))
     assert adapter.discover_node(spec, require_npm=True)[1] == npm

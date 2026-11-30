@@ -48,7 +48,7 @@ export async function prepareDirectScreenCapture(
       throw new Error('屏幕图片尺寸或字节数无效')
     }
     if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/u.test(hash)) throw new Error('屏幕图片摘要无效')
-    return { attachmentId, role, mimeType, bytes, hash, width, height }
+    return { attachmentId, role: role as 'global' | 'local' | 'window', mimeType, bytes, hash, width, height }
   })
   const [globalImage, localImage] = parsed
   if (!window && (!globalImage || !localImage || globalImage.role !== 'global' || localImage.role !== 'local')) {

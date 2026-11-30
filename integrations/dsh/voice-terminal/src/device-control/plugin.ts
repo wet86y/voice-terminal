@@ -1,4 +1,3 @@
-import type { DeviceToolBinding } from './types.js'
 /** Device control component（设备控制组件）：作为桥接根代理的独立加载服务。 */
 import type { Context } from '../shared/services.js'
 import { installComputerTools } from './computer-tools.js'

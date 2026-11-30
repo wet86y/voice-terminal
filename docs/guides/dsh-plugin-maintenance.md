@@ -1,6 +1,6 @@
 # 项目内 DSH 插件维护手册
 
-本手册维护项目内 DeepSeek Harness（DSH，代理执行宿主）集成。唯一安装包为 `@voice-terminal/dsh-plugin`（语音终端功能包），项目插件源码版本为 `0.2.3`，桥接协议版本为 `2.0`。上游宿主锁定预发布版 `dsh-v0.2.1-rc.5`，提交号 `b830ec950faba0a46dda564be3e2d854afed94f1`；三种版本分别管理，不以插件版本推断宿主或协议版本。源码版本不代表已经覆盖当前正式安装。
+本手册维护项目内 DeepSeek Harness（DSH，代理执行宿主）集成。唯一安装包为 `@voice-terminal/dsh-plugin`（语音终端功能包），项目插件源码版本为 `0.2.4`，桥接协议版本为 `2.0`。上游宿主锁定预发布版 `dsh-v0.2.2-rc.5`，提交号 `9c2670d3bce5275e0d1610272958121af87787bb`；三种版本分别管理，不以插件版本推断宿主或协议版本。源码版本不代表已经覆盖当前正式安装。
 
 源码唯一入口是 [`integrations/dsh/voice-terminal/`](../../integrations/dsh/voice-terminal/README.md)。运行源码、产物和数据分别位于项目 `.local/build/dsh/source`（官方源码）、`.local/build/dsh/bundles/voice-terminal`（统一插件产物）及 `.local/data/dsh`（项目数据目录）。本流程不安装或维护用户级 DSH，不变更语音端的后端选择，也不发布桌面程序。
 
@@ -10,8 +10,8 @@
 
 | 组件 | 源码入口，相对于插件目录 | 负责内容 | 生命周期所有者 |
 | --- | --- | --- | --- |
-| `bridge`（桥接） | `src/bridge/plugin.ts` | 会话绑定、上下文合并与门禁、11 个根代理工具（含按需截屏与悬浮图文）、回执、观察、工作区及模型设置 | 桥接插件上下文及绑定的根代理 |
-| `device-control`（设备控制） | `src/device-control/plugin.ts` | 向当前绑定根代理登记七项工具，支持本机及已配对设备的桌面观察、动作、受限终端、文件与回执查询 | 设备控制加载器与当前桥接绑定 |
+| `bridge`（桥接） | `src/bridge/plugin.ts` | 会话绑定、上下文合并与门禁、11 个根代理工具（含观察回顾、交互原文与悬浮图文）、回执、观察、工作区及模型设置 | 桥接插件上下文及绑定的根代理 |
+| `device-control`（设备控制） | `src/device-control/plugin.ts` | 向当前绑定根代理登记 18 项工具（以正式注册入口为准），支持本机及已配对设备的桌面观察、动作、受限终端、文件与回执查询 | 设备控制加载器与当前桥接绑定 |
 | `wake-tasks`（项目唤醒任务） | `src/wake-tasks/plugin.ts` | 8 个任务及语音事件工具、任务接口、持久化、旧项目任务迁移、定时投递 | 任务插件上下文及任务服务 |
 | `presearch`（独立预搜索） | `src/presearch/plugin.ts` | 私有监控分支、卡片绑定研究、固定低强度官方联网与文档适配、已有卡片工具及资料库 | 独立研究插件上下文及根会话公开生命周期 |
 | `client`（浏览器界面） | `src/client/index.ts` | 设置页、消息渲染、语言资源和界面插槽 | 浏览器插件上下文及服务期间注册 |
@@ -51,7 +51,8 @@ graph LR
 | 激活与上下文 | `activation_id`（激活标识）、`context_revision`（上下文版本）；过期调用必须保持拒绝，不能用新激活替代旧请求水位 |
 | 实时运行轨迹 | `shadow.activity`（内部活动回调）的 `action_seq`（动作序号）在激活内递增，思考、工具和运行状态串行发送；`activity`（实时活动正文）只使用绑定根代理的公开实时流及工具事件，字段与拒收规则见 [桥接活动协议](../architecture/bridge-2.0-protocol.md) |
 
-桥接组件向当前绑定的根代理登记 11 个工具，包括 `capture_screen`（捕获前台屏幕双图）、`get_latest_context`（读取权威上下文）、`publish_progress`（发布进度）、`publish_voice_information`（发布可替换信息）、`show_floating_display`（展示悬浮图文）、`clear_floating_display`（清除悬浮图文）、`request_early_silence`（请求提前静默）、`request_user_input`（请求用户澄清）、`return_shadow_result`（提交终态结果）、`finish_shadow_no_action`（终态无需动作）和 `approval_job_result`（读取审批作业）。所属普通子代理可以用 `approval_job_result` 查看自己提交的审批作业。设备控制组件向根代理提供 `device_list`（设备列表）、`device_windows`（窗口清单）、`device_observe`（界面观察）、`device_control`（窗口动作）、`device_task_query`（原任务查询）、`device_terminal`（受限终端）和 `device_file`（设备文件）。
+桥接组件向当前绑定根代理登记 11 个工具：`recall_observation`（观察回顾）、`read_interaction_originals`（交互原文）、`get_latest_context`（权威上下文）、进度及信息发布、悬浮图文展示及清除、提前静默、用户澄清和两项终态工具。`approval_job_result`（读取审批作业）由审批服务另行安装，所属普通子代理同样可用。设备控制通过正式注册入口提供 18 项工具：设备与窗口列表、观察及同帧图片、窗口动作、任务查询、终端和文件、应用、显示器与光标、文本及表格读取、剪贴板、进程、通知、按需截图和持续观察。窗口短引用、坐标映射、审批及真实设备代次边界保持一致。
+
 
 `capture_screen`（按需截屏工具）使用当前绑定的 `voice_session_id`（语音会话标识）、`dsh_session_id`（DSH 会话标识）、`epoch`（会话世代）和 `activation_id`（激活标识），由服务端校验激活并复用屏幕捕获服务。插件校验图片长度、媒体类型和 `sha256`（内容摘要）后写入 DSH 附件库。截图只进入当前 DSH 工具结果，受“屏幕图像”设置控制。捕获事实字段的中文说明见[屏幕双图输入](screen-input.md)。悬浮图文共用正式展示槽与时长、排版规则，回调身份、幂等结果和模式边界见[后台悬浮图文协议](../architecture/bridge-2.0-protocol.md#后台悬浮图文)。
 
@@ -71,12 +72,12 @@ graph LR
 
 ## 依赖与官方规范
 
-规范以锁定提交的官方源码为准，不照搬其他版本的例子。主要依据是 [官方开发约定](https://github.com/deepseek-ai/deepseek-harness/blob/b830ec950faba0a46dda564be3e2d854afed94f1/AGENTS.md)、[包维护约定](https://github.com/deepseek-ai/deepseek-harness/blob/b830ec950faba0a46dda564be3e2d854afed94f1/packages/AGENTS.md)、[插件发布文档](https://github.com/deepseek-ai/deepseek-harness/blob/b830ec950faba0a46dda564be3e2d854afed94f1/docs/user/develop/basic/publish.md)、[工具添加指南](https://github.com/deepseek-ai/deepseek-harness/blob/b830ec950faba0a46dda564be3e2d854afed94f1/docs/cookbook/adding-a-tool.md)、[防御模式](https://github.com/deepseek-ai/deepseek-harness/blob/b830ec950faba0a46dda564be3e2d854afed94f1/docs/defensive-patterns.md)、[浏览器维护约定](https://github.com/deepseek-ai/deepseek-harness/blob/b830ec950faba0a46dda564be3e2d854afed94f1/packages/client/AGENTS.md)和[界面插槽规范](https://github.com/deepseek-ai/deepseek-harness/blob/b830ec950faba0a46dda564be3e2d854afed94f1/docs/subsystems/slots.md)。
+规范以锁定提交的官方源码为准，不照搬其他版本的例子。主要依据是 [官方开发约定](https://github.com/deepseek-ai/deepseek-harness/blob/9c2670d3bce5275e0d1610272958121af87787bb/AGENTS.md)、[包维护约定](https://github.com/deepseek-ai/deepseek-harness/blob/9c2670d3bce5275e0d1610272958121af87787bb/packages/AGENTS.md)、[插件发布文档](https://github.com/deepseek-ai/deepseek-harness/blob/9c2670d3bce5275e0d1610272958121af87787bb/docs/user/develop/basic/publish.md)、[工具添加指南](https://github.com/deepseek-ai/deepseek-harness/blob/9c2670d3bce5275e0d1610272958121af87787bb/docs/cookbook/adding-a-tool.md)、[防御模式](https://github.com/deepseek-ai/deepseek-harness/blob/9c2670d3bce5275e0d1610272958121af87787bb/docs/defensive-patterns.md)、[浏览器维护约定](https://github.com/deepseek-ai/deepseek-harness/blob/9c2670d3bce5275e0d1610272958121af87787bb/packages/client/AGENTS.md)和[界面插槽规范](https://github.com/deepseek-ai/deepseek-harness/blob/9c2670d3bce5275e0d1610272958121af87787bb/docs/subsystems/slots.md)。
 
 | 依赖类别 | 当前配置 | 维护原则 |
 | --- | --- | --- |
-| `dependencies`（普通运行依赖） | `@deepseek-ai/schemastery`（配置模式库）`~3.18.5` | 纯配置构建依赖；不要夹带第二套宿主服务 |
-| `peerDependencies`（同宿主运行依赖） | Cordis（插件框架）`~4.0.5`，DSH 工具、调度、模型、会话和工作区包 `0.2.1-rc.5` | 使用宿主提供的包实例与公开导出；开发版本必须与同宿主版本一致 |
+| `dependencies`（普通运行依赖） | `@deepseek-ai/schemastery`（配置模式库）`~3.19.0` | 纯配置构建依赖；不要夹带第二套宿主服务 |
+| `peerDependencies`（同宿主运行依赖） | Cordis（插件框架）`~4.1.0`，DSH 工具、调度、模型、会话和工作区包 `0.2.2-rc.5` | 使用宿主提供的包实例与公开导出；开发版本必须与同宿主版本一致 |
 | `devDependencies`（开发依赖） | 上述同宿主包、公开服务类型、浏览器包、React（界面库）、TypeScript（静态类型语言） | 类型专用导入使用 `import type`（仅类型导入）；不能靠开发依赖掩盖实际运行导入 |
 | `dsh.client.inject`（浏览器注入依赖） | 8 个官方会话、工作区、语言、基础控件、渲染、设置、会话消息及聊天包 | 只声明实际使用服务，不用跨界面包的值导入获取其他组件 |
 
@@ -101,6 +102,14 @@ graph LR
 
 独立研究模块的监控代理沿用根代理模型选择，私有搜索工作请求固定使用官方研究模型及低强度思考，只路由插件获准的卡片会话，不反向修改普通代理配置。绑定、原地升级、合并事务与权限边界见[独立预搜索架构](../architecture/presearch-cards.md)。研究模块通过 `voiceSessionContexts`（公开语音会话生命周期服务）接入，不能导入桥接内部调度实现。
 
+## RC 0.2.2 接口适配
+
+工具执行采用公开批量接口，单次审批恢复仍以原作业和新调用标识关联结算，使用所属 Agent 作用域的原生执行器及本次就绪工具集合；等待授权期间继续独立工作。子代理归属通过公开子代理树读取，`subagent/start`（子代理归属发布）后安装审批工具；普通会话分支和私有研究代理不继承根代理专属工具。
+
+上下文、任务投递和会话边界投影在插件初始化时注册并持有类型化句柄，日常读取不再依赖已弃用的按键查询接口。类型检查在原输入目录解析宿主与浏览器源码并直接调用同一 TypeScript 编译器诊断，输出实际源码数量；Zod 链接跟随锁定宿主版本更新，不放宽类型检查。
+
+官方自动化改为宿主级任务，提供 `schedule_create/list/view/edit`（创建、列出、查看、编辑）及 RRULE（重复时间规则），与项目 `wake_task_*`（语音唤醒任务）的存储和投递目标独立。项目预设保留官方具名／多层子代理、工作流、Office（办公文档）和插件管理入口；官方可选功能仍按官方方式启用，用户选择保留。
+
 ## 新功能与修改流程
 
 1. 先确定所属组件以及用户可见行为。属于一个组件的功能留在该组件；确实跨组件共用的协议或无状态能力才进入共享目录。新增组件必须更新组件声明、依赖、运行入口和宿主组合补丁。
@@ -122,18 +131,16 @@ node integrations/dsh/voice-terminal/build.mjs
 
 涉及协议、上下文、生命周期或公共事件时，回归命令、覆盖范围和现场验收边界见[测试、启动与现场验收入口](../testing/operations-and-quality.md)。自动化通过不等同于真实模型、麦克风和播放设备的现场验收。
 
-安装前按项目流程停止 Voice Server（语音服务）。安装脚本检查实际监听端口；服务仍在运行时会拒绝部署，不能改端口变量绕过正在使用的项目实例。
+正式交付通过 `npm run desktop:publish`（本机更新）或 `npm run desktop:deliver`（本机与分发同包更新）将已编译插件随程序发布；宿主及配套 Node 的安装、导入、更新与修复统一从正式程序的 DSH 组件卡片执行。程序本体覆盖发布不代替组件升级，组件候选沿既有验证和联合事务启用。
+
+`setup-dsh.ps1` 是开发机源码准备及内部维护工具，会直接操作生产宿主和配置，不能用来代替正式组件升级。只核对当前安装状态时可用：
 
 ```powershell
-pwsh -NoProfile -File scripts/setup-dsh.ps1 -Offline -SkipInstall
 pwsh -NoProfile -File scripts/setup-dsh.ps1 -Offline -ValidateOnly
 node scripts/dsh-diagnose/compare-build-state-hashes.mjs
-node scripts/dsh-diagnose/upgrade-smoke.mjs
 ```
 
-`-Offline`（离线模式）使用已存在的固定宿主和依赖缓存；`-SkipInstall`（跳过宿主依赖安装）仍构建并安装项目插件；`-ValidateOnly`（仅校验）不部署。缺少宿主依赖或需要升级宿主时使用完整安装流程，见[项目 DSH 基线](../../config/dsh/README.md)。完成校验后按项目流程启动语音服务，并从受管入口打开控制台。
-
-安装复用生产宿主，仅同步受管插件，保留用户补丁和官方任务选择。程序与环境升级通过覆盖发布事务换入，短期旧组件在验证成功后删除；重要数据只保留一份滚动备份。
+脚本由 PowerShell 7 运行；`-ValidateOnly`（仅校验）不部署。源码维护需要写入时先停止业务，保留用户补丁和官方功能选择，不修改端口绕过占用。`upgrade-smoke` 包装完整插件回归入口，同轮已有完整结果时不重复运行；安装与恢复边界见[DSH 包安装与迁移](dsh-npm-distribution.md)。重要用户数据按既有一份滚动备份规则保护。
 
 ## 一体化助手提示词
 
@@ -147,8 +154,8 @@ node scripts/dsh-diagnose/upgrade-smoke.mjs
 
 实际操作、外部查询和所有定时请求由语音动作 `request_shadow`（请求后台执行）进入后台，
 只发送固定参数 `request`（请求标记）。语音会话创建、查询、修改和取消提醒时使用项目
-`wake_task_*`（语音链路任务工具），仅当用户明确要求提醒只留在 DSH 会话时使用官方
-`schedule_*`（后台会话任务工具）。使用现有回执确认任务状态；任务到期需要提醒用户时，
+`wake_task_*`（语音链路任务工具），仅当用户明确要求使用 DSH 官方自动化时使用官方
+`schedule_create/list/view/edit`（宿主自动化任务工具）。使用现有回执确认任务状态；任务到期需要提醒用户时，
 由 `publish_voice_event`（投递语音事件）发送回语音链路。不得重复创建任务或用等待、口头答应代替任务操作。
 
 公共提示词与 DSH 专属规则由构建脚本按这个顺序生成唯一受管桥接指令：

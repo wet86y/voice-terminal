@@ -1,3 +1,4 @@
+import { executeTool } from '../fixtures/execute-tool.mjs'
 import assert from 'node:assert/strict'
 import { cpSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -27,7 +28,7 @@ function writeNativeFixture(path, rows) {
 }
 
 async function callTool(ctx, agent, name, args = {}) {
-  const result = await ctx.tools.execute({
+  const result = await executeTool(ctx.tools, {
     callId: `coexistence-${name}-${Math.random().toString(16).slice(2)}`,
     signal: new AbortController().signal,
     name,
@@ -116,6 +117,7 @@ test('官方 schedule_*（会话任务工具）与项目 wake_task_*（语音链
       }
 
       ctx.provide('agents', agents)
+      ctx.provide('subagents', { rootOf: agent => agent })
       ctx.provide('sessions', { async flush() { return true } })
       ctx.provide('sessionController', { async resolveAgent() { return undefined } })
       ctx.provide('sessionPersistence', {})
@@ -123,11 +125,13 @@ test('官方 schedule_*（会话任务工具）与项目 wake_task_*（语音链
       ctx.provide('webServer', webServer)
       await ctx.plugin(SystemPrompt, {})
       await ctx.plugin(ToolRuntime)
+      await ctx.plugin(await import(pathToFileURL(join(dshSource, 'packages/core/tool-executor-native/lib/index.js')).href))
 
       const agent = {
         id: 'root-agent',
         session: { id: 'session-coexistence', header: { delegationDepth: 0 }, snapshotEvents: () => [] },
         options: {},
+        model: { current: () => ({ provider: 'fixture', model: 'fixture' }) },
       }
       let scope
       const scopePlugin = Object.assign(function coexistenceRootAgentScope(inner) {
@@ -169,11 +173,11 @@ test('官方 schedule_*（会话任务工具）与项目 wake_task_*（语音链
     const first = await mountHarness()
     const tools = () => first.ctx.tools.schemas(first.agent).map(item => item.name).sort()
     assert.deepEqual(tools(), [
-      'schedule_create', 'schedule_delete', 'schedule_list', 'schedule_update',
+      'schedule_create', 'schedule_edit', 'schedule_list', 'schedule_view',
     ], '先注册官方工具，供对照项目插件挂载前的 root Agent（根智能体）作用域')
 
     const nativeBeforeMount = await callTool(first.ctx, first.agent, 'schedule_create', {
-      title: 'Native reminder', prompt: 'Synthetic native session task', after_seconds: 3600,
+      title: 'Native reminder', prompt: 'Synthetic native session task', rrule: `DTSTART:${new Date(Date.now() + 3600000).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '')}\nRRULE:FREQ=DAILY;COUNT=1`, target: 'this_session',
     })
     const nativeId = nativeBeforeMount.id
     assert.ok(nativeRows.has(nativeId), '官方 schedule_create（创建会话任务）应写入官方 Domain（存储域）')
@@ -181,10 +185,14 @@ test('官方 schedule_*（会话任务工具）与项目 wake_task_*（语音链
 
     await first.mountProjectPlugin()
     assert.deepEqual(tools(), [
-      'schedule_create', 'schedule_delete', 'schedule_list', 'schedule_update',
+      'schedule_create', 'schedule_edit', 'schedule_list', 'schedule_view',
       'wake_task_create', 'wake_task_delete', 'wake_task_list', 'wake_task_update',
       'schedule_wake', 'cancel_wake', 'read_wake_reference', 'publish_voice_event',
     ].sort(), '官方和项目工具应同时注册到同一个 root Agent（根智能体）工具注册器')
+    const rules = readFileSync(join(repo, 'config/dsh/shadow-agent.rules.md'), 'utf8')
+    for (const name of new Set([...rules.matchAll(/`(schedule_[a-z_]+)`/g)].map(match => match[1]))) {
+      assert.ok(tools().includes(name), `运行提示引用的 ${name} 必须由实际宿主或项目工具提供`)
+    }
     assert.equal(first.webServer.routes.size, 1, '项目插件应挂载一个隔离到测试 Context（上下文）的 HTTP 路由')
     assert.deepEqual(await callTool(first.ctx, first.agent, 'wake_task_list'), [],
       '项目启动不能把 native schedule（官方会话任务）导入链路任务存储')
@@ -235,7 +243,7 @@ test('官方 schedule_*（会话任务工具）与项目 wake_task_*（语音链
     assert.deepEqual([singleAt.rule_kind, dailyTask.rule_kind, weeklyTask.rule_kind], ['at', 'daily', 'weekly'],
       'wake_task_create（创建任务）应通过 DSH 参数入口创建单次、每日与每周规则')
 
-    const incompatibleCronShape = await first.ctx.tools.execute({
+    const incompatibleCronShape = await executeTool(first.ctx.tools, {
       callId: 'coexistence-wake-task-create-cron-wrong-time-zone-field',
       signal: new AbortController().signal,
       name: 'wake_task_create',
@@ -245,7 +253,7 @@ test('官方 schedule_*（会话任务工具）与项目 wake_task_*（语音链
     })
     assert.equal(incompatibleCronShape.isError, true,
       'wake_task_create（创建任务）必须拒绝 native record（原生记录）格式的 timeZone 字段，要求输入格式 time_zone')
-    const incompatibleCronExpression = await first.ctx.tools.execute({
+    const incompatibleCronExpression = await executeTool(first.ctx.tools, {
       callId: 'coexistence-wake-task-create-cron-hhmm',
       signal: new AbortController().signal,
       name: 'wake_task_create',
@@ -257,7 +265,7 @@ test('官方 schedule_*（会话任务工具）与项目 wake_task_*（语音链
       'wake_task_create（创建任务）必须拒绝 HH:mm（时:分），只接受官方五字段 Cron 表达式')
 
     const nativeListed = await callTool(first.ctx, first.agent, 'schedule_list')
-    assert.deepEqual(nativeListed.map(row => row.id), [nativeId], '官方 schedule_list（列出会话任务）只读官方存储')
+    assert.deepEqual(nativeListed.items.map(row => row.id), [nativeId], '官方 schedule_list（列出会话任务）只读官方存储')
     const projectOne = await callTool(first.ctx, first.agent, 'wake_task_create', {
       title: 'Project task one', prompt: 'Synthetic voice mainline task one', after_seconds: 3600,
     })
@@ -301,26 +309,26 @@ test('官方 schedule_*（会话任务工具）与项目 wake_task_*（语音链
     ]))
     assert.equal(projectListed.find(row => row.id === finiteInterval.id).trigger_count, 3,
       'wake_task_list（查询任务）应返回更新后的触发次数')
-    assert.deepEqual((await callTool(first.ctx, first.agent, 'schedule_list')).map(row => row.id), [nativeId],
+    assert.deepEqual((await callTool(first.ctx, first.agent, 'schedule_list')).items.map(row => row.id), [nativeId],
       '项目 CRUD（创建／读取／更新／删除）不能改写官方会话任务')
 
-    const nativeUpdated = await callTool(first.ctx, first.agent, 'schedule_update', {
+    const nativeUpdated = await callTool(first.ctx, first.agent, 'schedule_edit', { action: 'update',
       id: nativeId, title: 'Native reminder updated', prompt: 'Updated synthetic native content',
     })
     assert.equal(nativeUpdated.title, 'Native reminder updated')
     assert.equal(nativeRows.get(nativeId).record.prompt, 'Updated synthetic native content',
       'schedule_update（更新会话任务）应只更新官方 Domain（存储域）')
-    const nativeDeleted = await callTool(first.ctx, first.agent, 'schedule_delete', { id: nativeId })
+    const nativeDeleted = await callTool(first.ctx, first.agent, 'schedule_edit', { action: 'delete', id: nativeId })
     assert.equal(nativeDeleted.deleted, true)
     assert.equal(nativeRows.has(nativeId), false)
-    assert.deepEqual(await callTool(first.ctx, first.agent, 'schedule_list'), [])
+    assert.deepEqual((await callTool(first.ctx, first.agent, 'schedule_list')).items, [])
     assert.deepEqual(new Set((await callTool(first.ctx, first.agent, 'wake_task_list')).map(row => row.id)),
       new Set([projectOne.id, projectTwo.id, projectCron.id, singleAt.id, dailyTask.id, weeklyTask.id,
         finiteInterval.id, defaultLoop.id, shortcutInterval.id]),
       '官方 CRUD（创建／读取／更新／删除）不能改写项目任务')
 
     const nativeAcrossRestart = await callTool(first.ctx, first.agent, 'schedule_create', {
-      title: 'Native restart reminder', prompt: 'Synthetic native task retained across restart', after_seconds: 3600,
+      title: 'Native restart reminder', prompt: 'Synthetic native task retained across restart', rrule: `DTSTART:${new Date(Date.now() + 3600000).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '')}\nRRULE:FREQ=DAILY;COUNT=1`, target: 'this_session',
     })
     writeNativeFixture(nativeStore, nativeRows)
     const nativeFileBeforeUnmount = readFileSync(nativeStore, 'utf8')
@@ -334,7 +342,7 @@ test('官方 schedule_*（会话任务工具）与项目 wake_task_*（语音链
 
     await first.dispose()
     const second = await mountHarness()
-    assert.deepEqual((await callTool(second.ctx, second.agent, 'schedule_list')).map(row => row.id),
+    assert.deepEqual((await callTool(second.ctx, second.agent, 'schedule_list')).items.map(row => row.id),
       [nativeAcrossRestart.id], '重启后的官方工具应从官方存储恢复会话任务')
     await second.mountProjectPlugin()
     const afterRestart = await callTool(second.ctx, second.agent, 'wake_task_list')
@@ -344,12 +352,12 @@ test('官方 schedule_*（会话任务工具）与项目 wake_task_*（语音链
     ]),
       '项目重启只恢复项目 tasks store（任务存储），不导入新增或既有官方任务')
     assert.ok(!afterRestart.some(row => row.id === nativeAcrossRestart.id))
-    assert.equal((await callTool(second.ctx, second.agent, 'schedule_list')).some(row => row.id === nativeAcrossRestart.id), true)
+    assert.equal((await callTool(second.ctx, second.agent, 'schedule_list')).items.some(row => row.id === nativeAcrossRestart.id), true)
     const persisted = JSON.parse(readFileSync(taskStore, 'utf8'))
     assert.deepEqual(new Set(persisted.tasks.map(row => row.task_id)),
       new Set([projectOne.id, projectTwo.id, projectCron.id, singleAt.id, dailyTask.id, weeklyTask.id,
         finiteInterval.id, defaultLoop.id, shortcutInterval.id]))
-    assert.deepEqual(JSON.parse(readFileSync(nativeStore, 'utf8')).tables.tasks[nativeAcrossRestart.id].sessionId,
+    assert.deepEqual(JSON.parse(readFileSync(nativeStore, 'utf8')).tables.tasks[nativeAcrossRestart.id].target.sessionId,
       'session-coexistence', '官方 fixture（测试样本）应保留原会话绑定')
   } finally {
     for (const harness of harnesses.reverse()) {

@@ -19,6 +19,6 @@ export const Config = z.object({
 })
 
 /** DSH plugin entry point（DSH 插件入口）. */
-export function apply(ctx: Context, config: Config): void {
-  applyBridge(ctx, config)
+export async function apply(ctx: Context, config: Config): Promise<void> {
+  await applyBridge(ctx, config)
 }

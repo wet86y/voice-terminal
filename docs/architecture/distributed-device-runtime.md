@@ -261,7 +261,7 @@ PowerShell（脚本运行环境）按任务能力选择，优先用户通过 VOI
 
 ### 远端桌面执行器
 
-社区 [dsh-windows-remote-ssh（远端 Windows 操作插件）](https://github.com/pureexe/dsh-windows-remote-ssh)可作为复用来源。2026-11-14 核对其[说明](https://github.com/pureexe/dsh-windows-remote-ssh/blob/main/README.md)与[包声明](https://github.com/pureexe/dsh-windows-remote-ssh/blob/main/package.json)：现有方式通过 SFTP 投放辅助脚本及请求，再以一次性计划任务进入已登录的交互桌面；它不是常驻音频执行器。开发依赖基线为 DSH 0.1.5-rc.2，同级依赖范围虽允许更高版本，也不能据此认定已兼容本项目 0.2.1-rc.5。接入前固定不可变提交、核对 MIT（宽松开源许可证）声明、工具接口、审批与附件，再决定复用范围。
+社区 [dsh-windows-remote-ssh（远端 Windows 操作插件）](https://github.com/pureexe/dsh-windows-remote-ssh)可作为复用来源。2026-11-14 核对其[说明](https://github.com/pureexe/dsh-windows-remote-ssh/blob/main/README.md)与[包声明](https://github.com/pureexe/dsh-windows-remote-ssh/blob/main/package.json)：现有方式通过 SFTP 投放辅助脚本及请求，再以一次性计划任务进入已登录的交互桌面；它不是常驻音频执行器。开发依赖基线为 DSH 0.1.5-rc.2，同级依赖范围虽允许更高版本，也不能据此认定已兼容本项目锁定的 0.2.2-rc.5。接入前固定不可变提交、核对 MIT（宽松开源许可证）声明、工具接口、审批与附件，再决定复用范围。
 
 固定上游提交及基线摘要见 [远端插件上游锁](../../config/dsh/remote-ssh-upstream.lock.json)。Windows（操作系统）的 SSH 服务会话与用户交互桌面分离，不能直接在服务会话中执行截图、录音或键鼠并期待访问用户桌面。产品改造需与已登录用户会话中的常驻执行器通信；锁屏、无人登录、会话切换和权限不足都要明确返回能力不可用。
 

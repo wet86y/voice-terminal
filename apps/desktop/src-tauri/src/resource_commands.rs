@@ -3832,6 +3832,16 @@ impl ResourceManager {
             recovery.finish(error);
             drop(recovery);
             state.publish_recovery(&self.app);
+            // 启动回执早于组件事务提交；提交并完成最终盘点后接回原广播意图。
+            #[cfg(feature = "ssh-device")]
+            {
+                let discovery_state = state.inner().clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(error) = super::sync_local_discovery(discovery_state.clone()).await {
+                        *discovery_state.broadcast_error.lock().unwrap() = Some(error);
+                    }
+                });
+            }
         }
     }
 

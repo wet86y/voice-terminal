@@ -96,7 +96,7 @@ pub fn check_plugin(program: &Path, spec: &Value) -> Result<(), String> {
     }) || peer_dependencies
         .get("@deepseek-ai/cordis")
         .and_then(Value::as_str)
-        != Some("~4.0.5")
+        != Some("~4.1.0")
     {
         return Err("项目插件的宿主依赖版本与 DSH（代理宿主）目标不一致。".into());
     }
@@ -655,10 +655,12 @@ mod tests {
             .collect::<Vec<_>>();
         for (version, accepted) in [
             ("22.18.0", false),
-            ("22.19.0", true),
-            ("22.20.1", true),
+            ("22.19.0", false),
+            ("22.20.1", false),
             ("23.0.0", false),
-            ("24.0.0", true),
+            ("24.0.0", false),
+            ("24.8.0", false),
+            ("24.9.0", true),
             ("24.9.1", true),
             ("26.0.0", true),
         ] {
@@ -688,7 +690,7 @@ mod tests {
             "wake_tasks_locale_zh_cn":"./lib/wake-tasks/locale/zh-CN.json"
         });
         let peer_dependencies = json!({
-            "@deepseek-ai/cordis":"~4.0.5",
+            "@deepseek-ai/cordis":"~4.1.0",
             "@deepseek-ai/dsh-tools":spec["version"],
             "@deepseek-ai/dsh-schedule":spec["version"]
         });
@@ -735,6 +737,15 @@ mod tests {
         )
         .unwrap();
         assert!(check_plugin(&root, &spec).is_ok());
+        let valid_record = load(&record).unwrap();
+        let mut wrong_peer = package_manifest.clone();
+        wrong_peer["peerDependencies"]["@deepseek-ai/cordis"] = json!("~4.0.5");
+        let mut wrong_record = valid_record.clone();
+        wrong_record["peer_dependencies"] = wrong_peer["peerDependencies"].clone();
+        atomic_json(&package_dir.join("package.json"), &wrong_peer).unwrap();
+        atomic_json(&record, &wrong_record).unwrap();
+        assert!(check_plugin(&root, &spec).is_err());
+        atomic_json(&record, &valid_record).unwrap();
         let mut broken = package_manifest.clone();
         broken["exports"]["./wake-tasks"] = json!("./lib/wake-tasks/missing.js");
         atomic_json(&package_dir.join("package.json"), &broken).unwrap();

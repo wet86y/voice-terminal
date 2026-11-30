@@ -26,7 +26,7 @@ function fixture() {
     inbox: { replace: () => false, remove: () => false } } }
   const workspace = { id: 'workspace', path: process.cwd(), status: async () => 'ok', attachSession: async () => {} }
   const ctx = {
-    sessionProjections: { stateOf: () => events.reduce((state, event) => taskDeliveryProjection.apply(state, event), taskDeliveryProjection.init()) },
+    voiceProjections: { boundary: { stateOf: () => null }, deliveries: { stateOf: () => events.reduce((state, event) => taskDeliveryProjection.apply(state, event), taskDeliveryProjection.init()) } },
     agentPresets: { resolve: async () => ({ id: 'shadow-agent' }) },
     agentDefaultModel: { currentSelection: () => ({ provider: 'test', model: 'test' }) },
     agents: { create: async () => { creates++; if (createGate) await createGate; return handle } },

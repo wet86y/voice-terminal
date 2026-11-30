@@ -1,3 +1,4 @@
+import type {} from '@deepseek-ai/dsh-subagent'
 /** Public service types（公开服务类型）：只合并官方类型声明，不加载第二份运行服务。 */
 import type {} from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-loop'

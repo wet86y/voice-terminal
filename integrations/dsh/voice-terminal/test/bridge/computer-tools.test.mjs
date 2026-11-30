@@ -1,3 +1,4 @@
+import { executeTool } from '../fixtures/execute-tool.mjs'
 import { ApprovalJobs } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/bridge/approval-jobs.js'
 import { approvalHarness } from '../fixtures/approval-harness.mjs'
 import { fileURLToPath } from 'node:url'
@@ -170,12 +171,13 @@ test('固定宿主的真实工具调度向模型呈现标尺图，公开值仅�
   try {
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
+    await ctx.plugin(await load('dsh-tool-executor-native'))
     const f = fixture({ structure: 'empty' })
     for (const tool of f.tools.values()) ctx.tools.register(tool)
-    const agent = { ...f.exec.agent, ctx, session: { id: 'fixture-session', header: { delegationDepth: 0 } } }
+    const agent = { ...f.exec.agent, model: { current: () => ({ provider: 'fixture', model: 'fixture' }) }, ctx, session: { id: 'fixture-session', header: { delegationDepth: 0 } } }
     let seq = 0
     const dispatch = async (name, args) => {
-      const result = await ctx.tools.execute({ name, agent, arguments: args, signal: new AbortController().signal,
+      const result = await executeTool(ctx.tools, { name, agent, arguments: args, signal: new AbortController().signal,
         callId: 'isolated-' + (++seq) })
       assert.equal(result.isError, false, JSON.stringify(result.content))
       return result

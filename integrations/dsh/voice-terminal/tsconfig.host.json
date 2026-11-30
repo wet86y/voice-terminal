@@ -17,13 +17,27 @@
     "src/client/**"
   ],
   "references": [
-    { "path": "../../../.local/build/dsh/source/packages/llm/llm-deepseek-api-key" },
-    { "path": "../../../.local/build/dsh/source/packages/util/launch-environment" },
-    { "path": "../../../.local/build/dsh/source/packages/identity/anonymous-user-id" },
-    { "path": "../../../.local/build/dsh/source/packages/attachment/attachment-local" },
-    { "path": "../../../.local/build/dsh/source/packages/llm/llm-deepseek" },
-    { "path": "../../../.local/build/dsh/source/packages/session/session-projection" },
-    { "path": "../../../.local/build/dsh/source/packages/attachment/attachment" },
+    {
+      "path": "../../../.local/build/dsh/source/packages/llm/llm-deepseek-api-key"
+    },
+    {
+      "path": "../../../.local/build/dsh/source/packages/util/launch-environment"
+    },
+    {
+      "path": "../../../.local/build/dsh/source/packages/identity/anonymous-user-id"
+    },
+    {
+      "path": "../../../.local/build/dsh/source/packages/attachment/attachment-local"
+    },
+    {
+      "path": "../../../.local/build/dsh/source/packages/llm/llm-deepseek"
+    },
+    {
+      "path": "../../../.local/build/dsh/source/packages/session/session-projection"
+    },
+    {
+      "path": "../../../.local/build/dsh/source/packages/attachment/attachment"
+    },
     {
       "path": "../../../.local/build/dsh/source/vendor/cordis"
     },
@@ -74,6 +88,9 @@
     },
     {
       "path": "../../../.local/build/dsh/source/packages/compaction/compaction"
+    },
+    {
+      "path": "../../../.local/build/dsh/source/packages/core/tool-executor-native"
     }
   ]
 }

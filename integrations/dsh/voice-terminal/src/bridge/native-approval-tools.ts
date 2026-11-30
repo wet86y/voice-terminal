@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto'
+import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { ToolCallId, type ContentBlock } from '@deepseek-ai/dsh-llm'
-import type { PreToolDecision, ToolDefinition, ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
+import type { PreToolDecision, ResolvedToolSet, ToolDefinition, ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-sandbox-policy'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import type { Context } from '../shared/services.js'
@@ -76,7 +77,7 @@ export class NativeApprovalTools {
     if (!jobs) throw new Error('缺少语音审批作业服务。')
     const tools = agent.ctx.tools
     // 确保复合 PTC 程序不会在产生部分副作用后被当成单个可恢复的工具。
-    tools.presentAs('native')
+    agent.ctx.plugin(NativeToolExecutor)
     const installed = new Set<string>()
     this.installed.set(agent, installed)
     for (const name of STOCK_APPROVAL_TOOLS) {
@@ -211,18 +212,22 @@ export class NativeApprovalTools {
   private async resume(call: ApprovedCall, turnSignal: AbortSignal): Promise<void> {
     const signal = AbortSignal.any([call.signal, turnSignal])
     const callId = ToolCallId(randomUUID())
+    let toolSet: ResolvedToolSet | undefined
     try {
       signal.throwIfAborted()
       if (!this.valid(call)) throw new Error('本次审批的执行目标、工作目录或沙箱策略已变化。')
+      toolSet = await call.agent.ctx.tools.resolve({ agent: call.agent, modelSelection: call.agent.model.current()!, signal })
       this.dispatched.set(callId, call)
-      const result = await this.ctx.tools.execute({ name: call.name, arguments: call.args, agent: call.agent, callId, signal })
-      for (const context of result.additionalContexts ?? []) {
+      const batch = await call.agent.ctx.tools.execute({ calls: [{ type: 'tool-call', name: call.name, arguments: JSON.stringify(call.args), id: callId }], agent: call.agent, signal, toolSet })
+      const result = batch.results.find(item => item.callId === callId)!.result
+      for (const context of batch.additionalContexts) {
         if (!signal.aborted) call.agent.inject(context)
       }
       call.resolve(result)
     } catch (error) {
       call.reject(error)
     } finally {
+      toolSet?.dispose()
       this.dispatched.delete(callId)
     }
   }

@@ -19,7 +19,8 @@ function fixture(t) {
   let chunks = []
   const ctx = {
     on(name, listener) { listeners.set(name, listener) },
-    agents: { list: () => [root, child, secondChild, unrelated], isOwnedBy: (id, parent) => ['child', 'child-2'].includes(id) && parent === root },
+    agents: { list: () => [root, child, secondChild, unrelated],  },
+    subagents: { rootOf: agent => ['child', 'child-2'].includes(agent.id) ? root : agent },
     jobs: {
       events: { subscribe(_options, callback) { receiveJob = callback; return () => {} } },
       readAt(id, offset, owner) {

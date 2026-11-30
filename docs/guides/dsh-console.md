@@ -12,26 +12,19 @@ Voice Terminal（语音终端）的项目插件使用第一方 DSH Bundle（功�
 
 ## 安装与漂移校验
 
+组件安装、导入和升级统一通过正式程序的 DSH 组件卡片执行。开发机需要核对当前源码与已安装产物时，可运行：
+
 ```powershell
-pwsh -NoProfile -File .\scripts\setup-dsh.ps1
 pwsh -NoProfile -File .\scripts\setup-dsh.ps1 -ValidateOnly
 ```
 
-脚本使用 UTF-8（统一字符编码）源码，须由 PowerShell 7 的 `pwsh` 运行。修改 Bridge（集成桥接）的构建输入后，先重建产物、运行 `-ValidateOnly`（仅校验模式），再重启 Voice Server（语音服务）；否则运行时会因构建指纹漂移而拒绝启动 DSH。
-
-安装脚本会验证固定 source/tag/commit（源码、版本标签、提交号）、Node.js（解释器）、pnpm（依赖管理器）和 CLI（命令行程序），
-构建一个包含桥接、任务、浏览器及正式影子预设的统一 Bundle（插件运行包），
-用官方 `dsh plugin --profile web add` 安装到项目 profile，
-移除旧的三个功能包登记并保留原设置，运行 `dump-config`（展开配置），记录完整运行包与构建输入的 hash（哈希值）、
-协议版本、公共提示词哈希和受管配置哈希。浏览器插件构建会
-使用临时 staging directory（暂存目录），结束后移除，不保留对固定 DSH source（源码）的修改。`-ValidateOnly`
-会检查 Node Bundle（Node.js 插件运行包）、浏览器入口、插件页 manifest（清单）、Shadow preset 声明和安装状态；发现缺失或漂移即拒绝通过校验。
+脚本使用 UTF-8（统一字符编码）源码，由 PowerShell 7 的 `pwsh` 运行。`-ValidateOnly`（仅校验）检查固定宿主身份、Node 环境、插件运行包、浏览器入口、预设及安装状态，不部署。其他模式属于直接操作生产宿主及配置的源码维护工具，不替代正式组件任务。修改插件输入后，先按[插件维护手册](dsh-plugin-maintenance.md#构建与项目安装)构建和验证，再经正式程序发布及必要的组件更新部署；不能用重启掩盖构建指纹漂移。
 
 运行时 freshness check（新鲜度校验）覆盖统一插件的全部源码、预设、包清单、组件声明、构建与检查脚本、
 宿主补丁、两套类型配置及 `scripts/build-dsh-client.mjs`（浏览器构建脚本）。文档和测试不参与启动检查。
 产物 hash（哈希值）覆盖实际加载的包清单、Cordis patch（配置补丁）、组件声明和完整编译目录，包括 source map（源码映射）。
 
-DSH 0.2.1-rc.5 的 Agent 预设只从 Cordis Bundle（Cordis 功能包）中的 `@deepseek-ai/dsh-agent-preset`
+当前 DSH 的 Agent 预设只从 Cordis Bundle（Cordis 功能包）中的 `@deepseek-ai/dsh-agent-preset`
 声明加载，不再扫描 DSH_HOME 的 `.agent-presets/<id>/` 目录。安装脚本从
 `integrations/dsh/voice-terminal/preset/shadow-agent/` 生成统一功能包中的预设声明，并将正式预设注册到 Web
 profile；profile patch（配置补丁）使用 `agent-preset-registry`（Agent 预设注册器）的 `default`（默认预设字段）。
@@ -54,14 +47,14 @@ DSH Web Host（网页服务）默认只监听回环地址，端口由系统分�
 pwsh -NoProfile -File .\scripts\setup-dsh.ps1 -ValidateOnly
 ```
 
-该命令确认 Node Bundle（Node.js 插件运行包）和浏览器插件页与锁定版本一致。v0.2.1-rc.5 使用
+该命令确认 Node Bundle（Node.js 插件运行包）和浏览器插件页与锁定版本一致。目标 RC 使用
 `configForms`（设置表单服务）；旧版 `settingsScope`（设置作用域接口）已移除。Bridge（插件桥接层）通过 `configForms.whileServed(...)`
 （仅在设置服务可用时注册页面）延迟注册设置页，因此不应把 `settingsScope` 当作回退接口。
 
 若设置侧栏已出现 `Voice Terminal`，但右侧内容为空，并且浏览器控制台报告 React error #130
 （React 渲染错误：组件类型未定义），请检查 Bridge 使用的 UI icon export（界面图标导出）是否属于锁定 DSH 版本。
-v0.2.1-rc.5 的图标名称已更新；当前页面使用 `IconChevronDownOutlineRegular` 和
-`IconFolderCloseRegular`。修改客户端后需重新运行 `setup-dsh.ps1` 重建插件，并从 Voice Terminal 工作台的“代理控制台”入口重新打开
+当前图标导出以锁定宿主版本为准；当前页面使用 `IconChevronDownOutlineRegular` 和
+`IconFolderCloseRegular`。修改浏览器插件后需按维护手册重新构建、验证并发布程序，再从 Voice Terminal 工作台的“代理控制台”入口重新打开
 DSH，以载入新产物和新的 launch token（临时访问令牌）。
 
 ## Voice Terminal 插件设置
@@ -102,28 +95,22 @@ DSH 启动后，在设置侧栏“Agent 预设”下方打开独立的 `Voice Te
 可选 `session_created`（后台身份已创建）字段在旧映射中缺省为真，无需重写既有资料。恢复操作不再次发出历史
 `wake`（任务激活）请求；绑定切换也不重放旧动作。
 
-`setup-dsh.ps1`（DSH 插件安装脚本）也会安装独立的
-`voice-terminal-wake-tasks`（语音终端唤醒任务插件）。任意 DSH 根会话均可使用 `wake_task_create/list/update/delete`
+统一功能包中的
+`voice-terminal-wake-tasks`（语音终端唤醒任务组件）随程序交付。任意 DSH 根会话均可使用 `wake_task_create/list/update/delete`
 （创建、列出、更新、删除语音链路任务工具），或用 `schedule_wake`（创建简易唤醒任务）和
-`cancel_wake`（取消简易唤醒任务）管理项目任务。原生 DSH 的 `schedule_create/list/update/delete`
-（创建、列出、更新、删除会话任务工具）则由官方 Automation Bundle（自动化功能包）提供，名称与项目工具不同。
+`cancel_wake`（取消简易唤醒任务）管理项目任务。官方 `schedule_create/list/view/edit`
+（创建、列出、查看、编辑自动化任务工具）由宿主自动化提供，编辑入口也支持暂停、恢复与删除，名称与项目工具不同。
 项目任务与创建会话的生命周期无关。创建时的 DSH 文本上下文快照保存在项目任务记录中，默认不注入；
 任务模型可通过 `read_wake_reference`（读取冻结参考工具）按需读取。
 
 项目任务到期后，插件经桥接层在 Voice 会话交接锁（防止旧会话被唤醒的互斥锁）内解析当前关联的 DSH
 主线，并用普通 `user/message`（用户消息）投递任务。创建任务的会话不作为投递目标；如果旧主线已退役，
 任务转投当前主线。暂时无法解析或投递时保留任务并重试。Voice Terminal（语音终端）主设置中的
-“唤醒任务”页只读取项目任务目录。原生 DSH Schedule（会话定时任务）保存在官方调度存储并投递到所属会话，
-由 Automation Bundle（自动化功能包）的原生任务页管理；它不会经过 Voice 会话交接锁或 Voice 持久信箱。
+“唤醒任务”页只读取项目任务目录。官方 Schedule（自动化任务）保存在宿主调度存储，可投递到已有或新建对话，
+由独立自动化任务页管理；它不会经过 Voice 会话交接锁或 Voice 持久信箱。
 
 Wake Tasks（唤醒任务插件）只把旧 Voice `wake-tasks.json`（旧语音任务文件）中的可转换记录迁入项目任务目录；
-已有项目任务及历史保持不变。它不读取或导入原生 Schedule（会话定时任务），两套调度器不会因为启用而重复
-投递同一任务。官方 `@deepseek-ai/dsh-experimental-schedule-bundle`（原生调度自动化功能包）默认关闭，用户可按需
-启用；启动和构建会保留该选择。
-
-旧 profile（配置档案）或 `--patch`（配置补丁）中直接针对根级 `schedule` / `ui-schedule`（原生调度服务／任务页）
-的禁用行，在默认未挂载这些条目的组合中可能产生 `patch: entry <id> not found`（补丁目标缺失警告）。需要切换
-官方功能时，请通过 Automation Bundle（自动化功能包）管理；无需为了项目 Wake Tasks（唤醒任务插件）关闭它。
+已有项目任务及历史保持不变。它不读取或导入官方 Schedule（自动化任务），也不替官方迁移旧任务。目标 RC 的网页配置已提供宿主自动化服务和页面，不再以旧实验功能包作为启用入口；用户已有选择通过正式更新保留，项目唤醒任务不要求关闭官方自动化。
 
 DSH 模型需要通知 Voice 时，必须显式调用 `publish_voice_event`（投递语音事件工具），写入 Voice
 持久信箱（可在进程重启后恢复的事件队列）。事件不要求预先存在唤醒标识或上下文版本；重复事件按

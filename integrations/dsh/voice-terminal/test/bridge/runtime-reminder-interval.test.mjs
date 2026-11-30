@@ -37,7 +37,7 @@ function harness() {
   }
   const workspace = { id: 'workspace-1', path: dataDirectory, status: async () => 'ok', attachSession: async () => {} }
   const ctx = {
-    sessionProjections: { stateOf: () => null },
+    voiceProjections: { boundary: { stateOf: () => null } },
     agentPresets: { resolve: async () => ({ id: 'shadow-agent' }) },
     agentDefaultModel: { currentSelection: () => ({ provider: 'mock', model: 'local-test' }) },
     agents: { create: async () => handle },

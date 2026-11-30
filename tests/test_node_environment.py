@@ -124,3 +124,18 @@ def test_release_verification_keeps_private_node_and_dsh_consistent(workspace, d
             verify_install(root)
     else:
         verify_install(root)
+
+
+@pytest.mark.parametrize('version, accepted', [
+    ('22.19.0', False), ('23.0.0', False), ('24.0.0', False),
+    ('24.8.0', False), ('24.9.0', True), ('24.19.0', True),
+    ('24.22.3', True), ('26.0.0', True),
+])
+def test_target_node_range_matches_rc_requirement(version, accepted):
+    spec = adapter.target_spec(ROOT)
+    assert adapter.node_version_matches(version, spec['node_version_range']) is accepted
+
+def test_pinned_private_node_satisfies_target_host():
+    spec = adapter.target_spec(ROOT)
+    lock = adapter.read_json(ROOT / 'config/dsh/node.lock.json')
+    assert adapter.node_version_matches(lock['version'], spec['node_version_range'])

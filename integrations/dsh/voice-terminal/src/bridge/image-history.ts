@@ -31,12 +31,8 @@ export const voiceContextProjection = {
   },
 } satisfies ProjectionDefinition<'voiceContextFrames', VoiceContextState>
 
-export function registerVoiceContextProjection(ctx: Context): void {
-  ctx.sessionProjections.register(voiceContextProjection)
-}
-
 export function restoreVoiceContextFrames(ctx: Context, binding: Binding): Map<string, string> {
   const session = binding.handle!.agent.session
-  const state = ctx.sessionProjections.stateOf(session, 'voiceContextFrames')
+  const state = ctx.voiceProjections.context.stateOf(session)
   return new Map(Object.entries(state?.[`${binding.voiceSessionId}:${binding.epoch}`] ?? {}))
 }

@@ -50,7 +50,7 @@ export function computerAction(views: ComputerViews, target: string, input: Json
   }
   function otherElement(ref: string): string {
     const other = views.resolve(ref)
-    if (other.page !== page || other.index === undefined || !page.elements[other.index]?.enabled) {
+    if (other.page.kind !== 'observation' || other.page !== page || other.index === undefined || !page.elements[other.index]?.enabled) {
       throw new Error('目标控件须属于同一观察且可用。')
     }
     return String(page.elements[other.index]!.element_id)

@@ -68,9 +68,9 @@ interface RootRuntime {
   snapshotSteps: number // snapshotSteps（成功同步次数）。
   predictionPending: boolean // predictionPending（外部语音机会允许评估新事实缺口）。
   predictionAllowed: boolean // predictionAllowed（当前监控轮次允许新建或重试）。
-  catalogPublishing?: Promise<void>
-  catalogPending?: Record<string, unknown>
-  catalogSnapshot?: string
+  catalogPublishing?: Promise<void> | undefined
+  catalogPending?: Record<string, Json> | undefined
+  catalogSnapshot?: string | undefined
   settling: Promise<void> | undefined // settling（幂等关闭任务）。
 }
 const message = (text: string) => createUserMessage({ source: { kind: 'plugin:voice-terminal-presearch' }, content: [{ type: 'text', text }] })
@@ -146,8 +146,8 @@ export class PresearchService implements VoiceContextListener {
         })
       }
       const existing = saved && await this.ctx.sessionPersistence.stat(SessionId(saved))
-      const monitor = existing ? await this.ctx.agents.resume({ resumeSessionId: SessionId(saved!), parentAgent: context.root,
-        agentOptions: context.root.options, setup }) : await this.ctx.agents.create({ sessionId: SessionId(randomUUID()), parentAgent: context.root,
+      const monitor = existing ? await this.ctx.agents.resume({ resumeSessionId: SessionId(saved!),
+        agentOptions: context.root.options, setup }) : await this.ctx.agents.create({ sessionId: SessionId(randomUUID()),
         meta: { cwd: context.cwd, parentSession: SessionId(context.rootId), origin: 'subagent' }, agentOptions: context.root.options, setup })
       if (this.closed || rt.closing) {
         monitor.agent.cancel({ kind: 'hook', reason: 'research-owner-closed' }, { keepInbox: false })
@@ -173,7 +173,7 @@ export class PresearchService implements VoiceContextListener {
     if (!rt || rt.closing || this.closed || epoch !== undefined && rt.context.epoch !== epoch) throw new Error('研究模块未启用或会话代次已失效。')
     return rt
   }
-  catalog(rt: RootRuntime): Record<string, unknown> {
+  catalog(rt: RootRuntime): Record<string, Json> {
     return { enabled: !rt.closing, temporary_soft_limit: 6, cards: rt.closing ? [] : this.store.cards(rt.context.workspaceId).map(({ body, sources: _sources, ...card }) => ({ ...card, has_body: Boolean(body.trim()) })) }
   }
   private publishCatalog(workspace: string): void {
@@ -467,8 +467,8 @@ export class PresearchService implements VoiceContextListener {
       this.installWorkerTools(agentCtx, agent, rt, job.card)
     }
     const options = { provider: RESEARCH_PROVIDER, model: 'deepseek-flash', maxTokens: 8192 }
-    const handle = existing ? await this.ctx.agents.resume({ resumeSessionId: SessionId(candidate!), parentAgent: rt.monitor!.agent,
-      agentOptions: options, setup, signal }) : await this.ctx.agents.create({ sessionId: SessionId(randomUUID()), parentAgent: rt.monitor!.agent,
+    const handle = existing ? await this.ctx.agents.resume({ resumeSessionId: SessionId(candidate!),
+      agentOptions: options, setup, signal }) : await this.ctx.agents.create({ sessionId: SessionId(randomUUID()),
       meta: { cwd: rt.context.cwd, parentSession: SessionId(String(rt.monitor!.agent.id)), origin: 'subagent' }, agentOptions: options, setup, signal })
     const bound: CardAgent = { handle, disposePrompt: undefined, used: Date.now() }
     rt.cardAgents.set(job.card, bound)

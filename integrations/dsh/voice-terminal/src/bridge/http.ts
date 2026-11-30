@@ -384,7 +384,7 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
               }],
               source: { kind: 'schedule' },
             }, occurrenceId)
-            const deliveries = ctx.sessionProjections.stateOf(existing.handle!.agent.session, 'voiceTaskDeliveries')
+            const deliveries = ctx.voiceProjections.deliveries.stateOf(existing.handle!.agent.session)
             const committed = deliveries && Object.hasOwn(deliveries, occurrenceId) ? deliveries[occurrenceId] : undefined
             if (committed !== undefined && committed !== digest(message.content)) {
               json(res, 200, result('conflict')); return

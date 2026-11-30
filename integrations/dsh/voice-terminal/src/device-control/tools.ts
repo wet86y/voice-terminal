@@ -620,9 +620,9 @@ export function installDeviceTools(agentCtx: Context, binding: DeviceToolBinding
       const image = record.image.value
       const original = row.variant === 'original'
       return { result: 'accepted', observation_id: record.id, device_id: record.target.deviceId, observed_at: record.observedAt,
-        window_image: { ...image, attachment: original ? image.original_attachment : image.attachment,
-          image_variant: original ? 'original' : image.image_variant,
-          content_rect: original ? { x: 0, y: 0, width: image.reference_width, height: image.reference_height } : image.content_rect },
+        window_image: { ...image, attachment: (original ? image.original_attachment : image.attachment) ?? null,
+          image_variant: original ? 'original' : image.image_variant ?? null,
+          content_rect: original ? { x: 0, y: 0, width: image.reference_width ?? null, height: image.reference_height ?? null } : image.content_rect ?? null },
         fields: { observation_id: '原观察编号，未重新采集或延长有效期', device_id: '观察设备编号',
           observed_at: '原观察记录时间，毫秒时间戳', window_image: '同一帧图片；内容坐标仍使用原参考宽高' } }
     },

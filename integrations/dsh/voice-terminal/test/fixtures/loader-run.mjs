@@ -1,3 +1,4 @@
+import { executeTool } from './execute-tool.mjs'
 /** Real profile composition（真实配置组合）：只替代模型输出，其余使用锁定宿主与完整预设。 */
 import assert from 'node:assert/strict'
 import { cp, mkdir, mkdtemp, writeFile, rm, symlink, readFile, realpath } from 'node:fs/promises'
@@ -13,7 +14,13 @@ const source = fileURLToPath(new URL('../../../../../.local/build/dsh/source/', 
 const runtime = process.env.VOICE_DSH_TEST_RUNTIME ? await realpath(process.env.VOICE_DSH_TEST_RUNTIME) : undefined
 if (runtime !== undefined) {
   const rel = relative(resolve(repo, '.local/tmp'), runtime)
-  if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) throw Error('宿主联调候选必须位于本仓库.local/tmp内')
+  const qualification = relative(resolve(repo, '../测试'), runtime)
+  const qualificationParts = qualification.split(sep)
+  const inQualification = !isAbsolute(qualification) && qualificationParts[0]?.startsWith('dsh-npm-')
+    && qualificationParts.slice(1).join('/') === 'runtimes/dsh'
+  if ((!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) && !inQualification) {
+    throw Error('宿主联调候选必须位于本仓库.local/tmp或既有DSH隔离验收工作区内')
+  }
   const installed = JSON.parse(await readFile(join(runtime, 'node_modules/@deepseek-ai/dsh/package.json'), 'utf8'))
   const lock = JSON.parse(await readFile(join(repo, 'config/dsh/runtime.lock.json'), 'utf8'))
   assert.equal(installed.version, lock.version)
@@ -79,7 +86,7 @@ try {
     }
   }
   await writeFile(join(profile, 'package.json'), JSON.stringify({
-    name: 'test-profile', private: true, dependencies: { '@voice-terminal/dsh-plugin': '0.2.3' },
+    name: 'test-profile', private: true, dependencies: { '@voice-terminal/dsh-plugin': '0.2.4' },
     dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', '@voice-terminal/dsh-plugin'], patchReload: 'live' } },
   }))
   const profilePatchPath = join(profile, 'cordis.patch.yml')
@@ -195,10 +202,11 @@ try {
   const { loadLayeredEnv } = await import(pathToFileURL(require.resolve('@deepseek-ai/dsh-app-boot')).href)
   booted = await runProfile({ profile: 'test', environment: loadLayeredEnv('dsh'), args: ['--no-open', '--port', '0'], patchFiles: [] })
   const ctx = booted.ctx
+  const researchChildOf = (id, parent) => parent && ctx.agents.get(id)?.session.header.parentSession === parent.id
   assert.equal(ctx.clientModules.graph().entries.filter(entry => entry.id === '@voice-terminal/dsh-plugin').length, 1, '统一包只注册一个浏览器模块')
   assert.equal(ctx.clientModules.graph().entries.some(entry => entry.id.endsWith('/wake-tasks')), false, '任务子入口不重复注册浏览器模块')
   const llm = await import(pathToFileURL(require.resolve('@deepseek-ai/dsh-llm')).href)
-  const sdkRequire = createRequire(join(source, 'python/sdk-runtime/package.json'))
+  const sdkRequire = runtime ? createRequire(join(runtime, 'package.json')) : createRequire(join(source, 'python/sdk-runtime/package.json'))
   const { assembleContextFor } = await import(pathToFileURL(sdkRequire.resolve('@deepseek-ai/dsh-agent')).href)
   let approvalProbe
   let requests = 0
@@ -272,7 +280,7 @@ try {
     return value
   }
   const prefix = '/api/voice-terminal-shadow/v1/'
-  assert.equal((await api(prefix + 'health')).bundle_version, '0.2.3')
+  assert.equal((await api(prefix + 'health')).bundle_version, '0.2.4')
   const envelope = () => ({ protocol_version: '2.0', control_generation: 0, request_id: randomUUID(), voice_session_id: 'voice-test', dsh_session_id: 'dsh-loader-test', epoch: 1 })
   assert.equal((await api(prefix + 'session.open', envelope())).result, 'accepted')
   const voiceSettings = ctx.settings.describe().find(entry => entry.ns === 'voice-terminal-shadow-bridge').value
@@ -288,13 +296,13 @@ try {
   if (researchEnabled) {
     const contexts = ctx.voiceSessionContexts.current()
     assert.equal(contexts.length, 1)
-    const monitor = ctx.agents.list().find(child => ctx.agents.isOwnedBy(child.id, agent))
+    const monitor = ctx.agents.list().find(child => researchChildOf(child.id, agent))
     assert.ok(monitor, '插件创建真实私有监控子代理')
     const prompt = await monitor.ctx.systemPrompt.assemble(assembleContextFor(monitor))
     assert.deepEqual(prompt.sections.map(section => section.name), ['voice-research-monitor'], '监控仅有专用完整提示，普通根代理提示不被污染')
     assert.equal(monitorCalls, 0, '初次创建不空转调用模型')
     const research = (input, requestId = randomUUID()) => api('/api/voice-terminal-presearch/v1/operation', { ...envelope(), request_id: requestId, input })
-    const monitorTask = input => monitor.ctx.tools.execute({ callId: llm.ToolCallId(randomUUID()), signal: new AbortController().signal,
+    const monitorTask = input => executeTool(monitor.ctx.tools, { callId: llm.ToolCallId(randomUUID()), signal: new AbortController().signal,
       name: 'research_tasks', arguments: { input: JSON.stringify(input) }, agent: monitor })
     for (const extra of [{ kind: 'detailed' }, { query: '研究要求'.repeat(151) }]) {
       const rejected = await monitorTask({ action: 'start', title: '不应扩展为综合研究', query: '核查一条来源', ...extra })
@@ -333,18 +341,18 @@ try {
         if (['completed', 'failed', 'cancelled', 'interrupted'].includes(result.status)) return result
         await new Promise(resolveWait => setTimeout(resolveWait, 30))
       }
-      console.error('RESEARCH_WAIT_DIAGNOSTIC', JSON.stringify(ctx.agents.list().filter(child => ctx.agents.isOwnedBy(child.id, monitor))
+      console.error('RESEARCH_WAIT_DIAGNOSTIC', JSON.stringify(ctx.agents.list().filter(child => researchChildOf(child.id, monitor))
         .map(child => ({ id: child.id, status: child.status, events: child.session.snapshotEvents().slice(-8).map(event => ({ type: event.type, data: event.data })) }))))
       assert.fail(JSON.stringify(result))
     }
-    const firstWorker = ctx.agents.list().find(child => ctx.agents.isOwnedBy(child.id, monitor))
+    const firstWorker = ctx.agents.list().find(child => researchChildOf(child.id, monitor))
     assert.ok(firstWorker, '卡片完成后保留绑定代理以便直接续接')
     const workerPrompt = await firstWorker.ctx.systemPrompt.assemble(assembleContextFor(firstWorker))
     assert.deepEqual(workerPrompt.tools.map(tool => tool.name), ['research_cards'])
-    const deniedCreate = await firstWorker.ctx.tools.execute({ callId: llm.ToolCallId(randomUUID()), signal: new AbortController().signal,
+    const deniedCreate = await executeTool(firstWorker.ctx.tools, { callId: llm.ToolCallId(randomUUID()), signal: new AbortController().signal,
       name: 'research_cards', arguments: { action: 'create', title: '递归入口', body: '禁止创建' }, agent: firstWorker })
     assert.equal(deniedCreate.isError, true)
-    const deniedResearch = await firstWorker.ctx.tools.execute({ callId: llm.ToolCallId(randomUUID()), signal: new AbortController().signal,
+    const deniedResearch = await executeTool(firstWorker.ctx.tools, { callId: llm.ToolCallId(randomUUID()), signal: new AbortController().signal,
       name: 'research_tasks', arguments: { input: JSON.stringify({ action: 'start', title: '递归任务', query: '禁止开题' }) }, agent: firstWorker })
     assert.equal(deniedResearch.isError, true, '执行入口也禁止继承监控代理的研究发起工具')
     const upgradeRequest = randomUUID()
@@ -396,7 +404,7 @@ try {
     assert.match(withoutSummaryTask.error, /缺少非空摘要/u)
     assert.equal((await research({ action: 'list' })).value.cards.length, 2)
     missingSummary = false
-    const rootTimed = await agent.ctx.tools.execute({ callId: llm.ToolCallId(randomUUID()), signal: new AbortController().signal,
+    const rootTimed = await executeTool(agent.ctx.tools, { callId: llm.ToolCallId(randomUUID()), signal: new AbortController().signal,
       name: 'research_tasks', arguments: { input: JSON.stringify({ action: 'start', title: '根代理超时收尾测试', query: '根代理超时收尾测试' }) }, agent })
     assert.equal(rootTimed.isError, false, JSON.stringify(rootTimed))
     const rootTimedTask = await waitTask(rootTimed.value.task.id)
@@ -544,7 +552,7 @@ try {
   assert.equal(task.status, 'pending')
   assert.equal((await api('/api/voice-terminal-wake/v1/tasks')).tasks.length, 1)
   assert.equal((await api(prefix + 'session.retire', envelope())).result, 'accepted', '根代理取消、持久化与回调释放后确认解绑')
-  if (researchEnabled) assert.equal(ctx.agents.list().filter(child => ctx.agents.isOwnedBy(child.id, agent)).length, 0, '退役先释放监控与研究分支')
+  if (researchEnabled) assert.equal(ctx.agents.list().filter(child => researchChildOf(child.id, agent)).length, 0, '退役先释放监控与研究分支')
   const activities = received.filter(value => value.path.endsWith('/shadow.activity')).map(value => value.body)
   assert.ok(activities.every((value, index) => index === 0 || value.action_seq > activities[index - 1].action_seq), '真实加载器中的活动及状态回调按序发送')
   assert.equal(activities.filter(value => value.activity?.delta).map(value => value.activity.delta).join(''), '正在分析当前任务')
@@ -631,13 +639,13 @@ try {
     const presearchFiber = presearch.fiber
     const setting = ctx.settings.describe().find(entry => entry.ns === 'voice-terminal-presearch')
     await ctx.settings.update(setting.ns, { enabled: false }, setting.revision)
-    for (let attempt = 0; attempt < 150 && (heldHosted.size || ctx.agents.list().some(child => ctx.agents.isOwnedBy(child.id, ctx.agents.get('dsh-persistent-replacement')))); attempt++) {
+    for (let attempt = 0; attempt < 150 && (heldHosted.size || ctx.agents.list().some(child => researchChildOf(child.id, ctx.agents.get('dsh-persistent-replacement')))); attempt++) {
       await new Promise(resolveWait => setTimeout(resolveWait, 20))
     }
     assert.equal(heldHosted.size, 0, '关闭独立模块取消所有已开始的托管请求')
     const root = ctx.agents.get('dsh-persistent-replacement')
     assert.ok(root, '单独关闭模块保留普通根会话')
-    assert.equal(ctx.agents.list().filter(agent => ctx.agents.isOwnedBy(agent.id, root)).length, 0)
+    assert.equal(ctx.agents.list().filter(agent => researchChildOf(agent.id, root)).length, 0)
     const { DatabaseSync } = await import('node:sqlite')
     const database = new DatabaseSync(join(process.env.DSH_HOME, 'storages/voice-terminal-presearch.sqlite'), { readOnly: true })
     try {
@@ -688,14 +696,19 @@ try {
     approvalAgent.ctx.on('tools/pre-execute', (execution, next) => execution.name === 'write'
       ? Promise.resolve({ kind: 'ask', reason: '隔离测试的额外写入策略' }) : next())
     const dir = ctx.workingDirectory.get(approvalAgent.session)
-    const child = await ctx.agents.create({ sessionId: 'dsh-approval-child', parentAgent: approvalAgent,
-      meta: { cwd: dir, parentSession: approvalAgent.id, origin: 'subagent' },
-      setup: async agentCtx => { await ctx.agentPresets.mount(agentCtx, 'standard') } })
+    const childActivation = await ctx.subagents.startActivation({ provider: 'spawn', parent: approvalAgent,
+      childId: 'dsh-approval-child', name: 'approval-child', label: 'Isolated approval inheritance',
+      cwd: dir, agentPreset: 'standard', agentOptions: { provider: 'mock', model: 'mock' },
+      prompt: [{ type: 'text', text: 'Wait for cancellation of this isolated approval probe.' }],
+      signal: new AbortController().signal, delivery: 'caller' })
+    void childActivation.result.catch(() => undefined)
     try {
-      assert.match(ctx.tools.get('write', child.agent).description, /审批作业/u)
-      assert.ok(ctx.tools.get('approval_job_result', child.agent))
+      const child = ctx.agents.get(childActivation.childId)
+      assert.ok(child, '官方子代理应在登记后可查')
+      assert.match(ctx.tools.get('write', child).description, /审批作业/u)
+      assert.ok(ctx.tools.get('approval_job_result', child))
     } finally {
-      await child.dispose()
+      await childActivation.dispose()
     }
     const writePath = join(dir, 'async-approval-write.txt')
     const editPath = join(dir, 'async-approval-edit.txt')
@@ -749,7 +762,7 @@ try {
     assert.equal(await readFile(approvedEditPath, 'utf8'), 'EDIT_APPROVED')
     if (windowsShell) {
       const shellJob = jobs.find(job => job.label.startsWith('pwsh'))
-      const result = await ctx.tools.execute({ name: 'approval_job_result', arguments: { job_id: shellJob.id },
+      const result = await executeTool(ctx.tools, { name: 'approval_job_result', arguments: { job_id: shellJob.id },
         callId: llm.ToolCallId(randomUUID()), agent: approvalAgent, signal: new AbortController().signal })
       assert.match(JSON.stringify(result.content), /APPROVED_SHELL/u)
     }

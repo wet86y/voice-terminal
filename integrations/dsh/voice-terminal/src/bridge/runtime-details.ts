@@ -14,19 +14,16 @@ import { isPrivateResearchAgent } from '../shared/voice-session-context.js'
 /** ownedBinding（运行归属）：逐层验证实时所有权，排除其他独立会话和会话分叉。 */
 export function ownedBinding(ctx: Context, bindings: Map<string, Binding>, agent: Agent): Binding | undefined {
   if (!ctx.agents.list().includes(agent)) return undefined
-  const seen = new Set<string>()
-  let current: Agent | undefined = agent
-  while (current && !seen.has(String(current.id))) {
-    if (isPrivateResearchAgent(current)) return undefined
-    seen.add(String(current.id))
-    const binding = bindings.get(String(current.id))
-    if (binding?.state === 'active' && binding.handle?.agent === current) return binding
-    const parentId: SessionId | undefined = current.session.header.parentSession
-    const parent: Agent | undefined = ctx.agents.list().find(value => value.id === parentId)
-    if (!parent || !ctx.agents.isOwnedBy(current.id, parent)) return undefined
-    current = parent
-  }
-  return undefined
+  if (isPrivateResearchAgent(agent)) return undefined
+  const direct = bindings.get(String(agent.id))
+  if (direct?.state === 'active' && direct.handle?.agent === agent) return direct
+  try {
+    const root = ctx.subagents.rootOf(agent)
+    if (isPrivateResearchAgent(root)) return undefined
+    const binding = bindings.get(String(root.id))
+    return binding?.state === 'active' && binding.handle?.agent === root ? binding : undefined
+  } catch { return undefined }
+
 }
 
 /** hasRunningOwnedWork（所属后台工作仍活跃）：静默交接等待子代理与命令作业结算。 */
