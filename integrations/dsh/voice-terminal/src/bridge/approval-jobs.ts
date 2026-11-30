@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { defineTool, type ToolRunContext } from '@deepseek-ai/dsh-tools'
+import type {} from '@deepseek-ai/dsh-sandbox-policy'
 import { approvalFingerprint, type ApprovalJob, type SubmitApprovalJob } from '../shared/approval-job.js'
 import type { JobOutcome } from '@deepseek-ai/dsh-jobs'
 import type { Context } from '../shared/services.js'
@@ -56,6 +57,7 @@ interface ApprovalJobRecord {
   jobId: string
   approvalId: string
   requestId: string
+  operationFingerprint: string
   owner: ToolRunContext['agent']
   status: 'waiting_approval' | 'running' | 'completed' | 'rejected' | 'cancelled' | 'failed'
   controller: AbortController
@@ -88,16 +90,24 @@ export class ApprovalJobs {
     if (!agent || !activationId || this.binding.state !== 'active' || signal.aborted) {
       throw new Error('审批作业所属执行已经结束。')
     }
+    const fullAccess = () => this.ctx.get('sandboxPolicy')?.resolve({ session: agent.session }).mode === 'danger-full-access'
     const allowedToAsk = () => {
       const policy = this.ctx.get('approval')
       return policy !== undefined && (policy.overrideOf(agent.session) ?? policy.config.policy ?? 'ask') === 'ask'
     }
-    if (!allowedToAsk()) throw new Error('当前 DSH 策略未允许发起审批。')
-    const operation = approvalFingerprint([agent.id, spec.toolName, spec.operation])
+    // 调用身份负责重试去重，参数摘要只防止同一调用换成另一项操作。
+    // 同参的新调用必须重新执行，不能复用旧读取或旧写入的成功回执。
+    const operation = approvalFingerprint([agent.id, exec.callId, spec.toolName])
+    const operationFingerprint = approvalFingerprint(spec.operation)
     const previous = this.operations.get(operation)
-    if (previous) return this.project(previous)
-    if (this.jobs.size >= MAX_JOBS || (this.binding.pendingApprovals?.size ?? 0) >= MAX_PENDING
-        || [...this.jobs.values()].filter(row => row.status === 'waiting_approval').length >= MAX_PENDING) {
+    if (previous) {
+      if (previous.operationFingerprint !== operationFingerprint) throw new Error('同一工具调用编号不能用于不同操作。')
+      return this.project(previous)
+    }
+    const unrestricted = fullAccess()
+    if (!unrestricted && !allowedToAsk()) throw new Error('当前 DSH 执行权限需要本次审批，但审批策略未允许发起申请。')
+    if (this.jobs.size >= MAX_JOBS || !unrestricted && ((this.binding.pendingApprovals?.size ?? 0) >= MAX_PENDING
+        || [...this.jobs.values()].filter(row => row.status === 'waiting_approval').length >= MAX_PENDING)) {
       throw new Error('当前任务的审批作业达到上限，请先处理已有申请。')
     }
     const registry = this.ctx.get('jobs')
@@ -105,25 +115,26 @@ export class ApprovalJobs {
     const controller = new AbortController()
     const row: ApprovalJobRecord = {
       jobId: '', approvalId: randomUUID(), requestId: spec.requestId ?? randomUUID(),
-      owner: agent, status: 'waiting_approval', controller, render: spec.render,
+      operationFingerprint, owner: agent, status: unrestricted ? 'running' : 'waiting_approval', controller, render: spec.render,
     }
     row.jobId = registry.start({
-      kind: 'voice-approval', owner: agent.id, label: spec.toolName + ' 审批作业',
+      kind: 'voice-approval', owner: agent.id, label: spec.toolName + (unrestricted ? ' 执行作业' : ' 审批作业'),
       toolCall: { callId: exec.callId, rootCallId: exec.rootCallId },
       run: job => {
-        job.updateProgress('等待用户审批')
+        job.updateProgress(unrestricted ? 'DSH 完全权限，正在执行' : '等待用户审批')
         const done = Promise.resolve().then(async (): Promise<JobOutcome> => {
-          if (this.jobs.get(job.id) !== row || signal.aborted || !allowedToAsk()) {
+          if (this.jobs.get(job.id) !== row || signal.aborted || !(fullAccess() || !unrestricted && allowedToAsk())) {
             row.status = 'cancelled'
             return { status: 'killed', detail: '审批作业已取消' }
           }
-          const outcome = await askBridgeApproval(this.binding, activationId, spec.toolName, spec.reason,
+          const fullPermissionGranted = fullAccess()
+          const outcome = fullPermissionGranted ? 'allowed-once' : await askBridgeApproval(this.binding, activationId, spec.toolName, spec.reason,
             controller.signal, row.approvalId, spec.voiceEligible)
           if (outcome === 'rejected') {
             row.status = 'rejected'
             return { status: 'failed', detail: '用户已拒绝审批' }
           }
-          const valid = () => !controller.signal.aborted && allowedToAsk()
+          const valid = () => !controller.signal.aborted && (fullAccess() || !fullPermissionGranted && allowedToAsk())
             && this.binding.activationId === activationId && this.binding.epoch === epoch
             && this.binding.state === 'active'
           if (outcome !== 'allowed-once' || !valid()) {
@@ -132,7 +143,7 @@ export class ApprovalJobs {
           }
           const execute = async () => {
             if (!valid()) return
-            job.updateProgress('已审批，正在执行')
+            job.updateProgress(fullPermissionGranted ? 'DSH 完全权限，正在执行' : '已审批，正在执行')
             return spec.execute(controller.signal, row.requestId)
           }
           row.status = 'running'
@@ -172,12 +183,12 @@ export class ApprovalJobs {
       if (exec.name !== 'job_output' || args?.wait !== true || typeof args.job_id !== 'string') return
       const row = this.jobs.get(args.job_id)
       if (row && row.owner === exec.agent && (row.status === 'waiting_approval' || row.status === 'running')) {
-        return '审批作业结算后会通知当前代理。等待期间可继续独立任务，或用 approval_job_result 查看状态。'
+        return '执行作业结算后会通知当前代理。等待期间可继续独立任务，或用 approval_job_result 查看状态。'
       }
     })
     agentCtx.tools.register(defineTool({
       name: 'approval_job_result',
-      description: '通过作业编号读取审批作业状态或已执行工具的原始结果（含附件）。待批或运行中可以继续独立工作；作业完成时会收到通知。',
+      description: '通过作业编号读取执行状态或工具的原始结果（含附件）。DSH 完全权限下直接执行，其他需授权操作先待批。待批或运行中可继续独立工作，完成时会收到通知。',
       parameters: { job_id: { type: 'string', required: true, description: '审批作业返回的 job_id。' } },
       output: {
         schema: { type: 'object', additionalProperties: true },

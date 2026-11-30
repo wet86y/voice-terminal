@@ -13,8 +13,15 @@ import { DeviceActionError } from './executor.js'
 import { actionParameter, computerAction } from './computer-action.js'
 
 const device = { type: 'string', description: '设备列表中的编号；local 表示核心主机。' } as const
-const target = { type: 'string', description: '上一次查看返回的窗口或控件引用。' } as const
+const target = { type: 'string', description: '上一次查看返回的短引用。' } as const
 const resultSchema = { type: 'object', additionalProperties: true } as const
+const STALE_ACTION_CODES = new Set(['EXPIRED', 'UNKNOWN_OBSERVATION', 'STALE_DEVICE',
+  'STALE_IDENTITY', 'STALE_TREE', 'STALE_PIXELS'])
+
+function explainStaleAction(error: unknown): Error | undefined {
+  if (!(error instanceof DeviceActionError) || !STALE_ACTION_CODES.has(error.code)) return undefined
+  return new Error(`设备观察复核失败（${error.code}）：${error.message} 请重新观察后再操作。`, { cause: error })
+}
 
 function compactWindow(value: Row, ref: string): Row {
   return { ref, title: value.title!, ...(value.executable_path ? { app: String(value.executable_path).split(/[\\/]/).pop()! } : {}),
@@ -63,10 +70,8 @@ export function installComputerTools(ctx: Context, binding: DeviceToolBinding, c
         if (error instanceof DeviceActionError && error.code === 'OUTCOME_UNKNOWN' && error.task) {
           return { status: '待确认', ...error.task, detail: '请使用原任务查询确认结果。' }
         }
-        if (error instanceof DeviceActionError && ['EXPIRED', 'UNKNOWN_OBSERVATION', 'STALE_DEVICE',
-          'STALE_IDENTITY', 'STALE_TREE', 'STALE_PIXELS'].includes(error.code)) {
-          throw new Error('观察已失效或目标已变化，请重新查看窗口。', { cause: error })
-        }
+        const stale = explainStaleAction(error)
+        if (stale) throw stale
         throw error
       }
     },
@@ -98,10 +103,8 @@ export function installComputerTools(ctx: Context, binding: DeviceToolBinding, c
             && views.scope(exec) === activation) {
             return { status: '待确认', ...error.task, detail: '请使用原任务查询确认结果。' }
           }
-          if (error instanceof DeviceActionError && ['EXPIRED', 'UNKNOWN_OBSERVATION', 'STALE_DEVICE',
-            'STALE_IDENTITY', 'STALE_TREE', 'STALE_PIXELS'].includes(error.code)) {
-            throw new Error('观察已失效或目标已变化，请重新查看窗口。', { cause: error })
-          }
+          const stale = explainStaleAction(error)
+          if (stale) throw stale
           throw error
         }
       } })
@@ -174,8 +177,9 @@ export function installComputerTools(ctx: Context, binding: DeviceToolBinding, c
     return { companion: await companion('start', activation, exec, route, win, selection) }
   })
 
-  publish('device_observe', '只给设备即可快速看窗口；给窗口引用可读控件，默认同步展示该窗口的标尺图。', {
-    device_id: device, target, image: { type: 'boolean', description: '默认同时展示同次观察的窗口标尺图。' },
+  publish('device_observe', '只给设备即可快速看窗口；给 window.ref 可读控件，默认同步展示该窗口的标尺图。', {
+    device_id: device, target: { ...target, description: '仅接受 device_windows 或上次观察返回的 window.ref；不能传 controls[].ref。' },
+    image: { type: 'boolean', description: '默认同时展示同次观察的窗口标尺图。' },
   }, async (args, exec) => {
     if (args.target === undefined) {
       if (typeof args.device_id !== 'string' || args.image !== undefined) throw new Error('查看概况需指定设备；查看图片请使用窗口引用。')
@@ -186,8 +190,8 @@ export function installComputerTools(ctx: Context, binding: DeviceToolBinding, c
     const result = await run('device_observe', { device_id: route.device_id!, window_id: win.window_id!,
       connection_generation: route.connection_generation!, executor_generation: route.executor_generation! }, exec)
     const snapshot = row(result.snapshot)
-    if (['window_id', 'process_id', 'class_name', 'title'].some(key => win[key] !== snapshot[key])) {
-      throw new Error('窗口身份或标题已变化，请重新查看设备概况。')
+    if (['window_id', 'process_id', 'class_name'].some(key => win[key] !== snapshot[key])) {
+      throw new Error('窗口句柄、进程或窗口类别已变化，请重新查看设备概况。')
     }
     const elements = result.structure_status === 'available' ? rows(result.elements) : []
     const image = result.window_image ? row(result.window_image) : null
@@ -204,7 +208,8 @@ export function installComputerTools(ctx: Context, binding: DeviceToolBinding, c
   })
 
   publish('device_observation_image', '读取同一次观察保留的窗口图片。默认标尺图，可选择同帧原图。', {
-    target: { ...target, required: true }, original: { type: 'boolean', description: '查看未标注的同帧原图。' },
+    target: { ...target, required: true, description: '已观察窗口的 window.ref，不接受 controls[].ref。' },
+    original: { type: 'boolean', description: '查看未标注的同帧原图。' },
   }, async (args, exec) => {
     const { page, index } = views.resolve(String(args.target))
     if (page.kind !== 'observation' || index !== undefined) throw new Error('请使用已观察窗口的引用。')
@@ -213,9 +218,9 @@ export function installComputerTools(ctx: Context, binding: DeviceToolBinding, c
     return { target: args.target!, ...imageResult(row(pic.window_image), args.original === true) }
   })
 
-  publish('device_control', '操作观察中的目标。控件可直接点击或输入；标尺图点击使用窗口引用和图中坐标。', {
-    target: { ...target, required: true }, action: actionParameter,
-    amount: { type: 'integer', description: '滚动量，可省略。' },
+  publish('device_control', '操作观察中的目标。控件动作使用 controls[].ref；按键和窗口管理使用同次 device_observe 返回的 window.ref。示例：{"target":"<window.ref>","action":{"key":"ENTER"}}。', {
+    target: { ...target, required: true, description: '控件动作使用 controls[].ref；key 和窗口管理动作使用 window.ref。' }, action: actionParameter,
+    amount: { type: 'integer', description: '滚动量：1～100；可省略，默认 3。' },
     continue_on_error: { type: 'boolean', description: '仅批量动作使用，默认遇错停止。' },
   }, async (args, exec) => {
     const input = computerAction(views, String(args.target), args.action!, args)
@@ -227,7 +232,8 @@ export function installComputerTools(ctx: Context, binding: DeviceToolBinding, c
   for (const name of ['device_read_text', 'device_read_table']) {
     const table = name === 'device_read_table'
     publish(name, table ? '读取目标控件的表头与单元格。' : '读取目标控件的正文与选区。', {
-      target: { ...target, required: true }, limit: { type: 'integer', description: table ? '可选的单元格上限。' : '可选的字符上限。' },
+      target: { ...target, required: true, description: 'device_observe 返回的 controls[].ref。' },
+      limit: { type: 'integer', description: table ? '单元格上限：1～2000；可省略，默认 500。' : '正文及选中文本字符上限：1～20000；可省略，默认 20000。' },
     }, async (args, exec) => {
       const { page, index } = views.resolve(String(args.target))
       if (page.kind !== 'observation' || index === undefined) throw new Error('请使用观察中的控件引用。')
@@ -238,8 +244,9 @@ export function installComputerTools(ctx: Context, binding: DeviceToolBinding, c
   }
 
   publish('device_apps', '按应用查看窗口，窗口引用可直接用于观察。', {
-    device_id: { ...device, required: true }, offset: { type: 'integer', description: '可选，使用上次返回的下一页位置。' },
-    limit: { type: 'integer', description: '可选，每页应用数量。' },
+    device_id: { ...device, required: true },
+    offset: { type: 'integer', description: '起始条目：0～2147483646，默认 0；下一页使用回执中的 next_offset。' },
+    limit: { type: 'integer', description: '每页应用数量：1～200，默认 100。' },
   }, async (args, exec) => {
     const value = await run('device_apps', args, exec)
     const task = row(value.task)
@@ -274,7 +281,8 @@ export function computerResult(name: string, value: Row, args: Row = {}): Row {
     if (!['succeeded', 'completed'].includes(String(task.status))) return { ...common, status: '待确认' }
     const data = row(task.result ?? {})
     if (data.textMatches === true) return { ...common, status: '已确认', detail: '控件读回文本与输入一致。' }
-    if (data.textMatches === false) return { ...common, status: '未达到预期', detail: '控件读回文本与输入不同。' }
+    if (data.textMatches === false) return { ...common, status: '尚未确认',
+      detail: '动作后的即时控件读回与输入暂不一致；当前尚不能确认输入是否已生效，可用 device_read_text 再次读取核实。' }
     if (data.completed_steps) return { ...common, ...taskSummary(task) }
     return { ...common, status: '已执行', detail: '执行器已返回，界面效果待观察。' }
   }

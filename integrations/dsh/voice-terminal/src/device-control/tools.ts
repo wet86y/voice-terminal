@@ -8,6 +8,7 @@ import type { Context } from '../shared/services.js'
 import type { Json } from '../shared/protocol.js'
 import type { SubmitApprovalJob } from '../shared/approval-job.js'
 import type { DeviceAttachmentCallback, DeviceToolBinding, DeviceToolCallback } from './types.js'
+import { CallbackError } from '../shared/callback.js'
 import { DeviceActionError, DeviceActionExecutor, type DeviceActionBackend, type WindowAction, type WindowActionName } from './executor.js'
 import { ObservationStore, type ObservationRecord } from './observe.js'
 import type { DeviceTarget, WindowSnapshot } from './types.js'
@@ -311,7 +312,7 @@ function helperAction(action: WindowAction, windowId: number): { operation: stri
   }
 }
 
-/** installDeviceTools（登记设备工具）：只对已绑定根代理提供设备清单、观察和经审批动作。 */
+/** installDeviceTools（登记设备工具）：只对已绑定根代理提供设备清单、观察和受宿主权限策略保护的动作。 */
 export function installDeviceTools(agentCtx: Context, binding: DeviceToolBinding, callback: DeviceToolCallback,
   receiveAttachment: DeviceAttachmentCallback, submitApproval: SubmitApprovalJob, register: (tool: ToolDefinition) => void = tool => agentCtx.tools.register(tool)): void {
   const observations = new ObservationStore(OBSERVATION_CONFIG)
@@ -417,7 +418,12 @@ export function installDeviceTools(agentCtx: Context, binding: DeviceToolBinding
         executor_generation: target.executorGeneration, operation: request.operation, arguments: input,
       }, requestId, signal)
     } catch (error) {
-      throw new Error(`设备辅助操作未取得可靠回执；请用 device_task_query（原任务查询）查询设备 ${request.deviceId} 的原任务 ${requestId}，不要重放。`, { cause: error })
+      if (error instanceof CallbackError && (error.status === 403 || error.status === 422
+        || error.status === 409 && error.detail.includes('未派发'))) {
+        throw new Error(`设备辅助操作被明确拒绝，且未派发：${error.message} 请修正目标或参数后再重试。`, { cause: error })
+      }
+      const detail = error instanceof Error ? error.message : '设备辅助操作未取得回执。'
+      throw new Error(`${detail} 设备辅助操作结果尚未确认；请用 device_task_query（原任务查询）查询设备 ${request.deviceId} 的原任务 ${requestId}，不要重放。`, { cause: error })
     }
     const task = asObject(response.task)
     if (!task || task.request_id !== requestId || task.device_id !== target.deviceId || task.operation !== request.operation
@@ -630,7 +636,7 @@ export function installDeviceTools(agentCtx: Context, binding: DeviceToolBinding
 
   register(defineTool({
     name: 'device_control',
-    description: '引用 device_observe 返回的 observation_id，在窗口和进程身份复核后提交一次设备动作；返回待批作业编号，获授权后复核并执行一次。使用 approval_job_result 读取结果；回执丢失时查询原任务。',
+    description: '引用 device_observe 返回的 observation_id，在窗口和进程身份复核后提交一次设备动作。DSH danger-full-access（危险全权限）模式下直接后台执行；其他权限模式需要本次审批。使用 approval_job_result 读取结果；回执丢失时查询原任务。',
     parameters: {
       device_id: { type: 'string', description: '观察中固定的设备编号。', required: true },
       based_on: { type: 'string', description: 'device_observe 返回的 observation_id（观察编号）。', required: true },
@@ -669,7 +675,7 @@ export function installDeviceTools(agentCtx: Context, binding: DeviceToolBinding
           return { result: 'accepted', action: action.name, device_id: action.deviceId,
             request_id: action.requestId, outcome: result as Json,
             fields: { action: '设备动作名称', device_id: '固定执行设备编号', request_id: '持久原任务编号',
-              outcome: '已审批并复核的设备任务结果；unknown（未知）必须查询原任务' } }
+              outcome: '按宿主权限策略并经观察复核后的设备任务结果；unknown（未知）必须查询原任务' } }
         },
       })
     },
@@ -697,7 +703,7 @@ export function installDeviceTools(agentCtx: Context, binding: DeviceToolBinding
 
   register(defineTool({
     name: 'device_terminal',
-    description: '在明确设备上创建受管命令会话，输入固定只读命令配置，并读取增量输出、查询状态、取消或关闭；不提供任意 shell、PowerShell 或脚本入口。输入命令返回待批作业编号，每次获一次性批准后才提交；通过 approval_job_result 查询。',
+    description: '在明确设备上创建受管命令会话，输入固定只读命令配置，并读取增量输出、查询状态、取消或关闭；不提供任意 shell、PowerShell 或脚本入口。DSH danger-full-access（危险全权限）模式下命令直接后台执行；其他权限模式需本次审批。通过 approval_job_result 查询。',
     parameters: {
       action: { type: 'string', enum: ['create', 'input', 'output', 'status', 'cancel', 'close'],
         description: '受管终端操作：create（创建）、input（输入固定只读命令配置）、output（取增量输出）、status（查询）、cancel（取消）、close（关闭）。', required: true },
@@ -766,11 +772,11 @@ export function installDeviceTools(agentCtx: Context, binding: DeviceToolBinding
 
   register(defineTool({
     name: 'device_file',
-    description: '在明确设备上列出目录、读取文件或写入已存在的 DSH 文件附件；每次操作都需 DSH 用户一次性批准，写入不覆盖目标。大文件经摘要校验后使用独立 SFTP 文件任务和有界附件流。',
+    description: '在明确设备上列出目录、读取文件或写入已存在的 DSH 文件附件；DSH danger-full-access（危险全权限）模式下直接后台执行，其他权限模式需本次审批；写入不覆盖目标。大文件经摘要校验后使用独立 SFTP 文件任务和有界附件流。',
     parameters: {
       action: { type: 'string', enum: ['list', 'read', 'write'], description: '文件操作：list（列出目录）、read（读取文件）、write（写入已登记的 DSH 文件附件）。', required: true },
       device_id: { type: 'string', description: '固定执行设备编号；必须明确指定。', required: true },
-      path: { type: 'string', description: '设备上的绝对文件或目录路径；显示给用户审批；write 目标必须尚不存在。', required: true },
+      path: { type: 'string', description: '设备上的绝对文件或目录路径；需审批模式下会显示为本次操作目标；write 目标必须尚不存在。', required: true },
       limit: { type: 'integer', description: 'list 的最多目录项数，1 至 200，默认 100。' },
       max_bytes: { type: 'integer', description: 'read 的文件字节上限，1 至 4294967296；默认 131072。' },
       attachment: { type: 'object', description: 'write 时使用的 FileAttachmentRef（DSH 已登记文件附件引用），字段为 attachmentId、name、bytes；不接受本机路径或 Base64。',

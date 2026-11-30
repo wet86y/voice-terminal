@@ -250,7 +250,7 @@ function installAgentTools(agentCtx: Context, agent: Agent, service: TaskService
   })))
   dispose.push(agentCtx.tools.register(defineTool({
     name: 'wake_task_create',
-    description: '创建 Voice（语音）链路定时任务；任务到期后进入当前语音主线，不绑定创建它的 DSH 会话。必须且只能提供一种时间规则字段。DSH 会话提醒请使用官方 schedule_create（创建会话任务）。',
+    description: '创建 Voice（语音）链路定时任务；任务到期后进入当前语音主线，不绑定创建它的 DSH 会话。必须且只能提供一种时间规则字段。仅当用户要求 DSH 会话提醒且当前工具目录实际提供官方 schedule_* 时，才使用对应官方工具；未提供时说明当前 Profile 未装配官方自动化，不要把提醒改投到 Voice 主线。',
     parameters: {
       title: { type: 'string', required: true, description: 'title（任务名称）。' },
       prompt: { type: 'string', required: true, description: 'prompt（任务内容）。' },

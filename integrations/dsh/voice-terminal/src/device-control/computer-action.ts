@@ -13,7 +13,7 @@ const directions = { type: 'string', enum: ['up', 'down', 'page-up', 'page-down'
 const simple = ['click', 'right_click', 'move', 'minimize', 'maximize', 'restore', 'close', 'toggle', 'invoke',
   'expand', 'collapse', 'select', 'addToSelection', 'removeFromSelection', 'scrollIntoView'] as const
 const actionFields = {
-  type: { type: 'string', description: '输入到目标控件的文本。' }, key: { type: 'string', description: '按键组合。' },
+  type: { type: 'string', description: '输入到目标控件的文本。' }, key: { type: 'string', description: '按键组合；target 必须使用同次 device_observe 返回的 window.ref。' },
   click: point, right_click: point, move: point, drag_to: reference, scroll: directions,
   setValue: { type: 'string', description: '设置控件文本值。' }, setRangeValue: { type: 'number', description: '设置控件数值。' },
   move_window: { ...point, description: '窗口的新屏幕位置，单位为物理像素。' },
@@ -36,8 +36,8 @@ export const actionParameter = { required: true, oneOf: [
 ] } as const satisfies ValueSchemaSpec & { required: true }
 
 export function computerAction(views: ComputerViews, target: string, input: Json, options: Row): Row {
-  const { page, index } = views.resolve(target)
-  if (page.kind !== 'observation') throw new Error('请先查看窗口，再选择控件或窗口图片进行操作。')
+  const { page, index, windowRef } = views.resolve(target)
+  if (page.kind !== 'observation') throw new Error('请先用 device_observe 查看窗口，再按动作要求使用返回的 window.ref 或 controls[].ref。')
   const element = index === undefined ? undefined : page.elements[index]
   if (element && !element.enabled) throw new Error('控件已禁用，请重新查看。')
   const elementArgs = element ? { elementId: element.element_id! } : {}
@@ -46,7 +46,10 @@ export function computerAction(views: ComputerViews, target: string, input: Json
     return { elementId: element.element_id! }
   }
   const requireWindow = () => {
-    if (element) throw new Error('该动作需要窗口引用。')
+    if (element) {
+      const example = windowRef ? ` 按键示例：{"target":"${windowRef}","action":{"key":"ENTER"}}。` : ''
+      throw new Error(`该动作需要 window.ref；请把 target 改为同次 device_observe 返回的 ${windowRef ?? 'window.ref'}。${example}`)
+    }
   }
   function otherElement(ref: string): string {
     const other = views.resolve(ref)

@@ -23,6 +23,7 @@ function fixture({ structure = 'available', capture = true, images = true, denie
     } } }
   const approvalJobs = approvalHarness(binding, async value => { approvals.push(value); return denied ? 'rejected' : 'allowed-once' }, ApprovalJobs)
   const state = { generation: 2, executor: 5, title: '隔离测试窗口', x: -230, receipt: { delivered: 'posted' } }
+  let callSequence = 0
   const element = { elementId: '42.5.9', controlType: 'Edit', name: '备注', automationId: 'private-control',
     enabled: true, patterns: ['value', 'text'], rect: { x: -200, y: 20, width: 40, height: 15 } }
   const original = Buffer.from('isolated-original'), annotated = Buffer.from('isolated-grid')
@@ -71,8 +72,9 @@ function fixture({ structure = 'available', capture = true, images = true, denie
     tool.execute = async (args, exec) => approvalJobs.finish(await execute(args, exec), exec)
   }
   return { tools, state, calls, approvals, binding, exec, contents,
-    async call(name, args) {
-      const tool = tools.get(name), context = { ...exec, arguments: args }
+    nextCallId() { return 'fixture-call-' + (++callSequence) },
+    async call(name, args, callId = this.nextCallId()) {
+      const tool = tools.get(name), context = { ...exec, callId, arguments: args }
       const value = await tool.execute(args, context)
       const content = tool.output.render(args, value)
       contents.set(value, tool.projectContent?.(context, { isError: false, value, content }) ?? content)
@@ -98,9 +100,10 @@ for (const device of ['local', 'remote']) {
       assert.equal(JSON.stringify(view).includes(field), false)
     }
     const target = view.controls[0].ref
-    const receipt = await f.call('device_control', { target, action: 'click' })
+    const retryCallId = f.nextCallId()
+    const receipt = await f.call('device_control', { target, action: 'click' }, retryCallId)
     assert.equal(receipt.status, '已执行')
-    assert.deepEqual(await f.call('device_control', { target, action: 'click' }), receipt)
+    assert.deepEqual(await f.call('device_control', { target, action: 'click' }, retryCallId), receipt)
     assert.equal(f.calls.filter(call => call.op === 'device.action').length, 1)
     assert.equal(f.calls.at(-1).arguments.request.elementId, '42.5.9')
     const read = await f.call('device_read_text', { target })
@@ -143,6 +146,53 @@ test('无结构且没有可用图片时返回失败；有结构时允许纯文�
     await assert.rejects(fixture(options).observe(), /没有可读控件/)
   }
   assert.ok((await fixture({ images: false }).observe()).controls.length)
+})
+
+test('键盘动作指出可直接使用的 window.ref，并且正确引用可执行', async () => {
+  const f = fixture()
+  const view = await f.observe()
+  const before = f.calls.filter(call => call.op === 'device.action').length
+  await assert.rejects(f.call('device_control', { target: view.controls[0].ref, action: { key: 'ENTER' } }), error =>
+    error.message.includes(view.window.ref) && error.message.includes('"action":{"key":"ENTER"}'))
+  assert.equal(f.calls.filter(call => call.op === 'device.action').length, before)
+  const result = await f.call('device_control', { target: view.window.ref, action: { key: 'ENTER' } })
+  assert.equal(result.status, '已执行')
+  const dispatched = f.calls.findLast(call => call.op === 'device.action')
+  assert.equal(dispatched.arguments.request.keys, 'ENTER')
+})
+
+test('标题变化可重新观察，但动作复核仍保留 STALE_IDENTITY 及原因', async () => {
+  const f = fixture()
+  const list = await f.call('device_observe', { device_id: 'remote' })
+  f.state.title = '新标题'
+  const view = await f.call('device_observe', { target: list.windows[0].ref })
+  assert.equal(view.window.title, '新标题')
+  f.state.title = '操作前再次变化'
+  await assert.rejects(f.call('device_control', { target: view.controls[0].ref, action: 'click' }), error =>
+    error.message.includes('STALE_IDENTITY') && error.message.includes('title/class/process or rect changed'))
+  assert.equal(f.calls.filter(call => call.op === 'device.action').length, 0)
+})
+
+test('即时输入读回不匹配只标记尚未确认，后续读取仍能确认控件文本', async () => {
+  const f = fixture()
+  const view = await f.observe()
+  f.state.receipt = { delivered: 'uia', textMatches: false }
+  const result = await f.call('device_control', { target: view.controls[0].ref, action: { type: '稍后更新的内容' } })
+  assert.equal(result.status, '尚未确认')
+  assert.match(result.detail, /可用 device_read_text 再次读取/)
+  assert.equal(f.calls.filter(call => call.op === 'device.action').length, 1)
+  const read = await f.call('device_read_text', { target: view.controls[0].ref })
+  assert.equal(read.data.text, '读回内容')
+  assert.equal(f.calls.filter(call => call.op === 'device.action').length, 1)
+})
+
+test('模型可见参数说明列出包装器实际执行的范围与默认值', () => {
+  const f = fixture()
+  assert.match(f.tools.get('device_control').parameters.properties.amount.description, /1～100.*默认 3/)
+  assert.match(f.tools.get('device_read_text').parameters.properties.limit.description, /1～20000.*默认 20000/)
+  assert.match(f.tools.get('device_read_table').parameters.properties.limit.description, /1～2000.*默认 500/)
+  assert.match(f.tools.get('device_apps').parameters.properties.offset.description, /0～2147483646.*默认 0/)
+  assert.match(f.tools.get('device_apps').parameters.properties.limit.description, /1～200.*默认 100/)
 })
 
 test('过期引用、跨设备、跨激活、重连或审批拒绝均不派发动作', async t => {

@@ -1,10 +1,11 @@
 import { ApprovalJobs } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/bridge/approval-jobs.js'
+import { CallbackError } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/shared/callback.js'
 import { approvalHarness } from '../fixtures/approval-harness.mjs'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { installDeviceTools } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/device-control/tools.js'
 
-function fixture({ approval = 'allowed-once', online = true, lost = false, wrongReceipt = false, result } = {}) {
+function fixture({ approval = 'allowed-once', online = true, lost = false, wrongReceipt = false, rejection, result } = {}) {
   const tools = new Map(), calls = [], approvals = []
   const agent = { id: 'root' }
   const binding = { handle: { agent }, state: 'active', activationId: 'active', dshSessionId: 'dsh', voiceSessionId: 'voice', epoch: 1, revision: 2 }
@@ -20,6 +21,7 @@ function fixture({ approval = 'allowed-once', online = true, lost = false, wrong
       if (path.endsWith('/device.task.query')) return { task: { request_id: payload.task_id, device_id: payload.device_id,
         operation: 'apps', status: 'succeeded', result } }
       assert.ok(path.endsWith('/device.auxiliary'))
+      if (rejection) throw new CallbackError(rejection.status, rejection.detail)
       if (lost) throw new Error('回执丢失')
       return { task: { request_id: wrongReceipt ? 'other' : payload.request_id, device_id: payload.device_id,
         operation: payload.operation, status: 'succeeded', result: result ?? { text: '完整正文', cells: [['第一格']] } } }
@@ -106,6 +108,24 @@ test('离线不回退、旧根代理不可用、回执丢失或错配不重放',
   }
 })
 
+test('辅助工具保留明确拒绝原因；只将有明确未派发依据的409视为未执行', async () => {
+  for (const rejection of [{ status: 403, detail: '设备没有剪贴板能力' },
+    { status: 422, detail: '剪贴板参数无效' },
+    { status: 409, detail: '设备辅助请求所属执行器代次已变化，未派发。' }]) {
+    const f = fixture({ rejection })
+    await assert.rejects(f.tools.get('device_clipboard').execute({ device_id: 'remote', action: 'get' }, f.exec), error =>
+      error.message.includes(`callback rejected (${rejection.status})`) && error.message.includes(rejection.detail)
+        && error.message.includes('未派发') && error.message.includes('重试'))
+    assert.equal(f.calls.filter(call => call.path.endsWith('/device.auxiliary')).length, 1)
+    assert.equal(f.calls.some(call => call.path.endsWith('/device.task.query')), false)
+  }
+
+  const uncertain = fixture({ rejection: { status: 409, detail: '任务返回期间 DSH 激活已结束。' } })
+  await assert.rejects(uncertain.tools.get('device_clipboard').execute({ device_id: 'remote', action: 'get' }, uncertain.exec), error =>
+    error.message.includes('callback rejected (409)') && error.message.includes('任务返回期间')
+      && error.message.includes('查询设备 remote 的原任务') && !error.message.includes('未派发'))
+})
+
 test('辅助工具拒绝未知字段、任意脚本、宽泛进程目标及超出读取上限', async () => {
   const f = fixture()
   for (const [name, args] of [
@@ -157,4 +177,11 @@ test('辅助写操作立即挂起，等待期间只读工具继续，重复决�
   assert.equal(decision.settle('allowed-once'), false)
   assert.equal((await f.approvalJobs.finish(pending, f.exec)).task.status, 'succeeded')
   assert.equal(f.calls.filter(c => c.payload.arguments?.action === 'set').length, 1)
+})
+
+test('辅助工具说明遵循宿主完全权限和逐次审批策略', () => {
+  const f = fixture()
+  assert.match(f.tools.get('device_clipboard').description, /danger-full-access.*直接执行.*其他权限模式需本次审批/)
+  assert.match(f.tools.get('device_process').description, /danger-full-access.*其他权限模式需本次审批/)
+  assert.match(f.tools.get('device_notify').description, /danger-full-access.*其他权限模式需本次审批/)
 })

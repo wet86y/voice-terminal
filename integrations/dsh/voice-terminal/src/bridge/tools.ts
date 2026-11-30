@@ -21,7 +21,7 @@ function toolOutput() {
 }
 
 const APPROVAL_JOBS_PENDING = {
-  result: 'pending', status: 'approval_jobs_pending', message: '仍有审批作业待结算。先处理独立工作或结束本轮，等作业通知后再报告整个任务终态。',
+  result: 'pending', status: 'approval_jobs_pending', message: '仍有执行作业待结算。先处理独立工作或结束本轮，等作业通知后再报告整个任务终态。',
 }
 
 export function installRootTools(agentCtx: Context, binding: Binding): void {
@@ -121,7 +121,7 @@ export function installRootTools(agentCtx: Context, binding: Binding): void {
   }))
   agentCtx.tools.register(defineTool({
     name: 'show_floating_display',
-    description: '向当前本机悬浮窗投递一屏图文，语音暂停时也可使用。新内容通过排版校验后替换现有卡片，回合继续执行。正文支持开头一个 # 标题、段落、- 短列表、**强调**，最多一张独占一行的 ![图注](HTTPS 图片直链)。正文和图注最多 500 字符，无图最多六个排版行，有图最多三个文字排版行，折行也计入。submitted（已投递）回执表示请求已进入展示链路，实际显示由窗口回执确认。',
+    description: '仅在本机已进入悬浮窗模式且展示连接可用时投递一屏图文，语音暂停时也可使用。未进入该模式或返回模式不可用时，不重复调用，继续原任务并通过当前场景的语音回传工具报告结果。新内容通过排版校验后替换现有卡片，回合继续执行。正文支持开头一个 # 标题、段落、- 短列表、**强调**，最多一张独占一行的 ![图注](HTTPS 图片直链)。正文和图注最多 500 字符，无图最多六个排版行，有图最多三个文字排版行，折行也计入。submitted（已投递）回执表示请求已进入展示链路，实际显示由窗口回执确认。',
     parameters: {
       content: { type: 'string', description: '图文正文，需在固定紧凑卡片内完整摆放。图片地址计入传输额度，整体最多 4096 个 UTF-16（统一字符编码）单元，正文和图注共用 500 字符额度。', required: true },
       duration_seconds: { type: 'integer', description: '初始展示时间，5～60 秒；鼠标关注和移开续时由展示窗口处理。', required: true },
@@ -139,7 +139,7 @@ export function installRootTools(agentCtx: Context, binding: Binding): void {
   }))
   agentCtx.tools.register(defineTool({
     name: 'clear_floating_display',
-    description: '请求清除当前本机悬浮窗的图文卡片，回合继续执行。共享展示槽中的当前卡片将收起。',
+    description: '请求清除当前本机悬浮窗的图文卡片，回合继续执行。仅在本机悬浮窗模式及连接可用时调用；当前模式不可用时无需重复清除。共享展示槽中的当前卡片将收起。',
     parameters: {}, output: toolOutput(),
     async execute(args, exec: ToolRunContext) {
       assertArgs(args, [])

@@ -3,7 +3,7 @@ import test from 'node:test'
 import { registerExtendedActivity } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/bridge/runtime-details.js'
 import { stopRuntimeActivity } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/bridge/events.js'
 
-function fixture(t) {
+function fixture(t, { mode = 'workspace-write', nativeTools } = {}) {
   const listeners = new Map(), received = [], reads = []
   const root = { id: 'root', session: { id: 'root', header: {} } }
   const child = { id: 'child', session: { id: 'child', header: { parentSession: 'root' } } }
@@ -16,8 +16,10 @@ function fixture(t) {
     callbacks: { signal: new AbortController().signal, async send(path, payload) { received.push(payload); return { result: 'accepted' } } },
   }
   let receiveJob, dispose
+  let executionMode = mode
   let chunks = []
   const ctx = {
+    get(name) { return name === 'sandboxPolicy' ? { resolve: () => ({ mode: executionMode }) } : undefined },
     on(name, listener) { listeners.set(name, listener) },
     agents: { list: () => [root, child, secondChild, unrelated],  },
     subagents: { rootOf: agent => ['child', 'child-2'].includes(agent.id) ? root : agent },
@@ -30,11 +32,12 @@ function fixture(t) {
     },
     effect(callback) { dispose = callback() },
   }
-  registerExtendedActivity(ctx, new Map([['root', binding]]))
+  registerExtendedActivity(ctx, new Map([['root', binding]]), nativeTools)
   t.after(async () => { dispose(); stopRuntimeActivity(binding); await binding.actionQueue })
   const stream = (agent, frame) => listeners.get('agent/assistant-stream')({ agent, frame })
   const approval = (agent, extra = {}) => listeners.get('approval/request')({ agent, toolName: 'bash', callId: 'call', reason: '需要执行命令', ...extra }, () => Promise.resolve('fallback'))
   return { binding, root, child, secondChild, unrelated, stream, approval, receiveJob: event => receiveJob(event), received, reads,
+    setMode: value => { executionMode = value },
     chunks: value => { chunks = value }, event: (agent, type, data) => listeners.get('session/event')(agent.session, { type, data }) }
 }
 
@@ -106,6 +109,23 @@ test('受管根代理和子代理的同步审批立即结算，独立会话保�
   assert.equal(await f.approval(f.child), 'unavailable')
   await f.binding.actionQueue
   assert.equal(f.received.length, 0)
+  assert.equal(f.binding.pendingApprovals, undefined)
+})
+
+test('所有受管功能权限服从 DSH 完全权限，撤回后恢复受限审批边界', async t => {
+  const f = fixture(t, { mode: 'danger-full-access' })
+  assert.equal(await f.approval(f.root, { toolName: 'plugin_manager' }), 'allowed-once')
+  assert.equal(await f.approval(f.child, { toolName: 'future_permission_tool' }), 'allowed-once')
+  assert.equal(await f.approval(f.unrelated, { toolName: 'plugin_manager' }), 'fallback')
+  f.setMode('read-only')
+  assert.equal(await f.approval(f.root, { toolName: 'plugin_manager' }), 'unavailable')
+  assert.equal(await f.approval(f.child, { toolName: 'future_permission_tool' }), 'unavailable')
+  assert.equal(f.binding.pendingApprovals, undefined)
+})
+
+test('完全权限仍保留已撤销原生重派的取消结算', async t => {
+  const f = fixture(t, { mode: 'danger-full-access', nativeTools: { decideNative: () => 'cancelled' } })
+  assert.equal(await f.approval(f.root), 'cancelled')
   assert.equal(f.binding.pendingApprovals, undefined)
 })
 

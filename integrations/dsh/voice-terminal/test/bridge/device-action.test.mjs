@@ -45,6 +45,14 @@ test('跨设备观察、拒绝审批和审批期间窗口变化都不执行', as
   }
 })
 
+test('动作复核仍把标题变化保留为 STALE_IDENTITY', async () => {
+  const f = fixture()
+  f.state.afterApproval = () => { f.state.fresh = { ...f.snapshot, title: '标题变化' } }
+  await assert.rejects(f.executor.execute(f.action, new AbortController().signal), error =>
+    error.code === 'STALE_IDENTITY' && error.message.includes('title/class/process or rect changed'))
+  assert.equal(f.state.calls, 0)
+})
+
 test('设备未返回执行回执时保留任务编号，不重发动作', async () => {
   const f = fixture()
   f.backend.execute = async () => {

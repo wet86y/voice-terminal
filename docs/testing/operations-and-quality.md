@@ -131,9 +131,11 @@ npm --prefix integrations/dsh/voice-terminal test
 
 按[执行审批与异步挂起](../architecture/approvals.md)核对双渠道共用结算、跨轮与部分审批、相反决定竞争、重复提交、拒绝、取消、到期和容量上限。真实加载器组合覆盖多笔待批、独立步骤继续、获批后恢复原操作，以及沙箱与审计。
 
+涉及 DSH 执行权限或调用身份时，覆盖完全权限加禁止询问策略仍直接执行、受限权限按次审批、派发前撤回完全权限不执行、原调用重试不重复执行，以及同参数新调用重新执行。原生工具适配覆盖 `plugin_manager` 的一次性权限恢复；根代理和所属子代理的完全权限不能改变独立会话的审批结果。Voice 澄清不得挂在后台问答界面，定时普通消息和独立控制台不受 Voice 澄清守卫影响。
+
 按改动覆盖 Windows 与 WSL2 下实际启用的工具路径。验证获批前目标保持原状、获批后恢复对应动作并留下审计、被拒绝时保持原内容。语音路径覆盖被打断的审批播报、提前答复与完整重播后的逐项结算。分别记录语音模拟和实体麦克风、扬声器现场。
 
-用例入口见[后端审批测试](../../tests/test_dsh_approvals.py)、[桥接请求生命周期测试](../../integrations/dsh/voice-terminal/test/bridge/request-lifecycle.test.mjs)和[真实加载器夹具](../../integrations/dsh/voice-terminal/test/fixtures/loader-run.mjs)。
+用例入口见[后端审批测试](../../tests/test_dsh_approvals.py)、[桥接请求生命周期测试](../../integrations/dsh/voice-terminal/test/bridge/request-lifecycle.test.mjs)、[原生工具审批测试](../../integrations/dsh/voice-terminal/test/bridge/native-approval-tools.test.mjs)、[根与子代理权限边界测试](../../integrations/dsh/voice-terminal/test/bridge/runtime-details.test.mjs)和[真实加载器夹具](../../integrations/dsh/voice-terminal/test/fixtures/loader-run.mjs)。
 
 ## Bridge 2.0 协议回归
 

@@ -128,6 +128,9 @@ function fixture(approvalResult = 'allowed-once', loseReceiptFor = '', refreshed
     try { return await consume(body, signal) } finally { await body.close() }
   }
   const exec = { agent, callId: 'call-1', signal: new AbortController().signal }
+  let callSequence = 0
+  const nextExec = () => ({ ...exec, callId: `call-${++callSequence}` })
+  let lastApprovedCallId
   const approvalJobs = new ApprovalJobs(context, binding)
   approvalJobs.installResultTool(context)
   installDeviceTools(context, binding, callback, receiveAttachment, (execution, spec) => {
@@ -137,14 +140,17 @@ function fixture(approvalResult = 'allowed-once', loseReceiptFor = '', refreshed
   async function waitForJob(result) {
     const job = await jobs.get(result.job_id).done
     if (job.status !== 'completed') throw new Error(job.detail)
-    return (await tools.get('approval_job_result').execute({ job_id: result.job_id }, exec)).outcome
+    return (await tools.get('approval_job_result').execute({ job_id: result.job_id }, nextExec())).outcome
   }
   async function executeApproved(name, args) {
-    const receipt = await tools.get(name).execute(args, exec)
+    const operationExec = nextExec()
+    lastApprovedCallId = operationExec.callId
+    const receipt = await tools.get(name).execute(args, operationExec)
     assert.equal(receipt.status, 'waiting_approval')
     return waitForJob(receipt)
   }
-  return { tools, calls, approvals, exec, sourceFiles, remoteBytes, activities, binding, jobs, waitForJob, executeApproved,
+  return { tools, calls, approvals, exec, nextExec, sourceFiles, remoteBytes, activities, binding, jobs, waitForJob, executeApproved,
+    get lastApprovedCallId() { return lastApprovedCallId },
     get uploadedBytes() { return uploadedBytes },
     get streamedSaves() { return streamedSaves } }
 }
@@ -152,14 +158,14 @@ function fixture(approvalResult = 'allowed-once', loseReceiptFor = '', refreshed
 test('设备动作在用户一次性审批后固定本机目标并复核窗口身份', async () => {
   const f = fixture()
   const observed = await f.tools.get('device_observe').execute({ device_id: 'local', window_id: 10,
-    max_elements: 3, max_depth: 2 }, f.exec)
+    max_elements: 3, max_depth: 2 }, f.nextExec())
   const result = await f.executeApproved('device_control', { device_id: 'local', based_on: observed.observation_id,
     action: 'click', arguments: { x: 12, y: 15 } })
   assert.equal(result.result, 'accepted')
   assert.equal(f.approvals.length, 1)
   assert.equal(f.approvals[0].toolName, 'device_control')
   assert.equal(f.approvals[0].agent, f.exec.agent)
-  assert.equal(f.approvals[0].callId, f.exec.callId)
+  assert.equal(f.approvals[0].callId, f.lastApprovedCallId)
   const observations = f.calls.filter(item => item.path.endsWith('/device.observe'))
   assert.equal(observations.length, 2)
   assert.equal(observations[1].payload.max_elements, 3)
@@ -176,7 +182,7 @@ test('设备动作在用户一次性审批后固定本机目标并复核窗口�
 
 test('未获一次性审批时不派发桌面动作', async () => {
   const f = fixture('denied')
-  const observed = await f.tools.get('device_observe').execute({ device_id: 'local', window_id: 10 }, f.exec)
+  const observed = await f.tools.get('device_observe').execute({ device_id: 'local', window_id: 10 }, f.nextExec())
   await assert.rejects(f.executeApproved('device_control', { device_id: 'local', based_on: observed.observation_id,
     action: 'click', arguments: { x: 12, y: 15 } }), /用户已拒绝审批/)
   assert.equal(f.calls.filter(item => item.path.endsWith('/device.action')).length, 0)
@@ -188,7 +194,7 @@ test('窗口内容变化时元素动作仍派发，坐标动作需要重新观�
   const changed = { ...snapshot, treeHash: 'tree-2', shotHash: 'pixels-2' }
   for (const [args, shouldDispatch] of [[{ elementId: 'element-1' }, true], [{ x: 12, y: 15 }, false]]) {
     const f = fixture('allowed-once', '', changed)
-    const observed = await f.tools.get('device_observe').execute({ device_id: 'local', window_id: 10 }, f.exec)
+    const observed = await f.tools.get('device_observe').execute({ device_id: 'local', window_id: 10 }, f.nextExec())
     const click = f.executeApproved('device_control', { device_id: 'local', based_on: observed.observation_id,
       action: 'click', arguments: args })
     if (shouldDispatch) assert.equal((await click).result, 'accepted')
@@ -207,7 +213,7 @@ test('桌面动作和终端回执丢失时保留原任务编号，且各派发�
   })
 
   const terminal = fixture('allowed-once', '/device.terminal')
-  await assert.rejects(terminal.tools.get('device_terminal').execute({ action: 'create', device_id: 'remote' }, terminal.exec), error => {
+  await assert.rejects(terminal.tools.get('device_terminal').execute({ action: 'create', device_id: 'remote' }, terminal.nextExec()), error => {
     const sent = terminal.calls.filter(item => item.path.endsWith('/device.terminal'))
     return sent.length === 1 && error.message.includes(sent[0].payload.request_id)
   })
@@ -215,11 +221,11 @@ test('桌面动作和终端回执丢失时保留原任务编号，且各派发�
 
 test('设备终端固定目标、会话编号和只读命令，并对每条命令请求一次性审批', async () => {
   const f = fixture()
-  const created = await f.tools.get('device_terminal').execute({ action: 'create', device_id: 'remote' }, f.exec)
+  const created = await f.tools.get('device_terminal').execute({ action: 'create', device_id: 'remote' }, f.nextExec())
   assert.equal(created.result, 'accepted')
   assert.equal(created.task.result.state, 'ready')
   const pending = await f.tools.get('device_terminal').execute({ action: 'input', device_id: 'remote',
-    terminal_id: created.terminal_id, command_id: 'hostname' }, f.exec)
+    terminal_id: created.terminal_id, command_id: 'hostname' }, f.nextExec())
   assert.equal(pending.status, 'waiting_approval')
   const run = await f.waitForJob(pending)
   assert.equal(run.task.operation, 'terminal.input')
@@ -231,15 +237,15 @@ test('设备终端固定目标、会话编号和只读命令，并对每条命�
   assert.equal(sent.payload.command_id, 'hostname')
   assert.equal(typeof sent.payload.terminal_id, 'string')
   await assert.rejects(f.tools.get('device_terminal').execute({ action: 'input', device_id: 'remote',
-    terminal_id: created.terminal_id, command_id: 'powershell' }, f.exec), /command_id.*must be one of/)
+    terminal_id: created.terminal_id, command_id: 'powershell' }, f.nextExec()), /command_id.*must be one of/)
   assert.equal(f.calls.filter(item => item.path.endsWith('/device.terminal')).length, 2)
 })
 
 test('拒绝终端命令时不向设备派发任务', async () => {
   const f = fixture('denied')
-  const created = await f.tools.get('device_terminal').execute({ action: 'create', device_id: 'remote' }, f.exec)
+  const created = await f.tools.get('device_terminal').execute({ action: 'create', device_id: 'remote' }, f.nextExec())
   const pending = await f.tools.get('device_terminal').execute({ action: 'input', device_id: 'remote',
-    terminal_id: created.terminal_id, command_id: 'processes' }, f.exec)
+    terminal_id: created.terminal_id, command_id: 'processes' }, f.nextExec())
   await assert.rejects(f.waitForJob(pending), /用户已拒绝审批/)
   assert.equal(f.approvals.length, 1)
   assert.equal(f.calls.filter(item => item.path.endsWith('/device.terminal')).length, 1)
@@ -248,12 +254,13 @@ test('拒绝终端命令时不向设备派发任务', async () => {
 test('两笔终端申请并存，独立操作继续，重试与重复回执不重复执行', async () => {
   const f = fixture(null)
   const terminal = f.tools.get('device_terminal')
-  const created = await terminal.execute({ action: 'create', device_id: 'remote' }, f.exec)
+  const created = await terminal.execute({ action: 'create', device_id: 'remote' }, f.nextExec())
   const args = { action: 'input', device_id: 'remote', terminal_id: created.terminal_id, command_id: 'hostname' }
-  const first = await terminal.execute(args, f.exec)
-  const next = await terminal.execute({ ...args, command_id: 'identity' }, { ...f.exec, callId: 'call-2' })
-  assert.equal((await terminal.execute(args, { ...f.exec, callId: 'retry' })).job_id, first.job_id)
-  const status = await terminal.execute({ action: 'status', device_id: 'remote', terminal_id: created.terminal_id }, f.exec)
+  const firstExec = f.nextExec()
+  const first = await terminal.execute(args, firstExec)
+  const next = await terminal.execute({ ...args, command_id: 'identity' }, f.nextExec())
+  assert.equal((await terminal.execute(args, firstExec)).job_id, first.job_id)
+  const status = await terminal.execute({ action: 'status', device_id: 'remote', terminal_id: created.terminal_id }, f.nextExec())
   assert.equal(status.result, 'accepted')
   await f.binding.actionQueue
   assert.equal(f.binding.pendingApprovals.size, 2)
@@ -272,11 +279,11 @@ test('设备文件列举和读取均经一次性审批，二进制内容进入 D
   const listed = await f.executeApproved('device_file', { action: 'list', device_id: 'remote', path: 'C:\\data' })
   assert.equal(listed.entries.length, 1)
   assert.equal(f.approvals[0].toolName, 'device_file')
-  const pending = await f.tools.get('device_file').execute({ action: 'read', device_id: 'remote', path: 'C:\\data\\report.bin' }, f.exec)
+  const pending = await f.tools.get('device_file').execute({ action: 'read', device_id: 'remote', path: 'C:\\data\\report.bin' }, f.nextExec())
   const read = await f.waitForJob(pending)
   assert.equal(read.presentation, 'file')
   const resultTool = f.tools.get('approval_job_result')
-  const projection = await resultTool.execute({ job_id: pending.job_id }, f.exec)
+  const projection = await resultTool.execute({ job_id: pending.job_id }, f.nextExec())
   const content = resultTool.output.render({}, projection)
   assert.equal(content[1].type, 'file')
   assert.equal(content[1].attachment.bytes, 3)

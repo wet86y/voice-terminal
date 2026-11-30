@@ -6,7 +6,7 @@ import type { Context } from '../shared/services.js'
 import type { Binding } from './contracts.js'
 import type { Json } from '../shared/protocol.js'
 import { bindingCallback } from './callbacks.js'
-import { observationReference } from './observation-reference.js'
+import { observationReference, OBSERVATION_PROVIDER } from './observation-reference.js'
 import { record } from '../shared/json-record.js'
 
 export function installObservationTools(ctx: Context, binding: Binding, ensure: (exec: ToolRunContext) => string): void {
@@ -41,6 +41,9 @@ export function installObservationTools(ctx: Context, binding: Binding, ensure: 
       } },
     async execute(args, exec: ToolRunContext) {
       const activation = ensure(exec)
+      if (query.query === 'observation' && exec.agent?.model.current()?.provider !== OBSERVATION_PROVIDER) {
+        throw new Error('周期图片回顾需要 DeepSeek 官方视觉路由；请切换到 DeepSeek 官方视觉模型后重试。')
+      }
       const parameters: Record<string, Json> = {}
       for (const [key, value] of Object.entries(args)) {
         if (typeof value !== 'string' && typeof value !== 'number') throw new Error('历史查询字段类型无效')

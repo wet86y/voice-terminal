@@ -141,8 +141,12 @@ export function registerExtendedActivity(ctx: Context, bindings: Map<string, Bin
   ctx.on('approval/request', (request, next) => {
     const resumed = nativeTools?.decideNative(request.agent, String(request.callId ?? ''), request.toolName, request.reason)
     if (resumed) return Promise.resolve(resumed)
-    // 受管执行中的工具必须在副作用前登记作业；意外进入同步原生审批时立即结算。
-    return ownedBinding(ctx, bindings, request.agent) ? Promise.resolve('unavailable') : next()
+    const binding = ownedBinding(ctx, bindings, request.agent)
+    if (!binding) return next()
+    // DSH 的 danger-full-access 覆盖所有原生权限请求，不改变会话模式；受限模式只允许已登记的审批作业恢复。
+    const policy = ctx.get('sandboxPolicy')?.resolve({ session: request.agent.session })
+    const mode = policy?.mode
+    return Promise.resolve(mode === 'danger-full-access' ? 'allowed-once' : 'unavailable')
   }, { prepend: true })
 
   const offsets = new Map<JobId, number>() // offsets（作业输出游标）：独立于模型消费游标。

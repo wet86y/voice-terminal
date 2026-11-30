@@ -56,17 +56,18 @@ export class ComputerViews {
     return key
   }
 
-  resolve(ref: string): { page: Page; index?: number } {
+  resolve(ref: string): { page: Page; index?: number; windowRef?: string } {
     const [key, suffix, extra] = ref.split('.')
-    const entry = this.entries.get(key!)
+    if (!key) throw new Error('目标引用无效，请重新查看这台电脑。')
+    const entry = this.entries.get(key)
     if (!entry || Date.now() >= entry.expires || extra !== undefined) throw new Error('目标引用已失效，请重新查看这台电脑。')
-    if (suffix === undefined && entry.page.kind === 'observation') return { page: entry.page }
+    if (suffix === undefined && entry.page.kind === 'observation') return { page: entry.page, windowRef: key }
     const index = Number(suffix) - 1
     const items = entry.page.kind === 'windows' ? entry.page.windows : entry.page.elements
     if (!suffix || String(index + 1) !== suffix || !Number.isSafeInteger(index) || index < 0 || index >= items.length) {
       throw new Error('目标引用无效，请选择观察中列出的窗口或控件。')
     }
-    return { page: entry.page, index }
+    return { page: entry.page, index, ...(entry.page.kind === 'observation' ? { windowRef: key } : {}) }
   }
 }
 

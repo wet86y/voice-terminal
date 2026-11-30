@@ -371,6 +371,9 @@ export class TaskService {
     return this.change(() => {
       const row = this.rows.get(id)
       if (!row) throw new Error('任务不存在。')
+      if (row.status === 'archived') {
+        return { ...this.view(row), cancellation: 'already_completed', message: '任务已完成并归档，未执行取消。' }
+      }
       const updated: Row = { ...row, status: 'cancelled', updated_at: new Date().toISOString() }
       delete updated.delivery_pending
       this.commitState(new Map(this.rows).set(id, updated))

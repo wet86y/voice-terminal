@@ -13,14 +13,20 @@ async function callbackResponse(path: string, payload: Record<string, Json>, sig
   })
 }
 
-function callbackError(response: Response, value: unknown): Error {
+export class CallbackError extends Error {
+  constructor(readonly status: number, readonly detail: string) {
+    super(`callback rejected (${status})${detail ? `: ${detail}` : ''}`)
+    this.name = 'CallbackError'
+  }
+}
+
+function callbackError(response: Response, value: unknown): CallbackError {
   const details = value && typeof value === 'object' && !Array.isArray(value)
     ? value as Record<string, unknown> : undefined
   const message = typeof details?.detail === 'string' ? details.detail
     : typeof details?.reason === 'string' ? details.reason
     : typeof details?.status === 'string' ? details.status : ''
-  const suffix = message ? `: ${message.slice(0, 320)}` : ''
-  return new Error(`callback rejected (${response.status})${suffix}`)
+  return new CallbackError(response.status, message.slice(0, 320))
 }
 
 /**

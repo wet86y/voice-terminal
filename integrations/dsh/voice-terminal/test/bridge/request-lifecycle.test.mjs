@@ -45,7 +45,7 @@ function fixture() {
     await route.handler(request, response)
     return response
   }
-  async function approvalFixture() {
+  async function approvalFixture({ mode = 'workspace-write', approvalPolicy = 'ask' } = {}) {
     assert.equal((await call('session.open')).body.result, 'accepted')
     const binding = bindings.get('dsh')
     const runs = new Map(), executed = []
@@ -54,14 +54,18 @@ function fixture() {
       runs.set(id, spec.run({ id, updateProgress() {} }))
       return id
     } }
-    ctx.get = name => name === 'jobs' ? registry : name === 'approval' ? { config: {}, overrideOf() {} } : undefined
+    let executionMode = mode
+    ctx.get = name => name === 'jobs' ? registry
+      : name === 'approval' ? { config: { policy: approvalPolicy }, overrideOf() {} }
+        : name === 'sandboxPolicy' ? { resolve: () => ({ mode: executionMode }) } : undefined
     binding.activationId = 'test-activation'
     binding.callbacks = { signal: new AbortController().signal, async send() { return { result: 'accepted' } } }
     const jobs = new ApprovalJobs(ctx, binding)
     return {
       binding, runs, executed,
-      submit: operation => jobs.submit({ agent: handle.agent, callId: operation, signal: new AbortController().signal },
+      submit: (operation, callId = operation) => jobs.submit({ agent: handle.agent, callId, signal: new AbortController().signal },
         { operation, toolName: 'test', reason: operation, async execute() { executed.push(operation); return { operation } } }),
+      setMode: value => { executionMode = value },
       decide: async (row, decision) => (await call('approval.decide', envelope({
         activation_id: binding.activationId, approval_id: row.approval_id, decision,
       }))).body.result,
@@ -112,6 +116,70 @@ test('8 笔待批和 40 笔总作业达到上限时保留已有作业及回执',
   assert.equal(new Set(f.executed).size, 40)
   assert.throws(() => f.submit('over-limit-after-settlement'), /达到上限/u)
   assert.equal(f.submit('batch-0-0').status, 'completed')
+  await f.binding.actionQueue
+})
+
+test('相同参数的新调用重新执行，原调用重试只读取原作业', async () => {
+  const f = await fixture().approvalFixture()
+  const first = f.submit('read-current-file', 'read-1')
+  await Promise.resolve()
+  assert.equal(await f.decide(first, 'allowed-once'), 'accepted')
+  await f.runs.get(first.job_id).done
+  const second = f.submit('read-current-file', 'read-2')
+  assert.notEqual(second.job_id, first.job_id)
+  assert.equal(second.status, 'waiting_approval')
+  await Promise.resolve()
+  assert.equal(await f.decide(second, 'allowed-once'), 'accepted')
+  await f.runs.get(second.job_id).done
+  assert.deepEqual(f.executed, ['read-current-file', 'read-current-file'])
+  assert.equal(f.submit('read-current-file', 'read-1').job_id, first.job_id)
+  assert.equal(f.submit('read-current-file', 'read-1').status, 'completed')
+  assert.throws(() => f.submit('different-operation', 'read-1'), /同一工具调用编号/u)
+  assert.equal(f.executed.length, 2)
+  await f.binding.actionQueue
+})
+
+test('DSH 完全权限覆盖功能权限，禁止询问策略不再触发额外审批', async () => {
+  const f = await fixture().approvalFixture({ mode: 'danger-full-access', approvalPolicy: 'never' })
+  const a = f.submit('clipboard:A', 'set-a-1')
+  assert.equal(a.status, 'running')
+  await f.runs.get(a.job_id).done
+  const b = f.submit('clipboard:B', 'set-b')
+  await f.runs.get(b.job_id).done
+  const again = f.submit('clipboard:A', 'set-a-2')
+  await f.runs.get(again.job_id).done
+  assert.notEqual(again.job_id, a.job_id)
+  assert.deepEqual(f.executed, ['clipboard:A', 'clipboard:B', 'clipboard:A'])
+  assert.equal(f.binding.pendingApprovals?.size ?? 0, 0)
+  assert.equal(f.submit('clipboard:A', 'set-a-1').status, 'completed')
+  assert.equal(f.executed.length, 3)
+  await f.binding.actionQueue
+})
+
+test('完全权限在派发前撤回时不继续执行，受限且禁止询问时拒绝新申请', async () => {
+  const f = await fixture().approvalFixture({ mode: 'danger-full-access', approvalPolicy: 'never' })
+  const row = f.submit('clipboard:A')
+  f.setMode('workspace-write')
+  assert.equal((await f.runs.get(row.job_id).done).status, 'killed')
+  assert.deepEqual(f.executed, [])
+  assert.equal(f.binding.pendingApprovals?.size ?? 0, 0)
+  assert.throws(() => f.submit('clipboard:B'), /当前 DSH 执行权限/u)
+  await f.binding.actionQueue
+})
+
+test('已有待批申请满额不阻塞完全权限下的新操作', async () => {
+  const f = await fixture().approvalFixture()
+  const pending = Array.from({ length: 8 }, (_, index) => f.submit('pending-' + index))
+  await Promise.resolve()
+  assert.equal(f.binding.pendingApprovals.size, 8)
+  f.setMode('danger-full-access')
+  const direct = f.submit('full-access-operation')
+  assert.equal(direct.status, 'running')
+  assert.equal((await f.runs.get(direct.job_id).done).status, 'completed')
+  assert.deepEqual(f.executed, ['full-access-operation'])
+  assert.equal(f.binding.pendingApprovals.size, 8)
+  await Promise.all(pending.map(row => f.decide(row, 'rejected')))
+  await Promise.all(pending.map(row => f.runs.get(row.job_id).done))
   await f.binding.actionQueue
 })
 

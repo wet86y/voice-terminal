@@ -11,7 +11,7 @@ import { digest, type Json } from '../shared/protocol.js'
 import type { Binding } from './contracts.js'
 import { createBridgeUserMessage } from './messages.js'
 
-const STOCK_APPROVAL_TOOLS = ['bash', 'pwsh', 'write', 'edit']
+const STOCK_APPROVAL_TOOLS = ['bash', 'pwsh', 'write', 'edit', 'plugin_manager']
 const SANDBOX_LEVELS = ['read-only', 'workspace-write', 'danger-full-access']
 const JOB_PROPERTIES = {
   job_id: { type: 'string' }, approval_id: { type: 'string' },
@@ -76,6 +76,14 @@ export class NativeApprovalTools {
     const jobs = binding.approvalJobs
     if (!jobs) throw new Error('缺少语音审批作业服务。')
     const tools = agent.ctx.tools
+    // agent/created 安装时 handle 尚未交回桥接，使用已冻结的根会话身份。
+    if (agent.id === binding.dshSessionId) {
+      tools.guard(exec => {
+        if (exec.agent !== agent || exec.name !== 'ask_user_question'
+            || binding.state !== 'active' || !binding.activationId || binding.activationOrigin === 'schedule') return
+        return '当前是 VOICE SHADOW ACTIVATION。ask_user_question 会等待 DSH UI 回答，不能把问题送回 Voice；请改用 request_user_input 将问题交给 Voice 主模型。'
+      })
+    }
     // 确保复合 PTC 程序不会在产生部分副作用后被当成单个可恢复的工具。
     agent.ctx.plugin(NativeToolExecutor)
     const installed = new Set<string>()
@@ -84,9 +92,12 @@ export class NativeApprovalTools {
       const implementation = tools.get(name, agent)
       if (!implementation) continue
       const originalOutput = implementation.output
+      const approvalDescription = name === 'plugin_manager'
+        ? ' 受限 DSH 执行权限下返回审批作业；获批后由官方插件管理工具执行。danger-full-access 沿用官方执行，不修改当前权限模式。使用 approval_job_result 读取结果。'
+        : ' 需要扩大沙箱权限时返回审批作业，使用 approval_job_result 读取完成结果；等待期间可继续独立工作。'
       const replacement: ToolDefinition = {
         ...implementation,
-        description: implementation.description + ' 需要扩大沙箱权限时返回审批作业，使用 approval_job_result 读取完成结果；等待期间可继续独立工作。',
+        description: implementation.description + approvalDescription,
         output: {
           schema: { oneOf: [originalOutput.schema, { type: 'object', properties: JOB_PROPERTIES,
             required: Object.keys(JOB_PROPERTIES), additionalProperties: true }] },
@@ -112,21 +123,26 @@ export class NativeApprovalTools {
           const policy = this.ctx.get('sandboxPolicy')?.resolve({ session: agent.session })
           const widening = typeof mode === 'string' && typeof justification === 'string' && justification.trim()
             && policy && SANDBOX_LEVELS.indexOf(mode) > SANDBOX_LEVELS.indexOf(policy.mode)
+          const pluginManagerApproval = name === 'plugin_manager' && policy?.mode !== 'danger-full-access'
           const gate = this.pendingGates.get(exec)
-          if (!widening && !gate) {
+          if (!widening && !gate && !pluginManagerApproval) {
             return implementation.execute(args, exec)
           }
           const activationId = binding.activationId
-          if (!activationId) throw new Error('扩大沙箱权限需要活动的语音后台任务。')
+          if (!activationId) throw new Error('当前 DSH 权限申请需要活动的语音后台任务。')
           const authority = this.authority(agent)
           const parameters = JSON.parse(JSON.stringify(request)) as Json
           const expectedReasons = gate ? [gate.reason] : []
           if (widening) expectedReasons.push('escalate sandbox to ' + mode + ': ' + justification)
+          if (pluginManagerApproval) {
+            const managerJustification = `plugin_manager ${JSON.stringify(args)}. Profile changes persist across sessions; installed Host code runs outside the workspace sandbox.`
+            expectedReasons.push('escalate sandbox to danger-full-access: ' + managerJustification)
+          }
           const operation = Object.fromEntries(Object.entries(request).filter(([key]) => key !== 'justification' && key !== 'description')) as Json
           const parametersText = JSON.stringify(operation)
           const path = request.file_path ?? request.path
           if (parametersText.length > 11_000 && typeof path !== 'string') {
-            throw new Error('审批所需命令参数过长，请拆分为可完整告知的单次操作。')
+            throw new Error('审批所需操作参数过长，请缩小本次操作范围后重试。')
           }
           const details = parametersText.length > 11_000
             ? '文件 ' + String(path) + '，修改参数长度 ' + parametersText.length + '，摘要 ' + digest(operation)
@@ -134,9 +150,12 @@ export class NativeApprovalTools {
           let content: ContentBlock[] = []
           return jobs.submit(exec, {
             toolName: name, operation: [authority, operation, gate ? digest(gate) : null],
-            reason: (widening ? '申请以 ' + mode + ' 权限执行 ' : '请求批准执行 ') + name
+            reason: (pluginManagerApproval
+              ? '申请以 danger-full-access 权限执行插件管理操作 '
+              : widening ? '申请以 ' + mode + ' 权限执行 ' : '请求批准执行 ') + name
               + '。执行目录：' + this.ctx.get('workingDirectory')?.get(agent.session)
               + '。操作参数：' + details
+              + (pluginManagerApproval ? '。插件管理变更影响当前 Profile 的所有会话；安装包可能运行构建脚本。' : '')
               + (gate ? '。审批理由：' + (gate.displayReason?.['zh-CN'] ?? gate.reason ?? '执行策略要求确认') : ''),
             voiceEligible: parametersText.length <= 11_000,
             render: value => content.length ? content : [{ type: 'text', text: JSON.stringify(value) }],

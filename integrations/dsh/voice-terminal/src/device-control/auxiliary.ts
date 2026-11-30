@@ -40,7 +40,7 @@ function integer(value: unknown, label: string, maximum: number): number {
   return value
 }
 
-/** installAuxiliaryTools（注册辅助工具）：只读查询直接执行，写入和管理沿用审批。 */
+/** installAuxiliaryTools（注册辅助工具）：只读查询直接执行；写入和管理遵循宿主 DSH 权限策略。 */
 export function installAuxiliaryTools(register: (tool: ToolDefinition) => void, run: AuxiliaryRunner): void {
   const device = { type: 'string' as const, description: 'device_id（设备编号）：明确选择执行设备；local（本机）指核心主机。', required: true as const }
   const output = { schema: { type: 'object' as const, additionalProperties: true as const },
@@ -90,7 +90,7 @@ export function installAuxiliaryTools(register: (tool: ToolDefinition) => void, 
     }))
   }
 
-  register(defineTool({ name: 'device_clipboard', description: '读取或替换明确设备的文本剪贴板；读取直接执行，替换需一次性审批；不会自动粘贴。',
+  register(defineTool({ name: 'device_clipboard', description: '读取或替换明确设备的文本剪贴板；读取直接执行。替换在 DSH danger-full-access（危险全权限）模式下直接执行，其他权限模式需本次审批；不会自动粘贴。',
     parameters: { device_id: device,
       action: { type: 'string', enum: ['get', 'set'], description: 'action（操作）：get（读取）或 set（替换）。', required: true },
       text: { type: 'string', description: 'text（替换正文）：仅 set（替换）使用，最多 20000 字符，可为空；读取超出上限会标记截断。' },
@@ -104,7 +104,7 @@ export function installAuxiliaryTools(register: (tool: ToolDefinition) => void, 
     },
   }))
 
-  register(defineTool({ name: 'device_process', description: '查询指定设备进程，或按明确进程编号终止进程；查询直接执行，终止需一次性审批并保留原任务回执。',
+  register(defineTool({ name: 'device_process', description: '查询指定设备进程，或按明确进程编号终止进程；查询直接执行。终止在 DSH danger-full-access（危险全权限）模式下直接执行，其他权限模式需本次审批并保留原任务回执。',
     parameters: { device_id: device,
       action: { type: 'string', enum: ['list', 'kill'], description: 'action（操作）：list（查询）或 kill（终止）。', required: true },
       pid: { type: 'integer', description: 'pid（进程编号）：kill（终止）时必填，来自进程清单。' },
@@ -127,7 +127,7 @@ export function installAuxiliaryTools(register: (tool: ToolDefinition) => void, 
     },
   }))
 
-  register(defineTool({ name: 'device_notify', description: '向指定设备提交系统通知；沿用一次性审批，提交成功不代表用户已经看到或阅读。',
+  register(defineTool({ name: 'device_notify', description: '向指定设备提交系统通知；DSH danger-full-access（危险全权限）模式下直接执行，其他权限模式需本次审批。提交成功不代表用户已经看到或阅读。',
     parameters: { device_id: device,
       title: { type: 'string', description: 'title（通知标题）：非空，最多 120 字符。', required: true },
       message: { type: 'string', description: 'message（通知正文）：非空，最多 2000 字符。', required: true },
