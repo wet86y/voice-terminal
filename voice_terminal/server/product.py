@@ -235,10 +235,7 @@ def _merge_settings(defaults: dict[str, Any], value: Any, *,
     except (ValueError, TypeError):
         result["screen_capture"] = defaults["screen_capture"]
     result["schema_version"] = PRODUCT_SETTINGS_SCHEMA_VERSION
-    try:
-        result["screen_observation"] = vars(ScreenObservationConfig(**value.get("screen_observation", defaults["screen_observation"])))
-    except (ValueError, TypeError):
-        result["screen_observation"] = defaults["screen_observation"]
+    result["screen_observation"] = vars(ScreenObservationConfig())
     from ..audio_enhancements import AudioEnhancements
     try:
         result["audio_enhancements"] = AudioEnhancements.from_mapping(
@@ -624,7 +621,7 @@ def apply_settings_to_config(config: AppConfig, settings: Mapping[str, Any]) -> 
     quiet = QuietHoursConfig(**dict(settings.get("quiet_hours", config.quiet_hours.snapshot())))
     if quiet.enabled and not next_wake.enabled:
         raise ProductSettingsError("被动静默要求开启 KWS（关键词唤醒）。")
-    return replace(config, screen_observation=ScreenObservationConfig(**settings.get("screen_observation", vars(config.screen_observation))), screen_capture=ScreenCaptureConfig(**settings.get("screen_capture", config.screen_capture.snapshot())), quiet_hours=quiet, wake=next_wake, agent=next_agent, shadow_agent=next_shadow,
+    return replace(config, screen_observation=ScreenObservationConfig(), screen_capture=ScreenCaptureConfig(**settings.get("screen_capture", config.screen_capture.snapshot())), quiet_hours=quiet, wake=next_wake, agent=next_agent, shadow_agent=next_shadow,
                    speaker=next_speaker, tts=next_tts, compute=next_compute,
                    audio_enhancements=AudioEnhancements.from_mapping(
                        settings.get("audio_enhancements", config.audio_enhancements.snapshot())))
@@ -1170,25 +1167,6 @@ class ProductSettingsStore:
         value = ScreenCaptureConfig(**dict(payload)).snapshot()
         previous = self._settings
         self._settings = {**previous, "screen_capture": value, "schema_version": PRODUCT_SETTINGS_SCHEMA_VERSION}
-        try:
-            self._save_settings()
-        except BaseException:
-            self._settings = previous
-            raise
-        return value
-
-    @_settings_locked
-    def save_screen_observation(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        """观察存储参数与授权开关共用原子持久化边界；部分更新保留其余配置。"""
-        fields = {"enabled", "memory_window_seconds", "memory_limit_mib", "archive_limit_mib"}
-        if not payload or set(payload) - fields:
-            raise ProductSettingsError("持续观察设置包含未知字段或为空")
-        try:
-            value = vars(ScreenObservationConfig(**{**self._settings.get("screen_observation", {}), **dict(payload)}))
-        except (ValueError, TypeError) as error:
-            raise ProductSettingsError(str(error)) from error
-        previous = self._settings
-        self._settings = {**previous, "screen_observation": value, "schema_version": PRODUCT_SETTINGS_SCHEMA_VERSION}
         try:
             self._save_settings()
         except BaseException:

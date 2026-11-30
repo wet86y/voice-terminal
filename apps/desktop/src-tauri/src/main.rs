@@ -3655,7 +3655,6 @@ const REMOTE_BUSINESS_OPERATIONS: &[&str] = &[
         "system.ssh.enable",
         "product.devices.select",
         "settings.screen_capture.save",
-        "settings.screen_observation.save",
         "screen_observation.control",
         "product.snapshot",
         "product.devices",

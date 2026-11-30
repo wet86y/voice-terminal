@@ -122,28 +122,21 @@ afterEach(() => {
   vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks()
 })
 describe('正式界面的真实控件交互', () => {
-  it('从当前设置导航进入组件设置后可启用持续屏幕观察', async () => {
+  it('组件设置不再展示旧观察设置或轮询观察状态', async () => {
     vi.spyOn(productApi, 'snapshot').mockResolvedValue({ settings: structuredClone(DEFAULT_SETTINGS), models: structuredClone(DEFAULT_REGISTRY) } as never)
     vi.spyOn(productApi, 'speakerStatus').mockResolvedValue({})
     vi.spyOn(productApi, 'speakerProfile').mockResolvedValue({})
     vi.spyOn(productApi, 'computeStatus').mockResolvedValue({} as never)
     vi.spyOn(productApi, 'wakeTasks').mockResolvedValue({ tasks: [] } as never)
-    const save = vi.spyOn(productApi, 'saveScreenObservation').mockResolvedValue({ settings: { screen_observation: { enabled: true } } })
     application.businessReady.value = true
     const wrapper = render(ProductApp)
     await flushPromises()
     await wrapper.get('.compact-settings-button').trigger('click')
     await button(wrapper, '组件设置').trigger('click')
     await flushPromises()
-    const observation = wrapper.get('section[aria-label="持续屏幕观察"]')
-    expect(observation.isVisible()).toBe(true)
-    expect(observation.get<HTMLInputElement>('input[role="switch"]').element.checked).toBe(false)
-    await observation.get('input[role="switch"]').setValue(true)
-    await flushPromises()
-    expect(save).toHaveBeenCalledWith(true)
-    expect(observation.get<HTMLInputElement>('input[role="switch"]').element.checked).toBe(true)
-    expect(observation.text()).toContain('等待模型开启')
-    expect(vi.mocked(productApi.controlScreenObservation).mock.calls.every(([operation]) => operation === 'status')).toBe(true)
+    expect(wrapper.find('section[aria-label="持续屏幕观察"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('拼图与字幕存储')
+    expect(productApi.controlScreenObservation).not.toHaveBeenCalled()
   })
 
   it('进入设置和恢复远程连接时重新读取服务端设置', async () => {

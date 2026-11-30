@@ -8,18 +8,15 @@ const SHADOW_REASONING_LEVELS = ['off', 'low', 'medium', 'high', 'max']
 
 export const MAX_WAKE_KEYWORDS = 5
 
-function normalizeObservation(value: unknown): NonNullable<ProductSettingsSnapshot['screen_observation']> {
-  const row = isRecord(value) ? value : {}
-  const number = (key: string, fallback: number) => typeof row[key] === 'number' ? row[key] as number : fallback
-  return { enabled: row.enabled === true, memory_window_seconds: number('memory_window_seconds', 600),
-    memory_limit_mib: number('memory_limit_mib', 50), archive_limit_mib: number('archive_limit_mib', 1024) }
+function normalizeObservation(_value: unknown): NonNullable<ProductSettingsSnapshot['screen_observation']> {
+  return { enabled: true, memory_window_seconds: 600, memory_limit_mib: 50, archive_limit_mib: 1024 }
 }
 
 export const DEFAULT_SETTINGS: ProductSettingsSnapshot = {
   schema_version: 20,
   audio_enhancements: { dual_pass: true, emotion: true, acoustic_events: true },
   screen_capture: { enabled: true, crop_width: 960, crop_height: 640, global_max_edge: 1920, app_overrides: [] },
-  screen_observation: { enabled: false, memory_window_seconds: 600, memory_limit_mib: 50, archive_limit_mib: 1024 },
+  screen_observation: { enabled: true, memory_window_seconds: 600, memory_limit_mib: 50, archive_limit_mib: 1024 },
   inference: { backend: 'deepseek' },
   tts: { backend: 'minimax', speech_control_enabled: true, local_model: 'minimax-female-shaonv-zh', online_model: 'speech-2.8-hd', online_voice_id: 'female-shaonv', gpu_max_performance: false, aniflive_chunk_optimization: true, aniflive_first_audio_wait_ms: 0 },
   wake: { enabled: false, keyword: 'hei claw', keyword_label: '', keywords: ['hei claw'], sensitivity: 75 },

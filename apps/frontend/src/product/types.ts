@@ -197,7 +197,7 @@ export interface ProductSettingsSnapshot {
   /** audio_enhancements（音频增强）：三个独立开关，兼容旧快照省略。 */
   audio_enhancements?: { dual_pass: boolean; emotion: boolean; acoustic_events: boolean }
   screen_capture?: ScreenCaptureSettings // screen_capture（兼容旧版本可省略）。
-  screen_observation?: ScreenObservationSettings // screen_observation（观察授权及存储配置）。
+  screen_observation?: ScreenObservationSettings // screen_observation（内置观察能力的固定参数快照）。
   /** quiet_hours（每日被动静默）：enabled（启用）、start（开始时间）、end（结束时间）。 */
   quiet_hours?: { enabled: boolean; start: string; end: string }
   schema_version: number

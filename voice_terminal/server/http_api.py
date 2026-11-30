@@ -82,7 +82,6 @@ DEVICE_MANAGEMENT_OPERATIONS: dict[str, tuple[str, str, bool]] = {
     "settings.compute.save": ("PUT", "/api/v1/product/settings/compute", True),
     "settings.audio_enhancements.save": ("PUT", "/api/v1/product/settings/audio-enhancements", True),
     "settings.screen_capture.save": ("PUT", "/api/v1/product/settings/screen-capture", True),
-    "settings.screen_observation.save": ("PUT", "/api/v1/product/settings/screen-observation", True),
     "screen_observation.control": ("POST", "/api/v1/product/screen-observation/control", True),
     "settings.tts.save": ("PUT", "/api/v1/product/settings/tts", True),
     "settings.inference.save": ("PUT", "/api/v1/settings/inference", True),
@@ -4606,16 +4605,6 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"settings": {"screen_capture": value}, **await apply_saved_product_settings(store, "屏幕图像设置")}
-
-    @app.put("/api/v1/product/settings/screen-observation")
-    async def save_screen_observation(payload: dict) -> dict:
-        store = product_store_or_404()
-        try:
-            value = await asyncio.to_thread(store.save_screen_observation, payload)
-        except (ValueError, TypeError) as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return {"settings": {"screen_observation": value},
-                **await apply_saved_product_settings(store, "持续屏幕观察设置")}
 
     @app.post("/api/v1/product/screen-observation/control")
     async def screen_observation_control(payload: dict) -> dict:

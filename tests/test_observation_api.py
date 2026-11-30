@@ -151,20 +151,29 @@ def test_capture_controls_reject_invalid_operations_without_server_error(harness
     asyncio.run(run())
 
 
-def test_observation_storage_settings_round_trip_and_switch_patch_preserves_limits(harness):
+def test_observation_settings_are_fixed_and_legacy_write_api_is_removed(harness):
+    from voice_terminal.server.product import ProductSettingsStore, apply_settings_to_config
+    from voice_terminal.config import AppConfig
+    import json
+
+    fixed = {'enabled': True, 'memory_window_seconds': 600,
+             'memory_limit_mib': 50, 'archive_limit_mib': 1024}
+    legacy = {'screen_observation': {'enabled': False, 'memory_window_seconds': 300,
+                                   'memory_limit_mib': 32, 'archive_limit_mib': 2048}}
+    path = harness.root / 'legacy-observation-settings.json'
+    path.write_text(json.dumps(legacy), encoding='utf-8')
+    store = ProductSettingsStore(path=path, config=harness.runtime.config)
+    assert store.settings_only()['screen_observation'] == fixed
+    assert vars(store.effective_config().screen_observation) == fixed
+    assert vars(apply_settings_to_config(harness.runtime.config, legacy).screen_observation) == fixed
+    assert vars(AppConfig.from_mapping(legacy).screen_observation) == fixed
+
     async def run():
-        response=await harness._request('PUT','/api/v1/product/settings/screen-observation',json={
-            'memory_window_seconds':300,'memory_limit_mib':32,'archive_limit_mib':2048})
-        assert response.status_code==200
-        saved=response.json()['settings']['screen_observation']
-        assert saved=={'enabled':False,'memory_window_seconds':300,'memory_limit_mib':32,'archive_limit_mib':2048}
-        toggled=await harness._request('PUT','/api/v1/product/settings/screen-observation',json={'enabled':True})
-        assert toggled.status_code==200
-        assert toggled.json()['settings']['screen_observation']=={**saved,'enabled':True}
-        bad=await harness._request('PUT','/api/v1/product/settings/screen-observation',json={'memory_limit_mib':4096})
-        assert bad.status_code==422
-        current=await harness._request('GET','/api/v1/product/snapshot')
-        assert current.json()['settings']['screen_observation']=={**saved,'enabled':True}
+        response = await harness._request('PUT', '/api/v1/product/settings/screen-observation',
+                                          json={'enabled': False})
+        assert response.status_code == 404
+        current = await harness._request('GET', '/api/v1/product/snapshot')
+        assert current.json()['settings']['screen_observation'] == fixed
     asyncio.run(run())
 
 

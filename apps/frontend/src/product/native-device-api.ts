@@ -638,7 +638,7 @@ export type RemoteManagementOperation =
   | 'settings.hotwords.read' | 'settings.hotwords.save' | 'settings.wake.save' | 'settings.silence.save'
   | 'settings.quiet_hours.save' | 'settings.shadow.save' | 'settings.approvals.save' | 'settings.persona.save'
   | 'settings.custom_instructions.save' | 'settings.speaker.save' | 'settings.compute.save'
-  | 'settings.audio_enhancements.save' | 'settings.screen_capture.save' | 'settings.screen_observation.save' | 'screen_observation.control' | 'settings.tts.save' | 'settings.inference.save'
+  | 'settings.audio_enhancements.save' | 'settings.screen_capture.save' | 'screen_observation.control' | 'settings.tts.save' | 'settings.inference.save'
   | 'models.registry.read' | 'models.scan' | 'models.validate' | 'models.providers.add'
   | 'models.assignments.apply' | 'models.credentials.read' | 'models.credentials.save'
   | 'provider.usage' | 'model.update' | 'model.delete' | 'model.hide' | 'model.restore'

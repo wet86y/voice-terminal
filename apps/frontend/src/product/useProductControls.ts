@@ -23,24 +23,6 @@ import type { ApprovalDecision } from '../interface/approval';
 /** useProductControls（页面控件组合逻辑）：复用业务适配器并集中保留表单和录音生命周期。 */
 export function useProductControls() {
   const adapter = useProductAdapter();
-  async function saveScreenObservation(value: boolean | NonNullable<import('./types').ProductSettingsSnapshot['screen_observation']>) {
-    adapter.saving.value = true;
-    try {
-      adapter.applySettingsResult(await productApi.saveScreenObservation(value));
-      adapter.setNotice(typeof value === 'boolean'
-        ? (value ? '已允许模型按需开启持续观察；当前保持待命。' : '持续屏幕观察已关闭，周期材料已失效。')
-        : '观察存储配置已保存，将在下一次持续语音回合生效。');
-    } catch (error) { adapter.setError(error); }
-    finally { adapter.saving.value = false; }
-  }
-  async function controlScreenObservation(operation: 'pause' | 'resume') {
-    adapter.saving.value = true;
-    try {
-      await productApi.controlScreenObservation(operation);
-      adapter.setNotice(operation === 'pause' ? '采集已暂停，当前周期材料仍保留。' : '采集已恢复，将建立新的采集段。');
-    } catch (error) { adapter.setError(error); }
-    finally { adapter.saving.value = false; }
-  }
   const hotwordControls = useHotwordSettings(message => adapter.setNotice(message));
   let hotwordSyncKey = ''; // hotwordSyncKey（热词页已处理的服务端设置修订）。
   watch([() => adapter.settings.sync ? `${adapter.settings.sync.instance_id}:${adapter.settings.sync.revision}` : '',
@@ -1756,8 +1738,6 @@ export function useProductControls() {
     voice,
     activePage,
     activeSettingsTab,
-    saveScreenObservation,
-    controlScreenObservation,
     settings,
     loading,
     saving,

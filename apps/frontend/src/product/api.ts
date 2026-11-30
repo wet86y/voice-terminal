@@ -170,7 +170,6 @@ const REMOTE_PRODUCT_OPERATIONS: Record<string, RemoteManagementOperation> = {
   'PUT /api/v1/product/settings/compute': 'settings.compute.save',
   'PUT /api/v1/product/settings/audio-enhancements': 'settings.audio_enhancements.save',
   'PUT /api/v1/product/settings/screen-capture': 'settings.screen_capture.save',
-  'PUT /api/v1/product/settings/screen-observation': 'settings.screen_observation.save',
   'POST /api/v1/product/screen-observation/control': 'screen_observation.control',
   'PUT /api/v1/product/settings/tts': 'settings.tts.save',
   'PUT /api/v1/settings/inference': 'settings.inference.save',
@@ -601,8 +600,6 @@ export const productApi = {
   saveWake: (value: unknown) => request<ProductMutationResult>('/api/v1/product/settings/wake', jsonBody(value)),
   saveSilence: (value: unknown) => request<ProductMutationResult>('/api/v1/product/settings/silence', jsonBody(value)),
   saveQuietHours: (value: unknown) => request<ProductMutationResult>('/api/v1/product/settings/quiet-hours', jsonBody(value)),
-  saveScreenObservation: (value: boolean | NonNullable<import('./types').ProductSettingsSnapshot['screen_observation']>) =>
-    request<ProductMutationResult>('/api/v1/product/settings/screen-observation', jsonBody(typeof value === 'boolean' ? { enabled: value } : value)),
   controlScreenObservation: (operation: 'pause' | 'resume' | 'status') => request<{ screen_observation: ProductSnapshot['screen_observation'] }>('/api/v1/product/screen-observation/control', { method: 'POST', body: JSON.stringify({ operation }) }),
   saveShadow: (value: unknown) => request<ProductMutationResult>('/api/v1/product/settings/shadow', jsonBody(value)),
   saveApprovals: (value: unknown) => request<ProductMutationResult>('/api/v1/product/settings/approvals', jsonBody(value)), // saveApprovals（保存授权确认偏好）。

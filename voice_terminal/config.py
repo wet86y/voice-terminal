@@ -727,7 +727,7 @@ class AppConfig:
         configured_online_tts_sample_rate = int(_number(tts.get("sample_rate"), 32000))  # configured_online_tts_sample_rate（配置文件中的在线采样率）。
         bridge = _section(data, "text_bridge")
         screen_capture = ScreenCaptureConfig(**_section(data, "screen_capture"))
-        screen_observation = ScreenObservationConfig(**_section(data, "screen_observation"))
+        screen_observation = ScreenObservationConfig()  # 内置能力使用固定参数，忽略旧陪伴设置。
         server = _section(data, "server")
         worker = _section(data, "asr_worker")
         speaker = _section(data, "speaker")

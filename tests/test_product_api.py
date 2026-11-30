@@ -2269,7 +2269,7 @@ class ProductApiTests(unittest.TestCase):
         self.assertEqual(
             set(body), {"schema_version", "runtime", "conversation", "shadow", "dsh", "settings", "models", "warnings", "screen_capture_available", "screen_observation"},
         )
-        self.assertEqual(body["screen_observation"], {"state": "disabled", "enabled": False, "requested": False, "error": None})
+        self.assertEqual(body["screen_observation"], {"state": "idle", "enabled": True, "requested": False, "error": None})
         self.assertFalse({"data", "base64", "token", "path"} & set(body["screen_observation"]))
         self.assertIn("current", body["conversation"])
         self.assertIn("services", body["runtime"])

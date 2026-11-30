@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class ScreenObservationConfig:
-    enabled: bool = False  # enabled（允许主语音模型按需开启屏幕陪伴；设置本身不启动采集）。
+    enabled: bool = True  # enabled（内置观察能力可用，由模型按需启动采集）。
     memory_window_seconds: int = 600  # memory_window_seconds（近期成品内存驻留秒数）。
     memory_limit_mib: int = 50  # memory_limit_mib（拼图及字幕内存上限，兆二进制字节）。
     archive_limit_mib: int = 1024  # archive_limit_mib（回合成品及外部副本总容量上限）。

@@ -22,7 +22,6 @@ import PersonaSettings from "./panels/PersonaSettings.vue";
 import SpeakerSettings from "./panels/SpeakerSettings.vue";
 import WakeTasksSettings from "./panels/WakeTasksSettings.vue";
 import ComputeSettings from "./panels/ComputeSettings.vue";
-import ScreenObservationSettings from "./panels/ScreenObservationSettings.vue";
 import WorkspaceSettings from "./panels/WorkspaceSettings.vue";
 import DeviceSettings from "../management/DeviceSettings.vue";
 import LanVersionDialog from '../interface/LanVersionDialog.vue'
@@ -325,7 +324,6 @@ function exportLogs() {
         <SpeakerSettings v-if="activeSettingsTab === 'speaker'" />
         <HotwordSettings v-if="activeSettingsTab === 'speaker'" />
         <WakeTasksSettings v-if="activeSettingsTab === 'wakes'" />
-        <ScreenObservationSettings v-if="activeSettingsTab === 'compute' || activeSettingsTab === 'system'" />
         <ComputeSettings v-if="activeSettingsTab === 'compute' || activeSettingsTab === 'system'" :resource-controller="workspaceResources" :operations="operations" :expand-anif-live-tts="expandAnifLiveTtsCard" />
         <WorkspaceSettings v-if="activeSettingsTab === 'workspace'" :controller="workspaceResources" @open-settings="setSettingsTab" />
         <DeviceSettings v-if="activeSettingsTab === 'devices'" @notice="setNotice" /></article
