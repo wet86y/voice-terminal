@@ -82,3 +82,16 @@ shadow.active、后台任务仍在处理、播放队列变空、经过了一段�
 KWS_WAKE_PROMPT = """本次请求由本地唤醒词命中触发，不代表用户已经提出了任务。
 当前输出空闲时返回 speak（新播报）和简短、自然、非空的确认语，例如“我在”“我听着”或“请说”；活动队列仍存在时不能新播报，按固定队列规则保持 wait（等待），不为确认语取消重讲。
 不要假设用户意图，不要补充任务内容。actions 必须为 []；禁止 thinking、shadow、工具和搜索。"""
+
+# 完整示例与本轮冻结 Schema 使用同一展示字段选择。预先准备两种固定文本，
+# 普通请求只选已有字符串，不在检查点编码或改写提示词。
+_DECISION_PROMPTS = {
+    False: (PROMPT, CONVERSATION_BEHAVIOR_PROMPT),
+    True: tuple(text.replace(',"observation_note":null}', ',"observation_note":null,"display":[]}')
+                for text in (PROMPT, CONVERSATION_BEHAVIOR_PROMPT)),
+}
+
+
+def decision_prompts(*, include_display: bool) -> tuple[str, str]:
+    """返回与当前输出合同一致的完整决策示例，展示保持不变时也填写空列表。"""
+    return _DECISION_PROMPTS[include_display]

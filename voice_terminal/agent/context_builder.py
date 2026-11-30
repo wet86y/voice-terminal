@@ -10,7 +10,7 @@ from .decision_schema import decision_schema
 from .prompts import (
     PROMPT, DEEP_THINKING_PROMPT,
     CONVERSATION_BEHAVIOR_PROMPT, PERSONA_DOCUMENT_POLICY, SECONDARY_MAILBOX_PROMPT,
-    FINAL_SILENCE_PROMPT, KWS_WAKE_PROMPT, SPEECH_QUEUE_DECISION_PROMPT,
+    FINAL_SILENCE_PROMPT, KWS_WAKE_PROMPT, SPEECH_QUEUE_DECISION_PROMPT, decision_prompts,
 )
 from ..custom_instructions import voice_projection
 from ..session.context import (
@@ -227,7 +227,8 @@ class AgentContextMixin:
 
     def _static_context_frames(self):
         catalog = self._session_tool_catalog()
-        fixed = (SPEECH_QUEUE_DECISION_PROMPT, PROMPT, CONVERSATION_BEHAVIOR_PROMPT,
+        prompt, behavior = decision_prompts(include_display="display" in self._decision_schema()["required"])
+        fixed = (SPEECH_QUEUE_DECISION_PROMPT, prompt, behavior,
                  self.conversation.calendar_baseline)
         documents = (self.persona_documents.personality, self.persona_documents.user)
         version_source = (fixed, catalog, documents, self.custom_instructions)
@@ -238,7 +239,7 @@ class AgentContextMixin:
         # 仅缓存固定片段；成员顺序、类型和正文都是版本键的一部分。
         messages = [ContextFrame.make(
             ContextLane.STATIC_INSTRUCTIONS, "system", "\n".join(
-                item for item in (SPEECH_QUEUE_DECISION_PROMPT, PROMPT, CONVERSATION_BEHAVIOR_PROMPT,
+                item for item in (SPEECH_QUEUE_DECISION_PROMPT, prompt, behavior,
                                   self.conversation.calendar_baseline) if item),
         )]
         if catalog:

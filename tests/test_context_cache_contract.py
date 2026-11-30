@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -94,6 +95,38 @@ def test_responses_rejects_model_message_without_lane():
             model="deepseek", schema=decision_schema([]), schema_name="decision",
             reasoning_effort="none", max_output_tokens=100,
         )
+
+
+@pytest.mark.parametrize("include_display", [False, True])
+def test_wire_prompt_examples_match_frozen_schema_including_inactive_display(include_display):
+    from voice_terminal.agent.decision_envelope import provider_schema_diagnostics
+
+    definitions = [{"name": "request_shadow", "parameters": {
+        "type": "object", "additionalProperties": False, "required": ["request"],
+        "properties": {"request": {"type": "boolean", "const": True}},
+    }}]
+    runtime = AgentEpisodeRuntime(None, SimpleNamespace(action_definitions=lambda: definitions),
+        SimpleNamespace(speak_snapshot={"queue_status": "empty", "text_only_queue": True}),
+        lambda *_: None, ledger=SessionLedger(), conversation=ConversationRuntime())
+    # 模拟展示当前不可用；完整示例仍须按冻结的四字段合同填写 display=[]。
+    schema = decision_schema(definitions, include_display=include_display)
+    runtime._frozen_decision_schema = schema
+    frames = runtime.messages({"USER_INPUT_FINALIZED"})
+    payload = DeepSeekClient._responses_payload(frames, model="deepseek-flash", schema=schema,
+        schema_name="voice_decision_v06", reasoning_effort="none", max_output_tokens=1000)
+    examples = re.findall(r'^合法[^\n]*示例[^\n]*?：(\{[^\n]+\})$',
+                          payload["instructions"], re.MULTILINE)
+    assert len(examples) == 3
+    for raw in examples:
+        assert provider_schema_diagnostics(raw, schema)["provider_schema_valid"] is True
+        value = json.loads(raw)
+        assert set(value) == set(schema["required"])
+        if include_display:
+            assert value["display"] == []
+    assert payload["input"][-1]["content"][0]["text"] == FINAL_OUTPUT_CONSTRAINT
+    repeated = runtime.messages({"USER_INPUT_REFINED"})
+    assert [f for f in frames if ContextFrame.lane_of(f) == ContextLane.STATIC_INSTRUCTIONS] == [
+        f for f in repeated if ContextFrame.lane_of(f) == ContextLane.STATIC_INSTRUCTIONS]
 
 
 def test_runtime_tail_is_after_current_user_and_time_is_not_static():

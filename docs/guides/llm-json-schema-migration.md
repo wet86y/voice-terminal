@@ -76,6 +76,7 @@ DeepSeek 默认 profile（供应商配置档案）的 `llm.model`（LLM 请求�
 - 不使用 provider native tools；主 Agent 的业务动作经本地 `actions` 和受控的上下文来源块进入下一请求。
 - `wait`、`cancel` 等异构 speech 状态使用 provider 可接受的中性字段，provider adapter 返回后再由本地 validator 解释；`cancel` 的替换文本与 `revision` 的新尾巴同样只由本地 validator 赋予语义，provider schema 只保证字段存在。
 - action catalog、schema 和 action 可见性在一个 episode 内冻结。
+- 新增或调整输出字段时，必须同步完整决策示例、固定协议和请求尾部说明，按同一冻结 Schema 选择字段；包含 `display` 时，即使展示当前不可用也在对象内部填写 `"display":[]`，禁止先闭合对象再追加字段。固定示例提前准备并随静态上下文复用，末尾 JSON 约束继续位于最后一条输入。开发及针对性验证要求见[上下文与输出协议变更](../architecture/llm-context-cache-contract.md#上下文与输出协议变更)。
 
 ## 回滚
 
