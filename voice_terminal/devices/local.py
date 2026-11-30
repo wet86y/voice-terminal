@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import math
 import threading
 import time
+import sys
 
 from ..audio.capture import AudioCapture
 from ..audio.devices import AudioDeviceError, resolve_device
@@ -27,7 +28,7 @@ class LocalAudioDevice:
 
     def create_processor(self, **options) -> ProcessingPort:
         """create_processor（本机前处理组装）：保留 AEC（回声消除）及降噪配置。"""
-        return AudioPreprocessor(**options)
+        return AudioPreprocessor(system_reference=sys.platform == 'win32', **options)
 
     def create_player(self, **options) -> PlaybackPort:
         """create_player（本机播放组装）：调用方持有的同一播放器实例不变。"""

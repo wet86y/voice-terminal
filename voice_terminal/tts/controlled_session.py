@@ -32,6 +32,7 @@ class ControlledTtsSession:
         self._submitted_chars = 0
         self._alignments = []
         self._alignment_cursor = 0
+        self.alignment_listener = None
         self._receipts: list[TtsSegmentReceipt] = []
         self._send_lock = asyncio.Lock()
 
@@ -91,6 +92,15 @@ class ControlledTtsSession:
         self._capture_alignment()
         return tuple(self._alignments)
 
+    @property
+    def alignment_event_count(self):
+        return len(self._alignments)
+
+    def _alignment_changed(self):
+        self._capture_alignment()
+        if callable(self.alignment_listener):
+            self.alignment_listener()
+
     async def start(self):
         if self._reader is not None:
             return
@@ -107,6 +117,7 @@ class ControlledTtsSession:
         if self._closed:
             await self.provider_session.close()
             raise RuntimeError("受控合成队列已经取消。")
+        self.provider_session.alignment_listener = self._alignment_changed
         self._reader = asyncio.create_task(self._read_current(), name="speech-controlled-audio")
 
     async def _read_current(self):

@@ -1087,6 +1087,15 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
             else:
                 h.snapshot = await asyncio.shield(h.playback_settlement_task)
             h.workspace.timings.setdefault("local_playback_stopped", time.monotonic())
+            if h.reason == 'interrupted':
+                read = h.snapshot.get if isinstance(h.snapshot, dict) else lambda key, default=None: getattr(h.snapshot, key, default)
+                stopped = read('output_estimated_ms')
+                h.workspace.timings['stop_position_ms'] = stopped
+                h.workspace.timings['stop_position_precision'] = read('precision', 'unknown')
+                logger.info('delivery.interruption_positions speech_id=%s playback_key=%s opening_ms=%s opening_precision=%s stop_ms=%s stop_precision=%s',
+                            h.speech_id, h.workspace.playback_key,
+                            h.workspace.timings.get('opening_position_ms'), h.workspace.timings.get('opening_position_precision'),
+                            stopped, read('precision', 'unknown'))
             return h.snapshot
         except PlaybackOutcomeUnknown as exc:
             h.playback_outcome_unknown = True
@@ -1696,6 +1705,10 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
         """Publish one frozen business completion through the original ledger event."""
         was_active = self.handle is h
         delivery["termination"] = h.reason or "completed"
+        if h.reason == 'interrupted':
+            delivery.update(opening_position_ms=h.workspace.timings.get('opening_position_ms'),
+                            opening_position_precision=h.workspace.timings.get('opening_position_precision', 'unknown'),
+                            stop_position_ms=h.workspace.timings.get('stop_position_ms'))
         snapshot = h.revoked_snapshot if h.reason == "interrupted" else h.snapshot
         if snapshot:
             self.controller._add_playback_delivery_fields(delivery, snapshot)

@@ -206,6 +206,8 @@ def main():
         from .aniflive_diagnostics import install_step_candidate
         install_step_candidate(streaming, upstream, args.diagnostic_step_candidate, package, local)
     install_bridge(app, upstream, library, token)
+    from .aniflive_stream import install_delivery_stream
+    install_delivery_stream(app, upstream)
     from ..application.ports import bind_loopback
     listener, actual_port = bind_loopback(0)
     original_lifespan = app.router.lifespan_context

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 
 from ..audio.speech_controls import PcmControlProcessor
 from .controls import DEFAULT_CONTROLS
@@ -36,6 +37,74 @@ class AnifLiveAudioSession:
         self._input_frames = 0
         self._output_frames = 0
         self.speech_control_reader = None
+        self.alignment_listener = None
+        self._alignments = []
+        self._raw_alignment_cursor = 0
+        self._pending_alignments = {}
+        self._last_alignments = {}
+        self._mapped_input = 0
+        self._mapped_output = 0
+
+    @property
+    def alignment_events(self):
+        return tuple(self._alignments)
+
+    @property
+    def alignment_event_count(self):
+        return len(self._alignments)
+
+    def _map_frame(self, value):
+        if value == 0:
+            return 0
+        for span in self.audio_transform_spans:
+            if span.input_start <= value <= span.input_end and span.input_end > span.input_start:
+                return span.output_start + round((value - span.input_start) *
+                    (span.output_end - span.output_start) / (span.input_end - span.input_start))
+        return None
+
+    def _capture_alignment(self):
+        events = getattr(self._raw, 'alignment_events', ())
+        for event in events[self._raw_alignment_cursor:]:
+            self._pending_alignments[event['segment_id']] = (event, self._input_frames)
+        self._raw_alignment_cursor = len(events)
+        changed = False
+        rate = self.client.sample_rate
+        for key, (event, base) in list(self._pending_alignments.items()):
+            value = event['value']
+            start = self._map_frame(base + round(value['start_ms'] * rate / 1000))
+            if start is None:
+                continue
+            end = self._map_frame(base + round(value['end_ms'] * rate / 1000)) if value['end_ms'] is not None else None
+            item = {**event, 'value': {**value, 'start_ms': start * 1000 / rate,
+                                      'end_ms': end * 1000 / rate if end is not None else None}}
+            if item != self._last_alignments.get(key):
+                self._alignments.append(item)
+                self._last_alignments[key] = item
+                changed = True
+            if end is not None:
+                self._pending_alignments.pop(key)
+        if changed and callable(self.alignment_listener):
+            self.alignment_listener()
+
+    def _record_transform(self, *, final=False):
+        from ..audio.speech_controls import AudioTransformSpan
+        processor = self._processor
+        consumed = processor.input_frames - (0 if final else processor.buffered_input_frames)
+        end_input = self._input_frames + consumed
+        end_output = self._output_frames + processor.output_frames
+        if end_input > self._mapped_input:
+            self.audio_transform_spans.append(AudioTransformSpan(
+                self._mapped_input, end_input, self._mapped_output, end_output))
+            self._mapped_input, self._mapped_output = end_input, end_output
+        elif final and self.audio_transform_spans:
+            self.audio_transform_spans[-1] = replace(self.audio_transform_spans[-1], output_end=end_output)
+            self._mapped_output = end_output
+        if final:
+            # Flushing tempo output may refine the last transform even when
+            # no additional source frames were consumed. Republish affected
+            # segment ends on that final, real output mapping.
+            self._raw_alignment_cursor = 0
+        self._capture_alignment()
 
     def __getattr__(self, name):
         return getattr(self._raw, name)
@@ -100,6 +169,7 @@ class AnifLiveAudioSession:
         if self._reader is not None:
             return
         self._raw.speech_control_reader = lambda: self.speech_control_reader() if callable(self.speech_control_reader) else DEFAULT_CONTROLS
+        self._raw.alignment_listener = self._capture_alignment
         await self._raw.start()
         self._reader = asyncio.create_task(self._pump(self._raw), name='aniflive-audio-controls')
 
@@ -109,16 +179,17 @@ class AnifLiveAudioSession:
                 if self._processor is None:
                     raise RuntimeError('本地音频处理器尚未初始化。')
                 output = await asyncio.to_thread(self._processor.push, data)
+                self._record_transform()
                 if output:
                     self._received_bytes += len(output)
                     await self._queue.put(output)
             if self._processor is not None:
                 tail = await asyncio.to_thread(self._processor.finish)
+                self._record_transform(final=True)
                 if tail:
                     self._received_bytes += len(tail)
                     await self._queue.put(tail)
                 span = self._processor.span(input_start=self._input_frames, output_start=self._output_frames)
-                self.audio_transform_spans.append(span)
                 self._input_frames, self._output_frames = span.input_end, span.output_end
         except asyncio.CancelledError:
             raise
@@ -147,6 +218,7 @@ class AnifLiveAudioSession:
                 self._completed += old.completed_segments
                 await old.close()
                 self._raw = following
+                self._raw_alignment_cursor = 0
                 self._reader = None
                 self._processor = None
                 await self.start()

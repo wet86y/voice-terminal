@@ -235,9 +235,29 @@ class SpeechPipeline:
         resolver = self._delivery_resolver_for(ws, speech_id=speech_id)
         completed_markers = 0
         alignment_cursor = 0
+        alignment_owner = None
         timing_owner = getattr(self, "controller", self)
 
+        def consume_alignments(active_session):
+            nonlocal alignment_cursor, alignment_owner
+            if not self._valid(token):
+                return
+            if alignment_owner is not active_session:
+                alignment_owner, alignment_cursor = active_session, 0
+            events = getattr(active_session, 'alignment_events', ())
+            count = getattr(active_session, 'alignment_event_count', len(events))
+            offset = max(0, alignment_cursor - (count - len(events)))
+            for alignment in events[offset:]:
+                if alignment is not None:
+                    resolver.add_provider_alignment(alignment)
+            alignment_cursor = count
+
+        def bind_alignments(active_session):
+            active_session.alignment_listener = lambda: consume_alignments(active_session)
+            consume_alignments(active_session)
+
         async def start_tts_session(active_session):
+            bind_alignments(active_session)
             # MiniMax can retry a connection handshake before accepting text;
             # other providers keep their existing single-start behavior.
             if getattr(active_session, "managed_controls", False):
@@ -623,6 +643,7 @@ class SpeechPipeline:
             first_enqueued = False
             stream_completed = False
             try:
+                bind_alignments(active_session)
                 audio_iterator = active_session.audio_chunks().__aiter__()
                 while True:
                     # Gate before pulling the next provider chunk. This keeps
@@ -698,11 +719,7 @@ class SpeechPipeline:
                     while completed_markers < current_markers:
                         completed_markers += 1
                         resolver.mark_boundary(int(playback_progress()["returned_ms"]))
-                    nonlocal_alignment = getattr(active_session, "alignment_events", ())
-                    for alignment in nonlocal_alignment[alignment_cursor:]:
-                        if alignment is not None:
-                            resolver.add_provider_alignment(alignment)
-                    alignment_cursor = len(nonlocal_alignment)
+                    consume_alignments(active_session)
                     self.state.current["tts_status"] = "STREAMING"
                     await emit_progress(status="STREAMING", trigger="audio_received")
                     await self._latency(ws)
@@ -1315,11 +1332,7 @@ class SpeechPipeline:
                                 "device_time_us": int(device_output["device_time_us"]),
                                 "precision": "device_time",
                             }
-                        alignment_events = getattr(session, "alignment_events", ())
-                        for alignment in alignment_events[alignment_cursor:]:
-                            if alignment is not None:
-                                resolver.add_provider_alignment(alignment)
-                        alignment_cursor = len(alignment_events)
+                        consume_alignments(session)
                         resolver.complete_pending(int(playback_progress()["returned_ms"]))
                     except asyncio.CancelledError:
                         raise
@@ -1346,11 +1359,7 @@ class SpeechPipeline:
                                 raise TimeoutError("TTS 接收或播放长时间没有进展")
                             await asyncio.wait({reader}, timeout=.2)
                         await reader
-                        alignment_events = getattr(session, "alignment_events", ())
-                        for alignment in alignment_events[alignment_cursor:]:
-                            if alignment is not None:
-                                resolver.add_provider_alignment(alignment)
-                        alignment_cursor = len(alignment_events)
+                        consume_alignments(session)
                         # A Bidi flush may have no usable subtitle or sentence
                         # boundary.  Finish local fallback spans at the last
                         # returned PCM position; never infer word timing from

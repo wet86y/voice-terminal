@@ -116,6 +116,7 @@ class MiniMaxTtsSession:
         self._sentence_audio_base_ms = 0
         self._alignment_events: deque[dict[str, Any]] = deque(maxlen=512)
         self.alignment_event_count = 0  # alignment_event_count（累计字幕事件数），不受环形缓存长度影响。
+        self.alignment_listener = None
         self._cache_max_bytes = int(getattr(client, "audio_cache_max_bytes", 64 * 1024 * 1024))
         self.connection_id: int | None = None
         self._retry_attempts: dict[str, int] = {}
@@ -458,6 +459,7 @@ class MiniMaxTtsSession:
                     self._error = MiniMaxTtsError(self._error_message(parsed))
                     logger.error("minimax.task_failed code=%s message=%s", code, self._error)
                     break
+                admit_payload = (not self.bidi or self._generation_active) and not self._cancel_requested and event != 'task_canceled'
                 cancel_confirmation = event == "task_canceled"
                 if event == "task_canceled":
                     self._cancel_requested = False
@@ -500,7 +502,7 @@ class MiniMaxTtsSession:
                 elif event == "sentence_end" and self._generation_active and not self._cancel_requested:
                     self._sentence_count += 1
                     self._sentence_available.set()
-                if (not self.bidi or self._generation_active) and not self._cancel_requested and not cancel_confirmation:
+                if admit_payload:
                     alignment = self._extract_alignment(parsed)
                     if alignment is not None:
                         alignment["connection_id"] = self.connection_id
@@ -509,8 +511,10 @@ class MiniMaxTtsSession:
                         alignment["audio_returned_ms"] = self._received_audio_ms()
                         self._alignment_events.append(alignment)
                         self.alignment_event_count += 1
+                        if callable(self.alignment_listener):
+                            self.alignment_listener()
                 data = parsed.get("data")
-                if (not self.bidi or self._generation_active) and not self._cancel_requested and not cancel_confirmation and isinstance(data, dict) and isinstance(data.get("audio"), str) and data["audio"]:
+                if admit_payload and isinstance(data, dict) and isinstance(data.get("audio"), str) and data["audio"]:
                     try:
                         pcm = self._decode_audio(data["audio"])
                         # Provider readiness precedes local cache work and any
@@ -532,7 +536,7 @@ class MiniMaxTtsSession:
                         logger.exception("minimax.audio_buffer_failed")
                         break
                 if parsed.get("is_final") is True:
-                    if (not self.bidi or self._generation_active) and not self._cancel_requested and not cancel_confirmation:
+                    if admit_payload:
                         self._completed_segments += 1
                         text_chars = self._pending_segment_chars.popleft() if self._pending_segment_chars else 0
                         self._segment_receipts.append(

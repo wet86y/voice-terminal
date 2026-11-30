@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 import math
+import re
+import json
 from typing import Any, Iterable, Mapping
 
 from ..audio.player import PlaybackSnapshot
@@ -149,6 +151,12 @@ def parse_alignment(
     handling because their units are not self-describing.
     """
 
+    if isinstance(value, str):
+        try:
+            decoded = json.loads(value)
+        except (ValueError, TypeError):
+            return []
+        return parse_alignment(decoded, default_precision=default_precision, sentence_index=sentence_index)
     if isinstance(value, Mapping):
         bidi_words = _parse_bidi_words(
             value,
@@ -209,7 +217,7 @@ def parse_alignment(
                 text_end=text_end,
                 sentence_index=sentence_index,
             )]
-        for key in ("words", "items", "segments", "subtitles", "timestamps", "timestamped_words", "data"):
+        for key in ("words", "items", "segments", "subtitle", "subtitles", "alignment", "timestamps", "timestamped_words", "data", "value"):
             if key in value:
                 return parse_alignment(
                     value[key],
@@ -231,6 +239,7 @@ class DeliveryResolver:
     def __init__(self) -> None:
         self._provider_spans: list[SpeechAlignment] = []
         self._local_spans: list[SpeechAlignment] = []
+        self._local_segments: dict[str, SpeechAlignment] = {}
         self._pending_text: list[dict[str, Any]] = []
         self._last_boundary_ms = 0
         # Some providers reset subtitle timestamps at each sentence.  Once a
@@ -244,7 +253,7 @@ class DeliveryResolver:
 
     @property
     def spans(self) -> tuple[SpeechAlignment, ...]:
-        return tuple(self._provider_spans or self._local_spans)
+        return tuple(self._provider_spans or list(self._local_segments.values()) or self._local_spans)
 
     @property
     def pending_count(self) -> int:
@@ -288,6 +297,11 @@ class DeliveryResolver:
         controllers never need to understand provider-specific field names.
         """
 
+        if isinstance(value, Mapping) and value.get('source') == 'local_segment':
+            spans = parse_alignment(value.get('value'), default_precision='segment')
+            if spans and isinstance(value.get('segment_id'), str):
+                self._local_segments[value['segment_id']] = replace(spans[0], source='local_segment')
+            return
         metadata: Mapping[str, Any] = {}
         raw_value = value
         if isinstance(value, Mapping) and "value" in value and (
@@ -492,7 +506,36 @@ class DeliveryResolver:
             boundary = max(0, min(len(generated_text), submitted_chars))
             unsubmitted = generated_text[boundary:].strip()
             generated_text = generated_text[:boundary]
-        spans = list(self._provider_spans or self._local_spans)
+        segments = list(self._local_segments.values())
+        spans = list(self._provider_spans or segments or self._local_spans)
+        estimated_ranges = {}
+        if not self._provider_spans and segments:
+            spans = []
+            for segment in segments:
+                if segment.end_ms is None or segment.end_ms <= segment.start_ms:
+                    spans.append(segment)
+                    continue
+                # A segment has real sample boundaries, but no measured word
+                # timing. Interpolate only inside it and retain an explicit
+                # two-token neighbourhood around each internal cutoff.
+                matches = list(re.finditer(r'[\u3400-\u9fff]|[A-Za-z0-9]+|[^\s]', segment.text))
+                if not matches:
+                    spans.append(segment)
+                    continue
+                duration = segment.end_ms - segment.start_ms
+                guard = max(1, round(duration * min(2, len(matches)) / len(matches)))
+                cutoffs = [point for point in (played_ms, overlap_start_ms, overlap_stop_ms)
+                           if point is not None and segment.start_ms < point < segment.end_ms]
+                left = 0
+                for index, match in enumerate(matches):
+                    right = match.end() if index + 1 < len(matches) else len(segment.text)
+                    piece = replace(segment, text=segment.text[left:right],
+                                    start_ms=segment.start_ms + round(duration * index / len(matches)),
+                                    end_ms=segment.start_ms + round(duration * (index + 1) / len(matches)),
+                                    precision='segment_estimated', granularity='word')
+                    estimated_ranges[len(spans)] = (guard, cutoffs)
+                    spans.append(piece)
+                    left = right
         if not spans:
             if played_ms <= 0 or not generated_text.strip():
                 return {
@@ -544,6 +587,10 @@ class DeliveryResolver:
                         and (span.end_ms is None or span.end_ms > fade_start)
                         and classifications[index] != "unheard"):
                     classifications[index] = "uncertain"
+        for index, (guard, cutoffs) in estimated_ranges.items():
+            span = spans[index]
+            if any(span.start_ms < point + guard and span.end_ms > point - guard for point in cutoffs):
+                classifications[index] = 'uncertain'
         rendered = self._render_spans(spans, classifications, generated_text)
         heard = rendered["heard"]
         uncertain = rendered["uncertain"]
@@ -577,4 +624,7 @@ class DeliveryResolver:
             "unheard_text": "".join(unheard).strip(),
             "precision": precision,
             "played_ms": played_ms,
+            "position_precision": "segment_estimated" if estimated_ranges else precision,
+            "opening_position_ms": overlap_start_ms,
+            "stop_position_ms": overlap_stop_ms,
         }

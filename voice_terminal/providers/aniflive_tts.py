@@ -404,9 +404,34 @@ class AnifLiveTtsSession:
                     self._release_voice = library.pin(voice_snapshot)
         self.voice_snapshot = None if voice_snapshot is _CURRENT_REFERENCE else voice_snapshot
         self._receiver: asyncio.Task | None = None
-        self._audio_queue: asyncio.Queue = asyncio.Queue(maxsize=3)  # audio_queue（有界网络接收队列）：最多三块，每块不超过64KiB。
+        self._alignment_events = []
+        self.alignment_listener = None
+        self._audio_queue: asyncio.Queue = asyncio.Queue(maxsize=3)
         if not prewarm:
-            client._foreground_sessions.add(self)  # 包括尚未联网的已受理回答；客户端关闭时一并释放参考租约。
+            client._foreground_sessions.add(self)
+
+    @property
+    def alignment_events(self):
+        return tuple(self._alignment_events)
+
+    @property
+    def alignment_event_count(self):
+        return len(self._alignment_events)
+
+    def _segment_alignment(self, event):
+        if not isinstance(event, dict) or event.get('session_id') != self.session_id:
+            return
+        rate = event.get('sample_rate')
+        start, end = event.get('start_sample'), event.get('end_sample')
+        if (rate != self.client.sample_rate or type(start) is not int or start < 0
+                or end is not None and (type(end) is not int or end < start)):
+            return
+        value = {'text': event.get('text', ''), 'start_ms': start * 1000 / rate,
+                 'end_ms': end * 1000 / rate if end is not None and event.get('completed') else None}
+        self._alignment_events.append({'source': 'local_segment', 'segment_id': event.get('segment_id'),
+                                       'value': value, 'audio_base_ms': 0})
+        if callable(self.alignment_listener):
+            self.alignment_listener()
 
     @property
     def first_audio_ready_at(self) -> float | None:
@@ -494,7 +519,7 @@ class AnifLiveTtsSession:
             raise AnifLiveTtsError("AnifLive-TTS 会话响应缺少 session_id（会话标识）。")
         self.session_id = session_id
         http = await self.client._client()
-        self._stream_context = http.stream("GET", f"{self.client.base_url}/v1/sessions/{session_id}/audio")
+        self._stream_context = http.stream("GET", f"{self.client.base_url}/v1/sessions/{session_id}/audio?application_segments=true")
         audio_open_at = time.monotonic()
         try:
             self._response = await self._stream_context.__aenter__()
@@ -652,24 +677,33 @@ class AnifLiveTtsSession:
     async def _receive_audio(self) -> None:
         """独立接收网络音频；播放挂起不会污染首块网络到达计时。"""
         pending = b""
+        from ..tts.aniflive_stream import StreamDecoder, STREAM_FORMAT, PCM
+        decoder = StreamDecoder() if self._response.headers.get('X-TTS-Stream') == STREAM_FORMAT else None
         try:
             async for raw in self._response.aiter_raw():
-                if raw and self._first_pcm_received_at is None:
-                    self._first_pcm_perf_at = time.perf_counter()
-                    self._first_pcm_received_at = time.monotonic()
-                for offset in range(0, len(raw), 64 * 1024):
-                    data = pending + raw[offset:offset + 64 * 1024]
-                    aligned = len(data) & ~1
-                    pending = data[aligned:]
-                    if not aligned:
+                frames = decoder.feed(raw) if decoder is not None else ((PCM, raw),)
+                for kind, payload in frames:
+                    if kind != PCM:
+                        self._segment_alignment(payload)
                         continue
-                    chunk = data[:aligned]
-                    self.audio_chunks_received += 1
-                    self.audio_bytes_received += len(chunk)
-                    if not self._first_pcm_bytes:
-                        self._first_pcm_bytes = len(chunk)
-                        self._log_first_pcm_timing()
-                    await self._audio_queue.put(chunk)
+                    if payload and self._first_pcm_received_at is None:
+                        self._first_pcm_perf_at = time.perf_counter()
+                        self._first_pcm_received_at = time.monotonic()
+                    for offset in range(0, len(payload), 64 * 1024):
+                        data = pending + payload[offset:offset + 64 * 1024]
+                        aligned = len(data) & ~1
+                        pending = data[aligned:]
+                        if not aligned:
+                            continue
+                        chunk = data[:aligned]
+                        self.audio_chunks_received += 1
+                        self.audio_bytes_received += len(chunk)
+                        if not self._first_pcm_bytes:
+                            self._first_pcm_bytes = len(chunk)
+                            self._log_first_pcm_timing()
+                        await self._audio_queue.put(chunk)
+            if decoder is not None:
+                decoder.finish()
             if pending:
                 raise AnifLiveTtsError("AnifLive-TTS 流结束时出现不完整的 16 位 PCM 采样。")
             response = await self._request("GET", f"/v1/sessions/{self.session_id}")

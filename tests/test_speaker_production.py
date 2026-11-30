@@ -459,7 +459,7 @@ def test_owner_barge_requires_current_candidate_owner_before_stop():
         controller._new_turn = new_turn
         controller.episode = SimpleNamespace(speech_activity=speech_activity, log=log)
         handle = SimpleNamespace(
-            workspace=SimpleNamespace(playback_key="input_1:4"), speech_id="speech_1", turn_id="input_1",
+            workspace=SimpleNamespace(playback_key="input_1:4", timings={}), speech_id="speech_1", turn_id="input_1",
         )
         activity = SimpleNamespace(is_speech=True)
         decision = SimpleNamespace(candidate=True, confirmed=True, duration_ms=2000)
@@ -529,6 +529,7 @@ def _owner_boundary_harness(*, grace=False):
     controller._speaker_snapshot_barge_id = "old-candidate"
     controller._speech_start_sample = 6400
     controller._vad_origin = 0
+    controller.player = None
     controller._recent = deque([AudioFrame(bytes(32000), 0, 1.0)])
     controller.barge_in_gate = SimpleNamespace(candidate_started_at=.4, reset=lambda: calls.append("reset"))
     controller.turns = SimpleNamespace(invalidate=lambda: calls.append("invalidate"))
@@ -551,7 +552,7 @@ def _owner_boundary_harness(*, grace=False):
     controller._cancel_turn = cancel_turn
     controller._new_turn = new_turn
     controller.episode = SimpleNamespace(speech_activity=speech_activity, log=AsyncMock())
-    handle = SimpleNamespace(workspace=SimpleNamespace(playback_key="output"), speech_id="speech", turn_id="turn")
+    handle = SimpleNamespace(workspace=SimpleNamespace(playback_key="output", timings={}), speech_id="speech", turn_id="turn")
     return controller, calls, handle
 
 
@@ -710,7 +711,7 @@ def test_owner_barge_deadline_expires_without_stop():
         result = await controller._observe_owner_barge(
             SimpleNamespace(is_speech=True),
             SimpleNamespace(start_sample=40_000, end_sample=40_320, captured_at=3.6),
-            SimpleNamespace(workspace=SimpleNamespace(playback_key="output"), speech_id="speech"),
+            SimpleNamespace(workspace=SimpleNamespace(playback_key="output", timings={}), speech_id="speech"),
             {"output_estimated_ms": 1000},
             SimpleNamespace(candidate=True, confirmed=True, duration_ms=2500),
         )

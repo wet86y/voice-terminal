@@ -377,6 +377,28 @@ class InputController:
             speech_boundaries=boundaries,
         )
 
+    def _record_barge_opening(self, handle, frame, decision):
+        onset = getattr(decision, 'speech_started_at', None)
+        read_position = getattr(self.player, 'output_position_at', None)
+        position = None
+        if onset is not None and callable(read_position):
+            # Local ADC timestamps describe the first sample; FSMN onsets use
+            # the capture frame's end anchor. Remote frame times have already
+            # been mapped to the host clock by the authenticated media stream.
+            at = onset
+            sample = getattr(self, '_speech_start_sample', None)
+            if sample is not None and (frame.adc_at is not None or frame.processing_identity is not None):
+                anchor = frame.adc_at if frame.adc_at is not None else frame.captured_at
+                at = anchor + (sample - frame.start_sample) / 16000
+            elif frame.adc_at is not None:
+                at = frame.adc_at + len(frame.pcm) / 32000 + onset - frame.captured_at
+            elif frame.processing_identity is not None:
+                at = onset + len(frame.pcm) / 32000
+            position = read_position(at, key=handle.workspace.playback_key)
+        handle.overlap_start_ms = position if position is not None else 0
+        handle.workspace.timings['opening_position_ms'] = position
+        handle.workspace.timings['opening_position_precision'] = 'clock_mapped' if position is not None else 'unknown'
+
     async def _record_interruption(self, *args: Any, **kwargs: Any) -> None:
         # EpisodeSpeechOutput is the only V0.6 delivery settlement owner.
         return

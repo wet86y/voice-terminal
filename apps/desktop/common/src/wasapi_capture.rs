@@ -615,6 +615,7 @@ mod windows_capture {
     }
 
     pub struct WasapiCaptureStream {
+        effects: Arc<std::sync::atomic::AtomicU32>,
         stop: Arc<AtomicBool>,
         frames: Arc<CaptureQueue>, // Blocking waits release the queue lock, including during endpoint rebuild.
         reconnecting: Arc<AtomicBool>, // reconnecting（默认采集端点正在重建）。
@@ -625,6 +626,8 @@ mod windows_capture {
     impl WasapiCaptureStream {
         /// start_default（启动默认采集）：只在显式调用时打开系统默认麦克风。
         pub fn start_default() -> Result<Self, String> {
+            let effects = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let thread_effects = effects.clone();
             let stop = Arc::new(AtomicBool::new(false));
             let thread_stop = stop.clone();
             let terminal_error = Arc::new(Mutex::new(None));
@@ -641,6 +644,7 @@ mod windows_capture {
                         thread_stop,
                         thread_frames.clone(),
                         thread_reconnecting,
+                        thread_effects,
                         &ready_tx,
                     );
                     if let Err(error) = result {
@@ -655,6 +659,7 @@ mod windows_capture {
                 .map_err(|error| format!("无法启动 WASAPI 采集线程：{error}"))?;
             match ready_rx.recv_timeout(Duration::from_secs(10)) {
                 Ok(Ok(())) => Ok(Self {
+                    effects,
                     stop,
                     frames,
                     reconnecting,
@@ -689,6 +694,11 @@ mod windows_capture {
 
         pub fn is_reconnecting(&self) -> bool {
             self.reconnecting.load(Ordering::Acquire)
+        }
+
+        /// bit 0: reported, bit 1: NS enabled, bit 2: AEC enabled.
+        pub fn platform_effects(&self) -> u32 {
+            self.effects.load(Ordering::Acquire) & 7
         }
 
         /// stop（停止采集）：事件等待最多 50 毫秒后释放 WASAPI 流。
@@ -728,6 +738,7 @@ mod windows_capture {
         stop: Arc<AtomicBool>,
         frames: Arc<CaptureQueue>,
         reconnecting: Arc<AtomicBool>,
+        effects: Arc<std::sync::atomic::AtomicU32>,
         ready: &SyncSender<Result<(), String>>,
     ) -> Result<(), String> {
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
@@ -741,6 +752,7 @@ mod windows_capture {
                 return Err(error);
             }
         };
+        let mut effects_watch = EffectsWatch::start(session.client.clone(), effects.clone());
         if ready.send(Ok(())).is_err() {
             let _ = unsafe { session.client.Stop() };
             return Err("采集启动等待方已退出".into());
@@ -777,6 +789,7 @@ mod windows_capture {
             if let Some(reason) = rebuild_reason {
                 let (next_sequence, next_start_sample) = session.converter.continuation_position();
                 let _ = unsafe { session.client.Stop() };
+                drop(effects_watch.take());
                 drop(session);
                 frames.clear();
                 queue_discontinuity = true;
@@ -809,6 +822,7 @@ mod windows_capture {
                 };
                 frames.clear();
                 session = next_session;
+                effects_watch = EffectsWatch::start(session.client.clone(), effects.clone());
                 reconnecting.store(false, Ordering::Release);
                 next_endpoint_check = std::time::Instant::now() + Duration::from_millis(500);
             }
@@ -818,6 +832,108 @@ mod windows_capture {
         result?;
         stopped?;
         Ok(())
+    }
+
+    fn capture_effects(manager: &windows::Win32::Media::Audio::IAudioEffectsManager) -> u32 {
+        use windows::Win32::Media::Audio::AUDIO_EFFECT_STATE_ON;
+        let mut values = ptr::null_mut();
+        let mut count = 0;
+        if unsafe { manager.GetAudioEffects(&mut values, &mut count) }.is_err() { return 0; }
+        let mut flags = 1;
+        if !values.is_null() {
+            for effect in unsafe { std::slice::from_raw_parts(values, count as usize) } {
+                if effect.state != AUDIO_EFFECT_STATE_ON { continue; }
+                if effect.id == GUID::from_u128(0x6f64adbf_8211_11e2_8c70_2c27d7f001fa)
+                    || effect.id == GUID::from_u128(0x6f64add0_8211_11e2_8c70_2c27d7f001fa) { flags |= 2; }
+                if effect.id == GUID::from_u128(0x6f64adbe_8211_11e2_8c70_2c27d7f001fa) { flags |= 4; }
+            }
+            unsafe { CoTaskMemFree(Some(values.cast::<c_void>())) };
+        }
+        flags
+    }
+
+    #[windows::core::implement(windows::Win32::Media::Audio::IAudioEffectsChangedNotificationClient)]
+    struct EffectChanges {
+        manager: windows::Win32::Media::Audio::IAudioEffectsManager,
+        flags: Arc<std::sync::atomic::AtomicU32>,
+        active: Arc<AtomicBool>,
+        epoch: u32,
+    }
+
+    impl windows::Win32::Media::Audio::IAudioEffectsChangedNotificationClient_Impl for EffectChanges_Impl {
+        fn OnAudioEffectsChanged(&self) -> windows::core::Result<()> {
+            let flags = capture_effects(&self.manager);
+            if self.active.load(Ordering::Acquire) { publish_effects(&self.flags, self.epoch, flags); }
+            Ok(())
+        }
+    }
+
+    struct EffectsWatch {
+        active: Arc<AtomicBool>,
+        flags: Arc<std::sync::atomic::AtomicU32>,
+        _stop: mpsc::Sender<()>,
+        epoch: u32,
+    }
+
+    fn publish_effects(target: &std::sync::atomic::AtomicU32, epoch: u32, flags: u32) {
+        let mut current = target.load(Ordering::Acquire);
+        while current & !7 == epoch {
+            match target.compare_exchange_weak(current, epoch | (flags & 7), Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    impl EffectsWatch {
+        fn start(client: IAudioClient, flags: Arc<std::sync::atomic::AtomicU32>) -> Option<Self> {
+            let client = windows_core::AgileReference::new(&client).ok()?;
+            let epoch = loop {
+                let current = flags.load(Ordering::Acquire);
+                let next = current.wrapping_add(8) & !7;
+                if flags.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire).is_ok() { break next; }
+            };
+            let active = Arc::new(AtomicBool::new(true));
+            let (stop, stopped) = mpsc::channel();
+            let (published, running) = (flags.clone(), active.clone());
+            std::thread::Builder::new().name("capture-platform-effects".into()).spawn(move || {
+                if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() { return; }
+                let _apartment = ComApartment;
+                let Ok(client) = client.resolve() else { return; };
+                use windows::Win32::Media::Audio::{IAudioEffectsManager, IAudioEffectsChangedNotificationClient};
+                let Ok(manager) = (unsafe { client.GetService::<IAudioEffectsManager>() }) else { return; };
+                let callback: IAudioEffectsChangedNotificationClient = EffectChanges {
+                    manager: manager.clone(), flags: published.clone(), active: running.clone(), epoch,
+                }.into();
+                let registered = unsafe { manager.RegisterAudioEffectsChangedNotificationCallback(&callback) }.is_ok();
+                if !registered { return; } // A snapshot without change tracking must not disable DSP indefinitely.
+                let value = capture_effects(&manager);
+                if running.load(Ordering::Acquire) { publish_effects(&published, epoch, value); }
+                let _ = stopped.recv();
+                let _ = unsafe { manager.UnregisterAudioEffectsChangedNotificationCallback(&callback) };
+            }).ok()?;
+            Some(Self { active, flags, _stop: stop, epoch })
+        }
+    }
+
+    impl Drop for EffectsWatch {
+        fn drop(&mut self) {
+            self.active.store(false, Ordering::Release);
+            publish_effects(&self.flags, self.epoch, 0);
+            // Dropping the sender releases the COM owner thread. Never join
+            // effect discovery or driver callbacks on the microphone path.
+        }
+    }
+
+    #[test]
+    fn native_audio_processing_old_effect_notification_cannot_overwrite_new_microphone() {
+        let flags = std::sync::atomic::AtomicU32::new(16);
+        publish_effects(&flags, 8, 7);
+        assert_eq!(flags.load(Ordering::Acquire), 16);
+        publish_effects(&flags, 16, 3);
+        assert_eq!(flags.load(Ordering::Acquire), 19);
+        publish_effects(&flags, 8, 0);
+        assert_eq!(flags.load(Ordering::Acquire), 19);
     }
 
     impl Session {

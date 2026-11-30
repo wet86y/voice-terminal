@@ -371,6 +371,8 @@ Product UI 的会话排序只信任服务端 `conversation.append` / `conversati
 
 确认 flush/close、cancel/close 并发时不会出现 `NoneType` 内部异常；关闭后不存在继续运行的 provider receiver、后台任务或旧 playback key。
 
+修改播放打断、文本对齐或系统回环参考时，按影响选用 `tests/test_interruption_delivery.py`（采样段界、变速尾部、字幕包装、开口时钟和参考缺帧）、`tests/test_tts_features.py`（500 毫秒候选清零及 MiniMax 最终字幕）、`tests/test_aniflive_audio_session.py`、`tests/test_aniflive_tts.py` 和 `tests/test_device_audio_processing_metadata.py`。原生参考窗口使用 `desktop:test:native` 的 `-Filter system_reference`，前处理及原生音效归属使用 `-Filter native_audio_processing`；沿用现有入口，不另建验证链。自动化不代替[系统外放与打断现场验收](desktop-acceptance.md#现场检查清单)，真实供应商、麦克风／扬声器和多设备结果分别记录。
+
 修改短句窗口的锁定边界时，执行 `tests/test_sentence_scheduling.py`（短句调度测试）、`tests/test_speech_admission.py`（文本提交测试）、`tests/test_speak_revision.py`（播报改写测试）和 `tests/test_speech_inference.py`（推理冻结组合测试）。最少有效字符规则应覆盖：恰好达到下限、多个短句合并、标点与空白不计数、生成中不足下限继续等待、原始文本分段入队完成后未提交部分仍可修订、生成结束释放短回答与短尾块。核对 LLM（大语言模型）可见的当前块、预取块与可改尾巴使用实际提交边界，并确认预取仍最多一块。
 
 声纹注册/测试与实时音频必须互斥，尤其要验证 KWS standby 下设备和 `AudioPreprocessor` 的占用；具体门槛见[声纹增强](../guides/speaker-enhancement.md)。

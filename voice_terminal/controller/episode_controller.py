@@ -993,8 +993,7 @@ class EpisodeController(RealtimeController):
                 # Keep microphone/VAD running; echo/noise must not create a user turn.
                 return None
             if self.player:
-                progress = self.player.progress(h.workspace.playback_key)
-                h.overlap_start_ms = max(0, int(progress.get("output_estimated_ms", 0)) - decision.duration_ms)
+                self._record_barge_opening(h, frame, decision)
             await self.episode.speech_activity(True, interrupt_reason="user_interrupted")
             self.barge_in_gate.reset()
             self._barge_trace_state = None
@@ -1119,9 +1118,7 @@ class EpisodeController(RealtimeController):
         await self.episode.log("SPEAKER_BARGE_AUTHORIZED", candidate_id=candidate_id,
                                speech_id=handle.speech_id, score=snapshot.score if snapshot else None,
                                elapsed_ms=round(elapsed_ms, 1))
-        handle.overlap_start_ms = max(
-            0, int(progress.get("output_estimated_ms", 0)) - decision.duration_ms,
-        )
+        self._record_barge_opening(handle, frame, decision)
         self._clear_owner_barge_candidate()
         self._owner_barge_expired = False
         self.barge_in_gate.reset()

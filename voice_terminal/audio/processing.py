@@ -36,6 +36,7 @@ class AudioPreprocessor:
         enable_agc: bool = False,
         vad_aggressiveness: int = 2,
         timed_reference: bool = False,
+        system_reference: bool = False,
     ) -> None:
         if vad_aggressiveness < 0 or vad_aggressiveness > 3:
             raise ValueError("vad_aggressiveness must be between 0 and 3")
@@ -55,6 +56,9 @@ class AudioPreprocessor:
         self._reverse_format = (0, reverse_sample_rate)  # 反向流的代次与来源采样率。
         self._rendered = RenderReference(reverse_sample_rate, channels) if timed_reference else None
         self._frame_has_reference = False
+        self._system_reference = None
+        self._system_reference_enabled = system_reference and enable_aec
+        self._system_generation = None
         self._reverse_queue: queue.Queue[tuple[tuple[int, int], bytes] | None] | None = None
         self._reverse_thread: threading.Thread | None = None
         self._reverse_stop = threading.Event()
@@ -115,6 +119,10 @@ class AudioPreprocessor:
                 self._enable_agc,
                 self.vad_aggressiveness,
             )
+            if self._system_reference_enabled:
+                from .system_loopback import SystemLoopbackReference
+                self._system_reference = SystemLoopbackReference()
+                logger.info('audio.reference_source source=system_output_mix platform_effects=unknown')
         except Exception as exc:
             self.error = str(exc) or "audio processor unavailable"
             self.status = "ERROR" if self.required and initial else "DEGRADED"
@@ -130,6 +138,8 @@ class AudioPreprocessor:
 
     @property
     def protected_interruption_available(self) -> bool:
+        if self._system_reference is not None:
+            return self.available and self._frame_has_reference
         if not self.available or (self._rendered is None and self._reverse_thread is None):
             return False
         # A healthy processor without a current player reference must not be
@@ -148,6 +158,8 @@ class AudioPreprocessor:
     def reference_window_missing(self) -> bool:
         # A healthy output may just have started, or this ADC block may
         # precede its first DAC sample. Rebuilding the AEC cannot supply it.
+        if self._system_reference is not None:
+            return self.available and not self._frame_has_reference
         return (self._rendered is not None and self.available and self._last_reverse_at is not None
                 and not self._frame_has_reference)
 
@@ -179,6 +191,8 @@ class AudioPreprocessor:
                 pass
 
     def push_rendered(self, pcm: bytes, dac_at: float) -> None:
+        if self._system_reference is not None:
+            return  # The endpoint mix already contains this PCM.
         rendered = self._rendered
         if rendered is not None and self.available and pcm:
             rendered.submit(pcm, dac_at)
@@ -187,7 +201,7 @@ class AudioPreprocessor:
     def push_reverse(self, pcm: bytes) -> None:
         """Queue the player reference without doing DSP in PortAudio's callback."""
 
-        if not pcm or not self.available or self._reverse_queue is None:
+        if self._system_reference is not None or not pcm or not self.available or self._reverse_queue is None:
             return
         self._last_reverse_at = time.monotonic()
         try:
@@ -218,6 +232,8 @@ class AudioPreprocessor:
         rate = int(sample_rate)
         if rate <= 0:
             raise ValueError("回声参考采样率必须大于零。")
+        if self._system_reference is not None:
+            return  # System reference has its own output-endpoint format.
         with self._processor_lock:
             if rate == self.reverse_sample_rate:
                 return
@@ -288,7 +304,18 @@ class AudioPreprocessor:
                 return pcm
             frame_bytes = max(2, self.sample_rate // 100 * self.channels * 2)
             reference = None
-            if self._rendered is not None:
+            if self._system_reference is not None:
+                source = self._system_reference
+                if source.generation != self._system_generation:
+                    self._system_generation = source.generation
+                    reset = getattr(self._processor, 'reset', None)
+                    if callable(reset):
+                        reset()
+                    self._reverse_remainder.clear()
+                if adc_at is not None:
+                    reference = source.read(adc_at, len(pcm) // (2 * self.channels), self.sample_rate)
+                self._frame_has_reference = reference is not None
+            elif self._rendered is not None:
                 if adc_at is not None:
                     reference = self._rendered.read(adc_at, len(pcm) // (2 * self.channels), self.sample_rate)
                 self._frame_has_reference = reference is not None
@@ -449,6 +476,9 @@ class AudioPreprocessor:
         return ok
 
     def close(self) -> None:
+        if self._system_reference is not None:
+            self._system_reference.close()
+            self._system_reference = None
         if self._rendered is not None:
             with self._processor_lock:
                 self.status = "STOPPED"

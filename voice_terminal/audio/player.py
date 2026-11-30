@@ -111,7 +111,8 @@ class PcmPlayer:
         self._wake_cue_pcm = make_wake_cue(self.sample_rate, self.channels)  # 缓存唤醒音频。
         self._last_callback_at: float | None = None
         self._last_device_output_time: float | None = None
-        self._render_points: deque[tuple[float, int]] = deque(maxlen=256)
+        self._render_points: deque[tuple[float, int]] = deque(maxlen=1024)
+        self._remote_render_points: deque[tuple[str, float, int]] = deque(maxlen=512)
         self._last_stop_snapshot: PlaybackSnapshot | None = None
         self._replacement: ReplacementTransition | None = None  # _replacement（独立旧音收尾及后继淡入）。
         self._replacement_tickets: dict[str, ReplacementTransition] = {}  # _replacement_tickets（进程内过渡对象只由编号索引）。
@@ -776,6 +777,11 @@ class PcmPlayer:
                     "started": False, "output_estimated_ms": 0, "device_output_time": None,
                     "precision": "unknown",
                 }
+            at = remote.get('host_output_time')
+            if isinstance(at, (int, float)):
+                point = (remote_key, float(at), int(remote.get('output_estimated_ms', 0)))
+                if not self._remote_render_points or self._remote_render_points[-1] != point:
+                    self._remote_render_points.append(point)
             return {**remote, "key": remote_key,
                     "device_output_time": remote.get("host_output_time")}
 
@@ -853,41 +859,40 @@ class PcmPlayer:
             device_output_time=self._last_device_output_time,
         )
 
-    def output_position_at(self, captured_at: float) -> int | None:
-        """Estimate the callback-consumed position at a monotonic timestamp."""
+    def output_position_at(self, captured_at: float, key: str | None = None) -> int | None:
+        """Map a sampled opening to this key's DAC or mapped device clock."""
 
         with self._queue_lock:
             active = self._active_turn
-        if active is not None and self._remote_is_bound is not None and self._remote_is_bound(active):
-            # Remote device timestamps are mapped by the media gateway.  The
-            # local callback history is not evidence for a remote output key.
+        target = key or active
+        if target is not None and self._remote_is_bound is not None and self._remote_is_bound(target):
+            points = [(at, value) for owner, at, value in self._remote_render_points if owner == target]
+            for (left_at, left), (right_at, right) in zip(points, points[1:]):
+                if left_at <= captured_at <= right_at and right_at > left_at:
+                    return round(left + (right - left) * (captured_at - left_at) / (right_at - left_at))
+            return next((value for at, value in points if at == captured_at), None)
+        if key is not None and key != active:
             return None
 
         with self._queue_lock:
             if not self._render_points:
                 return None
             points = list(self._render_points)
-            latency_ms = self.device_latency_ms
-            bytes_per_ms = self.sample_rate * self.channels * 2 / 1000
+            bytes_per_second = self.sample_rate * self.channels * 2
 
-        def device_position(value: float, reference_time: float) -> int:
-            if not latency_ms or bytes_per_ms <= 0:
-                return max(0, int(value * 1000 / (self.sample_rate * self.channels * 2)))
-            elapsed_ms = max(0.0, (captured_at - reference_time) * 1000)
-            remaining_latency_ms = max(0.0, latency_ms - elapsed_ms)
-            value = max(0.0, value - remaining_latency_ms * bytes_per_ms)
-            return max(0, int(value * 1000 / (self.sample_rate * self.channels * 2)))
+        def device_position(value: float) -> int:
+            return max(0, int(value * 1000 / bytes_per_second))
 
         if captured_at <= points[0][0]:
-            return device_position(points[0][1], points[0][0])
+            return device_position(points[0][1])
         if captured_at >= points[-1][0]:
-            return device_position(points[-1][1], points[-1][0])
+            return device_position(points[-1][1])
         for (left_time, left_bytes), (right_time, right_bytes) in zip(points, points[1:]):
             if left_time <= captured_at <= right_time:
                 span = right_time - left_time
                 ratio = (captured_at - left_time) / span if span > 0 else 1.0
                 value = left_bytes + (right_bytes - left_bytes) * ratio
-                return device_position(value, left_time)
+                return device_position(value)
         return None
 
     @property
@@ -896,11 +901,10 @@ class PcmPlayer:
 
     def _callback(self, outdata: Any, frames: int, _time: Any, _status: Any) -> None:
         reference_callback = self.on_render_reference
-        if reference_callback:
-            dac_at = self._dac_clock.start_of_block(
-                _time, "outputBufferDacTime", time.perf_counter(), frames / self.sample_rate,
-                self._dac_latency, bool(_status),
-            )
+        dac_at = self._dac_clock.start_of_block(
+            _time, "outputBufferDacTime", time.perf_counter(), frames / self.sample_rate,
+            self._dac_latency, bool(_status),
+        )
         target = memoryview(outdata).cast("B")
         target[:] = b"\x00" * len(target)
         remaining = len(target)
@@ -924,6 +928,7 @@ class PcmPlayer:
 
         with self._queue_lock:
             same_turn = self._active_turn == policy_key
+            played_before = self._played_bytes
             if not permitted and self._replacement is not None:
                 self._abort_replacement_unlocked("permission_revoked")
             if (same_turn and not user_initiated and not permitted and policy_key is not None
@@ -1000,7 +1005,13 @@ class PcmPlayer:
                 # stop advancing and ``wait_until_output_complete`` could
                 # wait forever after the PCM queue became empty.
                 self._last_callback_at = callback_at
-                self._render_points.append((callback_at, self._played_bytes))
+            if self._active_turn:
+                width = self.sample_rate * self.channels * 2
+                self._render_points.append((dac_at, played_before))
+                if new_offset:
+                    self._render_points.append((dac_at + new_offset / width, played_before))
+                self._render_points.append((dac_at + offset / width, self._played_bytes))
+                self._render_points.append((dac_at + len(target) / width, self._played_bytes))
             self._last_callback_played_bytes = self._played_bytes
 
         if blocked_key and self.on_policy_blocked is not None:

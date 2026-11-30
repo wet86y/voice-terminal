@@ -136,10 +136,15 @@ impl AudioProcessingSlot {
         &mut self,
         frame: &mut crate::wasapi_capture::CaptureFrame,
         reference: Option<&[i16; 320]>,
+        platform_effects: u32,
     ) -> serde_json::Value {
         #[cfg(feature = "native-audio")]
         {
             if let Some(processor) = self.processor.as_mut() {
+                if let Err(error) = processor.set_platform_effects(platform_effects) {
+                    self.status = serde_json::json!({"state":"degraded","error":error,"protected_interruption_available":false});
+                    return self.status.clone();
+                }
                 let result = processor.process_aligned_capture(frame, reference);
                 frame.pcm = result.pcm;
                 self.refresh();
@@ -149,6 +154,9 @@ impl AudioProcessingSlot {
                     "state":result.processor_state,
                     "reverse_generation":result.reverse_generation,
                     "error":result.error,
+                    "platform_effects_reported":platform_effects & 1 != 0,
+                    "platform_noise_suppression":platform_effects & 2 != 0,
+                    "platform_echo_cancellation":platform_effects & 4 != 0,
                     "fields":{"near_end_voice":"近端 10 毫秒 WebRTC VAD 判断汇总","protected_interruption_available":"反向参考新鲜且时延有效时才允许受保护打断","state":"AEC、降噪与 VAD 健康状态","reverse_generation":"播放参考格式代次","error":"前处理错误；健康时为空"}
                 });
             }
@@ -156,7 +164,7 @@ impl AudioProcessingSlot {
         }
         #[cfg(not(feature = "native-audio"))]
         {
-            let _ = (frame, reference);
+            let _ = (frame, reference, platform_effects);
             self.status.clone()
         }
     }
@@ -236,7 +244,7 @@ struct CapturePump {
 impl CapturePump {
     fn start(
         outbox: ipc::Outbox,
-        reference: std::sync::Arc<
+        _reference: std::sync::Arc<
             std::sync::Mutex<Option<crate::wasapi_render::RenderReferenceReader>>,
         >,
         reset: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -259,6 +267,7 @@ impl CapturePump {
         let pump_outbox = outbox.clone();
         let (ready, started) = std::sync::mpsc::sync_channel(1);
         let thread = std::thread::Builder::new().name("device-capture-pump".into()).spawn(move || {
+            let system_reference = crate::playback_loopback::SystemReference::start().ok();
             let mut processing = AudioProcessingSlot::new();
             let mut publisher = ProcessingEpoch::new(reverse_generation);
             let initial = processing.start_capture();
@@ -278,12 +287,12 @@ impl CapturePump {
                 };
                 let current = reset.load(Ordering::Acquire);
                 if current != reset_seen { processing.reset_alignment(); reset_seen = current; }
-                let reader = reference.lock().ok().and_then(|reader| reader.clone());
-                let aligned = reader.as_ref().map(|reader| reader.capture_reference(frame.device_time_us));
+                let aligned = system_reference.as_ref().and_then(|reference| reference.read(frame.device_time_us));
                 let epoch = aligned.as_ref().map(|(epoch,_)| *epoch);
-                if epoch != reference_epoch { processing.reset_alignment(); reference_epoch = epoch; }
+                if epoch.is_some() && epoch != reference_epoch { processing.reset_alignment(); reference_epoch = epoch; }
                 let reference = aligned.and_then(|(_,reference)| reference);
-                let mut status = processing.process_capture(&mut frame, reference.as_ref());
+                let mut status = processing.process_capture(&mut frame, reference.as_ref(), source.platform_effects());
+                status["reference_source"] = serde_json::json!("system_output_mix");
                 let published_generation = publisher.observe(status["reverse_generation"].as_u64().unwrap_or(0));
                 status["reverse_generation"] = serde_json::json!(published_generation);
                 if !active.load(Ordering::Acquire) { break; }
@@ -3425,13 +3434,13 @@ mod tests {
             pcm: vec![0_i16; 320],
         };
         assert_eq!(
-            slot.process_capture(&mut frame, None)["protected_interruption_available"],
+            slot.process_capture(&mut frame, None, 0)["protected_interruption_available"],
             false
         );
-        let frame_status = slot.process_capture(&mut frame, Some(&reference));
+        let frame_status = slot.process_capture(&mut frame, Some(&reference), 0);
         assert_eq!(frame_status["near_end_voice"], false);
         assert_eq!(frame_status["protected_interruption_available"], true);
-        let frame_status = slot.process_capture(&mut frame, None);
+        let frame_status = slot.process_capture(&mut frame, None, 0);
         assert_eq!(frame_status["protected_interruption_available"], false);
         assert_eq!(frame.pcm.len(), 320);
         slot.reset_alignment();

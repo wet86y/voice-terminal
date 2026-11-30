@@ -308,20 +308,19 @@ class BargeInTests(unittest.TestCase):
                 self.assertTrue(decision.confirmed)
                 self.assertEqual(decision.duration_ms, 500)
 
-    def test_ended_candidate_preserves_discarded_credit_and_processed_evidence_runs(self):
+    def test_cleared_candidate_preserves_diagnostics_without_retaining_credit(self):
         gate = BargeInGate()
-        for frame in range(41):
-            current = frame * .02
-            boundaries = (("start", .1),) if frame == 30 else (("end", .75),) if frame == 40 else ()
-            decision = gate.feed(VadActivity(30 <= frame < 40, frame == 30, frame == 40),
-                                 now=current, near_voice=10 <= frame < 25,
-                                 speech_boundaries=boundaries)
+        speech = VadActivity(True, False, False)
+        gate.feed(speech, now=0., near_voice=True)
+        gate.feed(speech, now=.2, near_voice=True)
+        decision = gate.feed(speech, now=.3, near_voice=False)
         self.assertFalse(decision.candidate)
         self.assertFalse(decision.confirmed)
         self.assertEqual(decision.duration_ms, 0)
-        self.assertEqual(decision.discarded_duration_ms, 280)
-        self.assertEqual(decision.evidence_runs_ms, ((0, 100, False), (100, 380, True), (380, 650, False)))
+        self.assertEqual(decision.discarded_duration_ms, 200)
+        self.assertEqual(decision.evidence_runs_ms, ((0, 200, True), (200, 300, False)))
         self.assertIsNone(gate.candidate_started_at)
+        self.assertEqual(gate.feed(speech, now=.4, near_voice=True).duration_ms, 0)
 
     def test_playback_gate_is_independent_of_normal_input_minimum(self) -> None:
         for input_minimum_ms in (250, 900):
@@ -378,19 +377,20 @@ class BargeInTests(unittest.TestCase):
         self.assertFalse(decision.confirmed)
         self.assertEqual(decision.duration_ms, 0)
 
-    def test_gate_accumulates_intermittent_near_voice_without_counting_gaps(self) -> None:
+    def test_gate_clears_intermittent_voice_and_requires_a_new_500_ms_window(self) -> None:
         gate = BargeInGate()
         speech = VadActivity(True, False, False)
         gate.feed(speech, now=0.0, near_voice=True)
         self.assertFalse(gate.feed(speech, now=0.2, near_voice=True).confirmed)
         gap = gate.feed(speech, now=0.3, near_voice=False)
-        self.assertTrue(gap.candidate)
-        self.assertEqual(gap.duration_ms, 200)
+        self.assertFalse(gap.candidate)
+        self.assertEqual(gap.duration_ms, 0)
         self.assertFalse(gate.feed(speech, now=1.0, near_voice=False).confirmed)
         resumed = gate.feed(speech, now=1.1, near_voice=True)
-        self.assertEqual(resumed.duration_ms, 200)
+        self.assertEqual(resumed.duration_ms, 0)
         self.assertFalse(resumed.confirmed)
-        decision = gate.feed(speech, now=1.41, near_voice=True)
+        self.assertFalse(gate.feed(speech, now=1.41, near_voice=True).confirmed)
+        decision = gate.feed(speech, now=1.61, near_voice=True)
         self.assertTrue(decision.confirmed)
         self.assertGreaterEqual(decision.duration_ms, 500)
         self.assertLess(decision.duration_ms, 520)
@@ -425,13 +425,18 @@ class DelayedBargeInEvidenceTests(unittest.TestCase):
                                  near_voice=voice(at), evidence_identity=identity)
             self.assertFalse(decision.confirmed)
 
-    def test_delayed_sample_onset_uses_already_protected_voice(self):
+    def test_delayed_onset_preserves_sample_time_but_does_not_credit_history(self):
         gate = BargeInGate()
         self._history(gate)
         decision = gate.feed(VadActivity(True, True, False), now=.64, near_voice=True,
                              speech_started_at=0., evidence_identity="stream-a")
+        self.assertFalse(decision.confirmed)
+        self.assertEqual(decision.duration_ms, 0)
+        decision = gate.feed(VadActivity(True, False, False), now=1.14, near_voice=True,
+                             evidence_identity="stream-a")
         self.assertTrue(decision.confirmed)
-        self.assertEqual(decision.duration_ms, 620)
+        self.assertEqual(decision.duration_ms, 500)
+        self.assertEqual(decision.speech_started_at, 0.)
         self.assertEqual(gate.min_speech_ms, 500)
 
     def test_preroll_outside_segment_and_unvoiced_gaps_earn_no_credit(self):
@@ -460,17 +465,17 @@ class DelayedBargeInEvidenceTests(unittest.TestCase):
                 self.assertFalse(decision.confirmed)
                 self.assertEqual(decision.duration_ms, 0)
 
-    def test_closed_segment_only_credits_its_sample_window(self):
-        for end, expected in ((.54, True), (.3, False)):
+    def test_closed_delayed_segment_never_confirms_from_past_samples(self):
+        for end in (.54, .3):
             with self.subTest(end=end):
                 gate = BargeInGate()
                 self._history(gate)
                 decision = gate.feed(VadActivity(False, True, True), now=.64, near_voice=False,
                                      speech_started_at=0., speech_ended_at=end,
                                      evidence_identity="stream-a")
-                self.assertEqual(decision.confirmed, expected)
-                if expected:
-                    self.assertEqual(decision.duration_ms, 520)
+                self.assertFalse(decision.confirmed)
+                self.assertEqual(decision.duration_ms, 0)
+                self.assertFalse(decision.candidate)
 
     def test_mixed_close_open_restarts_credit_at_the_new_sample_boundary(self):
         gate = BargeInGate()
@@ -483,7 +488,7 @@ class DelayedBargeInEvidenceTests(unittest.TestCase):
             evidence_identity="stream-a",
         )
         self.assertFalse(decision.confirmed)
-        self.assertEqual(decision.duration_ms, 240)
+        self.assertEqual(decision.duration_ms, 0)
         self.assertEqual(gate.candidate_started_at, .4)
 
     def test_batched_closed_segments_do_not_combine_voice_credit(self):
@@ -498,7 +503,7 @@ class DelayedBargeInEvidenceTests(unittest.TestCase):
         self.assertFalse(decision.confirmed)
         self.assertIsNone(gate.candidate_started_at)
 
-    def test_batched_qualified_closed_segment_keeps_its_confirmation(self):
+    def test_batched_closed_segment_cannot_bypass_current_near_voice(self):
         gate = BargeInGate()
         self._history(gate)
         decision = gate.feed(
@@ -506,9 +511,9 @@ class DelayedBargeInEvidenceTests(unittest.TestCase):
             speech_boundaries=(("start", 0.), ("end", .54), ("start", .6)),
             evidence_identity="stream-a",
         )
-        self.assertTrue(decision.confirmed)
-        self.assertEqual(decision.duration_ms, 520)
-        self.assertEqual(gate.candidate_started_at, .6)
+        self.assertFalse(decision.confirmed)
+        self.assertEqual(decision.duration_ms, 0)
+        self.assertIsNone(gate.candidate_started_at)
 
 
 class PlayerAndProcessingTests(unittest.TestCase):
@@ -890,6 +895,23 @@ class BidiLifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(alignment["sentence_index"], 1)
             self.assertEqual(alignment["audio_base_ms"], 100)
             self.assertEqual(alignment["audio_returned_ms"], 100)
+            resolver = DeliveryResolver()
+            resolver.add_provider_alignment(alignment)
+            session.alignment_listener = lambda: resolver.add_provider_alignment(session.alignment_events[-1])
+            # A final packet can contain subtitles without another PCM chunk.
+            await events.put({"event": "task_flushed", "data": {"subtitle": {
+                "timestamped_words": [
+                    {"word": "第", "time_begin": 0, "time_end": 50, "word_begin": 0, "word_end": 1},
+                    {"word": "二", "time_begin": 50, "time_end": 100, "word_begin": 1, "word_end": 2},
+                ]}}})
+            for _ in range(100):
+                if session.alignment_event_count == 2:
+                    break
+                await asyncio.sleep(.001)
+            self.assertEqual(session.alignment_event_count, 2)
+            delivery = resolver.resolve({"started": True, "output_estimated_ms": 175}, "第二")
+            self.assertEqual(delivery["heard_text"], "第")
+            self.assertEqual(delivery["uncertain_text"], "二")
         finally:
             await session.close()
 

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from collections import deque
 import time
 from typing import Any
@@ -31,9 +31,8 @@ class BargeInGate:
         self._last_was_speech = False
         self._valid_speech_us = 0
         self._confirmed = False
-        # FSMN onset events arrive after the corresponding capture samples.
-        # Retain only processed per-frame evidence, never infer voice from
-        # elapsed notification time or credit an unprotected interval.
+        # History is diagnostic only. Delayed FSMN events never earn past
+        # voice credit; confirmation starts when the candidate is observed.
         self._voice_history: deque[tuple[float, bool]] = deque(maxlen=128)
         self._evidence_identity: Any = None
 
@@ -122,6 +121,9 @@ class BargeInGate:
         self._voice_history.append((current, near_voice is True))
         while self._voice_history and self._voice_history[0][0] < current - 2.0:
             self._voice_history.popleft()
+        if near_voice is not True:
+            cleared = self._ended_decision(current, speech_ended_at)
+            return replace(cleared, reason="not_near_voice")
         if speech_boundaries:
             confirmed = None
             decision = BargeInDecision(False, False, 0, "silence")
@@ -157,34 +159,14 @@ class BargeInGate:
                      speech_started_at, speech_ended_at) -> BargeInDecision:
         if started and speech_started_at is not None and self._started_at is None:
             lower = min(current, speech_started_at)
-            upper = min(current, speech_ended_at) if speech_ended_at is not None else current
-            observations = list(self._voice_history)
-            credit = sum(
-                max(0.0, min(at, upper) - max(previous_at, lower))
-                for (previous_at, previous_voice), (at, voice) in zip(observations, observations[1:])
-                if previous_voice and voice
-            )
-            self._started_at = max(lower, observations[0][0])
+            # Keep the sampled onset for playback positioning, independently
+            # of the 500 ms confirmation clock. Never back-credit history.
+            self._started_at = lower
             self._last_at = current
             self._last_was_speech = is_speech and near_voice is True
-            self._valid_speech_us = round(credit * 1_000_000)
-            if self._valid_speech_us >= self.min_speech_ms * 1000:
-                self._confirmed = True
-                return BargeInDecision(True, True, round(self._valid_speech_us / 1000), "confirmed",
-                                       self._started_at, speech_ended_at)
+            self._valid_speech_us = 0
         if ended and not is_speech:
             return self._ended_decision(current, speech_ended_at)
-        if near_voice is not True:
-            # Healthy near-end VAD also reports the unvoiced gaps between
-            # words.  Pause credit until voice returns; only the utterance's
-            # end (or loss of protection above) discards the candidate.
-            # Neither this interval nor the next transition earns voice time.
-            self._last_at = current
-            self._last_was_speech = False
-            return BargeInDecision(self._started_at is not None, False,
-                                   round(self._valid_speech_us / 1000),
-                                   "candidate" if self._started_at is not None else "not_near_voice",
-                                   self._started_at)
         if started and self._started_at is None:
             self._started_at = current
             self._last_at = current

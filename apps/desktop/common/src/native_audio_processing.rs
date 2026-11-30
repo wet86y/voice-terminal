@@ -33,6 +33,7 @@ pub struct NativeAudioProcessor {
     protected_delay_valid: bool, // protected_delay_valid（延迟在 AEC 可支持范围内）。
     state: &'static str,         // state（前处理健康状态）。
     error: Option<String>,       // error（最近一次不可恢复的处理错误）。
+    platform_effects: u32,
 }
 
 impl NativeAudioProcessor {
@@ -53,7 +54,22 @@ impl NativeAudioProcessor {
             protected_delay_valid: true,
             state: "ready",
             error: None,
+            platform_effects: 0,
         })
+    }
+
+    /// Only effects reported ON for this actual microphone stream replace DSP.
+    /// Unknown hardware processing remains unknown; no system setting is changed.
+    pub fn set_platform_effects(&mut self, flags: u32) -> Result<(), String> {
+        if self.platform_effects == flags { return Ok(()); }
+        if self.platform_effects & 6 != flags & 6 {
+            let mut aec = NativeAecProcessor::new(flags & 4 == 0, flags & 2 == 0, false)?;
+            aec.set_formats(CAPTURE_RATE, CAPTURE_RATE)?;
+            self.aec = aec;
+            self.reset_stream()?;
+        }
+        self.platform_effects = flags;
+        Ok(())
     }
 
     /// process_capture（处理一个 20 毫秒采集帧）：AEC 和 VAD 均以 10 毫秒帧运行。
@@ -204,6 +220,9 @@ impl NativeAudioProcessor {
             "reverse_generation": self.reverse_generation,
             "reverse_sample_rate": self.reverse_rate,
             "playback_delay_ms": self.playback_delay_ms,
+            "platform_effects_reported": self.platform_effects & 1 != 0,
+            "platform_noise_suppression": self.platform_effects & 2 != 0,
+            "platform_echo_cancellation": self.platform_effects & 4 != 0,
             "protected_interruption_available": self.protected_interruption_available(),
             "fields": {
                 "state": "AEC 与近端 VAD 前处理状态",
@@ -331,6 +350,22 @@ fn float_to_i16(value: f32) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reported_platform_effect_changes_retire_old_reference_health() {
+        let mut processor = NativeAudioProcessor::new(2).unwrap();
+        processor.push_playback_reference(16_000, &[0; 320]).unwrap();
+        processor.update_playback_delay(Some(0)).unwrap();
+        assert!(processor.protected_interruption_available());
+        let generation = processor.reverse_generation;
+        processor.set_platform_effects(7).unwrap();
+        assert!(processor.reverse_generation > generation);
+        assert!(!processor.protected_interruption_available());
+        assert_eq!(processor.status()["platform_noise_suppression"], true);
+        assert_eq!(processor.status()["platform_echo_cancellation"], true);
+        processor.set_platform_effects(0).unwrap();
+        assert_eq!(processor.status()["platform_effects_reported"], false);
+    }
 
     fn capture_frame(discontinuity_before: bool) -> CaptureFrame {
         CaptureFrame {

@@ -188,6 +188,15 @@ pub(crate) struct PlaybackLoopback {
 
 impl PlaybackLoopback {
     pub(crate) fn open(process: Option<u32>) -> Result<Self, String> {
+        Self::open_inner(process, false)
+    }
+
+    /// AEC uses the whole selected output mix, including our own renderer.
+    pub(crate) fn open_system() -> Result<Self, String> {
+        Self::open_inner(None, true)
+    }
+
+    fn open_inner(process: Option<u32>, system: bool) -> Result<Self, String> {
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
             .ok()
             .map_err(|e| format!("播放回环组件初始化失败：{e}"))?;
@@ -195,7 +204,8 @@ impl PlaybackLoopback {
         let mode = process.is_some();
         let mut enumerator = None;
         let (client, endpoint, format, mix_format) =
-            match activate_process(process.unwrap_or_else(std::process::id), mode) {
+            match if system { Err("使用输出端点混音".into()) }
+                else { activate_process(process.unwrap_or_else(std::process::id), mode) } {
                 Ok(client) => {
                     // 采用系统进程回环示例的立体声 44.1 千赫兹整数格式，随后统一转换。
                     let format = WAVEFORMATEX {
@@ -314,6 +324,101 @@ impl Drop for PlaybackLoopback {
 
 struct MixFormat(*mut WAVEFORMATEX);
 
+/// Background endpoint capture. The microphone reads a ready window with
+/// try_lock; opening, event waits, reconnects and conversion stay off its path.
+pub(crate) struct SystemReference {
+    state: Arc<std::sync::Mutex<SystemReferenceBuffer>>,
+    running: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct SystemReferenceBuffer {
+    frames: std::collections::VecDeque<CaptureFrame>,
+    generation: u64,
+    error: Option<String>,
+}
+
+impl SystemReferenceBuffer {
+    fn push(&mut self, frame: CaptureFrame) {
+        if frame.discontinuity_before || self.frames.back().is_some_and(|last| frame.device_time_us <= last.device_time_us) {
+            self.frames.clear();
+            self.generation += 1;
+        }
+        if self.frames.len() == 26 { self.frames.pop_front(); }
+        self.frames.push_back(frame);
+        self.error = None;
+    }
+
+    fn read(&self, at_us: u64) -> Option<[i16; 320]> {
+        let mut result = [0; 320];
+        let mut cursor = 0;
+        for frame in &self.frames {
+            let offset = ((i128::from(at_us) - i128::from(frame.device_time_us)) * 16_000 / 1_000_000) as i64;
+            let first = offset + cursor as i64;
+            if first < -1 { return None; }
+            let first = first.max(0) as usize;
+            if first >= frame.pcm.len() { continue; }
+            let count = (320 - cursor).min(frame.pcm.len() - first);
+            result[cursor..cursor + count].copy_from_slice(&frame.pcm[first..first + count]);
+            cursor += count;
+            if cursor == 320 { return Some(result); }
+        }
+        None
+    }
+}
+
+impl SystemReference {
+    pub(crate) fn start() -> Result<Self, String> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let state = Arc::new(std::sync::Mutex::new(SystemReferenceBuffer::default()));
+        let running = Arc::new(AtomicBool::new(true));
+        let (shared, active) = (state.clone(), running.clone());
+        let thread = std::thread::Builder::new().name("system-aec-reference".into()).spawn(move || {
+            while active.load(Ordering::Acquire) {
+                let result = (|| {
+                    let mut stream = PlaybackLoopback::open_system()?;
+                    let mut next_endpoint_check = std::time::Instant::now() + Duration::from_millis(500);
+                    while active.load(Ordering::Acquire) {
+                        stream.poll(|frame| {
+                            if let Ok(mut state) = shared.lock() { state.push(frame); }
+                            Ok(())
+                        })?;
+                        if std::time::Instant::now() >= next_endpoint_check {
+                            next_endpoint_check = std::time::Instant::now() + Duration::from_millis(500);
+                            if stream.default_endpoint_changed()? { break; }
+                        }
+                    }
+                    Ok::<(), String>(())
+                })();
+                if let Ok(mut state) = shared.lock() {
+                    state.frames.clear();
+                    state.generation += 1;
+                    state.error = result.err();
+                }
+                // Reopening is a background recovery, never a microphone gate.
+                if active.load(Ordering::Acquire) { std::thread::park_timeout(Duration::from_millis(500)); }
+            }
+        }).map_err(|error| format!("无法启动系统回声参考：{error}"))?;
+        Ok(Self { state, running, thread: Some(thread) })
+    }
+
+    pub(crate) fn read(&self, at_us: u64) -> Option<(u64, Option<[i16; 320]>)> {
+        let state = self.state.try_lock().ok()?;
+        Some((state.generation, state.read(at_us)))
+    }
+}
+
+impl Drop for SystemReference {
+    fn drop(&mut self) {
+        self.running.store(false, std::sync::atomic::Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
+            let _ = thread.join();
+        }
+    }
+}
+
 impl MixFormat {
     fn new(pointer: *mut WAVEFORMATEX) -> Result<Self, String> {
         if pointer.is_null() {
@@ -333,6 +438,36 @@ impl Drop for MixFormat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reference_frame(at_us: u64, value: i16, gap: bool) -> CaptureFrame {
+        CaptureFrame { sequence: 0, start_sample: 0, device_time_us: at_us,
+            discontinuity_before: gap, pcm: vec![value; 320] }
+    }
+
+    #[test]
+    fn system_reference_reads_only_complete_timestamped_windows() {
+        let mut buffer = SystemReferenceBuffer::default();
+        buffer.push(reference_frame(1_000_000, 100, false));
+        assert!(buffer.read(1_010_000).is_none());
+        buffer.push(reference_frame(1_020_000, 200, false));
+        let samples = buffer.read(1_010_000).unwrap();
+        assert!(samples[..160].iter().all(|value| *value == 100));
+        assert!(samples[160..].iter().all(|value| *value == 200));
+        assert!(buffer.read(990_000).is_none());
+        assert!(buffer.read(1_040_000).is_none());
+    }
+
+    #[test]
+    fn system_reference_gap_retires_the_old_output_generation() {
+        let mut buffer = SystemReferenceBuffer::default();
+        buffer.push(reference_frame(1_000_000, 100, false));
+        buffer.push(reference_frame(1_040_000, 200, false));
+        assert!(buffer.read(1_010_000).is_none());
+        buffer.push(reference_frame(2_000_000, 300, true));
+        assert_eq!(buffer.generation, 1);
+        assert!(buffer.read(1_000_000).is_none());
+        assert_eq!(buffer.read(2_000_000), Some([300; 320]));
+    }
 
     #[test]
     fn process_loopback_counts_samples_and_detects_gaps_with_zero_device_position() {
