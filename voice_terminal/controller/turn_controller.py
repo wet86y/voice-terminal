@@ -360,6 +360,8 @@ class InputController:
         identity = getattr(frame, "processing_identity", None)
         if identity is not None:
             identity = (identity, getattr(frame.audio_processing, "reverse_generation", None))
+        else:
+            identity = getattr(getattr(self, "audio_processor", None), "reference_generation", None)
         handle = getattr(getattr(self, "output", None), "handle", None)
         output_workspace = getattr(handle, "workspace", None) or getattr(self, "workspace", None)
         identity = (identity, getattr(output_workspace, "playback_key", None))

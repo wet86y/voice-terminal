@@ -17,7 +17,8 @@ from voice_terminal.controller.turn_workspace import AudioFrame
 from voice_terminal.tts.alignment import DeliveryResolver
 from voice_terminal.tts.aniflive_audio_session import AnifLiveAudioSession
 from voice_terminal.tts.aniflive_stream import PCM, SEGMENT, StreamDecoder, encode_frame, install_delivery_stream
-from voice_terminal.vad.barge_in import BargeInDecision
+from voice_terminal.vad.barge_in import BargeInDecision, BargeInGate
+from voice_terminal.vad.detector import VadActivity
 
 
 def test_framing_preserves_pcm_and_sample_boundaries_across_arbitrary_network_packets():
@@ -222,6 +223,8 @@ def test_system_reference_contention_and_missing_data_return_immediately():
     source._lock = threading.Lock()
     source._stop = threading.Event()
     source._reference = RenderReference(16000)
+    source._clock_offset = 0.
+    source.generation = 1
     source.last_received_at = time.monotonic()
     source._reference.submit(b'\x01\x00' * 640, 10.)
     source._lock.acquire()
@@ -229,8 +232,8 @@ def test_system_reference_contention_and_missing_data_return_immediately():
         assert source.read(10., 320, 16000) is None
     finally:
         source._lock.release()
-    assert source.read(10., 320, 16000) == b'\x01\x00' * 320
-    assert source.read(11., 320, 16000) is None
+    assert source.read(10., 320, 16000) == (1, b'\x01\x00' * 320)
+    assert source.read(11., 320, 16000) == (1, None)
 
 
 def test_system_mix_replaces_the_tts_reference_without_double_feeding():
@@ -241,3 +244,169 @@ def test_system_mix_replaces_the_tts_reference_without_double_feeding():
     assert processor._rendered.read(10., 320, 16000) is None
     processor.reclock_reverse(48000)
     assert processor.reverse_sample_rate == 32000
+
+
+def _read_scripted_reference(packets, check):
+    published, release = threading.Event(), threading.Event()
+    class Stream:
+        format = SimpleNamespace(rate=48000)
+        def poll(self):
+            yield from packets
+            published.set()
+            release.wait(3)
+        def endpoint_changed(self):
+            return False
+        def close(self):
+            pass
+    source = SystemLoopbackReference(stream_factory=Stream)
+    try:
+        assert published.wait(3)
+        check(source)
+    finally:
+        source.close()
+        release.set()
+        source._thread.join(3)
+        assert not source._thread.is_alive()
+
+
+def test_system_reference_jitter_and_clock_drift_preserve_continuous_voice_window():
+    # Continuous 10 ms packets with realistic QPC jitter and a drifting clock.
+    packets = [(b'\x01\x00' * 480, i * 480,
+                100. + i * .01 + i * .000002 + (i % 3 - 1) * .0001, False)
+               for i in range(120)]
+    def check(source):
+        gate = BargeInGate()
+        for i in range(40):
+            at = 100.2 + i * .02
+            generation, reference = source.read(at, 320, 16000)
+            assert generation == 1
+            assert reference == b'\x01\x00' * 320
+            decision = gate.feed(VadActivity(True, False, False), now=at,
+                                 near_voice=True, protected_available=reference is not None)
+        assert decision.confirmed and decision.duration_ms == 780
+        assert source.generation == 1
+    _read_scripted_reference(packets, check)
+
+
+def test_system_reference_real_gap_retires_old_audio_instead_of_filling_it():
+    packets = [(b'\x01\x00' * 480, 0, 100., False),
+               (b'\x02\x00' * 480, 480, 100.01, False),
+               (b'\x03\x00' * 960, 2400, 100.05, True)]
+    def check(source):
+        assert source.generation == 2
+        assert source.read(100., 320, 16000) == (2, None)
+        assert source.read(100.04, 320, 16000) == (2, None)
+        assert source.read(100.05, 320, 16000) == (2, b'\x03\x00' * 320)
+    _read_scripted_reference(packets, check)
+
+
+def test_wasapi_position_gaps_and_invalid_timestamps_retire_packet_continuity(monkeypatch):
+    import ctypes as ct
+    from voice_terminal.audio import system_loopback
+    stream = object.__new__(system_loopback.WasapiLoopback)
+    stream.kernel = SimpleNamespace(WaitForSingleObject=lambda *_: 0)
+    stream.event, stream.capture = None, None
+    stream.format = SimpleNamespace(rate=16000, channels=1, bits=16, block_align=2)
+    stream.floating, stream._expected_position = False, None
+    rows = [(0, 0, 10_000_000), (160, 4, 0), (320, 0, 10_200_000),
+            (640, 0, 10_400_000), (800, 0, 10_500_000)]
+    audio = ct.create_string_buffer(b'\x01\x00' * 160)
+    index = 0
+    def call(_pointer, method, _arguments, *values):
+        nonlocal index
+        if method == 5:
+            values[0]._obj.value = 160 if index < len(rows) else 0
+        elif method == 3:
+            position, flags, at = rows[index]
+            for destination, value in zip(values, (ct.addressof(audio), 160, flags, position, at)):
+                destination._obj.value = value
+        elif method == 4:
+            index += 1
+    monkeypatch.setattr(system_loopback, '_call', call)
+    packets = list(stream.poll())
+    assert [packet[1] for packet in packets] == [0, 320, 640, 800]
+    assert [packet[3] for packet in packets] == [False, True, True, False]
+    assert all(len(packet[0]) == 320 for packet in packets)
+
+
+def test_system_reference_fault_reports_degraded_without_disabling_microphone_dsp():
+    processor = AudioPreprocessor(enabled=False, timed_reference=True)
+    calls = []
+    processor._processor = SimpleNamespace(
+        process_stream=lambda pcm: calls.append('capture') or pcm,
+        process_reverse_stream=lambda pcm: calls.append('reverse'),
+    )
+    processor._near_end_vad = SimpleNamespace(is_speech=lambda *_: True)
+    processor.enabled = True
+    processor.status = 'READY'
+    source = SimpleNamespace(generation=1, error='output_endpoint_unavailable', read=lambda *_: None)
+    processor._system_reference = source
+    assert processor.process(bytes(640), adc_at=10.) == bytes(640)
+    assert calls == ['capture', 'capture']
+    assert processor.available and processor.status == 'DEGRADED'
+    assert processor.error == source.error
+    assert not processor.protected_interruption_available
+    assert not processor.reference_window_missing  # A real failure must reach the configured policy.
+    source.error = None
+    source.read = lambda *_: (1, bytes(640))
+    processor.process(bytes(640), adc_at=10.02)
+    assert processor.status == 'READY' and processor.error is None
+    assert processor.protected_interruption_available
+    processor._degrade(RuntimeError('microphone_dsp_failed'))
+    assert not processor.available and processor.error == 'microphone_dsp_failed'
+
+
+def test_local_reference_generation_change_retires_barge_candidate_even_when_new_audio_is_ready():
+    processor = AudioPreprocessor(enabled=False, timed_reference=True)
+    processor._processor = SimpleNamespace(process_stream=lambda pcm: pcm, process_reverse_stream=lambda _: None)
+    processor._near_end_vad = SimpleNamespace(is_speech=lambda *_: True)
+    processor.enabled, processor.status = True, 'READY'
+    source = SimpleNamespace(generation=1, error=None)
+    source.read = lambda *_: (source.generation, bytes(640))
+    processor._system_reference = source
+    controller = object.__new__(InputController)
+    controller.audio_processor = processor
+    controller.barge_in_gate = BargeInGate()
+    controller.output = SimpleNamespace(handle=SimpleNamespace(workspace=SimpleNamespace(playback_key='same-output')))
+    def feed(at):
+        frame = AudioFrame(bytes(640), 0, at)
+        processor.process(frame.pcm, adc_at=at)
+        return controller._feed_barge_in_gate(VadActivity(True, False, False), frame,
+                                             near_voice=True, protected_available=processor.protected_interruption_available)
+    for i in range(25):
+        decision = feed(10. + i * .02)
+    assert decision.duration_ms == 480 and not decision.confirmed
+    source.generation = 2
+    decision = feed(10.5)
+    assert processor.reference_generation == 2
+    assert decision.duration_ms == 0 and not decision.confirmed
+    for i in range(1, 26):
+        decision = feed(10.5 + i * .02)
+    assert decision.confirmed and decision.duration_ms == 500
+
+
+def test_system_reference_fault_reaches_existing_playback_failure_policy():
+    from voice_terminal.controller.episode_controller import EpisodeController
+    from unittest.mock import AsyncMock
+    async def scenario():
+        processor = AudioPreprocessor(enabled=False, timed_reference=True)
+        processor._processor = SimpleNamespace()
+        processor.enabled, processor.status = True, 'READY'
+        processor._system_reference = SimpleNamespace(error='output_endpoint_unavailable')
+        controller = object.__new__(EpisodeController)
+        controller.state = SimpleNamespace(listening=True)
+        controller.episode = SimpleNamespace(closed=False)
+        handle = SimpleNamespace(workspace=SimpleNamespace(playback_started=True, playback_key='p'))
+        controller.output = SimpleNamespace(active=True, handle=handle)
+        controller.player = SimpleNamespace(running=True)
+        controller.audio_processor = processor
+        controller.barge_in_gate = BargeInGate()
+        controller.barge_in_gate.prime(9.7)
+        controller._playback_progress = lambda _: {'remaining_ms': 1000}
+        controller._clear_owner_barge_candidate = lambda: None
+        controller._handle_aec_unavailable = AsyncMock()
+        frame = AudioFrame(bytes(640), 0, 10.)
+        assert await controller._observe_activity(VadActivity(True, False, False), frame) is None
+        controller._handle_aec_unavailable.assert_awaited_once_with(handle)
+        assert controller.barge_in_gate.candidate_started_at is None
+    asyncio.run(scenario())

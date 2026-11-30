@@ -133,13 +133,41 @@ class AudioPreprocessor:
         return True
 
     @property
+    def status(self) -> str:
+        if self._status in {"READY", "RECOVERED"} and self._reference_error:
+            return "DEGRADED"
+        return self._status
+
+    @status.setter
+    def status(self, value: str) -> None:
+        self._status = value
+
+    @property
+    def error(self) -> str | None:
+        return self._error or self._reference_error
+
+    @error.setter
+    def error(self, value: str | None) -> None:
+        self._error = value
+
+    @property
+    def _reference_error(self) -> str | None:
+        return getattr(self._system_reference, "error", None)
+
+    @property
     def available(self) -> bool:
-        return self._processor is not None and self.status in {"READY", "RECOVERED"}
+        # A failed reference must not disable microphone DSP or stop PCM input.
+        # Its health is reported separately through status/error and protection.
+        return self._processor is not None and self._status in {"READY", "RECOVERED"}
+
+    @property
+    def reference_generation(self) -> int | None:
+        return self._system_generation if self._system_reference is not None else self._reverse_format[0]
 
     @property
     def protected_interruption_available(self) -> bool:
         if self._system_reference is not None:
-            return self.available and self._frame_has_reference
+            return self.available and not self._reference_error and self._frame_has_reference
         if not self.available or (self._rendered is None and self._reverse_thread is None):
             return False
         # A healthy processor without a current player reference must not be
@@ -159,7 +187,7 @@ class AudioPreprocessor:
         # A healthy output may just have started, or this ADC block may
         # precede its first DAC sample. Rebuilding the AEC cannot supply it.
         if self._system_reference is not None:
-            return self.available and not self._frame_has_reference
+            return self.available and not self._reference_error and not self._frame_has_reference
         return (self._rendered is not None and self.available and self._last_reverse_at is not None
                 and not self._frame_has_reference)
 
@@ -306,14 +334,16 @@ class AudioPreprocessor:
             reference = None
             if self._system_reference is not None:
                 source = self._system_reference
-                if source.generation != self._system_generation:
-                    self._system_generation = source.generation
-                    reset = getattr(self._processor, 'reset', None)
-                    if callable(reset):
-                        reset()
-                    self._reverse_remainder.clear()
                 if adc_at is not None:
-                    reference = source.read(adc_at, len(pcm) // (2 * self.channels), self.sample_rate)
+                    snapshot = source.read(adc_at, len(pcm) // (2 * self.channels), self.sample_rate)
+                    if snapshot is not None:
+                        generation, reference = snapshot
+                        if generation != self._system_generation:
+                            self._system_generation = generation
+                            reset = getattr(self._processor, 'reset', None)
+                            if callable(reset):
+                                reset()
+                            self._reverse_remainder.clear()
                 self._frame_has_reference = reference is not None
             elif self._rendered is not None:
                 if adc_at is not None:

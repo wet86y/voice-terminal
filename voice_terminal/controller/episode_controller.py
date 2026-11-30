@@ -912,12 +912,12 @@ class EpisodeController(RealtimeController):
             protected = self._barge_in_protected_available()
             if not protected:
                 self._clear_owner_barge_candidate()
+                self.barge_in_gate.reset()
                 if getattr(frame, "processing_identity", None) is not None:
                     # The remote device owns both the microphone path and its
                     # AEC playback reference.  Recovering this host's local
                     # processor cannot make the remote frame safe for barge-in;
                     # suppress this candidate and leave audible playback alone.
-                    self.barge_in_gate.reset()
                     remote_processing = getattr(frame, "audio_processing", None)
                     remote_status = getattr(remote_processing, "state", "unavailable")
                     remote_error = getattr(remote_processing, "error", None)
@@ -939,10 +939,8 @@ class EpisodeController(RealtimeController):
                     return None
                 processor = getattr(self, "audio_processor", None)
                 if getattr(processor, "reference_window_missing", False) is True:
-                    self.barge_in_gate.reset()
                     return None
                 if getattr(self, "owner_only_barge_in", False):
-                    self.barge_in_gate.reset()
                     await self.episode.log("SPEAKER_BARGE_SUPPRESSED", reason="aec_unavailable")
                     return None
                 await self._handle_aec_unavailable(handle)

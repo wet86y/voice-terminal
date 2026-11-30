@@ -341,9 +341,9 @@ struct SystemReferenceBuffer {
 
 impl SystemReferenceBuffer {
     fn push(&mut self, frame: CaptureFrame) {
-        if frame.discontinuity_before || self.frames.back().is_some_and(|last| frame.device_time_us <= last.device_time_us) {
-            self.frames.clear();
-            self.generation += 1;
+        if frame.discontinuity_before || self.frames.back().is_some_and(|last|
+            frame.start_sample != last.start_sample + last.pcm.len() as u64) {
+            self.retire(None);
         }
         if self.frames.len() == 26 { self.frames.pop_front(); }
         self.frames.push_back(frame);
@@ -351,13 +351,19 @@ impl SystemReferenceBuffer {
     }
 
     fn read(&self, at_us: u64) -> Option<[i16; 320]> {
+        let anchor = self.frames.back()?;
+        if at_us == 0 || anchor.device_time_us == 0 { return None; }
+        // Map the complete window once using the current device-clock anchor.
+        // Adjacent PCM is indexed by samples, never by independently jittering QPCs.
+        let delta = (i128::from(at_us) - i128::from(anchor.device_time_us)) * 16_000;
+        let start = i128::from(anchor.start_sample)
+            + (delta + delta.signum() * 500_000) / 1_000_000;
         let mut result = [0; 320];
         let mut cursor = 0;
         for frame in &self.frames {
-            let offset = ((i128::from(at_us) - i128::from(frame.device_time_us)) * 16_000 / 1_000_000) as i64;
-            let first = offset + cursor as i64;
-            if first < -1 { return None; }
-            let first = first.max(0) as usize;
+            let first = start + cursor as i128 - i128::from(frame.start_sample);
+            if first < 0 { return None; }
+            let first = first as usize;
             if first >= frame.pcm.len() { continue; }
             let count = (320 - cursor).min(frame.pcm.len() - first);
             result[cursor..cursor + count].copy_from_slice(&frame.pcm[first..first + count]);
@@ -365,6 +371,12 @@ impl SystemReferenceBuffer {
             if cursor == 320 { return Some(result); }
         }
         None
+    }
+
+    fn retire(&mut self, error: Option<String>) {
+        self.frames.clear();
+        self.generation += 1;
+        self.error = error;
     }
 }
 
@@ -392,9 +404,7 @@ impl SystemReference {
                     Ok::<(), String>(())
                 })();
                 if let Ok(mut state) = shared.lock() {
-                    state.frames.clear();
-                    state.generation += 1;
-                    state.error = result.err();
+                    state.retire(result.err());
                 }
                 // Reopening is a background recovery, never a microphone gate.
                 if active.load(Ordering::Acquire) { std::thread::park_timeout(Duration::from_millis(500)); }
@@ -403,9 +413,9 @@ impl SystemReference {
         Ok(Self { state, running, thread: Some(thread) })
     }
 
-    pub(crate) fn read(&self, at_us: u64) -> Option<(u64, Option<[i16; 320]>)> {
+    pub(crate) fn read(&self, at_us: u64) -> Option<(u64, Option<[i16; 320]>, Option<String>)> {
         let state = self.state.try_lock().ok()?;
-        Some((state.generation, state.read(at_us)))
+        Some((state.generation, state.read(at_us), state.error.clone()))
     }
 }
 
@@ -414,7 +424,9 @@ impl Drop for SystemReference {
         self.running.store(false, std::sync::atomic::Ordering::Release);
         if let Some(thread) = self.thread.take() {
             thread.thread().unpark();
-            let _ = thread.join();
+            // Its owner releases COM on return. A slow endpoint activation or
+            // driver teardown must not hold capture_stop or the next capture.
+            drop(thread);
         }
     }
 }
@@ -439,17 +451,17 @@ impl Drop for MixFormat {
 mod tests {
     use super::*;
 
-    fn reference_frame(at_us: u64, value: i16, gap: bool) -> CaptureFrame {
-        CaptureFrame { sequence: 0, start_sample: 0, device_time_us: at_us,
+    fn reference_frame(start_sample: u64, at_us: u64, value: i16, gap: bool) -> CaptureFrame {
+        CaptureFrame { sequence: start_sample / 320, start_sample, device_time_us: at_us,
             discontinuity_before: gap, pcm: vec![value; 320] }
     }
 
     #[test]
     fn system_reference_reads_only_complete_timestamped_windows() {
         let mut buffer = SystemReferenceBuffer::default();
-        buffer.push(reference_frame(1_000_000, 100, false));
+        buffer.push(reference_frame(0, 1_000_000, 100, false));
         assert!(buffer.read(1_010_000).is_none());
-        buffer.push(reference_frame(1_020_000, 200, false));
+        buffer.push(reference_frame(320, 1_020_000, 200, false));
         let samples = buffer.read(1_010_000).unwrap();
         assert!(samples[..160].iter().all(|value| *value == 100));
         assert!(samples[160..].iter().all(|value| *value == 200));
@@ -460,13 +472,63 @@ mod tests {
     #[test]
     fn system_reference_gap_retires_the_old_output_generation() {
         let mut buffer = SystemReferenceBuffer::default();
-        buffer.push(reference_frame(1_000_000, 100, false));
-        buffer.push(reference_frame(1_040_000, 200, false));
+        buffer.push(reference_frame(0, 1_000_000, 100, false));
+        buffer.push(reference_frame(640, 1_040_000, 200, false));
         assert!(buffer.read(1_010_000).is_none());
-        buffer.push(reference_frame(2_000_000, 300, true));
         assert_eq!(buffer.generation, 1);
+        buffer.push(reference_frame(0, 2_000_000, 300, true));
+        assert_eq!(buffer.generation, 2);
         assert!(buffer.read(1_000_000).is_none());
         assert_eq!(buffer.read(2_000_000), Some([300; 320]));
+    }
+
+    #[test]
+    fn system_reference_packet_qpc_jitter_does_not_make_sample_holes() {
+        let mut buffer = SystemReferenceBuffer::default();
+        for i in 0..60_u64 {
+            let jitter = [0, 150, 50, 200][i as usize % 4];
+            buffer.push(reference_frame(i * 320, 1_000_000 + i * 20_000 + jitter, 100, false));
+            if i > 1 {
+                assert_eq!(buffer.read(1_000_000 + i * 20_000 - 10_000), Some([100; 320]));
+            }
+        }
+        assert_eq!(buffer.generation, 0);
+        assert!(buffer.read(0).is_none());
+    }
+
+    #[test]
+    fn system_reference_failure_retires_audio_and_is_in_the_frame_snapshot() {
+        let state = Arc::new(std::sync::Mutex::new(SystemReferenceBuffer::default()));
+        state.lock().unwrap().push(reference_frame(0, 1_000_000, 100, false));
+        state.lock().unwrap().retire(Some("output_endpoint_unavailable".into()));
+        let reference = SystemReference {
+            state, running: Arc::new(std::sync::atomic::AtomicBool::new(true)), thread: None,
+        };
+        let (generation, pcm, error) = reference.read(1_000_000).unwrap();
+        assert_eq!(generation, 1);
+        assert!(pcm.is_none());
+        assert_eq!(error.as_deref(), Some("output_endpoint_unavailable"));
+    }
+
+    #[test]
+    fn system_reference_stop_does_not_wait_for_a_blocked_endpoint_owner() {
+        let (release, blocked) = mpsc::channel();
+        let (finished, done) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let _ = blocked.recv();
+            let _ = finished.send(());
+        });
+        let reference = SystemReference {
+            state: Arc::new(std::sync::Mutex::new(SystemReferenceBuffer::default())),
+            running: Arc::new(std::sync::atomic::AtomicBool::new(true)), thread: Some(thread),
+        };
+        let (dropped, released) = mpsc::channel();
+        let dropper = std::thread::spawn(move || { drop(reference); let _ = dropped.send(()); });
+        let result = released.recv_timeout(Duration::from_millis(250));
+        let _ = release.send(());
+        assert!(done.recv_timeout(Duration::from_secs(2)).is_ok());
+        dropper.join().unwrap();
+        assert!(result.is_ok(), "capture stop waited for the endpoint driver");
     }
 
     #[test]

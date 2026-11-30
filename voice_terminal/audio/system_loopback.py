@@ -48,6 +48,7 @@ class WasapiLoopback:
         self.started = False
         self._filter_tail = None
         self._filter = None
+        self._expected_position = None
         try:
             self.ole.CoCreateInstance.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_uint, ct.c_void_p, ct.c_void_p]
             self.ole.CoCreateInstance(_guid('bcde0395-e52f-467c-8e3d-c4579291692e'), None, 23,
@@ -116,6 +117,8 @@ class WasapiLoopback:
                   ct.byref(flags), ct.byref(position), ct.byref(qpc))
             try:
                 count = frames.value
+                gap = bool(flags.value & 1) or (self._expected_position is not None
+                                               and position.value != self._expected_position)
                 if flags.value & 2:
                     mono = np.zeros(count, dtype=np.float32)
                 else:
@@ -137,7 +140,7 @@ class WasapiLoopback:
                         cutoff = 7200 / self.format.rate
                         self._filter = np.sinc(2 * cutoff * x) * np.hanning(31)
                         self._filter /= self._filter.sum()
-                    if self._filter_tail is None or flags.value & 1:
+                    if self._filter_tail is None or gap:
                         self._filter_tail = np.zeros(30)
                     source = np.concatenate((self._filter_tail, mono))
                     mono = np.convolve(source, self._filter, mode='valid')
@@ -146,7 +149,10 @@ class WasapiLoopback:
                 pcm = np.clip(np.rint(mono * 32768), -32768, 32767).astype('<i2').tobytes()
                 # Timestamp errors cannot supply a trustworthy reverse window.
                 if not flags.value & 4 and qpc.value:
-                    yield pcm, qpc.value / 10_000_000 - delay, bool(flags.value & 1)
+                    self._expected_position = position.value + count
+                    yield pcm, position.value, qpc.value / 10_000_000 - delay, gap
+                else:
+                    self._filter_tail = None
             finally:
                 _call(self.capture, 4, [ct.c_uint], frames.value)
             _call(self.capture, 5, [ct.c_void_p], ct.byref(size))
@@ -171,6 +177,7 @@ class SystemLoopbackReference:
     def __init__(self, *, stream_factory=WasapiLoopback):
         self._factory = stream_factory
         self._reference = None
+        self._clock_offset = None
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self.last_received_at = None
@@ -186,28 +193,38 @@ class SystemLoopbackReference:
                 stream = self._factory()
                 with self._lock:
                     self._reference = RenderReference(stream.format.rate)
+                    self._clock_offset = None
                     self.generation += 1
                 next_check = time.monotonic() + .5
                 while not self._stop.is_set():
-                    for pcm, at, gap in stream.poll():
+                    for pcm, position, at, gap in stream.poll():
+                        if self._stop.is_set():
+                            break
                         with self._lock:
                             if gap:
                                 self._reference = RenderReference(stream.format.rate)
                                 self.generation += 1
-                            self._reference.submit(pcm, at)
+                            # Keep samples on the device's continuous position axis.
+                            # One current QPC anchor maps the entire read window;
+                            # packet timestamp jitter must not create PCM holes.
+                            sample_at = position / stream.format.rate
+                            self._reference.submit(pcm, sample_at)
+                            self._clock_offset = at - sample_at
                             self.last_received_at, self.error = time.monotonic(), None
                     if time.monotonic() >= next_check:
                         next_check = time.monotonic() + .5
                         if stream.endpoint_changed():
                             break
             except Exception as error:
-                self.error = str(error)
+                with self._lock:
+                    self.error = str(error)
                 logger.warning('audio.system_reference_unavailable error=%s', self.error)
             finally:
                 if stream is not None:
                     stream.close()
                 with self._lock:
                     self._reference = None
+                    self._clock_offset = None
                     self.last_received_at = None
                     self.generation += 1
             self._stop.wait(.5)
@@ -218,10 +235,10 @@ class SystemLoopbackReference:
         if not self._lock.acquire(blocking=False):
             return None
         try:
-            if (self._reference is None or self.last_received_at is None
+            if (self._reference is None or self._clock_offset is None or self.last_received_at is None
                     or time.monotonic() - self.last_received_at > .5):
-                return None
-            return self._reference.read(at, samples, rate)
+                return self.generation, None
+            return self.generation, self._reference.read(at - self._clock_offset, samples, rate)
         finally:
             self._lock.release()
 

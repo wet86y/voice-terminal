@@ -206,6 +206,16 @@ struct ProcessingEpoch {
 }
 
 #[cfg(windows)]
+fn apply_reference_error(status: &mut serde_json::Value, error: Option<String>) {
+    if let Some(error) = error.filter(|_| status["state"] == "ready") {
+        status["state"] = serde_json::json!("degraded");
+        status["error"] = serde_json::json!(error);
+        status["near_end_voice"] = serde_json::Value::Null;
+        status["protected_interruption_available"] = serde_json::json!(false);
+    }
+}
+
+#[cfg(windows)]
 impl ProcessingEpoch {
     fn new(counter: std::sync::Arc<std::sync::atomic::AtomicU64>) -> Self {
         Self {
@@ -267,7 +277,7 @@ impl CapturePump {
         let pump_outbox = outbox.clone();
         let (ready, started) = std::sync::mpsc::sync_channel(1);
         let thread = std::thread::Builder::new().name("device-capture-pump".into()).spawn(move || {
-            let system_reference = crate::playback_loopback::SystemReference::start().ok();
+            let system_reference = crate::playback_loopback::SystemReference::start();
             let mut processing = AudioProcessingSlot::new();
             let mut publisher = ProcessingEpoch::new(reverse_generation);
             let initial = processing.start_capture();
@@ -287,11 +297,16 @@ impl CapturePump {
                 };
                 let current = reset.load(Ordering::Acquire);
                 if current != reset_seen { processing.reset_alignment(); reset_seen = current; }
-                let aligned = system_reference.as_ref().and_then(|reference| reference.read(frame.device_time_us));
-                let epoch = aligned.as_ref().map(|(epoch,_)| *epoch);
+                let aligned = match system_reference.as_ref() {
+                    Ok(reference) => reference.read(frame.device_time_us),
+                    Err(error) => Some((0, None, Some(error.clone()))),
+                };
+                let epoch = aligned.as_ref().map(|(epoch,_,_)| *epoch);
                 if epoch.is_some() && epoch != reference_epoch { processing.reset_alignment(); reference_epoch = epoch; }
-                let reference = aligned.and_then(|(_,reference)| reference);
+                let reference_error = aligned.as_ref().and_then(|(_,_,error)| error.clone());
+                let reference = aligned.and_then(|(_,reference,_)| reference);
                 let mut status = processing.process_capture(&mut frame, reference.as_ref(), source.platform_effects());
+                apply_reference_error(&mut status, reference_error);
                 status["reference_source"] = serde_json::json!("system_output_mix");
                 let published_generation = publisher.observe(status["reverse_generation"].as_u64().unwrap_or(0));
                 status["reverse_generation"] = serde_json::json!(published_generation);
@@ -3415,6 +3430,21 @@ mod tests {
             ));
             assert_eq!(response["ok"], false);
         }
+    }
+
+    #[cfg(all(windows, feature = "native-audio"))]
+    #[test]
+    fn native_audio_processing_reference_failure_is_reported_without_masking_dsp_errors() {
+        let mut status = serde_json::json!({"state":"ready", "error":null,
+            "near_end_voice":true, "protected_interruption_available":true});
+        apply_reference_error(&mut status, Some("output_endpoint_unavailable".into()));
+        assert_eq!(status["state"], "degraded");
+        assert_eq!(status["error"], "output_endpoint_unavailable");
+        assert!(status["near_end_voice"].is_null());
+        assert_eq!(status["protected_interruption_available"], false);
+        status["error"] = serde_json::json!("microphone_dsp_failed");
+        apply_reference_error(&mut status, Some("output_endpoint_unavailable".into()));
+        assert_eq!(status["error"], "microphone_dsp_failed");
     }
 
     #[cfg(all(windows, feature = "native-audio"))]
