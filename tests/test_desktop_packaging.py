@@ -187,7 +187,8 @@ def test_backup_restores_important_data_without_dependencies_or_cache(tmp_path):
         path = root / 'data' / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(name.encode())
-    for name in ('cache/large.bin', 'logs/runtime.log', 'dsh/node_modules/large.bin'):
+    for name in ('cache/large.bin', 'logs/runtime.log', 'dsh/node_modules/large.bin',
+                 'dsh/profiles/web/bundles/voice-terminal/plugin.js'):
         path = root / 'data' / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b'exclude')

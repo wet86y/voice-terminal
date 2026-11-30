@@ -1366,7 +1366,7 @@ fn retire_device_worker_if_current(state: &Desktop, client: &voice_desktop_commo
 fn packaged_device_helper_path(context: &LaunchContext) -> Option<PathBuf> {
     let root = context.installed_program();
     let candidate = root.join(
-        "config/dsh/profile/node_modules/@voice-terminal/dsh-plugin/native/win32/device-helper.ps1",
+        "config/dsh/profile/bundles/voice-terminal/native/win32/device-helper.ps1",
     );
     let relative = candidate.strip_prefix(&root).ok()?;
     let mut current = root.clone();

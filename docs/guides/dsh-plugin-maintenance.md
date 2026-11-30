@@ -4,6 +4,16 @@
 
 源码唯一入口是 [`integrations/dsh/voice-terminal/`](../../integrations/dsh/voice-terminal/README.md)。运行源码、产物和数据分别位于项目 `.local/build/dsh/source`（官方源码）、`.local/build/dsh/bundles/voice-terminal`（统一插件产物）及 `.local/data/dsh`（项目数据目录）。本流程不安装或维护用户级 DSH，不变更语音端的后端选择，也不发布桌面程序。
 
+## 本地插件部署与迁移
+
+项目插件以本地 `link:./bundles/voice-terminal`（本地功能包依赖）登记到 Web profile，实体位于该 profile 的 `bundles/voice-terminal`。启动前的配置准备同步编译产物，并在工作线程中将 `node_modules/@voice-terminal/dsh-plugin` 接到该实体；不在普通语音派发中安装依赖。正式程序中的模板也使用 `bundles/voice-terminal`，只包含普通文件，不携带开发机绝对联接。迁移保留用户补丁、其他插件及功能包选择，只替换本项目受管包的旧加载位置。该受管插件实体属于可重建产物，不进入滚动用户数据备份。
+
+不能把此私有包声明为普通 npm 版本并直接复制到 `node_modules`：官方插件入口会调用 pnpm，pnpm 可能将手工副本移入 `.ignored`，随后向注册表请求这个未公开的包，导致其他插件安装失败及桥接丢失。安装回归需覆盖经官方入口添加其他本地插件、正常及冻结重装、安装失败后桥接仍可解析，以及工作区搬迁后的重新接入。
+
+本地依赖来源遵循[锁定版本官方插件安装文档](https://github.com/deepseek-ai/deepseek-harness/blob/9c2670d3bce5275e0d1610272958121af87787bb/docs/user/develop/basic/publish.zh.md)。现有 profile 的普通版本依赖随程序的配置准备迁移为本地链接；仅切换 npm 镜像、重装宿主或把 `.ignored` 中的副本搬回去不能替代该迁移。首次迁移后如需生成完整 pnpm 锁，先通过官方入口正常执行 `install`，再使用冻结锁重装；链接单独丢失时，启动前配置准备会重新接入，也可在明确需要重建依赖时通过官方入口执行 `install --force`。不在正常语音请求中运行这些安装操作。
+
+正式模板、兼容记录和桌面辅助脚本均从 `config/dsh/profile/bundles/voice-terminal` 取文件；模板内不生成 `node_modules` 链接。运行配置档中的链接在本机创建，工作区搬迁后由配置准备重新绑定。修复在采用更新后的源码入口或正式程序包后生效，独立 DSH 验证不代表已经覆盖当前正式程序。
+
 ## 组件职责与边界
 
 `components.json`（组件声明）使用 `schema_version`（声明格式版本）、`id`（组件标识）、`description`（中文职责）、`entry`（源码入口）、`runtime_entry`（安装产物入口）、`loader_id`（宿主加载行标识）和 `depends_on`（组件依赖列表）。源码入口用于维护检查，运行入口用于发布闭包检查；安装产物不包含 TypeScript（静态类型语言）源码。

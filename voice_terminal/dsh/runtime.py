@@ -22,7 +22,7 @@ from ..paths import AppPaths, atomic_json
 from ..distribution import safe_path, verify
 from .bridge import DshBridgeClient, DshBridgeHub, new_bridge_token
 from .official import OFFICIAL_SOURCE_KIND, load_official_artifact, validate_official_runtime
-from .profile import merge_profile_package, migrate_plugin_patch, migrate_schedule_patch, native_schedule_enabled
+from .profile import link_profile_bundles, merge_profile_package, migrate_plugin_patch, migrate_schedule_patch, native_schedule_enabled
 from .console import DshConsoleProxy, DshConsoleTarget
 
 logger = logging.getLogger(__name__)
@@ -338,7 +338,9 @@ class DshRuntimeManager:
                 atomic_json(target, merge_profile_package(managed, existing))
             else:
                 shutil.copyfile(source, target)
-        # 运行包的安装锚点和配置档解析器负责依赖定位；用户数据目录不再建立依赖联接。
+        # 本地插件实体不放在 pnpm 管理的 node_modules 中；启动前接入声明的 link 依赖。
+        await asyncio.to_thread(link_profile_bundles, profile)
+        # 运行包的安装锚点和配置档解析器负责宿主依赖定位，不再建立整棵依赖联接。
         self._remove_legacy_modules_link(modules_target)
         managed_patch = profile / "cordis.patch.yml"
         if not self._profile_patch_preserves_managed_defaults(self.config.profile_patch, managed_patch):

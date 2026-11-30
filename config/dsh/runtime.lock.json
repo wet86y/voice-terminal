@@ -25,7 +25,7 @@
       "node_modules/@deepseek-ai/dsh-web-frontend/dist/index.html",
       "node_modules/pnpm/bin/pnpm.mjs"
     ],
-    "plugin_record": "config/dsh/profile/node_modules/@voice-terminal/dsh-plugin/dsh-compatibility.json"
+    "plugin_record": "config/dsh/profile/bundles/voice-terminal/dsh-compatibility.json"
   },
   "fields": {
     "schema_version": "宿主配置格式",

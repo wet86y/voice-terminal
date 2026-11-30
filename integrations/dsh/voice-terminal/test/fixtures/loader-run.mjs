@@ -18,8 +18,9 @@ if (runtime !== undefined) {
   const qualificationParts = qualification.split(sep)
   const inQualification = !isAbsolute(qualification) && qualificationParts[0]?.startsWith('dsh-npm-')
     && qualificationParts.slice(1).join('/') === 'runtimes/dsh'
-  if ((!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) && !inQualification) {
-    throw Error('宿主联调候选必须位于本仓库.local/tmp或既有DSH隔离验收工作区内')
+  const production = await realpath(join(repo, '.local/runtimes/dsh')).catch(() => undefined)
+  if (runtime !== production && (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) && !inQualification) {
+    throw Error('宿主联调仅复用本仓库生产宿主或既有隔离验收候选，数据目录始终隔离')
   }
   const installed = JSON.parse(await readFile(join(runtime, 'node_modules/@deepseek-ai/dsh/package.json'), 'utf8'))
   const lock = JSON.parse(await readFile(join(repo, 'config/dsh/runtime.lock.json'), 'utf8'))
@@ -67,8 +68,9 @@ try {
   await mkdir(join(profile, 'node_modules/@voice-terminal'), { recursive: true })
   await symlink(join(modules, '@deepseek-ai'), join(profile, 'node_modules/@deepseek-ai'), process.platform === 'win32' ? 'junction' : 'dir')
   const built = join(repo, '.local/build/dsh/bundles/voice-terminal-test')
-  const installed = join(profile, 'node_modules/@voice-terminal/dsh-plugin')
+  const installed = join(profile, 'bundles/voice-terminal')
   await cp(built, installed, { recursive: true, filter: path => path !== join(built, 'node_modules') })
+  await symlink(installed, join(profile, 'node_modules/@voice-terminal/dsh-plugin'), process.platform === 'win32' ? 'junction' : 'dir')
   if (researchEnabled) {
     const { ResearchAdapter, INPUT_MARKER, SEARCH_LIMIT_MS } = await import(pathToFileURL(join(installed, 'lib/presearch/adapter.js')).href)
     const realStream = ResearchAdapter.prototype.stream
@@ -86,7 +88,7 @@ try {
     }
   }
   await writeFile(join(profile, 'package.json'), JSON.stringify({
-    name: 'test-profile', private: true, dependencies: { '@voice-terminal/dsh-plugin': '0.2.4' },
+    name: 'test-profile', private: true, dependencies: { '@voice-terminal/dsh-plugin': 'link:./bundles/voice-terminal' },
     dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', '@voice-terminal/dsh-plugin'], patchReload: 'live' } },
   }))
   const profilePatchPath = join(profile, 'cordis.patch.yml')

@@ -224,9 +224,11 @@ class DshRuntimeAsyncTests(unittest.IsolatedAsyncioTestCase):
             root = Path(directory)
             template = root / "config/dsh/profile"
             profile = root / "home/profiles/web"
-            plugin = Path("node_modules/@voice-terminal/dsh-plugin")
+            plugin = Path("bundles/voice-terminal")
             (template / plugin).mkdir(parents=True)
             (profile / plugin).mkdir(parents=True)
+            atomic_json(template / plugin / "package.json", {"name": "@voice-terminal/dsh-plugin", "version": "0.2.4"})
+            atomic_json(template / "package.json", {"dependencies": {"@voice-terminal/dsh-plugin": "link:./bundles/voice-terminal"}})
             defaults = "- id: agent-preset-registry\n  config:\n    default: shadow-agent\n- id: session-log-deepseek\n  disabled: true\n"
             (template / "cordis.patch.yml").write_text(defaults, encoding="utf-8")
             user_patch = (defaults + "# 用户自己的模型与工作区设置\n").encode("utf-8")
@@ -242,6 +244,7 @@ class DshRuntimeAsyncTests(unittest.IsolatedAsyncioTestCase):
                 await manager._prepare_profile(modules_target=None)
                 await manager._prepare_profile(modules_target=None)
             self.assertEqual((profile / plugin / "cordis.patch.yml").read_text(encoding="utf-8"), new_loader)
+            self.assertEqual((profile / "node_modules/@voice-terminal/dsh-plugin").resolve(), (profile / plugin).resolve())
             preserved = (profile / "cordis.patch.yml").read_bytes()
             self.assertTrue(preserved.startswith(user_patch))
             self.assertEqual(preserved.count(b"- id: plugin-manager"), 1)

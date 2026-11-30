@@ -67,7 +67,8 @@ def persistent_files(data: Path):
         stack = [entry]
         while stack:
             path = stack.pop()
-            if reparse(path) or path.name in EXCLUDED:
+            if (reparse(path) or path.name in EXCLUDED
+                    or path == data / "dsh/profiles/web/bundles/voice-terminal"):
                 continue
             if path.is_dir():
                 stack.extend(path.iterdir())

@@ -81,7 +81,7 @@ class DshPresetTests(unittest.TestCase):
 
             build_profile(program, root / "bundles", destination)
 
-            installed_helper = destination / "node_modules/@voice-terminal/dsh-plugin/native/win32/device-helper.ps1"
+            installed_helper = destination / "bundles/voice-terminal/native/win32/device-helper.ps1"
             self.assertEqual(installed_helper.read_bytes(), helper_source.read_bytes())
 
     def test_web_patch_selects_shadow_and_disables_session_upload(self) -> None:

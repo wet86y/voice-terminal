@@ -11,6 +11,7 @@ import tempfile
 
 from ..distribution import files
 from ..paths import atomic_json
+from ..local_files import remove_tree
 
 BUNDLES = ("voice-terminal",)
 PLUGIN_PACKAGE = "@voice-terminal/dsh-plugin"
@@ -98,7 +99,7 @@ def build_profile(program: Path, bundles: Path, destination: Path) -> None:
         source = bundles / name
         package = json.loads((source / "package.json").read_text(encoding="utf-8-sig"))
         package_name = package["name"]
-        target = destination / "node_modules" / package_name
+        target = destination / "bundles" / name
         for path in files(source):
             relative = path.relative_to(source)
             if "node_modules" in relative.parts or relative.suffix == ".map":
@@ -106,7 +107,7 @@ def build_profile(program: Path, bundles: Path, destination: Path) -> None:
             copy = target / relative
             copy.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, copy)
-        dependencies[package_name] = package["version"]
+        dependencies[package_name] = f"link:./bundles/{name}"
     managed = {
         "name": "voice-terminal-managed-profile", "private": True,
         "dependencies": dependencies,
@@ -119,3 +120,22 @@ def build_profile(program: Path, bundles: Path, destination: Path) -> None:
         patch.write_text(text, encoding="utf-8")
     migrate_plugin_patch(patch)
     migrate_schedule_patch(patch, native_enabled=native_schedule_enabled(destination))
+
+
+def link_profile_bundles(profile: Path) -> None:
+    """在运行配置档接入本地功能包；发行模板保持普通文件，不携带机器绝对联接。"""
+    for name in BUNDLES:
+        target = profile / "bundles" / name
+        if not (target / "package.json").is_file():
+            continue
+        link = profile / "node_modules" / PLUGIN_PACKAGE
+        if (link.is_symlink() or link.is_junction()) and link.resolve() == target.resolve():
+            continue
+        # 只替换本项目受管包的旧副本或联接；不穿透联接，不清理用户插件。
+        remove_tree(link, profile)
+        link.parent.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(target.absolute()), str(link.absolute()))
+        else:
+            link.symlink_to(Path(os.path.relpath(target, link.parent)), target_is_directory=True)

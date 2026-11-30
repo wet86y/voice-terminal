@@ -19,7 +19,7 @@ from voice_terminal.distribution import digest, files, manifest, verify
 from voice_terminal.local_layout import default_portable
 from voice_terminal.paths import atomic_json
 
-DEVICE_HELPER = "app/config/dsh/profile/node_modules/@voice-terminal/dsh-plugin/native/win32/device-helper.ps1"
+DEVICE_HELPER = "app/config/dsh/profile/bundles/voice-terminal/native/win32/device-helper.ps1"
 PROGRAM_ROOT_FILES = ("VoiceTerminal.exe", "Verify-Package.ps1", "使用与环境说明.md")
 MODEL_WEIGHT_SUFFIXES = {
     ".bin", ".ckpt", ".ggml", ".gguf", ".h5", ".model", ".npy", ".npz",
