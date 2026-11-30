@@ -39,13 +39,14 @@ pub(crate) struct WindowSource {
     region: Option<CaptureRegion>,
     session: Option<WindowSession>,
     _runtime: native_screen::WindowCaptureRuntime, // 暂停期间仍持有多线程组件运行环境。
+    indicator: crate::capture_indicator::Watch,
 }
 
 impl WindowSource {
     pub(crate) fn new(target: WindowTarget, region: Option<CaptureRegion>) -> Result<Self, String> {
         let runtime = native_screen::WindowCaptureRuntime::default();
         runtime.keep_mta().map_err(|error| format!("窗口图形运行时不可用：{error:?}"))?;
-        let mut source = Self { target, region, session: None, _runtime: runtime };
+        let mut source = Self { target, region, session: None, _runtime: runtime, indicator: Default::default() };
         source.bounds()?;
         source.open()?;
         Ok(source)
@@ -87,6 +88,7 @@ impl CaptureSource for WindowSource {
             }
         };
         let crop = match self.region { Some(r) => r.bounds(frame.rect)?, None => frame.rect };
+        self.indicator.update(crate::capture_indicator::Selection::Window { id: self.target.window_id, region: self.region });
         let now = crate::wasapi_capture::monotonic_device_time_us()?;
         let age = now.checked_sub(device_time_us).filter(|age| *age <= 2_000_000).ok_or("窗口画面时间已过期")?;
         let wall = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| "窗口采集墙钟无效")?;
@@ -98,7 +100,7 @@ impl CaptureSource for WindowSource {
             monitor_bounds: crop,
         })
     }
-    fn suspend(&mut self) { self.session = None; }
+    fn suspend(&mut self) { self.indicator.suspend(); self.session = None; }
     fn describe(&self) -> Value {
         json!({"capture_engine":"windows_graphics_capture", "capture_time_source":"window_system_relative_time",
                "fields":{"capture_engine":"指定窗口图形捕获","capture_time_source":"系统窗口帧的设备单调时钟"}})

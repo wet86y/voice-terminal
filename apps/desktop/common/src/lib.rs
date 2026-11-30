@@ -28,6 +28,8 @@ pub mod device_file_channel; // device_file_channel（独立 SSH FILE 通道）�
 pub mod device_files; // device_files（设备文件任务）：安全目录清单和受限小文件读取。
 pub mod device_helper; // device_helper（设备桌面辅助进程）：受管管道与生命周期。
 #[cfg(all(windows, feature = "ssh-device"))]
+pub mod capture_indicator; // capture_indicator（客户端原生截图与持续观察动效）。
+#[cfg(all(windows, feature = "ssh-device"))]
 pub mod native_screen; // native_screen（客户端原生双图截图）。
 #[cfg(all(windows, feature = "ssh-device"))]
 mod window_graphics_capture; // window_graphics_capture（系统合成器的单窗口 GPU 图像捕获）。
@@ -43,6 +45,9 @@ mod playback_loopback; // playback_loopback（Windows 播放回环）。
 mod window_observation; // window_observation（已选窗口的持续观察）。
 #[cfg(all(windows, feature = "ssh-device"))]
 mod desktop_capture; // desktop_capture（桌面复制与传统桌面采集回退）。
+#[cfg(all(test, windows, feature = "ssh-device"))]
+#[path = "../examples/capture-corners/native_tests.rs"]
+mod capture_corners_probe; // 原生四角的实屏采集与产品生命周期对照，仅在测试构建中使用。
 #[cfg(all(test, windows, feature = "ssh-device"))]
 mod ffmpeg_capture; // ffmpeg_capture（迁移前的对照采集器，仅测试编译）。
 pub mod device_management_contract; // device_management_contract（设备管理契约）：独立会话、固定操作请求和字段说明。

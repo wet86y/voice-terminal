@@ -34,6 +34,15 @@ npm run test --workspace @voice-terminal/frontend -- src/interface/UiDialog.test
 npm run desktop:test:native -- -Filter device_config
 ```
 
+截图与观察四角动效使用 `capture_indicator`（动画、亚像素运动、非等待投递和撤销生命周期）及 `observation_client::tests`（观察回归）筛选。需要实屏验收时，在 Windows 交互桌面分别执行下列入口。实屏用例临时创建夹具窗口并读取像素，验收角线的鼠标穿透、遮挡、缩放、截屏排除和回收行为。
+
+```powershell
+npm run desktop:test:native -- -Filter capture_corners_real_backends -Ignored
+npm run desktop:test:native -- -Filter capture_indicator_product_routes -Ignored
+```
+
+`capture_corners_real_backends` 对照 GDI、DXGI 和 WGC 成图。`capture_indicator_product_routes` 覆盖本机短截图进程返回后继续播放、观察中截图复用四角、窗口及选区跟随、暂停恢复、停止和连接代次结束。局域网成品验收还需在实际客户端触发采集，确认角线显示在目标设备，并检查网络延迟期间命令与动效各自推进。
+
 | 命令 | 实际范围 |
 | --- | --- |
 | `npm test` | 全部前端 Vitest 测试、开发入口和代理调用 Node 测试，以及 Edge（浏览器）真实弹窗布局检查。不是单页 UI 检查入口，也不包含后端全量。 |

@@ -24,7 +24,8 @@ const WINDOW: usize = 2;
 /// 参考截图的内容矩形与参考尺寸，单位均为像素。每帧从原参考尺寸独立换算。
 #[derive(Clone, Copy, Debug, serde::Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct CaptureRegion {
+#[doc(hidden)]
+pub struct CaptureRegion {
     x: u32,
     y: u32,
     width: u32,

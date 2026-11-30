@@ -142,6 +142,7 @@ pub(crate) struct DesktopCapture {
     target: Option<([i32; 4], String)>,
     duplication: Option<Duplication>,
     fallback: Option<String>,
+    indicator: crate::capture_indicator::Watch,
 }
 
 impl DesktopCapture {
@@ -179,6 +180,7 @@ impl CaptureSource for DesktopCapture {
                     if native_screen::bound_monitor(self.monitor_id.as_deref())? != target {
                         return Err("采集期间焦点显示器已变化".into());
                     }
+                    self.indicator.update(crate::capture_indicator::Selection::Screen(crop));
                     return Ok(ObservationFrame {
                         rgb,
                         captured_at,
@@ -203,10 +205,12 @@ impl CaptureSource for DesktopCapture {
             return Err("回退采集期间焦点显示器已变化".into());
         }
         frame.monitor_key.push_str(&format!(":{}x{}:gdi", crop[2] - crop[0], crop[3] - crop[1]));
+        self.indicator.update(crate::capture_indicator::Selection::Screen(crop));
         Ok(frame)
     }
 
     fn suspend(&mut self) {
+        self.indicator.suspend();
         self.target = None;
         self.duplication = None;
         self.fallback = None;

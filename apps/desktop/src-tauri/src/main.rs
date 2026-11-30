@@ -9146,6 +9146,7 @@ fn run() -> Result<(), String> {
             let maintenance=build_state.context().map(|context|voice_desktop_common::component_maintenance::pending_repairs(&context).map(|pending|pending||context.install.join("tmp/native-install.json").exists())).transpose().map_err(std::io::Error::other)?.unwrap_or(false);
             create_window(app.handle(),build_state.clone(),maintenance).map_err(std::io::Error::other)?;
             if build_state.mode == FrontendMode::Product {
+                voice_desktop_common::capture_indicator::prepare();
                 let warm = build_state.clone();
                 tauri::async_runtime::spawn_blocking(move || {
                     if let Err(error) = warm.screen_capture.prepare() {

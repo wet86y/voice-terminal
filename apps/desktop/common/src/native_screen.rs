@@ -132,6 +132,7 @@ pub fn capture_window(runtime: &WindowCaptureRuntime, root: &Path, arguments: &s
     let rect = [before["rect"]["x"].as_i64().ok_or("窗口坐标无效")? as i32,
         before["rect"]["y"].as_i64().ok_or("窗口坐标无效")? as i32];
     let outer = [rect[0], rect[1], rect[0].checked_add(width).ok_or("窗口边界溢出")?, rect[1].checked_add(height).ok_or("窗口边界溢出")?];
+    crate::capture_indicator::shot(crate::capture_indicator::Selection::Window { id: id as usize, region: None });
     let frame = select_window_capture(
         || { runtime.keep_mta()?; crate::window_graphics_capture::capture(id as usize, outer) },
         || print_window_frame(hwnd, width, height, outer),
@@ -489,6 +490,12 @@ pub fn capture_with_runtime(runtime: &ScreenCaptureRuntime, max_side: i32, reque
     let crop_height = requested_crop.1.min(height);
     let left = (x - crop_width / 2).clamp(0, width - crop_width);
     let top = (y - crop_height / 2).clamp(0, height - crop_height);
+    crate::capture_indicator::shot(crate::capture_indicator::Selection::Screen([mx, my, right, bottom]));
+    if crop_width < width || crop_height < height {
+        crate::capture_indicator::shot(crate::capture_indicator::Selection::Screen([
+            mx + left, my + top, mx + left + crop_width, my + top + crop_height,
+        ]));
+    }
     let _graphics = runtime.graphics()?;
     let pixels = ScreenPixels::capture(mx, my, width, height)?;
     // GDI+ 原图借用 pixels（屏幕像素缓冲区），在 pixels 释放之前销毁。

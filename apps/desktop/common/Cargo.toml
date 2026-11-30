@@ -65,6 +65,11 @@ name = "observation-check"
 path = "examples/observation-check.rs"
 required-features = ["ssh-device", "native-audio"] # required-features（原生采集和产品音频构建功能）。
 
+[[example]]
+name = "capture-corners"
+path = "examples/capture-corners/main.rs"
+required-features = ["ssh-device"]
+
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.62.2" # windows-core（进程回环音频的异步组件回调）。
 windows = { version = "0.62.2", features = ["Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_Media_Audio", "Win32_UI_Shell", "Win32_Storage_FileSystem", "Win32_Graphics_Direct3D", "Foundation"] }
