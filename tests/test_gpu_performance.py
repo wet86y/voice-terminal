@@ -13,7 +13,7 @@ from voice_terminal.gpu_performance import (
     POWER_MIZER_MAX_PERFORMANCE,
     GpuPerformanceMode,
 )
-from voice_terminal.providers.audio_cpp_tts import AudioCppTtsClient
+from tests.test_aniflive_tts import SpeechService
 
 
 def test_process_query_reads_native_layout_and_returned_count():
@@ -195,12 +195,7 @@ def test_status_lists_supported_modes():
 def test_client_requests_performance_when_ready_and_restores_on_close():
     async def scenario():
         library = FakeNvml()
-        server = SimpleNamespace(
-            base_url="http://127.0.0.1:18881", model_id="voxcpm1-stream", native_sample_rate=16000,
-            local_model="voxcpm1", capabilities={}, ensure_ready=AsyncMock(),
-            close=AsyncMock(), status_snapshot=lambda: {"local_model": "voxcpm1"},
-        )
-        client = AudioCppTtsClient(server, gpu_max_performance=False)
+        client = SpeechService().client()
         client.gpu_performance = GpuPerformanceMode(library=library)
 
         await client.ensure_ready()

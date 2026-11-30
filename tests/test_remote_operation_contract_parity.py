@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import re
 from pathlib import Path
 
@@ -70,17 +71,18 @@ def test_frontend_product_operations_reach_native_and_server_allowlists() -> Non
     native_operations = set(re.findall(r'"([a-z][a-z0-9_.]+)"', native_allowlist))
 
     server_source = (ROOT / "voice_terminal/server/http_api.py").read_text(encoding="utf-8")
-    server_map = _between(
-        server_source,
-        "DEVICE_MANAGEMENT_OPERATIONS: dict[str, tuple[str, str, bool]] = {",
-        "\n}\n\n\ndef _remote_management_request_spec",
+    server_map = next(
+        node.value for node in ast.parse(server_source).body
+        if isinstance(node, ast.AnnAssign)
+        and isinstance(node.target, ast.Name)
+        and node.target.id == "DEVICE_MANAGEMENT_OPERATIONS"
     )
     server_dispatch = _between(
         server_source,
         "def _remote_management_request_spec(",
         "\ntry:\n    from fastapi",
     )
-    server_operations = set(re.findall(r'"([a-z][a-z0-9_.]+)"\s*:', server_map))
+    server_operations = set(ast.literal_eval(server_map))
     server_operations.update(
         re.findall(
             r'"((?:product|settings|models|hotwords|tts|speaker|wake_task|model|provider|dsh|voice)\.[a-z0-9_.]+)"',

@@ -1,8 +1,7 @@
 //! Device media framing（设备音频消息封装）：与核心服务共享版本及长度边界。
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 1; // PROTOCOL_VERSION（设备控制协议版本，保持不变）。
-pub const MEDIA_PROTOCOL_VERSION: u32 = 4; // MEDIA_PROTOCOL_VERSION（设备媒体协议版本）。
+pub const MEDIA_PROTOCOL_VERSION: u32 = 7; // MEDIA_PROTOCOL_VERSION（设备媒体协议版本）。
 pub const MAX_HEADER_BYTES: usize = 4096; // MAX_HEADER_BYTES（帧头最大字节数）。
 pub const MAX_PAYLOAD_BYTES: usize = 256 * 1024; // MAX_PAYLOAD_BYTES（帧负载最大字节数）。
 pub const MAX_CONTROL_BYTES: usize = 16 * 1024; // MAX_CONTROL_BYTES（JSON 控制消息最大字节数）。
@@ -44,7 +43,8 @@ pub struct AudioProcessingMetadata {
     pub protected_interruption_available: bool, // protected_interruption_available（是否具备受保护打断资格）。
     pub reverse_generation: u64, // reverse_generation（设备本地播放反向参考格式代次）。
     pub error: NullableMetadata<String>, // error（前处理故障摘要；健康时为 null）。
-    pub fields: std::collections::BTreeMap<String, String>, // fields（逐字段中文说明）。
+    #[serde(default, skip_serializing)]
+    pub fields: std::collections::BTreeMap<String, String>, // Documentation only; never a frame admission condition.
 }
 
 impl AudioProcessingMetadata {
@@ -71,30 +71,12 @@ impl AudioProcessingMetadata {
                 }
             }
         }
-        let expected = [
-            "error",
-            "near_end_voice",
-            "protected_interruption_available",
-            "reverse_generation",
-            "state",
-        ];
-        if self.fields.len() != expected.len()
-            || expected.iter().any(|name| !self.fields.contains_key(*name))
-            || self.fields.values().any(|label| {
-                label.is_empty() || label.len() > 100 || !label.chars().any(is_chinese_label_char)
-            })
-        {
-            return Err("设备前处理元数据缺少精确字段集或逐字段中文说明");
-        }
         Ok(())
     }
 }
 
-fn is_chinese_label_char(value: char) -> bool {
-    ('\u{4e00}'..='\u{9fff}').contains(&value)
-}
 
-/// AudioCodec（音频编解码模式）：旧版本头部缺失时按 PCM（原始采样）兼容。
+/// AudioCodec（音频编解码模式）：同版帧头未填写编码时使用 PCM（原始采样）默认值。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AudioCodec {
@@ -129,6 +111,8 @@ pub struct MediaHeader {
     pub device_time_us: u64,         // device_time_us（设备单调采集时刻，微秒）。
     #[serde(default)]
     pub audio_codec: AudioCodec, // audio_codec（协商后的上行音频负载格式）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub source_pcm_all_zero: bool, // 当前原始 source span 的采样严格全零；仅用于 Opus 还原数字静音。
     pub discontinuity_before: bool,  // discontinuity_before（本帧前是否发生采集缺口）。
     pub audio_processing: AudioProcessingMetadata, // audio_processing（本帧设备端 AEC/NS/VAD 证据）。
 }
@@ -329,6 +313,9 @@ impl MediaHeader {
             return Err("音频采样字段无效");
         }
         self.audio_processing.validate()?;
+        if self.source_pcm_all_zero && self.audio_codec != AudioCodec::Opus {
+            return Err("严格零采样事实仅用于 Opus 原始采样范围");
+        }
         Ok(())
     }
 
@@ -344,312 +331,6 @@ impl MediaHeader {
     }
 }
 
-/// PlaybackCommand（播放控制命令）：事务编号和播放键在设备间稳定关联。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "operation", content = "arguments", rename_all = "snake_case")]
-pub enum PlaybackCommand {
-    Pause(PlaybackKeyArgs),                     // pause（暂停固定播放事务）。
-    Resume(PlaybackKeyArgs),                    // resume（恢复固定播放事务）。
-    StopAndSnapshot(StopAndSnapshotArgs),       // stop_and_snapshot（停止并冻结播放快照）。
-    PrepareReplacement(PrepareReplacementArgs), // prepare_replacement（撤销旧流并受理替换）。
-    BindReplacement(BindReplacementArgs),       // bind_replacement（绑定固定后继播放事务）。
-    AbortReplacement(AbortReplacementArgs),     // abort_replacement（结束替换过渡并返回事实）。
-    WaitReplacement(WaitReplacementArgs),       // wait_replacement（等待原替换编号的设备结算）。
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PlaybackKeyArgs {
-    pub playback_key: String, // playback_key（固定播放事务编号）。
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StopAndSnapshotArgs {
-    #[serde(default)]
-    pub playback_key: Option<String>, // playback_key（固定播放事务键）。
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PrepareReplacementArgs {
-    #[serde(default)]
-    pub playback_key: Option<String>, // playback_key（要替换的旧播放事务键）。
-    pub max_ms: u32, // max_ms（旧音收尾最大时长，毫秒）。
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BindReplacementArgs {
-    pub replacement_id: String, // replacement_id（替换事务编号）。
-    pub playback_key: String,   // playback_key（固定后继播放事务键）。
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AbortReplacementArgs {
-    pub replacement_id: String, // replacement_id（替换事务编号）。
-    pub reason: String,         // reason（撤销原因）。
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WaitReplacementArgs {
-    pub replacement_id: String, // replacement_id（要等待结算的替换事务编号）。
-}
-
-/// DeviceControlRequest（设备控制请求）：每条命令绑定来源核心及两个设备代次。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DeviceControlRequest {
-    pub protocol_version: u32,      // protocol_version（设备协议版本）。
-    pub device_id: String,          // device_id（目标设备编号）。
-    pub core_session_id: String,    // core_session_id（权威核心运行编号）。
-    pub connection_generation: u64, // connection_generation（连接代次）。
-    pub executor_generation: u64,   // executor_generation（执行器代次）。
-    pub request_id: String,         // request_id（控制请求编号）。
-    #[serde(default)]
-    pub task_id: Option<String>, // task_id（关联的持久任务编号）。
-    pub command: PlaybackCommand,   // command（受限播放控制命令）。
-}
-
-impl DeviceControlRequest {
-    fn validate(&self) -> Result<(), &'static str> {
-        if self.protocol_version != PROTOCOL_VERSION {
-            return Err("设备控制协议版本不受支持");
-        }
-        for value in [&self.device_id, &self.core_session_id, &self.request_id] {
-            validate_id(value)?;
-        }
-        if let Some(task_id) = &self.task_id {
-            validate_id(task_id)?;
-        }
-        if self.connection_generation == 0
-            || self.executor_generation == 0
-            || self.connection_generation > MAX_SAFE_INTEGER
-            || self.executor_generation > MAX_SAFE_INTEGER
-        {
-            return Err("设备控制代次无效");
-        }
-        match &self.command {
-            PlaybackCommand::Pause(args) | PlaybackCommand::Resume(args) => {
-                validate_id(&args.playback_key)?;
-            }
-            PlaybackCommand::StopAndSnapshot(args) => {
-                validate_optional_key(args.playback_key.as_deref())?
-            }
-            PlaybackCommand::PrepareReplacement(args) => {
-                validate_optional_key(args.playback_key.as_deref())?;
-                if args.max_ms == 0 || args.max_ms > 600 {
-                    return Err("替换收尾时长无效");
-                }
-            }
-            PlaybackCommand::BindReplacement(args) => {
-                validate_id(&args.replacement_id)?;
-                validate_id(&args.playback_key)?;
-            }
-            PlaybackCommand::AbortReplacement(args) => {
-                validate_id(&args.replacement_id)?;
-                validate_id(&args.reason)?;
-            }
-            PlaybackCommand::WaitReplacement(args) => validate_id(&args.replacement_id)?,
-        }
-        Ok(())
-    }
-}
-
-/// PlaybackControlStatus（播放控制状态）：unknown（未知）必须等待原事务查询。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PlaybackControlStatus {
-    Accepted,  // accepted（设备已受理）。
-    Completed, // completed（设备已完成并带回执）。
-    Rejected,  // rejected（设备明确拒绝）。
-    Unknown,   // unknown（执行结果未知，须查询原请求）。
-}
-
-/// ReceiptPrecision（回执精度）：标出快照时钟证据的来源与精度。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReceiptPrecision {
-    Callback,   // callback（音频回调采样精度）。
-    DeviceTime, // device_time（设备时钟映射精度）。
-    Estimated,  // estimated（估算精度）。
-    Unknown,    // unknown（无法确认精度）。
-}
-
-/// PlaybackSnapshotReceipt（播放状态回执）：设备时间与采样进度独立保留。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PlaybackSnapshotReceipt {
-    pub playback_key: Option<String>, // playback_key（原播放事务键）。
-    pub enqueued_ms: u64,             // enqueued_ms（已入队时长，毫秒）。
-    pub played_ms: u64,               // played_ms（设备回调已消费时长，毫秒）。
-    pub buffered_ms: u64,             // buffered_ms（设备缓冲时长，毫秒）。
-    pub output_estimated_ms: u64,     // output_estimated_ms（估计已输出时长，毫秒）。
-    pub started: bool,                // started（设备是否确认开始输出）。
-    pub device_time_us: u64,          // device_time_us（设备单调时刻，微秒）。
-    pub precision: ReceiptPrecision,  // precision（快照时钟精度）。
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PlaybackStateReceipt {
-    pub playback_key: String, // playback_key（固定播放事务编号）。
-    pub paused: bool,         // paused（设备确认的暂停状态）。
-}
-
-/// PlaybackReplacementTicketReceipt（替换票据回执）：准备阶段只受理旧流并返回编号。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PlaybackReplacementTicketReceipt {
-    pub replacement_id: String,            // replacement_id（替换事务编号）。
-    pub old_playback_key: Option<String>,  // old_playback_key（固定旧播放事务键）。
-    pub prepared_device_time_us: u64,      // prepared_device_time_us（设备单调准备时刻，微秒）。
-    pub snapshot: PlaybackSnapshotReceipt, // snapshot（受理替换时的可信状态）。
-}
-
-/// PlaybackReplacementReceipt（替换回执）：无进程内播放器对象的最终旧音事实。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PlaybackReplacementReceipt {
-    pub replacement_id: String,       // replacement_id（替换事务编号）。
-    pub reason: String,               // reason（旧音结束原因）。
-    pub started_device_time_us: u64,  // started_device_time_us（设备单调受理时刻，微秒）。
-    pub finished_device_time_us: u64, // finished_device_time_us（设备确认结束时刻，微秒）。
-    pub events_device_time_us: std::collections::BTreeMap<String, u64>, // events_device_time_us（设备单调时序事实，微秒）。
-    pub attenuated_range_ms: [u32; 2], // attenuated_range_ms（旧音不确定听达区间，毫秒）。
-    pub snapshot: PlaybackSnapshotReceipt, // snapshot（旧音停止后的可信状态）。
-}
-
-/// PlaybackControlResult（播放控制结果）：命令完成后可返回快照或替换结算。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
-pub enum PlaybackControlResult {
-    State(PlaybackStateReceipt),
-    Snapshot(PlaybackSnapshotReceipt),
-    ReplacementPrepared(PlaybackReplacementTicketReceipt),
-    Replacement(PlaybackReplacementReceipt),
-}
-
-/// DeviceControlReceipt（设备控制回执）：相关编号、代次和回执序号均须对应原请求。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DeviceControlReceipt {
-    pub protocol_version: u32,         // protocol_version（设备协议版本）。
-    pub device_id: String,             // device_id（实际回执设备编号）。
-    pub core_session_id: String,       // core_session_id（原权威核心运行编号）。
-    pub connection_generation: u64,    // connection_generation（原连接代次）。
-    pub executor_generation: u64,      // executor_generation（原执行器代次）。
-    pub request_id: String,            // request_id（对应的控制请求编号）。
-    pub receipt_sequence: u64,         // receipt_sequence（该设备连接的回执序号）。
-    pub status: PlaybackControlStatus, // status（命令受理、完成、拒绝或未知）。
-    pub precision: ReceiptPrecision,   // precision（回执时钟精度）。
-    #[serde(default)]
-    pub result: Option<PlaybackControlResult>, // result（已确认时的纯数据结果）。
-    #[serde(default)]
-    pub error: Option<String>, // error（不含敏感凭据的错误说明）。
-}
-
-impl DeviceControlReceipt {
-    fn validate(&self) -> Result<(), &'static str> {
-        if self.protocol_version != PROTOCOL_VERSION {
-            return Err("设备回执协议版本不受支持");
-        }
-        for value in [&self.device_id, &self.core_session_id, &self.request_id] {
-            validate_id(value)?;
-        }
-        if self.connection_generation == 0
-            || self.executor_generation == 0
-            || self.receipt_sequence == 0
-            || [
-                self.connection_generation,
-                self.executor_generation,
-                self.receipt_sequence,
-            ]
-            .iter()
-            .any(|value| *value > MAX_SAFE_INTEGER)
-        {
-            return Err("设备回执代次或序号无效");
-        }
-        if self.status == PlaybackControlStatus::Unknown && self.result.is_some() {
-            return Err("未知设备回执不得包含已确认结果");
-        }
-        if self.status == PlaybackControlStatus::Unknown
-            && self.precision != ReceiptPrecision::Unknown
-        {
-            return Err("未知设备回执必须标记未知精度");
-        }
-        if self.status == PlaybackControlStatus::Completed && self.result.is_none() {
-            return Err("已完成设备回执缺少结果快照");
-        }
-        if let Some(result) = &self.result {
-            match result {
-                PlaybackControlResult::State(state) => validate_id(&state.playback_key)?,
-                PlaybackControlResult::Snapshot(snapshot) => snapshot.validate()?,
-                PlaybackControlResult::ReplacementPrepared(ticket) => ticket.validate()?,
-                PlaybackControlResult::Replacement(replacement) => replacement.validate()?,
-            }
-        }
-        if let Some(error) = &self.error {
-            validate_text(error, 512)?;
-        }
-        Ok(())
-    }
-}
-
-impl PlaybackSnapshotReceipt {
-    fn validate(&self) -> Result<(), &'static str> {
-        validate_optional_key(self.playback_key.as_deref())?;
-        if [
-            self.enqueued_ms,
-            self.played_ms,
-            self.buffered_ms,
-            self.output_estimated_ms,
-            self.device_time_us,
-        ]
-        .iter()
-        .any(|value| *value > MAX_SAFE_INTEGER)
-        {
-            return Err("播放快照数值超出安全范围");
-        }
-        Ok(())
-    }
-}
-
-impl PlaybackReplacementTicketReceipt {
-    fn validate(&self) -> Result<(), &'static str> {
-        validate_id(&self.replacement_id)?;
-        validate_optional_key(self.old_playback_key.as_deref())?;
-        if self.prepared_device_time_us > MAX_SAFE_INTEGER {
-            return Err("替换票据设备时刻无效");
-        }
-        self.snapshot.validate()
-    }
-}
-
-impl PlaybackReplacementReceipt {
-    fn validate(&self) -> Result<(), &'static str> {
-        validate_id(&self.replacement_id)?;
-        validate_id(&self.reason)?;
-        if self.finished_device_time_us < self.started_device_time_us
-            || [self.started_device_time_us, self.finished_device_time_us]
-                .iter()
-                .any(|value| *value > MAX_SAFE_INTEGER)
-            || self.attenuated_range_ms[1] < self.attenuated_range_ms[0]
-        {
-            return Err("替换结算时间或区间无效");
-        }
-        for (name, value) in &self.events_device_time_us {
-            validate_id(name)?;
-            if *value > MAX_SAFE_INTEGER {
-                return Err("替换事件时间超出安全范围");
-            }
-        }
-        self.snapshot.validate()
-    }
-}
-
 fn validate_id(value: &str) -> Result<(), &'static str> {
     validate_text(value, 128).map_err(|_| "设备控制编号无效")
 }
@@ -661,54 +342,6 @@ fn validate_text(value: &str, max_chars: usize) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn validate_optional_key(value: Option<&str>) -> Result<(), &'static str> {
-    if let Some(value) = value {
-        validate_id(value)?;
-    }
-    Ok(())
-}
-
-/// encode_control（编码控制请求）：在序列化前后都限制 JSON 大小。
-pub fn encode_control(request: &DeviceControlRequest) -> Result<Vec<u8>, String> {
-    request.validate().map_err(str::to_owned)?;
-    let bytes = serde_json::to_vec(request).map_err(|_| "设备控制请求无法编码".to_owned())?;
-    if bytes.len() > MAX_CONTROL_BYTES {
-        return Err("设备控制请求过大".into());
-    }
-    Ok(bytes)
-}
-
-/// decode_control（解码控制请求）：先限制消息长度，再做严格结构与代次校验。
-pub fn decode_control(bytes: &[u8]) -> Result<DeviceControlRequest, String> {
-    if bytes.is_empty() || bytes.len() > MAX_CONTROL_BYTES {
-        return Err("设备控制消息长度无效".into());
-    }
-    let request: DeviceControlRequest = serde_json::from_slice(bytes)
-        .map_err(|_| "设备控制消息不是有效 JSON（结构化数据）".to_owned())?;
-    request.validate().map_err(str::to_owned)?;
-    Ok(request)
-}
-
-/// encode_receipt（编码设备回执）：回执长度上限与请求相同。
-pub fn encode_receipt(receipt: &DeviceControlReceipt) -> Result<Vec<u8>, String> {
-    receipt.validate().map_err(str::to_owned)?;
-    let bytes = serde_json::to_vec(receipt).map_err(|_| "设备回执无法编码".to_owned())?;
-    if bytes.len() > MAX_CONTROL_BYTES {
-        return Err("设备回执过大".into());
-    }
-    Ok(bytes)
-}
-
-/// decode_receipt（解码设备回执）：拒绝超长、未知字段和不对应的未知结果负载。
-pub fn decode_receipt(bytes: &[u8]) -> Result<DeviceControlReceipt, String> {
-    if bytes.is_empty() || bytes.len() > MAX_CONTROL_BYTES {
-        return Err("设备回执长度无效".into());
-    }
-    let receipt: DeviceControlReceipt = serde_json::from_slice(bytes)
-        .map_err(|_| "设备回执不是有效 JSON（结构化数据）".to_owned())?;
-    receipt.validate().map_err(str::to_owned)?;
-    Ok(receipt)
-}
 
 /// encode_frame（编码帧）：头部与负载按计划使用大端长度及二进制采样。
 pub fn encode_frame(header: &MediaHeader, payload: &[u8]) -> Result<Vec<u8>, String> {
@@ -807,17 +440,7 @@ mod tests {
             protected_interruption_available: true,
             reverse_generation: 4,
             error: NullableMetadata(None),
-            fields: [
-                ("state".into(), "AEC、降噪与 VAD 健康状态".into()),
-                ("near_end_voice".into(), "近端 VAD 判断汇总".into()),
-                (
-                    "protected_interruption_available".into(),
-                    "是否允许受保护打断".into(),
-                ),
-                ("reverse_generation".into(), "播放参考格式代次".into()),
-                ("error".into(), "前处理故障摘要".into()),
-            ]
-            .into(),
+            fields: Default::default(),
         }
     }
 
@@ -835,6 +458,7 @@ mod tests {
             sample_count: 320,
             device_time_us: 20_000,
             audio_codec: AudioCodec::Pcm,
+            source_pcm_all_zero: false,
             discontinuity_before: false,
             audio_processing: audio_processing(),
         }
@@ -881,148 +505,12 @@ mod tests {
         }
     }
 
-    fn control_request() -> DeviceControlRequest {
-        DeviceControlRequest {
-            protocol_version: 1,
-            device_id: "设备-B".into(),
-            core_session_id: "core".into(),
-            connection_generation: 2,
-            executor_generation: 3,
-            request_id: "request-1".into(),
-            task_id: Some("task-1".into()),
-            command: PlaybackCommand::PrepareReplacement(PrepareReplacementArgs {
-                playback_key: Some("playback-1".into()),
-                max_ms: 600,
-            }),
-        }
-    }
 
-    fn replacement_receipt() -> DeviceControlReceipt {
-        DeviceControlReceipt {
-            protocol_version: 1,
-            device_id: "设备-B".into(),
-            core_session_id: "core".into(),
-            connection_generation: 2,
-            executor_generation: 3,
-            request_id: "request-1".into(),
-            receipt_sequence: 8,
-            status: PlaybackControlStatus::Completed,
-            precision: ReceiptPrecision::DeviceTime,
-            result: Some(PlaybackControlResult::Replacement(
-                PlaybackReplacementReceipt {
-                    replacement_id: "replacement-1".into(),
-                    reason: "early_handoff".into(),
-                    started_device_time_us: 20_000,
-                    finished_device_time_us: 220_000,
-                    events_device_time_us: [("old_audio_silenced".into(), 220_000)].into(),
-                    attenuated_range_ms: [0, 200],
-                    snapshot: PlaybackSnapshotReceipt {
-                        playback_key: Some("playback-1".into()),
-                        enqueued_ms: 500,
-                        played_ms: 300,
-                        buffered_ms: 0,
-                        output_estimated_ms: 300,
-                        started: true,
-                        device_time_us: 220_000,
-                        precision: ReceiptPrecision::DeviceTime,
-                    },
-                },
-            )),
-            error: None,
-        }
-    }
 
-    #[test]
-    fn playback_control_requests_round_trip_with_generation_and_ticket_identity() {
-        let request = control_request();
-        let encoded = encode_control(&request).unwrap();
-        let decoded = decode_control(&encoded).unwrap();
-        assert_eq!(decoded, request);
-        assert!(String::from_utf8(encoded).unwrap().contains("replacement"));
-    }
 
-    #[test]
-    fn playback_pause_resume_requests_and_confirmed_state_receipts_round_trip() {
-        for command in [
-            PlaybackCommand::Pause(PlaybackKeyArgs {
-                playback_key: "playback-1".into(),
-            }),
-            PlaybackCommand::Resume(PlaybackKeyArgs {
-                playback_key: "playback-1".into(),
-            }),
-        ] {
-            let mut request = control_request();
-            request.command = command;
-            assert_eq!(
-                decode_control(&encode_control(&request).unwrap()).unwrap(),
-                request
-            );
-        }
-        let mut receipt = replacement_receipt();
-        receipt.result = Some(PlaybackControlResult::State(PlaybackStateReceipt {
-            playback_key: "playback-1".into(),
-            paused: true,
-        }));
-        assert_eq!(
-            decode_receipt(&encode_receipt(&receipt).unwrap()).unwrap(),
-            receipt
-        );
-    }
 
-    #[test]
-    fn playback_receipt_round_trip_preserves_device_time_and_unknown_status() {
-        let receipt = replacement_receipt();
-        let encoded = encode_receipt(&receipt).unwrap();
-        assert_eq!(decode_receipt(&encoded).unwrap(), receipt);
-        let mut unknown = receipt;
-        unknown.status = PlaybackControlStatus::Unknown;
-        unknown.precision = ReceiptPrecision::Unknown;
-        unknown.result = None;
-        assert_eq!(
-            decode_receipt(&encode_receipt(&unknown).unwrap()).unwrap(),
-            unknown
-        );
-    }
 
-    #[test]
-    fn replacement_prepare_receipt_returns_only_ticket_and_snapshot_data() {
-        let mut receipt = replacement_receipt();
-        receipt.result = Some(PlaybackControlResult::ReplacementPrepared(
-            PlaybackReplacementTicketReceipt {
-                replacement_id: "replacement-2".into(),
-                old_playback_key: Some("playback-1".into()),
-                prepared_device_time_us: 15_000,
-                snapshot: PlaybackSnapshotReceipt {
-                    playback_key: Some("playback-1".into()),
-                    enqueued_ms: 500,
-                    played_ms: 100,
-                    buffered_ms: 400,
-                    output_estimated_ms: 100,
-                    started: true,
-                    device_time_us: 15_000,
-                    precision: ReceiptPrecision::DeviceTime,
-                },
-            },
-        ));
-        let decoded = decode_receipt(&encode_receipt(&receipt).unwrap()).unwrap();
-        assert_eq!(decoded, receipt);
-        let json = String::from_utf8(encode_receipt(&receipt).unwrap()).unwrap();
-        assert!(!json.contains("transition"));
-        assert!(json.contains("prepared_device_time_us"));
-    }
 
-    #[test]
-    fn control_messages_reject_oversized_input_unknown_fields_and_invalid_generations() {
-        assert!(decode_control(&vec![b'x'; MAX_CONTROL_BYTES + 1]).is_err());
-        let mut request = control_request();
-        request.connection_generation = 0;
-        assert!(encode_control(&request).is_err());
-        let unknown_field = br#"{"protocol_version":1,"device_id":"B","core_session_id":"core","connection_generation":1,"executor_generation":1,"request_id":"r","task_id":null,"command":{"operation":"wait_replacement","arguments":{"replacement_id":"x","extra":1}}}"#;
-        assert!(decode_control(unknown_field).is_err());
-        let mut receipt = replacement_receipt();
-        receipt.status = PlaybackControlStatus::Unknown;
-        assert!(encode_receipt(&receipt).is_err());
-    }
 
     #[test]
     fn frame_round_trip_preserves_binary_and_unicode() {
@@ -1042,6 +530,9 @@ mod tests {
         let (decoded, _) = decode_frame(&encoded).unwrap();
         assert_eq!(decoded.audio_processing, header.audio_processing);
         assert_eq!(decoded.audio_processing.reverse_generation, 4);
+        let length = u32::from_be_bytes(encoded[..4].try_into().unwrap()) as usize;
+        let wire: serde_json::Value = serde_json::from_slice(&encoded[4..4 + length]).unwrap();
+        assert!(wire["audio_processing"].get("fields").is_none());
     }
 
     #[test]
@@ -1134,7 +625,7 @@ mod tests {
     #[test]
     fn client_tts_audio_frame_decoder_rejects_unknown_header_fields() {
         let header = serde_json::json!({
-            "protocol_version":4,"direction":"tts_audio","device_id":"device-a",
+            "protocol_version":7,"direction":"tts_audio","device_id":"device-a",
             "core_session_id":"core-a","connection_generation":2,"executor_generation":3,
             "interaction_generation":4,"stream_id":"media-a","task_id":"speech-a",
             "request_id":"tts-request-a","sequence":0,"start_sample":0,
@@ -1178,7 +669,7 @@ mod tests {
     }
 
     #[test]
-    fn playback_pcm_frame_accepts_legacy_header_without_codec_tag() {
+    fn playback_pcm_frame_defaults_to_pcm_without_codec_tag() {
         let header = serde_json::to_value(playback_header()).unwrap();
         let mut header = header.as_object().unwrap().clone();
         header.remove("audio_codec");
@@ -1205,7 +696,7 @@ mod tests {
         header.sample_count = 321;
         assert!(encode_playback_frame(&header, &payload).is_err());
         let encoded = serde_json::json!({
-            "protocol_version":4,"direction":"playback","device_id":"device-a",
+            "protocol_version":7,"direction":"playback","device_id":"device-a",
             "delivery_device_id":"device-a","core_session_id":"core-a",
             "connection_generation":2,"executor_generation":3,"interaction_generation":4,
             "stream_id":"media-a","playback_key":"speech-a","sequence":0,
@@ -1222,16 +713,35 @@ mod tests {
 
     #[test]
     fn python_json_header_is_accepted_and_duplicate_fields_rejected() {
-        let json = r#"{"protocol_version":4,"device_id":"B","core_session_id":"core","connection_generation":1,"executor_generation":1,"interaction_generation":1,"stream_id":"s","sequence":0,"start_sample":0,"sample_count":1,"device_time_us":0,"discontinuity_before":false,"audio_processing":{"state":"ready","near_end_voice":false,"protected_interruption_available":true,"reverse_generation":0,"error":null,"fields":{"state":"AEC、降噪与 VAD 健康状态","near_end_voice":"近端 VAD 判断汇总","protected_interruption_available":"是否允许受保护打断","reverse_generation":"播放参考格式代次","error":"前处理故障摘要"}}}"#;
+        let json = r#"{"protocol_version":7,"device_id":"B","core_session_id":"core","connection_generation":1,"executor_generation":1,"interaction_generation":1,"stream_id":"s","sequence":0,"start_sample":0,"sample_count":1,"device_time_us":0,"discontinuity_before":false,"audio_processing":{"state":"ready","near_end_voice":false,"protected_interruption_available":true,"reverse_generation":0,"error":null,"fields":{"state":"AEC、降噪与 VAD 健康状态","near_end_voice":"近端 VAD 判断汇总","protected_interruption_available":"是否允许受保护打断","reverse_generation":"播放参考格式代次","error":"前处理故障摘要"}}}"#;
         let mut message = (json.len() as u32).to_be_bytes().to_vec();
         message.extend_from_slice(json.as_bytes());
         message.extend_from_slice(&[0, 0]);
         assert_eq!(decode_frame(&message).unwrap().0.stream_id, "s");
-        let repeated = r#"{"protocol_version":4,"protocol_version":4,"device_id":"B","core_session_id":"core","connection_generation":1,"executor_generation":1,"interaction_generation":1,"stream_id":"s","sequence":0,"start_sample":0,"sample_count":1,"device_time_us":0,"discontinuity_before":false,"audio_processing":{"state":"ready","near_end_voice":false,"protected_interruption_available":true,"reverse_generation":0,"error":null,"fields":{"state":"AEC、降噪与 VAD 健康状态","near_end_voice":"近端 VAD 判断汇总","protected_interruption_available":"是否允许受保护打断","reverse_generation":"播放参考格式代次","error":"前处理故障摘要"}}}"#;
+        let repeated = r#"{"protocol_version":7,"protocol_version":7,"device_id":"B","core_session_id":"core","connection_generation":1,"executor_generation":1,"interaction_generation":1,"stream_id":"s","sequence":0,"start_sample":0,"sample_count":1,"device_time_us":0,"discontinuity_before":false,"audio_processing":{"state":"ready","near_end_voice":false,"protected_interruption_available":true,"reverse_generation":0,"error":null,"fields":{"state":"AEC、降噪与 VAD 健康状态","near_end_voice":"近端 VAD 判断汇总","protected_interruption_available":"是否允许受保护打断","reverse_generation":"播放参考格式代次","error":"前处理故障摘要"}}}"#;
         let mut malformed = (repeated.len() as u32).to_be_bytes().to_vec();
         malformed.extend_from_slice(repeated.as_bytes());
         malformed.push(1);
         assert!(decode_frame(&malformed).is_err());
+    }
+
+    #[test]
+    fn exact_zero_fact_is_optional_and_strictly_typed_on_the_original_opus_span() {
+        let mut h=header();h.audio_codec=AudioCodec::Opus;
+        let absent=encode_frame(&h,&[1,2,3]).unwrap();
+        assert!(!decode_frame(&absent).unwrap().0.source_pcm_all_zero);
+        h.source_pcm_all_zero=true;
+        let packet=encode_frame(&h,&[1,2,3]).unwrap();
+        assert!(decode_frame(&packet).unwrap().0.source_pcm_all_zero);
+        for bad in [serde_json::json!(1),serde_json::Value::Null,serde_json::json!("true")] {
+            let mut value=serde_json::to_value(&h).unwrap();value["source_pcm_all_zero"]=bad;
+            let json=serde_json::to_vec(&value).unwrap();let mut packet=(json.len() as u32).to_be_bytes().to_vec();packet.extend(json);packet.push(1);
+            assert!(decode_frame(&packet).is_err());
+        }
+        h.audio_codec=AudioCodec::Pcm;
+        assert!(encode_frame(&h,&[0;640]).is_err());
+        h.source_pcm_all_zero=false;h.protocol_version=6;
+        assert!(encode_frame(&h,&[0;640]).is_err());
     }
 
     #[test]

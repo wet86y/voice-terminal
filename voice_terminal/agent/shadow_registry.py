@@ -1,40 +1,93 @@
-"""Voice-facing catalog for the fixed Shadow wake action."""
+"""Voice-facing catalog for Shadow, approvals, and session actions."""
 from __future__ import annotations
 
+from voice_terminal.dsh.approvals import APPROVAL_ACTION
 from voice_terminal.shadow_agent.contracts import request_shadow_action_definition
 from .listening import LISTENING_ACTION
 from copy import deepcopy
+import asyncio
+from voice_terminal.session.reference_materials import ReferenceMaterials
 
 
 class VoiceShadowRegistry:
-    """Expose only a content-free wake when the runtime is available."""
+    """Publish action definitions for the capabilities attached to this session."""
 
-    def __init__(self, *, available: bool, capture_service=None, supports_images=False) -> None:
+    def __init__(self, *, available: bool, capture_service=None, supports_images=False, research_port=None, observation_service=None) -> None:
         self.available = available
         self.capture_service = capture_service
         self.supports_images = supports_images
+        self.research_port = research_port  # research_port（独立研究模块转发端口）。
+        self.reference_materials = research_port.reference_materials if research_port is not None else ReferenceMaterials()
+        self._research_task = None
+        self.approval_context = None
+        self.approval_resolver = None
+        self.observation_service = observation_service
 
     def begin_turn(self, _episode_id: str) -> None:
-        return None
+        if self.research_port is not None and self._research_task is None:
+            self._research_task = asyncio.create_task(self.research_port.start_reference_materials(), name="research-initial-snapshot")
 
     def cancel_turn(self, _episode_id: str) -> None:
         return None
 
     def close(self) -> None:
-        return None
+        if self._research_task is not None:
+            self._research_task.cancel()
 
     def action_definitions(self) -> list[dict]:
         result = [request_shadow_action_definition()] if self.available else []
         result.append(deepcopy(LISTENING_ACTION))
+        if self.approval_resolver is not None:
+            result.append(deepcopy(APPROVAL_ACTION))
+        if self.available:
+            result.append({"name": "read_research_card", "description": "按 reference_materials（资料槽）中的编号和修订读取一页额外正文。仅在摘要不足且 has_body=true（有正文）时按需读取。结果进入历史，就绪后自动安排一次后续评估，无需为阅读另加 continue_listening（持续倾听）。只读取已有卡片，创建和管理交给后台；取得正文后再据实回答。",
+                "parameters": {"type": "object", "properties": {
+                    "id": {"type": "string", "minLength": 1, "maxLength": 200, "description": "id（卡片编号）：来自研究目录。"},
+                    "revision": {"type": "integer", "minimum": 1, "description": "revision（目录修订号）：分页时保持一致。"},
+                    "offset": {"type": "integer", "minimum": 0, "description": "offset（正文起点）：首次为0。"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 2500, "description": "limit（本页字符数）：最多2500。"}},
+                    "required": ["id", "revision", "offset", "limit"], "additionalProperties": False}})
         if self.supports_images:
-            result.append({"name": "capture_screen", "description": "按用户需求观察当前前台应用屏幕，返回全局与局部双图；收到截图本身不构成再次截屏理由。",
-                "parameters": {"type": "object", "properties": {"request": {"type": "boolean", "const": True, "description": "请求执行标记，固定为真"}},
-                               "required": ["request"], "additionalProperties": False}})
+            request = {"request": {"type": "boolean", "const": True, "description": "请求执行标记，固定为真"}}
+            target = {"target": {"type": "string", "minLength": 1, "maxLength": 512, "description": "desktop（全局）或唯一完整窗口标题"}}
+            result.append({"name": "capture_screen", "description": "默认截取鼠标所在屏幕的同帧全局图与局部图，指定唯一完整窗口标题时返回该窗口原图。",
+                "parameters": {"anyOf": [{"type": "object", "properties": fields, "required": list(fields),
+                                         "additionalProperties": False} for fields in (request, {**request, **target})]}})
+        if self.observation_service is not None:
+            from ..screen_observation.queries import action_definitions
+            result.extend(action_definitions())
         return result
 
     def service_status(self, name: str) -> str:
+        if name == "resolve_approvals":
+            return "READY" if self.approval_resolver is not None else "DISABLED"
+        if name == "read_research_card":
+            return "READY" if self.research_catalog.get("enabled") else "DISABLED"
+        if name == "screen_companion":
+            return "READY" if self.observation_service is not None and self.observation_service.enabled and self.supports_images else "DISABLED"
+        if name == "read_interaction_originals":
+            return "READY" if self.observation_service is not None else "DISABLED"
+        if name in {"recall_observation", "record_observation_point"}:
+            cycle = self.observation_service.active_cycle() if self.observation_service is not None else None
+            if name == "recall_observation" and self.observation_service is not None:
+                return "READY" if self.observation_service.has_materials and self.supports_images else "DISABLED"
+            return "READY" if cycle is not None and self.supports_images else "DISABLED"
         if name == "continue_listening":
             return "READY"
         if name == "capture_screen":
             return "READY" if self.supports_images and self.capture_service and self.capture_service.available else "DISABLED"
         return "READY" if name == "request_shadow" and self.available else "DISABLED"
+
+    @property
+    def research_catalog(self):
+        return self.research_port.research_catalog if self.research_port is not None else {"enabled": False, "cards": []}
+
+    async def read_research(self, arguments: dict, request_id: str) -> dict:
+        if self.research_port is None:
+            raise RuntimeError("研究模块不可用")
+        return await self.research_port.research("operation", request_id=request_id,
+                                                 input={"action": "read", **arguments})
+
+    async def research_opportunity(self, request_id: str, reason: str, *, silent: bool = False) -> None:
+        if self.research_port is not None:
+            await self.research_port.research("opportunity", request_id=request_id, reason=reason, silent=silent)

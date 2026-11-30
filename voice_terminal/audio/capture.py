@@ -6,6 +6,7 @@ import time
 from typing import Any, Callable
 
 from .devices import resolve_device
+from .reference import CallbackClock
 from .ring_buffer import PcmRingBuffer
 from ..controller.turn_workspace import AudioFrame
 
@@ -40,6 +41,8 @@ class AudioCapture:
         self.input_device = input_device
         self.queue: asyncio.Queue[AudioFrame] = asyncio.Queue(maxsize=64)
         self._sample_position = 0
+        self._adc_clock = CallbackClock()
+        self._adc_latency: float | None = None
         self.ring_buffer = PcmRingBuffer(sample_rate * channels * 2 * ring_buffer_ms // 1000)
         self._stream: Any = None
         self._running = False
@@ -91,6 +94,7 @@ class AudioCapture:
                 return
 
     def _on_audio(self, indata: Any, _frames: int, _time: Any, status: Any) -> None:
+        now = time.perf_counter()
         if status:
             self.last_error = str(status)
             if self.last_error != self._last_status:
@@ -99,7 +103,12 @@ class AudioCapture:
         chunk = bytes(indata)
         if self.on_audio_frame:
             self.on_audio_frame(chunk)
-        frame = AudioFrame(chunk, self._sample_position, time.monotonic())
+        duration = len(chunk) / (2 * self.channels * self.sample_rate)
+        adc_at = self._adc_clock.start_of_block(
+            _time, "inputBufferAdcTime", now, duration,
+            -(self._adc_latency if self._adc_latency is not None else duration), bool(status),
+        )
+        frame = AudioFrame(chunk, self._sample_position, time.monotonic(), adc_at=adc_at)
         self._sample_position += len(chunk) // 2
         self._blocks_captured += 1
         self._bytes_captured += len(chunk)
@@ -151,6 +160,7 @@ class AudioCapture:
             import sounddevice as sd  # type: ignore
 
             self._clear_pending_frames()
+            self._adc_clock = CallbackClock()
             device = resolve_device(self.input_device, input_device=True)
             self.last_error = None
             self._blocks_captured = 0
@@ -176,6 +186,8 @@ class AudioCapture:
                 device=device,
                 callback=self._on_audio,
             )
+            latency = getattr(self._stream, "latency", None)
+            self._adc_latency = latency if isinstance(latency, (int, float)) and latency >= 0 else None
             self._stream.start()
             self._running = True
             logger.info("audio.capture_started")

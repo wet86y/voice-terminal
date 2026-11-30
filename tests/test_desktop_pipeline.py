@@ -290,19 +290,29 @@ def test_cargo_configuration_and_error_classification(pipeline_root, network, ex
     worker.write_text(textwrap.dedent(f"""
         import json,sys
         from pathlib import Path
-        counter=Path('.local/cargo-calls.txt')
-        calls=int(counter.read_text())+1 if counter.exists() else 1
-        counter.write_text(str(calls))
-        if '--config' in sys.argv:
-            value=Path(sys.argv[sys.argv.index('--config')+1]).read_text()
+        with Path('.local/cargo-calls.jsonl').open('a', encoding='utf-8') as log:
+            print(json.dumps(sys.argv[1:]), file=log)
+        if sys.argv[1:2] == ['--config']:
+            value=Path(sys.argv[2]).read_text()
             assert 'replace-with = "voice-mirror"' in value
             print({message!r},file=sys.stderr)
             sys.exit(1)
         print('Finished fixture build')
         """), encoding='utf-8')
     executable = sys.executable.replace("'", "''")
-    result = ps(root, f". ./scripts/download-sources.ps1; Invoke-SourceCargo -Executable '{executable}' -Arguments @('-X','utf8','{worker}')")
-    assert (root / '.local/cargo-calls.txt').read_text() == str(expected_calls)
+    worker_path = str(worker).replace("'", "''")
+    # A Cargo-shaped entry is needed so global flags do not become interpreter flags.
+    launcher = root / 'cargo-probe.ps1'
+    launcher.write_text(f"& '{executable}' -X utf8 '{worker_path}' @args\nexit $LASTEXITCODE\n", encoding='utf-8-sig')
+    args = ['test', '--', '--ignored']
+    result = ps(root, ". ./scripts/download-sources.ps1; "
+                     "Invoke-SourceCargo -Executable './cargo-probe.ps1' -Arguments @('test','--','--ignored')")
+    calls = [json.loads(line) for line in (root / '.local/cargo-calls.jsonl').read_text().splitlines()]
+    assert len(calls) == expected_calls
+    assert calls[0][0] == '--config'
+    assert calls[0][2:] == args
+    if network:
+        assert calls[1] == args
     assert (result.returncode == 0) is network, result.stdout + result.stderr
 
 

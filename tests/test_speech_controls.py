@@ -276,37 +276,56 @@ def test_minimax_explicit_controls_own_emotion_injection(legacy_mode):
 
 
 def test_local_formal_guidance_and_gain_are_frozen_per_new_synthesis():
-    from tests.test_audio_cpp_tts import _audio_event, _event, _fake_client, _response
+    from voice_terminal.tts.aniflive_audio_session import AnifLiveAudioSession
+    class Raw:
+        def __init__(self, voice_snapshot=None, **_kwargs):
+            self.queue = asyncio.Queue()
+            self.turn_id, self.voice_snapshot = 'turn', voice_snapshot
+            self.chunk_optimization, self.first_audio_wait_ms, self.gpu_max_performance = True, 0, False
+            self.audio_bytes_received, self.completed_segments, self.server_finished = 0, 0, False
+            self.first_audio_ready_at = self.first_audio_perf_at = 1.0
+        async def start(self): pass
+        async def send_text(self, text):
+            requests.append(text)
+            data = np.full(1600, 1000, dtype='<i2').tobytes()
+            self.audio_bytes_received += len(data)
+            await self.queue.put(data)
+        async def audio_chunks(self):
+            while True:
+                item = await self.queue.get()
+                if item is None:
+                    self.completed_segments, self.server_finished = 1, True
+                    return
+                yield item
+        async def finish(self): await self.queue.put(None)
+        async def close(self): pass
     async def scenario():
-        values = [SpeechControls("轻柔、安抚", volume=.6)]
-        requests = []
-        source = np.full(1600, 1000, dtype="<i2").tobytes()
-        def handler(request):
-            requests.append(json.loads(request.content))
-            # 模拟已提交请求进行期间收到下一次LLM（大语言模型）参数校准。
-            values[0] = SpeechControls("明快、带笑意", volume=1.4)
-            return _response(_audio_event(source), _event("speech.audio.done"), "data: [DONE]\n\n")
-        client = _fake_client(handler, native_sample_rate=48000)
-        session = client.session()
+        values = [SpeechControls('轻柔、安抚', volume=.6)]
+        voice = SimpleNamespace(style_description='')
+        client = SimpleNamespace(sample_rate=32000, session=lambda **kwargs: Raw(**kwargs))
+        session = AnifLiveAudioSession(client, Raw(voice_snapshot=voice))
         session.speech_control_reader = lambda: values[0]
         await session.start()
-        await session.send_text("第一句。")
-        first = await session.wait_for_segment(0)
-        await session.send_text("第二句。")
-        second = await session.wait_for_segment(1)
+        reader = asyncio.create_task(collect(session))
+        await session.send_text('第一句。')
+        values[0] = SpeechControls('明快、带笑意', volume=1.4)
+        await session.send_text('第二句。')
         await session.finish()
-        pcm = b"".join([chunk async for chunk in session.audio_chunks()])
-        assert requests[0]["input"] == "(轻柔、安抚)第一句。"
-        assert requests[1]["input"] == "(明快、带笑意)第二句。"
-        assert (first.text_chars, second.text_chars) == (4, 4)
-        assert first.end_received_bytes == len(source)
-        assert second.end_received_bytes == session.received_bytes == len(pcm)
-        assert np.frombuffer(pcm[:len(source)], dtype="<i2").tolist() == [600] * 1600
-        assert np.frombuffer(pcm[len(source):], dtype="<i2").tolist() == [1400] * 1600
+        pcm = await reader
+        # Current AnifLive sends literal text; expression belongs to its typed
+        # generation contract, never the retired inline VoxCPM prompt recipe.
+        assert requests == ['第一句。', '第二句。']
+        assert session.completed_segments == 2
+        assert session.received_bytes == session.audio_bytes_received == len(pcm)
+        assert np.frombuffer(pcm[:3200], dtype='<i2').tolist() == [600] * 1600
+        assert np.frombuffer(pcm[3200:], dtype='<i2').tolist() == [1400] * 1600
+        assert session.audio_transform_spans[0].output_end == 1600
         assert session.audio_transform_spans[-1].output_end * 2 == len(pcm)
-        assert session.voice_snapshot.style_description == ""
+        assert session.voice_snapshot.style_description == ''
         await session.close()
-        await client.close()
+    async def collect(session):
+        return b''.join([pcm async for pcm in session.audio_chunks()])
+    requests = []
     asyncio.run(scenario())
 
 

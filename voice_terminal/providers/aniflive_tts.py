@@ -314,17 +314,22 @@ class AnifLiveTtsClient:
                 await asyncio.gather(reader, return_exceptions=True)
             await session.close()
 
-    async def discard_prewarm(self, *, turn_id: str | None = None) -> None:
+    def discard_prewarm(self, *, turn_id: str | None = None):
         """discard_prewarm（取消预热）：只取消自己的预热会话，不使用服务全局取消。"""
         task = self._prewarm_task
-        if task is None or (turn_id is not None and self._prewarm_turn_id != turn_id):
-            return
-        if not task.done():
-            task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-        if self._prewarm_task is task:
+        if task is not None and (turn_id is None or self._prewarm_turn_id == turn_id):
             self._prewarm_task = None
             self._prewarm_turn_id = None
+            if not task.done():
+                task.cancel()
+        else:
+            task = None
+
+        async def finish():
+            if task is not None:
+                await asyncio.gather(task, return_exceptions=True)
+
+        return finish()
 
     def session(self, *, fresh: bool = False, turn_id: str | None = None, voice_snapshot=_CURRENT_REFERENCE, **_: Any) -> "AnifLiveTtsSession":
         del fresh

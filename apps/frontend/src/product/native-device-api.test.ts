@@ -7,6 +7,20 @@ afterEach(() => {
   Reflect.deleteProperty(window, '__TAURI_INTERNALS__')
 })
 
+describe('nativeDeviceApi.versionCheck（显式检查与普通准入）', () => {
+  it('显式调用保留真实检查缺省值，监督只给同一正式命令携带准入标记', async () => {
+    const response = { host_id: 'host-a', local_version: '1.1.1', remote_version: '1.1.1', comparison: 'same', can_sync: false, reason: null, fields: {} }
+    const invoke = vi.fn().mockResolvedValue(response)
+    window.__TAURI_INTERNALS__ = { invoke }
+    await expect(nativeDeviceApi.versionCheck()).resolves.toEqual(response)
+    await expect(nativeDeviceApi.versionCheck(true)).resolves.toEqual(response)
+    expect(invoke.mock.calls).toEqual([
+      ['device_version_check', undefined],
+      ['device_version_check', { admission: true }],
+    ])
+  })
+})
+
 describe('远程管理会话生命周期', () => {
   it('移除配对使用固定服务端编号，迟到管理状态不能复活已移除的会话', async () => {
     let complete!: (value: unknown) => void

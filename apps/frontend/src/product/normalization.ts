@@ -8,10 +8,18 @@ const SHADOW_REASONING_LEVELS = ['off', 'low', 'medium', 'high', 'max']
 
 export const MAX_WAKE_KEYWORDS = 5
 
+function normalizeObservation(value: unknown): NonNullable<ProductSettingsSnapshot['screen_observation']> {
+  const row = isRecord(value) ? value : {}
+  const number = (key: string, fallback: number) => typeof row[key] === 'number' ? row[key] as number : fallback
+  return { enabled: row.enabled === true, memory_window_seconds: number('memory_window_seconds', 600),
+    memory_limit_mib: number('memory_limit_mib', 50), archive_limit_mib: number('archive_limit_mib', 1024) }
+}
+
 export const DEFAULT_SETTINGS: ProductSettingsSnapshot = {
   schema_version: 20,
   audio_enhancements: { dual_pass: true, emotion: true, acoustic_events: true },
   screen_capture: { enabled: true, crop_width: 960, crop_height: 640, global_max_edge: 1920, app_overrides: [] },
+  screen_observation: { enabled: false, memory_window_seconds: 600, memory_limit_mib: 50, archive_limit_mib: 1024 },
   inference: { backend: 'deepseek' },
   tts: { backend: 'minimax', speech_control_enabled: true, local_model: 'minimax-female-shaonv-zh', online_model: 'speech-2.8-hd', online_voice_id: 'female-shaonv', gpu_max_performance: false, aniflive_chunk_optimization: true, aniflive_first_audio_wait_ms: 0 },
   wake: { enabled: false, keyword: 'hei claw', keyword_label: '', keywords: ['hei claw'], sensitivity: 75 },
@@ -106,6 +114,7 @@ export function normalizeSettings(value: unknown): ProductSettingsSnapshot {
       sensitivity: typeof wake.sensitivity === 'number' ? wake.sensitivity : DEFAULT_SETTINGS.wake.sensitivity,
     },
     screen_capture: isRecord(value.screen_capture) ? value.screen_capture as unknown as ProductSettingsSnapshot["screen_capture"] : DEFAULT_SETTINGS.screen_capture,
+    screen_observation: normalizeObservation(value.screen_observation),
     silence: {
       seconds: typeof silence.seconds === 'number' ? silence.seconds : 30,
       smart_turn_hard_silence_ms: typeof silence.smart_turn_hard_silence_ms === 'number'
@@ -188,6 +197,7 @@ export function updateSettingsFromResponse(settings: ProductSettingsSnapshot, re
   if (isRecord(candidate.audio_enhancements)) settings.audio_enhancements = { ...settings.audio_enhancements!, ...candidate.audio_enhancements }
   if (isRecord(candidate.inference)) settings.inference = candidate.inference as ProductSettingsSnapshot['inference']
   if (isRecord(candidate.screen_capture)) settings.screen_capture = candidate.screen_capture as unknown as ProductSettingsSnapshot["screen_capture"]
+  if (isRecord(candidate.screen_observation) && typeof candidate.screen_observation.enabled === 'boolean') settings.screen_observation = normalizeObservation({ ...settings.screen_observation, ...candidate.screen_observation })
   if (isRecord(candidate.wake)) Object.assign(settings.wake, candidate.wake)
   if (isRecord(candidate.silence)) Object.assign(settings.silence, candidate.silence)
   if (isRecord(candidate.quiet_hours)) settings.quiet_hours = { ...settings.quiet_hours, ...candidate.quiet_hours } as ProductSettingsSnapshot['quiet_hours']

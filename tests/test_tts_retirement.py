@@ -25,6 +25,8 @@ def test_legacy_local_settings_migrate_without_starting_a_worker():
         settings_path.write_text(json.dumps({"schema_version": 5, "tts": {"backend": "cosyvoice"}}), encoding="utf-8")
         product = ProductSettingsStore(path=settings_path, config=config)
         runtime = SessionRuntime(config, product_settings=product, runtime_data_dir=root / ".local")
+        assert runtime._tts_voice_root == (root / '.local' / 'tts').resolve()
+        assert runtime._local_tts_registry.data == (root / '.local').resolve()
         assert product.snapshot()["tts"]["backend"] == "minimax"
         assert json.loads(settings_path.read_text(encoding="utf-8"))["tts"]["backend"] == "minimax"
         assert not hasattr(runtime, "cosyvoice_worker")

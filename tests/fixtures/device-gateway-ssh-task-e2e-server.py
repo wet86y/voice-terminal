@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import importlib.util
 import json
 import os
@@ -108,6 +110,7 @@ async def main() -> None:
     from voice_terminal.audio.player import PcmPlayer
     from voice_terminal.devices.capture_router import SelectableCapturePort
 
+    latency_close = None
     try:
         test_case.runtime.device_trust_store.approve(device_id, public_key, trusted_at_ms=1_000)
         decoded_opus_frames: list[bytes] = []
@@ -168,52 +171,25 @@ async def main() -> None:
         )
         test_case.runtime.player = player
 
-        async def dispatch_stop() -> JSONResponse:
-            if "stop_task" in state:
-                raise HTTPException(status_code=409, detail="停止任务已派发。")
-            from voice_terminal.devices.playback import RemotePlaybackTransactions
-
+        async def dispatch_task() -> JSONResponse:
+            if "task" in state:
+                raise HTTPException(status_code=409, detail="普通任务已派发。")
             router = test_case.runtime.device_router
             if router is None or test_case.runtime.device_remote_sessions is None:
                 raise HTTPException(status_code=503, detail="远端设备任务路由未就绪。")
             connection = test_case.runtime.device_registry.connection(device_id)
             if connection is None or not connection.connected:
                 raise HTTPException(status_code=409, detail="Rust SSH 设备会话尚未注册。")
-            state["screen_task"] = asyncio.create_task(router.execute(
-                request_id="screen-while-stopping", device_id=device_id, operation="screen.capture_file",
-                arguments={}, timeout_seconds=15,
+            state["task"] = asyncio.create_task(router.execute(
+                request_id="task-channel-e2e", device_id=device_id, operation="notify",
+                arguments={"title": "Native task fixture", "body": "ordered task channel"},
+                timeout_seconds=15,
             ))
-            state["stop_task"] = asyncio.create_task(
-                RemotePlaybackTransactions(router, device_id, timeout_seconds=15)
-                .stop_and_snapshot_confirmed("speech-playback-e2e")
-            )
-            return JSONResponse({"result": "accepted", "fields": {"result": "停止任务已登记"}})
-
-        async def dispatch_replacement() -> JSONResponse:
-            if "replacement_task" in state:
-                raise HTTPException(status_code=409, detail="测试替换事务已登记。")
-            from types import SimpleNamespace
-            from voice_terminal.devices.playback import RemotePlaybackTransactions
-            from voice_terminal.devices import playback as playback_module
-            router = test_case.runtime.device_router
-            if router is None or test_case.runtime.device_remote_sessions is None:
-                raise HTTPException(status_code=503, detail="远端设备任务路由未就绪。")
-            connection = test_case.runtime.device_registry.connection(device_id)
-            if connection is None or not connection.connected:
-                raise HTTPException(status_code=409, detail="Rust SSH 设备会话尚未注册。")
-
-            request_ids = iter(("replace-a", "bind-a", "wait-a"))
-            playback_module.uuid4 = lambda: SimpleNamespace(hex=next(request_ids))
-
-            async def run_replacement() -> dict[str, object]:
-                transactions = RemotePlaybackTransactions(router, device_id, timeout_seconds=15)
-                ticket = await transactions.prepare_replacement_transaction("speech-old", max_ms=300)
-                bound = await transactions.bind_replacement_transaction(ticket, "speech-new")
-                result = await transactions.wait_replacement_transaction(ticket)
-                return {"ticket": ticket.to_dict(), "bound": bound, "result": result.to_dict()}
-
-            state["replacement_task"] = asyncio.create_task(run_replacement())
-            return JSONResponse({"result":"accepted","fields":{"result":"替换事务已登记"}})
+            state["independent_task"] = asyncio.create_task(router.execute(
+                request_id="independent-file-query", device_id=device_id, operation="file.stat",
+                arguments={"path": str(test_case.root)}, timeout_seconds=15,
+            ))
+            return JSONResponse({"result": "accepted"})
 
         async def dispatch_receipt_reconciliation() -> JSONResponse:
             if "receipt_reconciliation_task" in state:
@@ -225,11 +201,28 @@ async def main() -> None:
             state["receipt_reconciliation_request_id"] = request_id
             state["receipt_reconciliation_task"] = asyncio.create_task(router.execute(
                 request_id=request_id, device_id=device_id,
-                operation="playback.pause",
-                arguments={"playback_key":"speech-reconcile-e2e"}, timeout_seconds=30,
+                operation="notify",
+                arguments={"title":"Receipt fixture","body":"receipt-reconcile-e2e"}, timeout_seconds=30,
             ))
             return JSONResponse({"result":"accepted","task_id":request_id,
                 "fields":{"result":"测试原任务已登记","task_id":"固定测试任务编号"}})
+
+        async def dispatch_file_receipt_reconciliation() -> JSONResponse:
+            """Exercise the current ordinary-task executor with an isolated readonly file."""
+            if "receipt_reconciliation_task" in state:
+                raise HTTPException(status_code=409, detail="回执恢复任务已登记。")
+            router = test_case.runtime.device_router
+            if router is None:
+                raise HTTPException(status_code=503, detail="设备任务台账未就绪。")
+            probe = test_case.root / "receipt-probe.txt"
+            probe.write_bytes(b"receipt-a")
+            request_id = "receipt-reconcile-e2e"
+            state["receipt_reconciliation_request_id"] = request_id
+            state["receipt_reconciliation_task"] = asyncio.create_task(router.execute(
+                request_id=request_id, device_id=device_id, operation="file.stat",
+                arguments={"path":str(probe.resolve())}, timeout_seconds=30,
+            ))
+            return JSONResponse({"result":"accepted","task_id":request_id})
 
         async def receipt_reconciliation_status() -> JSONResponse:
             task = state.get("receipt_reconciliation_task")
@@ -251,42 +244,17 @@ async def main() -> None:
                 "fields":{"state":"原持久任务状态","task_id":"原持久任务编号",
                           "result":"原任务结果","run_id":"原权威核心运行编号"}})
 
-        async def replacement_status() -> JSONResponse:
-            task = state.get("replacement_task")
+        async def task_status() -> JSONResponse:
+            task = state.get("task")
             if task is None:
-                raise HTTPException(status_code=404, detail="尚无测试替换事务。")
+                raise HTTPException(status_code=404, detail="尚无普通任务。")
             if not task.done():
-                return JSONResponse({"state":"pending","fields":{"state":"替换事务状态"}}, status_code=202)
+                return JSONResponse({"state": "pending"}, status_code=202)
             try:
-                value = task.result()
+                record = task.result()
             except Exception as error:
-                return JSONResponse({"state":"unknown","error":str(error),
-                    "fields":{"state":"替换事务状态","error":"替换事务失败或结果未知原因"}}, status_code=500)
-            return JSONResponse({"state":"succeeded","replacement":value,
-                "fields":{"state":"替换事务状态","replacement":"原替换编号的票据、绑定与结算回执"}})
-
-        async def stop_status() -> JSONResponse:
-            task = state.get("stop_task")
-            if task is None:
-                raise HTTPException(status_code=404, detail="尚无停止任务。")
-            if not task.done():
-                return JSONResponse({"state": "pending", "fields": {"state": "停止任务状态"}}, status_code=202)
-            try:
-                snapshot = task.result()
-            except Exception as error:
-                return JSONResponse({"state": "failed", "error": str(error),
-                                     "fields": {"state": "停止任务状态", "error": "停止任务失败原因"}},
-                                    status_code=500)
-            return JSONResponse({"state": "succeeded", "snapshot": {
-                "playback_key": snapshot.key,
-                "enqueued_ms": snapshot.enqueued_ms,
-                "played_ms": snapshot.played_ms,
-                "buffered_ms": snapshot.buffered_ms,
-                "output_estimated_ms": snapshot.output_estimated_ms,
-                "started": snapshot.started,
-                "device_time_us": snapshot.device_time_us,
-                "precision": snapshot.precision,
-            }, "fields": {"state": "停止任务状态", "snapshot": "原播放键的设备快照"}})
+                return JSONResponse({"state": "failed", "error": str(error)}, status_code=500)
+            return JSONResponse({"state": record.status, "result": record.result})
 
         async def device_generation() -> JSONResponse:
             return JSONResponse({"generation": test_case.runtime.device_registry.generation,
@@ -303,6 +271,46 @@ async def main() -> None:
         async def session_poll_count() -> JSONResponse:
             return JSONResponse({"count": int(state.get("session_poll_count", 0)),
                                  "fields": {"count": "隔离测试服务收到的设备任务轮询请求数"}})
+
+        async def prepare_stream_files() -> JSONResponse:
+            from voice_terminal.devices.file_transfer import MAX_CHUNK_BYTES, device_file_transfer_id
+
+            connection = test_case.runtime.device_registry.connection(device_id)
+            if connection is None or not connection.connected:
+                raise HTTPException(409, "须先登记测试设备。")
+            store = test_case.runtime.device_file_transfer_store
+            binding = dict(device_id=device_id, connection_generation=connection.connection_generation,
+                           executor_generation=connection.executor_generation)
+            paths = test_case.root / "business-stream-client"
+            paths.mkdir()
+            source = paths / "source.bin"
+            source.write_bytes(b"u" * (2 * 1024 * 1024 + 7))
+            download = b"d" * (2 * 1024 * 1024 + 17)
+            digest = hashlib.sha256(download).hexdigest()
+            ids = {name: device_file_transfer_id(connection, name) for name in ("stream-upload", "stream-screen", "stream-download")}
+            store.prepare_device_upload(**binding, transfer_id=ids["stream-upload"], expected_bytes=source.stat().st_size)
+            store.prepare_screen_upload(**binding, transfer_id=ids["stream-screen"])
+            target = paths / "download.bin"
+            store.prepare_core_upload(**binding, transfer_id=ids["stream-download"], expected_bytes=len(download),
+                                      expected_sha256=digest, target_path=str(target))
+            for offset in range(0, len(download), MAX_CHUNK_BYTES):
+                store.append_core_chunk(**binding, transfer_id=ids["stream-download"], offset=offset,
+                    data_base64=base64.b64encode(download[offset:offset + MAX_CHUNK_BYTES]).decode())
+            store.finish_core_upload(**binding, transfer_id=ids["stream-download"], expected_bytes=len(download), expected_sha256=digest)
+            state["stream_files"] = (binding, ids)
+            return JSONResponse({"ids": ids, "source": str(source), "target": str(target), "download_sha256": digest})
+
+        async def verify_stream_files() -> JSONResponse:
+            binding, ids = state["stream_files"]
+            store = test_case.runtime.device_file_transfer_store
+            upload = b"u" * (2 * 1024 * 1024 + 7)
+            ready = store.verify_device_upload(**binding, transfer_id=ids["stream-upload"], expected_bytes=len(upload),
+                                               expected_sha256=hashlib.sha256(upload).hexdigest())
+            screen = b"s" * 8192
+            received = store.consume_screen_upload(**binding, transfer_id=ids["stream-screen"], expected_bytes=len(screen),
+                                                   expected_sha256=hashlib.sha256(screen).hexdigest())
+            assert received == screen
+            return JSONResponse({"upload_ready": ready["state"] == "ready", "screen_bytes": len(received)})
 
         async def enqueue_tts() -> JSONResponse:
             if "tts_task" in state:
@@ -347,18 +355,24 @@ async def main() -> None:
                 control_server.should_exit = True
             return JSONResponse({"result": "stopping", "fields": {"result": "仅测试服务的退出状态"}})
 
+        latency_spec = importlib.util.spec_from_file_location("device_latency_fixture", Path(__file__).with_name("device-gateway-latency.py"))
+        latency_module = importlib.util.module_from_spec(latency_spec)
+        latency_spec.loader.exec_module(latency_module)
+        latency_close = latency_module.install(control_app, test_case.runtime, test_case.root, device_id)
+
         control_app.add_api_route("/__test__/pairing-open", pairing_open, methods=["POST"])
         control_app.add_api_route("/__test__/pairing-approve", pairing_approve, methods=["POST"])
         control_app.add_api_route("/__test__/pairing-revoke", pairing_revoke, methods=["POST"])
-        control_app.add_api_route("/__test__/dispatch-stop", dispatch_stop, methods=["POST"])
-        control_app.add_api_route("/__test__/stop-status", stop_status, methods=["GET"])
-        control_app.add_api_route("/__test__/dispatch-replacement", dispatch_replacement, methods=["POST"])
-        control_app.add_api_route("/__test__/replacement-status", replacement_status, methods=["GET"])
+        control_app.add_api_route("/__test__/dispatch-task", dispatch_task, methods=["POST"])
+        control_app.add_api_route("/__test__/task-status", task_status, methods=["GET"])
         control_app.add_api_route("/__test__/dispatch-receipt-reconciliation", dispatch_receipt_reconciliation, methods=["POST"])
+        control_app.add_api_route("/__test__/dispatch-file-receipt-reconciliation", dispatch_file_receipt_reconciliation, methods=["POST"])
         control_app.add_api_route("/__test__/receipt-reconciliation-status", receipt_reconciliation_status, methods=["GET"])
         control_app.add_api_route("/__test__/device-generation", device_generation, methods=["GET"])
         control_app.add_api_route("/__test__/media-capture-status", media_capture_status, methods=["GET"])
         control_app.add_api_route("/__test__/session-poll-count", session_poll_count, methods=["GET"])
+        control_app.add_api_route("/__test__/stream-files-prepare", prepare_stream_files, methods=["POST"])
+        control_app.add_api_route("/__test__/stream-files-verify", verify_stream_files, methods=["GET"])
         control_app.add_api_route("/__test__/tts-enqueue", enqueue_tts, methods=["POST"])
         control_app.add_api_route("/__test__/tts-status", tts_status, methods=["GET"])
         control_app.add_api_route("/__test__/shutdown", shutdown, methods=["POST"])
@@ -370,22 +384,24 @@ async def main() -> None:
         state["control_server"] = control_server
         await asyncio.gather(server.serve(), control_server.serve())
     finally:
-        pending = state.get("stop_task")
+        pending = state.get("task")
         if isinstance(pending, asyncio.Task) and not pending.done():
             pending.cancel()
             await asyncio.gather(pending, return_exceptions=True)
         pending_tts = state.get("tts_task")
+        independent = state.get("independent_task")
+        if isinstance(independent, asyncio.Task) and not independent.done():
+            independent.cancel()
+            await asyncio.gather(independent, return_exceptions=True)
         if isinstance(pending_tts, asyncio.Task) and not pending_tts.done():
             pending_tts.cancel()
             await asyncio.gather(pending_tts, return_exceptions=True)
-        pending_replacement = state.get("replacement_task")
-        if isinstance(pending_replacement, asyncio.Task) and not pending_replacement.done():
-            pending_replacement.cancel()
-            await asyncio.gather(pending_replacement, return_exceptions=True)
         pending_reconciliation = state.get("receipt_reconciliation_task")
         if isinstance(pending_reconciliation, asyncio.Task) and not pending_reconciliation.done():
             pending_reconciliation.cancel()
             await asyncio.gather(pending_reconciliation, return_exceptions=True)
+        if latency_close is not None:
+            await latency_close()
         if test_case.runtime.device_remote_sessions is not None:
             await test_case.runtime.device_remote_sessions.close_all()
         await capture_route.stop()

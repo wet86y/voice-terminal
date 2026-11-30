@@ -13,6 +13,53 @@ from voice_terminal.providers.minimax_tts import (
 )
 
 
+def test_retired_connection_does_not_block_new_prewarm_or_lose_its_owner():
+    async def scenario(transport):
+        client = MiniMaxTtsClient(base_url="https://example.invalid", websocket_path="/ws",
+            model="speech-2.8-hd", api_key="test", transport=transport, session_reuse=True)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def start(session):
+            session._started = True
+            session._socket = SimpleNamespace(close=AsyncMock())
+
+        old_cleanup = None
+        try:
+            with patch.object(MiniMaxTtsSession, "start", new=start):
+                await client.prewarm(turn_id="old-turn")
+                old = client.session(turn_id="old-turn")
+                close = old.close
+
+                async def delayed_close():
+                    entered.set()
+                    await release.wait()
+                    await close()
+
+                old.close = delayed_close
+                old_cleanup = asyncio.create_task(old.close())
+                await entered.wait()
+                client.detach_session(SimpleNamespace(provider_session=old))
+                ready = await asyncio.wait_for(client.prewarm(turn_id="new-turn"), .5)
+                new = client.session(turn_id="new-turn")
+                assert ready["status"] == "READY"
+                assert new is not old and not old_cleanup.done()
+                assert client.checkout_prewarm(new, "new-turn")
+                # A late old-owner detach cannot clear a successor's reusable pointer.
+                client.detach_session(old)
+                if transport == "websocket_bidi":
+                    assert client.session(turn_id="new-turn") is new
+                release.set()
+                await old_cleanup
+                await new.close()
+        finally:
+            release.set()
+            if old_cleanup is not None:
+                await old_cleanup
+            await client.close()
+    for transport in ("websocket", "websocket_bidi"):
+        asyncio.run(scenario(transport))
+
+
 class MiniMaxTtsAudioTests(unittest.TestCase):
     def test_decode_hex_audio_payload(self) -> None:
         self.assertEqual(MiniMaxTtsSession._decode_audio("0001feff1020"), b"\x00\x01\xfe\xff\x10\x20")
@@ -250,6 +297,40 @@ class MiniMaxTtsProtocolTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0)
             self.assertEqual(actual, b"".join(packets))
             self.assertTrue(cache.closed)
+        finally:
+            await session.close()
+
+    async def test_first_audio_ready_time_survives_cache_and_consumer_delay(self):
+        session = self.session_with_events([
+            {"data": {"audio": " "}},  # Hex whitespace decodes to no PCM.
+            {"data": {"audio": "01000200"}},
+            {"data": {"audio": "03000400"}},
+            {"event": "task_finished"},
+        ])
+        store_audio = session._store_audio
+        try:
+            self.assertIsNone(session.first_audio_ready_at)
+            with patch("voice_terminal.providers.minimax_tts.time") as clock:
+                clock.monotonic.return_value = 10.0
+
+                def delayed_store(pcm):
+                    if pcm:
+                        clock.monotonic.return_value = 20.0
+                    store_audio(pcm)
+
+                with patch.object(session, "_store_audio", side_effect=delayed_store):
+                    await session._receive_loop()
+                self.assertEqual(session.first_audio_ready_at, 10.0)
+                self.assertEqual(session._read_offset, 0)
+                clock.monotonic.return_value = 30.0
+                pcm = b"".join([chunk async for chunk in session.audio_chunks()])
+                self.assertEqual(pcm, b"\x01\x00\x02\x00\x03\x00\x04\x00")
+                self.assertEqual(session.first_audio_ready_at, 10.0)
+                clock.monotonic.assert_called_once()
+
+            session.bidi = True
+            session._reset_generation()
+            self.assertIsNone(session.first_audio_ready_at)
         finally:
             await session.close()
 

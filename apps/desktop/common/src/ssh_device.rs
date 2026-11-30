@@ -3,9 +3,8 @@
 //! 本模块只提供 SSH 主机验证、一次性密钥认证和到远端回环网关的受限
 //! HTTP（超文本传输协议）控制通道。不得回退到命令行 SSH、密码认证或未固定主机。
 
-use crate::device_file_channel::{
-    DeviceFileTransferBegin, FileTransferAuthorization, FILE_TRANSFER_GATEWAY_PATH,
-};
+#[cfg(test)]
+use crate::device_file_channel::FILE_TRANSFER_GATEWAY_PATH;
 use crate::device_management_contract::{
     RemoteManagementOpenRequest, RemoteManagementOpenResponse, RemoteManagementRequest,
     RemoteManagementResponse, DEVICE_MANAGEMENT_PROTOCOL_VERSION,
@@ -37,6 +36,7 @@ use std::{
 };
 use tokio::io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use zeroize::Zeroizing;
+use crate::business_channel::{BusinessChannel, BusinessChannelLease, BusinessChannelPool};
 
 pub const DEFAULT_GATEWAY_PORT: u16 = 18_765; // DEFAULT_GATEWAY_PORT（旧客户端 HTTP 请求地址的兼容端口；服务端按通道标记解析实际监听）。
 const CONTROL_BRIDGE_MARKER: &str = "voice-terminal-v1-control"; // CONTROL_BRIDGE_MARKER（受限 SSH 控制桥接标记）。
@@ -54,6 +54,8 @@ const REMOTE_DEVICE_OPERATIONS: &[&str] = &[
     "snapshot",
     "shot",
     "screen.capture_file",
+    "window.capture",
+    "observation.control",
     "tree",
     "click",
     "type",
@@ -81,14 +83,7 @@ const REMOTE_DEVICE_OPERATIONS: &[&str] = &[
     "file.stat",
     "file.sftp.upload",
     "file.sftp.download",
-    "playback.pause",
-    "playback.resume",
-    "playback.stop_and_snapshot",
-    "playback.prepare_replacement",
-    "playback.bind_replacement",
-    "playback.abort_replacement",
-    "playback.wait_replacement",
-]; // REMOTE_DEVICE_OPERATIONS（远端设备任务操作白名单）。
+]; // 普通设备任务格式白名单；未知操作不予接纳。
 
 /// SshDeviceTarget（SSH 目标）：只含可公开的主机身份与 SSH 登录名。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,8 +155,6 @@ pub struct RemoteDeviceSessionLease {
     pub connection_generation: u64, // connection_generation（主机授予的连接代次）。
     pub executor_generation: u64, // executor_generation（主机授予的执行器代次）。
     pub capabilities: Vec<String>, // capabilities（主机登记的设备能力）。
-    #[serde(default)]
-    pub separate_playback_tasks: bool, // separate_playback_tasks（主机支持独立播报控制轮询）。
 }
 
 /// DshConsoleLease（原生网页授权）：绑定当前 SSH 会话和服务端核心，不占用语音或桌面任务。
@@ -198,11 +191,39 @@ pub struct RemoteDeviceTaskPoll {
     pub task: Option<RemoteDeviceTask>, // task（本轮领取的任务；空值表示暂时无任务）。
 }
 
-/// RemoteDeviceTaskResult（远端执行结果）：只在辅助进程给出确定回执时提交。
+/// RemoteDeviceTaskResult（远端执行结果）：成功必须有设备证据，失败不推断副作用已结束。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RemoteDeviceTaskResult {
+    #[serde(skip)]
+    pub material: Option<RemoteTaskMaterial>, // 仅在任务执行器内传递，台账不保存字节或信道句柄。
     pub succeeded: bool,           // succeeded（辅助进程是否明确确认成功）。
     pub result: serde_json::Value, // result（有限 JSON 操作结果或明确错误）。
+}
+#[derive(Clone, PartialEq)]
+pub enum RemoteTaskMaterial {
+    Upload(Vec<u8>),
+    Download(Arc<crate::business_files::ReceivedFile>),
+}
+impl std::fmt::Debug for RemoteTaskMaterial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Upload(bytes) => f.debug_struct("Upload").field("bytes", &bytes.len()).finish(),
+            Self::Download(received) => f.debug_tuple("Download").field(received).finish(),
+        }
+    }
+}
+impl RemoteDeviceTaskResult {
+    pub fn with_material(bytes: Vec<u8>, mut result: serde_json::Value) -> Result<Self, String> {
+        use sha2::{Digest, Sha256};
+        if bytes.len() as u64 > crate::business_send::DELIVERY_BYTES || !result.is_object()
+            || !result["transfer_id"].as_str().is_some_and(valid_dsh_transfer_id) {
+            return Err("即时材料超过单次业务交付范围。".into());
+        }
+        result["bytes"] = serde_json::json!(bytes.len());
+        result["sha256"] = serde_json::json!(format!("{:x}", Sha256::digest(&bytes)));
+        result["path"] = serde_json::json!(format!("transfer:{}", result["transfer_id"].as_str().unwrap()));
+        Ok(Self { material: Some(RemoteTaskMaterial::Upload(bytes)), succeeded: true, result })
+    }
 }
 
 fn task_completion_payload(
@@ -228,10 +249,10 @@ fn bounded_task_receipt(
     }
     if matches!(
         task.operation.as_str(),
-        "windows" | "apps" | "snapshot" | "tree" | "shot" | "readText" | "readTable" | "displays"
+        "windows" | "apps" | "snapshot" | "tree" | "shot" | "window.capture" | "readText" | "readTable" | "displays"
             | "cursorPosition" | "file.list" | "file.read" | "file.stat"
     ) {
-        return Ok(RemoteDeviceTaskResult {
+        return Ok(RemoteDeviceTaskResult { material: None,
             succeeded: false,
             result: serde_json::json!({
                 "error":"只读设备结果超过单条控制回执容量，请缩小读取范围。",
@@ -278,6 +299,8 @@ struct DeviceGatewayChallenge {
 struct ConnectedDeviceSession {
     connection: SshDeviceConnection, // connection（已固定主机身份的 SSH 通道，只发送控制、媒体与文件标记）。
     management: tokio::sync::Mutex<Option<SshDeviceConnection>>, // management（独立管理连接的专用 SSH 通道，只发送管理标记）：同一连接混用标记会被复用共用的原始命令挤占。
+    control: tokio::sync::Mutex<Option<Arc<BusinessChannelPool>>>,
+    files: tokio::sync::Mutex<Option<(u64, u64, Arc<BusinessChannelPool>)>>,
     device_id: String,               // device_id（当前远端客户端稳定编号）。
     identity_credential_ref: String, // identity_credential_ref（产品设备签名身份引用）。
     transport_credential_ref: String, // transport_credential_ref（独立文件传输连接复用的凭据引用）。
@@ -291,6 +314,8 @@ struct ConnectedDeviceSession {
 impl ConnectedDeviceSession {
     /// close（关闭）：控制通道与独立管理通道分别结束；管理连接关闭失败不改写控制通道的结论。
     async fn close(&self) -> Result<(), String> {
+        if let Ok(mut slot) = self.control.try_lock() { if let Some(lane) = slot.take() { lane.close(); } }
+        if let Ok(mut slot) = self.files.try_lock() { if let Some((_, _, lane)) = slot.take() { lane.close(); } }
         let result = self.connection.close().await;
         let management = self.management.try_lock().ok().and_then(|mut slot| slot.take());
         if let Some(management) = management {
@@ -398,6 +423,20 @@ pub struct SshMediaChannel {
     pub downlink_encoder_pre_skip_samples: u32, // downlink_encoder_pre_skip_samples（下行 Opus 编码器预延迟样本数）。
     pub clock_uncertainty_us: Option<u64>, // clock_uncertainty_us（主机返回的设备时钟误差估计，微秒）。
     pub capture_active: bool,              // capture_active（主机当前是否已启动远端采集）。
+}
+
+/// 独立观察信道复用已经认证的 SSH 会话；关闭它不关闭主语音或控制会话。
+pub struct SshObservationChannel {
+    websocket: SshWebSocketStream,
+    owner: Arc<ConnectedDeviceSession>,
+    pub core_session_id: String,
+}
+pub struct SshObservationGuard { _owner: Arc<ConnectedDeviceSession> }
+impl SshObservationChannel {
+    pub fn into_parts(self) -> (SshMediaReader, SshMediaWriter, SshObservationGuard) {
+        let (reader,writer)=self.websocket.into_parts();
+        (reader,writer,SshObservationGuard{_owner:self.owner})
+    }
 }
 
 /// media_ready_codecs（就绪回执编码协商）：解析双方已签名约定的编解码参数。
@@ -652,6 +691,7 @@ pub fn media_clock_response(request: &serde_json::Value, device_receive_us: u64,
 pub struct SshMediaReader {
     stream: ReadHalf<Box<dyn AsyncDeviceStream>>, // stream（SSH WebSocket 只读半流）。
     closed: bool,                                 // closed（是否已读取对端关闭帧）。
+    maximum: usize,
 }
 
 impl SshMediaReader {
@@ -660,7 +700,7 @@ impl SshMediaReader {
         if self.closed {
             return Ok(SshMediaMessage::Closed);
         }
-        let (opcode, payload) = read_server_ws_frame(&mut self.stream).await?;
+        let (opcode, payload) = read_server_ws_frame_bounded(&mut self.stream, self.maximum).await?;
         match opcode {
             0x1 => String::from_utf8(payload)
                 .map(SshMediaMessage::Text)
@@ -681,23 +721,24 @@ impl SshMediaReader {
 pub struct SshMediaWriter {
     stream: WriteHalf<Box<dyn AsyncDeviceStream>>, // stream（SSH WebSocket 只写半流）。
     closed: bool,                                  // closed（是否已写入关闭帧）。
+    maximum: usize,
 }
 
 impl SshMediaWriter {
     /// send_text（发送控制消息）：用于时钟同步与有限控制指令。
     pub async fn send_text(&mut self, value: &str) -> Result<(), String> {
-        if self.closed || value.len() > MAX_MEDIA_MESSAGE_BYTES {
+        if self.closed || value.len() > self.maximum {
             return Err("SSH WebSocket 控制消息状态或长度无效。".into());
         }
-        write_client_ws_frame(&mut self.stream, 0x1, value.as_bytes()).await
+        write_client_ws_frame_bounded(&mut self.stream, 0x1, value.as_bytes(), self.maximum).await
     }
 
     /// send_binary（发送媒体负载）：按 RFC 6455 掩码后写入 SSH 通道。
     pub async fn send_binary(&mut self, value: &[u8]) -> Result<(), String> {
-        if self.closed || value.is_empty() || value.len() > MAX_MEDIA_MESSAGE_BYTES {
+        if self.closed || value.is_empty() || value.len() > self.maximum {
             return Err("SSH 媒体帧为空或超过 WebSocket 单消息上限。".into());
         }
-        write_client_ws_frame(&mut self.stream, 0x2, value).await
+        write_client_ws_frame_bounded(&mut self.stream, 0x2, value, self.maximum).await
     }
 
     /// send_pong（回应保活探测）：回显主机 Ping 负载，最大 125 字节。
@@ -755,10 +796,12 @@ impl SshWebSocketStream {
             SshMediaReader {
                 stream: self.reader,
                 closed: false,
+                maximum: MAX_MEDIA_MESSAGE_BYTES,
             },
             SshMediaWriter {
                 stream: self.writer,
                 closed: false,
+                maximum: MAX_MEDIA_MESSAGE_BYTES,
             },
         )
     }
@@ -813,14 +856,18 @@ async fn write_client_ws_frame<W: AsyncWrite + Unpin>(
     opcode: u8,
     payload: &[u8],
 ) -> Result<(), String> {
+    write_client_ws_frame_bounded(stream, opcode, payload, MAX_MEDIA_MESSAGE_BYTES).await
+}
+
+async fn write_client_ws_frame_bounded<W: AsyncWrite + Unpin>(stream: &mut W, opcode: u8, payload: &[u8], maximum: usize) -> Result<(), String> {
     if !matches!(opcode, 0x1 | 0x2 | 0x8 | 0x9 | 0xa)
-        || payload.len() > MAX_MEDIA_MESSAGE_BYTES
+        || payload.len() > maximum
         || (opcode >= 0x8 && payload.len() > 125)
     {
         return Err("WebSocket 客户端帧操作码或长度无效。".into());
     }
     let mask = rand::random::<[u8; 4]>();
-    let mut header = Vec::with_capacity(14);
+    let mut header = Vec::with_capacity(14 + payload.len());
     header.push(0x80 | opcode); // FIN=1（单片帧），保留位为 0。
     match payload.len() {
         length @ 0..=125 => header.push(0x80 | length as u8),
@@ -834,19 +881,15 @@ async fn write_client_ws_frame<W: AsyncWrite + Unpin>(
         }
     }
     header.extend_from_slice(&mask);
-    stream
-        .write_all(&header)
-        .await
-        .map_err(|_| "SSH WebSocket 帧头写入失败。".to_string())?;
-    let mut masked = Vec::with_capacity(payload.len());
-    masked.extend(
+    // 帧头与掩码后的内容使用同一次写入，避免为短帧额外生成一笔 SSH 数据包。
+    header.extend(
         payload
             .iter()
             .enumerate()
             .map(|(index, byte)| *byte ^ mask[index & 3]),
     );
     stream
-        .write_all(&masked)
+        .write_all(&header)
         .await
         .map_err(|_| "SSH WebSocket 帧负载写入失败。".to_string())?;
     stream
@@ -858,6 +901,10 @@ async fn write_client_ws_frame<W: AsyncWrite + Unpin>(
 async fn read_server_ws_frame<R: AsyncRead + Unpin>(
     stream: &mut R,
 ) -> Result<(u8, Vec<u8>), String> {
+    read_server_ws_frame_bounded(stream, MAX_MEDIA_MESSAGE_BYTES).await
+}
+
+async fn read_server_ws_frame_bounded<R: AsyncRead + Unpin>(stream: &mut R, maximum: usize) -> Result<(u8, Vec<u8>), String> {
     let mut prefix = [0_u8; 2];
     stream
         .read_exact(&mut prefix)
@@ -898,7 +945,7 @@ async fn read_server_ws_frame<R: AsyncRead + Unpin>(
         }
         _ => unreachable!(),
     };
-    if length > MAX_MEDIA_MESSAGE_BYTES as u64 || (opcode >= 0x8 && length > 125) {
+    if length > maximum as u64 || (opcode >= 0x8 && length > 125) {
         return Err("SSH WebSocket 服务端帧超过长度上限。".into());
     }
     let mut payload = vec![0_u8; length as usize];
@@ -1049,7 +1096,9 @@ fn encode_websocket_upgrade_request(
     validate_gateway_auth_headers(auth)?;
     if path_and_query.len() > 2048
         || !(path_and_query.starts_with("/v1/media?") || path_and_query.starts_with("/v1/voice?")
-            || path_and_query.starts_with("/v1/dsh-console?"))
+            || path_and_query.starts_with("/v1/dsh-console?")
+            || path_and_query.starts_with("/v1/observation?")
+            || path_and_query.starts_with("/v2/control?") || path_and_query.starts_with("/v2/files?"))
         || !path_and_query.bytes().all(|byte| {
             byte.is_ascii_alphanumeric()
                 || matches!(byte, b'/' | b'_' | b'-' | b'.' | b':' | b'?' | b'&' | b'=')
@@ -1607,6 +1656,7 @@ fn host_fingerprint_matches(server_public_key: &PublicKeyOrCertificate, expected
 
 fn device_ssh_client_config() -> client::Config {
     client::Config {
+        nodelay: true, // 小控制帧与截图容量通知直接发送，不等待 TCP 合包计时器。
         keepalive_interval: Some(Duration::from_secs(15)),
         keepalive_max: 3,
         ..Default::default()
@@ -1619,12 +1669,25 @@ pub struct SshDeviceConnection {
     target: SshDeviceTarget,                   // target（不可在会话中途替换的主机身份）。
     bridge_stderr: Arc<Mutex<Vec<u8>>>, // bridge_stderr（本条 SSH 连接最多四千字节的固定桥接拒绝原因）。
     management_open: Option<(RemoteManagementOpenRequest, std::time::Instant)>, // management_open（本条 SSH 连接复用的管理租约申请及本机到期时间）。
+    management_release: Option<(String, String, String)>, // 现有握手交接的版本、构建与本体实例。
     management_reuse_allowed: bool, // management_reuse_allowed（服务端明确声明连续请求逐次核验信任后才复用通道）。
     management_channel:
         tokio::sync::Mutex<Option<(Box<dyn AsyncDeviceStream>, RemoteManagementOpenResponse)>>, // management_channel（同一租约下持续复用的独立管理通道）。
 }
 
 impl SshDeviceConnection {
+    async fn open_business_websocket(&self, path: &str, auth: &DeviceGatewayAuthHeaders, timeout: Duration)
+        -> Result<SshWebSocketStream, String> {
+        let key = base64::engine::general_purpose::STANDARD.encode(rand::random::<[u8;16]>());
+        let request = encode_websocket_upgrade_request(path, auth, &key, self.target.gateway_port)?;
+        tokio::time::timeout(timeout, async {
+            let mut stream = self.open_fixed_bridge(CONTROL_BRIDGE_MARKER).await?;
+            stream.write_all(&request).await.map_err(|_| "长期业务握手写入失败。")?;
+            stream.flush().await.map_err(|_| "长期业务握手刷新失败。")?;
+            read_websocket_upgrade_response(stream.as_mut(), &key).await?;
+            Ok(SshWebSocketStream::new(stream))
+        }).await.map_err(|_| "长期业务握手超时。".to_string())?
+    }
     /// connect（连接）：仅允许已固定主机和 Windows 凭据库返回的密钥。
     pub async fn connect(
         target: SshDeviceTarget,
@@ -1685,6 +1748,7 @@ impl SshDeviceConnection {
             target,
             bridge_stderr,
             management_open: None,
+            management_release: None,
             management_reuse_allowed: false,
             management_channel: tokio::sync::Mutex::new(None),
         })
@@ -1824,9 +1888,12 @@ impl SshDeviceConnection {
                     || opened.client_device_id != open_request.client_device_id
                     || opened.session_generation == 0
                     || opened.expires_at_ms <= unix_timestamp_ms()?
+                    || opened.product_version != env!("CARGO_PKG_VERSION")
+                    || opened.build.is_empty() || opened.native_instance_id.is_empty()
                 {
                     return Err("服务端管理会话回执与请求身份或时效不匹配。".into());
                 }
+                self.management_release = Some((opened.product_version.clone(), opened.build.clone(), opened.native_instance_id.clone()));
                 // 提前十秒换租约，不在有副作用请求失败后自动重发。
                 let remaining_ms = opened.expires_at_ms.saturating_sub(unix_timestamp_ms()?);
                 self.management_open = Some((
@@ -1869,7 +1936,7 @@ impl SshDeviceConnection {
     }
 
     async fn open_websocket(
-        &mut self,
+        &self,
         path_and_query: &str,
         auth: &DeviceGatewayAuthHeaders,
         timeout: Duration,
@@ -1910,10 +1977,13 @@ impl SshDeviceConnection {
 /// SshDeviceManager（SSH 设备管理器）：串行管理一条当前信任主机连接。
 #[derive(Default)]
 pub struct SshDeviceManager {
+    #[cfg(test)]
+    material_timings: std::sync::Mutex<std::collections::BTreeMap<String, [f64; 3]>>,
     key_root: Mutex<Option<PathBuf>>, // key_root（当前工作区的项目私钥目录根；不使用用户目录）。
     connection: tokio::sync::Mutex<Option<Arc<ConnectedDeviceSession>>>, // connection（当前 SSH 与产品设备身份绑定会话）。
+    native_release: Mutex<Option<(String, String, String)>>, // 当前已认证本体握手；只做本地读取。
     active_lease: tokio::sync::Mutex<Option<RemoteDeviceSessionLease>>, // active_lease（当前任务通道确认的设备连接与执行器代次）。
-    lan_version: tokio::sync::Mutex<Option<(Arc<ConnectedDeviceSession>, std::time::Instant, crate::lan_update::Response)>>, // lan_version（当前连接短期版本预检，不记录构建差异）。
+    lan_version: tokio::sync::Mutex<Option<(Arc<ConnectedDeviceSession>, Option<(String, String, String)>, crate::lan_update::Response)>>, // lan_version（当前连接与本体实例绑定的版本准入，不按计时器重复探测）。
 }
 
 /// LanUpdateChannel（本体同步专用连接）：独立使用 FILE 标记，避免与管理原始命令互相复用。
@@ -1939,6 +2009,143 @@ impl LanUpdateChannel<'_> {
 }
 
 impl SshDeviceManager {
+    async fn start_business_channel(
+        &self,
+        session: &ConnectedDeviceSession,
+        pool: &BusinessChannelPool,
+        lease: Option<&RemoteDeviceSessionLease>,
+        timeout: Duration,
+    ) -> Result<Result<Arc<BusinessChannel>, GatewayResponse>, String> {
+        let path = if lease.is_some() { "/v2/files" } else { "/v2/control" };
+        let mut body = serde_json::json!({"protocol_version":crate::business_channel::VERSION});
+        let mut query = format!("{path}?protocol_version={}", crate::business_channel::VERSION);
+        if let Some(lease) = lease {
+            body["connection_generation"] = serde_json::json!(lease.connection_generation);
+            body["executor_generation"] = serde_json::json!(lease.executor_generation);
+            query.push_str(&format!("&connection_generation={}&executor_generation={}",
+                lease.connection_generation, lease.executor_generation));
+        }
+        let connection = pool.connection.as_deref().unwrap_or(&session.connection);
+        let (challenge, auth) = match self.authorize_gateway(session, connection, "GET", path, &body, timeout).await? {
+            Ok(authorized) => authorized,
+            Err(response) => return Ok(Err(response)),
+        };
+        let websocket = connection.open_business_websocket(&query, &auth, timeout).await?;
+        let (mut reader, mut writer) = websocket.into_parts();
+        reader.maximum = MAX_RESPONSE_BYTES + MAX_HEADER_BYTES;
+        writer.maximum = MAX_REQUEST_BYTES + MAX_HEADER_BYTES;
+        let ready = tokio::time::timeout(timeout, reader.receive()).await
+            .map_err(|_| "长期业务就绪回执超时。")??;
+        let SshMediaMessage::Text(ready) = ready else { return Err("长期业务就绪回执无效。".into()); };
+        let ready: serde_json::Value = serde_json::from_str(&ready).map_err(|_| "长期业务就绪回执无效。")?;
+        if ready["type"] == "rejected" {
+            let status = ready["status"].as_u64().filter(|v| (400..=599).contains(v))
+                .ok_or("长期业务拒绝状态无效。")? as u16;
+            return Ok(Err(GatewayResponse { status, body: ready["body"].clone() }));
+        }
+        if ready["type"] != "ready" || ready["protocol_version"] != crate::business_channel::VERSION
+            || ready["core_session_id"] != challenge.core_session_id
+            || lease.is_some() && ready["window_bytes"] != crate::business_channel::WINDOW_BYTES {
+            return Err("长期业务信道版本、实例或窗口不匹配。".into());
+        }
+        Ok(Ok(Arc::new(BusinessChannel::start(reader, writer, pool.connection.clone(), challenge.core_session_id,
+            pool.sending.clone()))))
+    }
+
+    async fn open_pool_lane(
+        &self, session: &Arc<ConnectedDeviceSession>, pool: &BusinessChannelPool,
+        index: usize, lease: Option<&RemoteDeviceSessionLease>, timeout: Duration,
+    ) -> Result<Result<Arc<BusinessChannel>, GatewayResponse>, String> {
+        let mut slot = pool.lanes[index].lock().await;
+        if pool.is_closed() { return Err("业务信道池已关闭。".into()); }
+        if let Some(lane) = slot.as_ref().filter(|lane| !lane.is_closed()) { return Ok(Ok(lane.clone())); }
+        let lane = match self.start_business_channel(session, pool, lease, timeout).await? {
+            Ok(lane) => lane, Err(response) => return Ok(Err(response)),
+        };
+        let current = self.current_session().await?;
+        if pool.is_closed() || !Arc::ptr_eq(session, &current) {
+            lane.close();
+            return Err("业务信道所属 SSH 连接已经更换。".into());
+        }
+        *slot = Some(lane.clone());
+        Ok(Ok(lane))
+    }
+
+    async fn control_channel(
+        &self, session: &Arc<ConnectedDeviceSession>, path: &str, timeout: Duration,
+    ) -> Result<Result<Arc<BusinessChannelLease>, GatewayResponse>, String> {
+        let pool = {
+            let mut slot = session.control.lock().await;
+            if slot.as_ref().is_none_or(|pool| pool.is_closed()) {
+                *slot = Some(Arc::new(BusinessChannelPool::new(None, 16)));
+            }
+            slot.as_ref().unwrap().clone()
+        };
+        let general = pool.general_order();
+        let eligible: &[usize] = match path {
+            "/v1/status" | "/v1/session/heartbeat" | "/v1/session/close" | "/v1/interaction/abort" => &[3],
+            "/v1/session/complete" | "/v1/session/reconcile" => &[2],
+            _ => &general,
+        };
+        let (index, permit) = pool.acquire(eligible).await?;
+        let lane = match self.open_pool_lane(session, &pool, index, None, timeout).await? {
+            Ok(lane) => lane, Err(response) => return Ok(Err(response)),
+        };
+        Ok(Ok(Arc::new(BusinessChannelLease::new(lane, permit))))
+    }
+
+    async fn file_channel(
+        &self, session: &Arc<ConnectedDeviceSession>, lease: &RemoteDeviceSessionLease,
+        urgent: bool, timeout: Duration,
+    ) -> Result<Arc<BusinessChannelLease>, String> {
+        let pool = {
+            let mut slot = session.files.lock().await;
+            if let Some((connection, executor, pool)) = slot.as_ref() {
+                if *connection != lease.connection_generation || *executor != lease.executor_generation || pool.is_closed() {
+                    pool.close();
+                    *slot = None;
+                }
+            }
+            if slot.is_none() {
+                let key = load_session_transport_key(self, session)?;
+                let connection = SshDeviceConnection::connect(session.target.clone(), key.as_str(),
+                    timeout.min(Duration::from_secs(60))).await?;
+                *slot = Some((lease.connection_generation, lease.executor_generation,
+                    Arc::new(BusinessChannelPool::new(Some(Arc::new(connection)), 1))));
+            }
+            slot.as_ref().unwrap().2.clone()
+        };
+        // 三路普通文件 + 一路保留；小文件可借空闲普通槽，bulk 不能占用保留槽。
+        let eligible: &[usize] = if urgent { &[3, 0, 1, 2] } else { &[0, 1, 2] };
+        let (index, permit) = pool.acquire(eligible).await?;
+        let lane = self.open_pool_lane(session, &pool, index, Some(lease), timeout).await?
+            .map_err(|response| response.body["detail"].as_str().unwrap_or("文件信道授权被拒绝。").to_owned())?;
+        if lane.core_session_id != lease.core_session_id {
+            lane.close();
+            return Err("文件信道与原任务核心实例不匹配。".into());
+        }
+        Ok(Arc::new(BusinessChannelLease::new(lane, permit)))
+    }
+    pub async fn open_observation_channel(&self, cycle:&str, generations:(u64,u64), timeout:Duration)
+        -> Result<SshObservationChannel,String> {
+        if cycle.is_empty() || cycle.len()>128 || !cycle.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')
+            || generations.0==0 || generations.1==0 {return Err("观察通道作用域无效".into());}
+        let session=self.current_session().await?;
+        let lease=self.active_lease.lock().await;
+        if !lease.as_ref().is_some_and(|v|v.connection_generation==generations.0 && v.executor_generation==generations.1) {
+            return Err("观察通道不属于当前认证执行器".into());
+        }
+        drop(lease);
+        let body=serde_json::json!({"protocol_version":1,"cycle_id":cycle,
+            "connection_generation":generations.0,"executor_generation":generations.1});
+        let (challenge,auth)=self.authorize_gateway(&session,&session.connection,"GET","/v1/observation",&body,timeout)
+            .await?.map_err(|_|"主机拒绝观察通道认证".to_owned())?;
+        let path=format!("/v1/observation?protocol_version=1&cycle_id={cycle}&connection_generation={}&executor_generation={}",generations.0,generations.1);
+        let websocket=session.connection.open_websocket(&path,&auth,timeout).await?;
+        let current=self.current_session().await?;
+        if !Arc::ptr_eq(&session,&current){return Err("观察通道所属连接已更换".into());}
+        Ok(SshObservationChannel{websocket,owner:session,core_session_id:challenge.core_session_id})
+    }
     /// open_lan_update（打开版本同步）：不申请业务管理、任务、媒体租约。
     pub async fn open_lan_update(&self, host_id: &str) -> Result<LanUpdateChannel<'_>,String> {
         if !crate::device_management_contract::valid_host_id(host_id) { return Err("版本同步目标编号无效。".into()); }
@@ -1949,22 +2156,38 @@ impl SshDeviceManager {
         if !self.connection.lock().await.as_ref().is_some_and(|current| Arc::ptr_eq(current,&session)) { return Err("配对连接在版本同步期间发生变化。".into()); }
         Ok(LanUpdateChannel { manager:self, owner:session, connection, stream, host_id:host_id.into() })
     }
+    /// 显式版本检查始终读取对端真实状态，不使用业务准入缓存。
     pub async fn lan_version_status(&self, host_id:&str, version:&str) -> Result<crate::lan_update::Response,String> {
         let session=self.current_session().await?;
-        let mut cache=self.lan_version.lock().await;
-        if let Some((owner,at,response))=cache.as_ref() {
-            if Arc::ptr_eq(owner,&session) && response.host_id==host_id && at.elapsed()<Duration::from_secs(3) { return Ok(response.clone()); }
-        }
         let mut channel=self.open_lan_update(host_id).await?;
         let response=channel.exchange(crate::lan_update::Operation::Status {version:version.into()},&AtomicBool::new(false)).await;
         channel.close().await;
         let response=response?;
         if response.state!="status" { return Err("服务端未提供版本检查状态。".into()); }
         if !self.connection.lock().await.as_ref().is_some_and(|current| Arc::ptr_eq(current,&session)) { return Err("版本检查回执已不属于当前连接。".into()); }
-        *cache=Some((session,std::time::Instant::now(),response.clone()));
+        let native = self.native_release.lock().map_err(|_| "本体版本准入状态不可用。")?.clone();
+        *self.lan_version.lock().await=Some((session,native,response.clone()));
         Ok(response)
     }
-    pub async fn invalidate_lan_version(&self) { *self.lan_version.lock().await=None; }
+    pub async fn admitted_lan_version_status(&self, host_id:&str, version:&str) -> Result<crate::lan_update::Response,String> {
+        let session=self.current_session().await?;
+        let native=self.native_release.lock().map_err(|_| "本体版本准入状态不可用。")?.clone();
+        {
+            let mut cache=self.lan_version.lock().await;
+            if let Some((owner,bound,response))=cache.as_mut() {
+                if Arc::ptr_eq(owner,&session) && response.host_id==host_id && !session.connection.is_closed()
+                    && (bound.as_ref()==native.as_ref() || bound.is_none() && native.as_ref().is_some_and(|n| n.0==response.version)) {
+                    *bound=native;
+                    return Ok(response.clone());
+                }
+            }
+        }
+        self.lan_version_status(host_id,version).await
+    }
+    pub async fn invalidate_lan_version(&self) {
+        *self.lan_version.lock().await=None;
+        if let Ok(mut native)=self.native_release.lock() { *native=None; }
+    }
     async fn current_session(&self) -> Result<Arc<ConnectedDeviceSession>, String> {
         self.connection.lock().await.clone()
             .ok_or_else(|| "当前没有已认证的 SSH 主机连接。".to_string())
@@ -2023,6 +2246,8 @@ impl SshDeviceManager {
         let session = ConnectedDeviceSession {
             connection,
             management: tokio::sync::Mutex::new(None),
+            control: tokio::sync::Mutex::new(None),
+            files: tokio::sync::Mutex::new(None),
             device_id: device_id.to_string(),
             identity_credential_ref: identity_credential_ref.to_string(),
             transport_credential_ref: login_credential_ref.to_string(),
@@ -2040,6 +2265,7 @@ impl SshDeviceManager {
             let _ = old.close().await;
         }
         *self.active_lease.lock().await = None;
+        self.invalidate_lan_version().await;
         Ok(())
     }
 
@@ -2065,6 +2291,8 @@ impl SshDeviceManager {
         let session = ConnectedDeviceSession {
             connection,
             management: tokio::sync::Mutex::new(None),
+            control: tokio::sync::Mutex::new(None),
+            files: tokio::sync::Mutex::new(None),
             device_id: device_id.to_owned(),
             identity_credential_ref,
             transport_credential_ref: "test-only-transport-identity".into(),
@@ -2077,6 +2305,7 @@ impl SshDeviceManager {
             let _ = old.close().await;
         }
         *self.active_lease.lock().await = None;
+        self.invalidate_lan_version().await;
         Ok(())
     }
 
@@ -2138,6 +2367,10 @@ impl SshDeviceManager {
         }
         let management = slot.as_mut().ok_or("独立管理 SSH 连接不可用。")?;
         let result = management.management_exchange(&open_request, &request, timeout).await;
+        if let Ok(mut native) = self.native_release.lock() {
+            *native = if result.is_ok() { management.management_release.clone() } else { None };
+        }
+        if result.is_err() { *self.lan_version.lock().await = None; }
         if management.is_closed() {
             *slot = None;
         }
@@ -2319,11 +2552,13 @@ impl SshDeviceManager {
             return Err("当前 SSH 客户端只开放已登记的设备状态和任务通道接口。".into());
         }
         let session = self.current_session().await?;
-        let connection = &session.connection;
-        match self.authorize_gateway(&session, connection, "POST", path, body, timeout).await? {
-            Ok((_, auth)) => connection.post_json_with_auth(path, body, Some(&auth), timeout).await,
-            Err(response) => Ok(response),
-        }
+        tokio::time::timeout(timeout, async {
+            let lane=match self.control_channel(&session,path,timeout).await? {
+                Ok(lane)=>lane, Err(response)=>return Ok(response),
+            };
+            lane.request(serde_json::json!({"path":path,"body":body})).await
+        }).await
+            .map_err(|_|"长期控制请求等待回执超时；原操作不得重放。".to_string())?
     }
 
     /// open_dsh_console（申请原生网页授权）：只允许服务端固定 DSH 目标和客户端回环来源。
@@ -2551,7 +2786,7 @@ impl SshDeviceManager {
             encoder_pre_skip_samples,
             downlink_encoder_pre_skip_samples,
         ) = handshake;
-        let mut connection =
+        let connection =
             SshDeviceConnection::connect(target.clone(), login_private_key.as_str(), timeout)
                 .await?;
         let mut path_and_query = format!(
@@ -2600,260 +2835,92 @@ impl SshDeviceManager {
         })
     }
 
-    /// device_file_upload（固定 FILE 上传）：签名 begin 绑定原票据、请求与活动设备代次。
-    pub async fn device_file_upload(
-        &self,
-        local_path: &Path,
-        transfer_id: &str,
-        parent_request_id: &str,
-        connection_generation: u64,
-        executor_generation: u64,
-        maximum_bytes: u64,
-        timeout: Duration,
-    ) -> Result<SftpTransferReceipt, String> {
-        let (target, credential_ref, begin, authorization) = self
-            .prepare_device_file_transfer(
-                "file.sftp.upload",
-                transfer_id,
-                parent_request_id,
-                connection_generation,
-                executor_generation,
-                maximum_bytes,
-                None,
-                timeout,
-            )
-            .await?;
-        crate::device_files::validate_transfer_source(local_path, maximum_bytes)?;
-        let private_key = self.load_key(&credential_ref)?;
-        let connection = SshDeviceConnection::connect(
-            target,
-            private_key.as_str(),
-            timeout.min(Duration::from_secs(60)),
-        )
-        .await?;
-        let cancelled = AtomicBool::new(false);
-        let transfer = tokio::time::timeout(timeout, async {
-            let mut stream = connection.open_fixed_bridge(FILE_BRIDGE_MARKER).await?;
-            crate::device_file_channel::upload_device_file(
-                &mut stream,
-                begin,
-                authorization,
-                local_path,
-                &cancelled,
-            )
-            .await
-        })
-        .await
-        .map_err(|_| {
-            "固定 FILE 上传等待超时；原任务状态可能未知，请查询原任务编号。".to_string()
-        })?;
-        let close = connection.close().await;
-        match (transfer, close) {
-            (Ok(receipt), Ok(())) => Ok(SftpTransferReceipt {
-                path: receipt.path,
-                bytes: receipt.bytes,
-                sha256: receipt.sha256,
-            }),
-            (Ok(_), Err(error)) => Err(format!("文件传输已完成但 SSH FILE 会话关闭失败：{error}")),
-            (Err(error), _) => Err(error),
-        }
+    /// 原业务票据通过长期文件信道连续传输，连接清理不改变已完成的结果。
+    pub async fn device_file_upload(&self, local_path:&Path, transfer_id:&str, parent_request_id:&str,
+        connection_generation:u64, executor_generation:u64, maximum_bytes:u64, timeout:Duration)->Result<SftpTransferReceipt,String>{
+        tokio::time::timeout(timeout,async {
+            let source=crate::business_files::open_source(local_path,maximum_bytes).await?;
+            let urgent=source.bytes<=crate::business_channel::SMALL_BYTES;
+            let (lane,transfer)=self.prepare_device_file_transfer("file.sftp.upload",transfer_id,parent_request_id,
+                connection_generation,executor_generation,maximum_bytes,None,urgent,timeout).await?;
+            crate::business_files::upload_file(lane,transfer,source).await
+        }).await
+            .map_err(|_|"文件上传超时，原任务结果应按原编号查询。".to_string())?
     }
 
-    /// device_file_download（固定 FILE 下载）：仅从原 DFT 附件票据读取并原子写入本机目标。
-    pub async fn device_file_download(
-        &self,
-        local_path: &Path,
-        transfer_id: &str,
-        parent_request_id: &str,
-        connection_generation: u64,
-        executor_generation: u64,
-        expected_sha256: &str,
-        maximum_bytes: u64,
-        timeout: Duration,
-    ) -> Result<SftpTransferReceipt, String> {
-        let (target, credential_ref, begin, authorization) = self
-            .prepare_device_file_transfer(
-                "file.sftp.download",
-                transfer_id,
-                parent_request_id,
-                connection_generation,
-                executor_generation,
-                maximum_bytes,
-                Some(expected_sha256),
-                timeout,
-            )
-            .await?;
-        crate::device_files::validate_transfer_target_parent(local_path)?;
-        let private_key = self.load_key(&credential_ref)?;
-        let connection = SshDeviceConnection::connect(
-            target,
-            private_key.as_str(),
-            timeout.min(Duration::from_secs(60)),
-        )
-        .await?;
-        let cancelled = AtomicBool::new(false);
-        let transfer = tokio::time::timeout(timeout, async {
-            let mut stream = connection.open_fixed_bridge(FILE_BRIDGE_MARKER).await?;
-            crate::device_file_channel::download_device_file(
-                &mut stream,
-                begin,
-                authorization,
-                local_path,
-                &cancelled,
-            )
-            .await
-        })
-        .await
-        .map_err(|_| {
-            "固定 FILE 下载等待超时；原任务状态可能未知，请查询原任务编号。".to_string()
-        })?;
-        let close = connection.close().await;
-        match (transfer, close) {
-            (Ok(receipt), Ok(())) => Ok(SftpTransferReceipt {
-                path: receipt.path,
-                bytes: receipt.bytes,
-                sha256: receipt.sha256,
-            }),
-            (Ok(_), Err(error)) => Err(format!("文件传输已完成但 SSH FILE 会话关闭失败：{error}")),
-            (Err(error), _) => Err(error),
-        }
+    pub async fn device_file_upload_bytes(&self, bytes:Vec<u8>, transfer_id:&str, parent_request_id:&str,
+        connection_generation:u64, executor_generation:u64, timeout:Duration)->Result<SftpTransferReceipt,String>{
+        tokio::time::timeout(timeout,async {
+            let (lane,transfer)=self.prepare_device_file_transfer("file.sftp.upload",transfer_id,parent_request_id,
+                connection_generation,executor_generation,bytes.len() as u64,None,true,timeout).await?;
+            crate::business_files::upload_bytes(lane,transfer,bytes).await
+        }).await
+            .map_err(|_|"截图材料交付超时，原任务结果应按原编号查询。".to_string())?
     }
 
-    async fn prepare_device_file_transfer(
-        &self,
-        operation: &str,
-        transfer_id: &str,
-        parent_request_id: &str,
-        connection_generation: u64,
-        executor_generation: u64,
-        maximum_bytes: u64,
-        expected_sha256: Option<&str>,
-        timeout: Duration,
-    ) -> Result<
-        (
-            SshDeviceTarget,
-            String,
-            DeviceFileTransferBegin,
-            FileTransferAuthorization,
-        ),
-        String,
-    > {
-        if !matches!(operation, "file.sftp.upload" | "file.sftp.download")
-            || !valid_dsh_transfer_id(transfer_id)
-            || !valid_dsh_request_id(parent_request_id)
-            || connection_generation == 0
-            || connection_generation > (1_u64 << 53) - 1
-            || executor_generation == 0
-            || executor_generation > (1_u64 << 53) - 1
-            || maximum_bytes == 0
-            || maximum_bytes > 4 * 1024 * 1024 * 1024
-            || timeout.is_zero()
-            || timeout > Duration::from_secs(600)
-            || (operation == "file.sftp.download"
-                && !expected_sha256.is_some_and(|value| validate_sha256(value).is_ok()))
-            || (operation == "file.sftp.upload" && expected_sha256.is_some())
-        {
-            return Err("固定 FILE 票据、操作、设备代次、文件上限或超时时限无效。".into());
+    /// 小文件把正文与原任务结果一起交付；大文件保留流式读源与最终磁盘提交。
+    pub async fn execute_file_upload_task(&self, task: &RemoteDeviceTask, path: &Path,
+        transfer_id: &str, parent: &str, maximum_bytes: u64, timeout: Duration)
+        -> Result<RemoteDeviceTaskResult, String> {
+        let source = crate::business_files::open_source(path, maximum_bytes).await?;
+        if source.bytes <= crate::business_send::DELIVERY_BYTES {
+            return RemoteDeviceTaskResult::with_material(source.into_material().await?,
+                serde_json::json!({"transfer_id":transfer_id}));
         }
-        let lease = self
-            .active_lease
-            .lock()
-            .await
-            .clone()
-            .ok_or_else(|| "当前没有正在运行的远端设备任务租约。".to_string())?;
-        if lease.connection_generation != connection_generation
-            || lease.executor_generation != executor_generation
-        {
-            return Err("文件任务连接或执行器代次与当前远端设备租约不匹配。".into());
+        let (lane, transfer) = self.prepare_device_file_transfer("file.sftp.upload", transfer_id, parent,
+            task.connection_generation, task.executor_generation, maximum_bytes, None, false, timeout).await?;
+        let receipt = tokio::time::timeout(timeout, crate::business_files::upload_file(lane, transfer, source))
+            .await.map_err(|_| "文件上传超时，原任务不得重放。")??;
+        Ok(RemoteDeviceTaskResult { material: None, succeeded: true, result: serde_json::json!({
+            "transfer_id":transfer_id,"path":receipt.path,"bytes":receipt.bytes,"sha256":receipt.sha256}) })
+    }
+
+    pub async fn device_file_download(&self, local_path:&Path, transfer_id:&str, parent_request_id:&str,
+        connection_generation:u64, executor_generation:u64, expected_sha256:&str, maximum_bytes:u64,
+        timeout:Duration)->Result<SftpTransferReceipt,String>{
+        tokio::time::timeout(timeout,async {
+            let urgent=maximum_bytes<=crate::business_channel::SMALL_BYTES;
+            let (lane,transfer)=self.prepare_device_file_transfer("file.sftp.download",transfer_id,parent_request_id,
+                connection_generation,executor_generation,maximum_bytes,Some(expected_sha256),urgent,timeout).await?;
+            crate::business_files::download_file(lane,transfer,local_path).await
+        }).await
+            .map_err(|_|"文件下载超时，原任务结果应按原编号查询。".to_string())?
+    }
+
+    pub async fn execute_file_download_task(&self, task: &RemoteDeviceTask, local_path: &Path,
+        transfer_id: &str, parent: &str, expected_sha256: &str, maximum_bytes: u64, timeout: Duration)
+        -> Result<RemoteDeviceTaskResult, String> {
+        tokio::time::timeout(timeout, async {
+            let (lane, transfer) = self.prepare_device_file_transfer("file.sftp.download", transfer_id, parent,
+                task.connection_generation, task.executor_generation, maximum_bytes, Some(expected_sha256),
+                maximum_bytes <= crate::business_channel::SMALL_BYTES, timeout).await?;
+            let deferred = maximum_bytes <= crate::business_send::DELIVERY_BYTES;
+            let received = crate::business_files::receive_file(lane, transfer, local_path, deferred).await?;
+            Ok(RemoteDeviceTaskResult { succeeded: true, result: serde_json::json!({
+                "transfer_id":transfer_id,"path":received.receipt.path,"bytes":received.receipt.bytes,
+                "sha256":received.receipt.sha256}),
+                material: if deferred { Some(RemoteTaskMaterial::Download(received)) } else { None } })
+        }).await.map_err(|_| "文件下载超时，原任务不得重放。".to_owned())?
+    }
+
+    async fn prepare_device_file_transfer(&self, operation:&str, transfer_id:&str, parent_request_id:&str,
+        connection_generation:u64, executor_generation:u64, maximum_bytes:u64, expected_sha256:Option<&str>, urgent:bool, timeout:Duration)
+        ->Result<(Arc<BusinessChannelLease>,crate::business_files::Transfer),String>{
+        if !matches!(operation,"file.sftp.upload"|"file.sftp.download") || !valid_dsh_transfer_id(transfer_id)
+            || !valid_dsh_request_id(parent_request_id) || connection_generation==0 || executor_generation==0
+            || connection_generation>(1_u64<<53)-1 || executor_generation>(1_u64<<53)-1
+            || maximum_bytes==0 || maximum_bytes>4*1024*1024*1024 || timeout.is_zero() || timeout>Duration::from_secs(600)
+            || operation=="file.sftp.download" && !expected_sha256.is_some_and(|v|validate_sha256(v).is_ok())
+            || operation=="file.sftp.upload" && expected_sha256.is_some(){return Err("文件票据、代次或传输范围无效。".into());}
+        let lease=self.active_lease.lock().await.clone().ok_or("没有活动设备任务租约。")?;
+        if lease.connection_generation!=connection_generation || lease.executor_generation!=executor_generation {
+            return Err("文件任务不属于原设备执行器。".into());
         }
-        let session = self.current_session().await?;
-        if session.device_id != lease.device_id || session.connection.is_closed() {
-            return Err("固定 FILE 连接的设备身份与当前任务租约不一致。".into());
-        }
-        let mut fields = BTreeMap::from([
-            ("protocol_version".into(), "固定设备文件通道协议版本".into()),
-            ("action".into(), "固定为 begin 的原票据申请".into()),
-            ("transfer_id".into(), "原 DSH 文件传输票据编号".into()),
-            ("operation".into(), "兼容保留的文件任务操作编号".into()),
-            (
-                "parent_request_id".into(),
-                "生成原文件票据的稳定 DSH 请求编号".into(),
-            ),
-            (
-                "connection_generation".into(),
-                "当前 SSH 设备连接代次".into(),
-            ),
-            ("executor_generation".into(), "当前设备执行器代次".into()),
-            ("maximum_bytes".into(), "原审批允许的最大文件字节数".into()),
-        ]);
-        if expected_sha256.is_some() {
-            fields.insert(
-                "expected_sha256".into(),
-                "服务端已锁定的审批附件完整摘要".into(),
-            );
-        }
-        let begin = DeviceFileTransferBegin {
-            protocol_version: 1,
-            action: "begin".into(),
-            transfer_id: transfer_id.to_owned(),
-            operation: operation.to_owned(),
-            parent_request_id: parent_request_id.to_owned(),
-            connection_generation,
-            executor_generation,
-            maximum_bytes,
-            expected_sha256: expected_sha256.map(str::to_owned),
-            fields,
-        };
-        begin.validate()?;
-        let challenge_body = serde_json::json!({
-            "protocol_version":1,"device_id":session.device_id,"method":"POST","path":FILE_TRANSFER_GATEWAY_PATH,
-        });
-        let challenge_response = session
-            .connection
-            .post_json("/v1/challenge", &challenge_body, timeout)
-            .await?;
-        if challenge_response.status != 200 {
-            return Err(format!(
-                "主机未签发固定 FILE 请求签名挑战，HTTP 状态码 {}。",
-                challenge_response.status
-            ));
-        }
-        let challenge: DeviceGatewayChallenge = serde_json::from_value(challenge_response.body)
-            .map_err(|_| "固定 FILE 签名挑战格式无效。".to_string())?;
-        if challenge.protocol_version != 1 || challenge.expires_at_ms == 0 {
-            return Err("固定 FILE 签名挑战版本或有效期无效。".into());
-        }
-        let timestamp_ms = unix_timestamp_ms()?;
-        if timestamp_ms > challenge.expires_at_ms {
-            return Err("固定 FILE 签名挑战已过期。".into());
-        }
-        let signing_key_text = load_session_signing_key(self, &session)?;
-        let signing_key = PrivateKey::from_openssh(signing_key_text.as_str())
-            .map_err(|_| "本机存储中的产品设备签名身份无法读取。".to_string())?;
-        let signed_body =
-            serde_json::to_value(&begin).map_err(|_| "固定 FILE 签名正文无法编码。")?;
-        let signed = sign_device_gateway_request(
-            &signing_key,
-            &session.device_id,
-            FILE_TRANSFER_GATEWAY_PATH,
-            &signed_body,
-            &challenge,
-            timestamp_ms,
-        )?;
-        let authorization = FileTransferAuthorization {
-            device_id: signed.device_id,
-            core_session_id: signed.core_session_id,
-            challenge: signed.challenge,
-            timestamp_ms: signed.timestamp_ms,
-            signature: signed.signature,
-        };
-        authorization.validate()?;
-        Ok((
-            session.target.clone(),
-            session.transport_credential_ref.clone(),
-            begin,
-            authorization,
-        ))
+        let session=self.current_session().await?;
+        if session.device_id!=lease.device_id || session.connection.is_closed(){return Err("原文件设备已断开。".into());}
+        let lane=self.file_channel(&session,&lease,urgent,timeout).await?;
+        Ok((lane,crate::business_files::Transfer{transfer_id:transfer_id.into(),parent_request_id:parent_request_id.into(),
+            operation:operation.into(),maximum_bytes,expected_sha256:expected_sha256.map(str::to_owned)}))
     }
 
     /// open_remote_device_session（建立受信任务通道）：不授予远端语音交互租约。
@@ -2921,36 +2988,24 @@ impl SshDeviceManager {
         Ok(lease)
     }
 
-    /// poll_remote_device_task（拉取一项远端设备任务）：单轮等待不超过 5 秒。
+    /// poll_remote_device_task（拉取普通设备任务）：不创建旧播放专用轮询。
     pub async fn poll_remote_device_task(
         &self,
         lease: &RemoteDeviceSessionLease,
         wait_ms: u32,
         timeout: Duration,
     ) -> Result<Option<RemoteDeviceTask>, String> {
-        self.poll_remote_device_task_lane(lease, wait_ms, timeout, None).await
-    }
-
-    async fn poll_remote_device_task_lane(
-        &self,
-        lease: &RemoteDeviceSessionLease,
-        wait_ms: u32,
-        timeout: Duration,
-        lane: Option<&str>,
-    ) -> Result<Option<RemoteDeviceTask>, String> {
         validate_remote_session_lease(lease)?;
         if wait_ms > 5_000 || timeout.is_zero() || timeout > Duration::from_secs(15) {
             return Err("远端设备轮询等待或超时时限无效。".into());
         }
-        let mut payload = serde_json::json!({
+        let payload = serde_json::json!({
             "protocol_version":1,
             "connection_generation":lease.connection_generation,
             "executor_generation":lease.executor_generation,
             "wait_ms":wait_ms,
         });
-        if let Some(lane) = lane {
-            payload["lane"] = serde_json::Value::String(lane.into());
-        }
+
         let response = self.post_json("/v1/session/poll", &payload, timeout).await?;
         if response.status != 200 {
             return Err(format!(
@@ -2971,9 +3026,7 @@ impl SshDeviceManager {
         }
         if let Some(task) = &poll.task {
             validate_remote_device_task(task, lease)?;
-            if lane.is_some_and(|lane| task.operation.starts_with("playback.") != (lane == "playback")) {
-                return Err("主机返回了其他类别的设备任务。".into());
-            }
+
         }
         Ok(poll.task)
     }
@@ -3263,14 +3316,14 @@ impl SshDeviceManager {
                 }
             }
             let execute = tokio::sync::Mutex::new(execute);
-            if lease.separate_playback_tasks {
-                tokio::try_join!(
-                    self.run_remote_device_task_lane(&lease, &stop, journal, &execute, Some("general")),
-                    self.run_remote_device_task_lane(&lease, &stop, journal, &execute, Some("playback")),
-                )?;
-                Ok(())
+            let work=self.run_remote_device_tasks(&lease,&stop,journal,&execute);
+            if lease.capabilities.iter().any(|capability|capability=="file_transfer") {
+                let session=self.current_session().await?;
+                let warm=self.warm_business_channels(&session,&lease);
+                tokio::pin!(warm,work);
+                tokio::select! { result=&mut work=>result, _=&mut warm=>work.await }
             } else {
-                self.run_remote_device_task_lane(&lease, &stop, journal, &execute, None).await
+                work.await
             }
         };
         let result = result.await;
@@ -3283,58 +3336,148 @@ impl SshDeviceManager {
         }
     }
 
-    async fn run_remote_device_task_lane<F, Fut>(
-        &self,
-        lease: &RemoteDeviceSessionLease,
-        stop: &AtomicBool,
-        journal: Option<&DeviceTaskReceiptJournal>,
-        execute: &tokio::sync::Mutex<F>,
-        lane: Option<&str>,
-    ) -> Result<(), String>
-    where
-        F: FnMut(RemoteDeviceTask) -> Fut,
-        Fut: Future<Output = Result<RemoteDeviceTaskResult, String>>,
-    {
+    async fn warm_business_channels(&self, session:&Arc<ConnectedDeviceSession>, lease:&RemoteDeviceSessionLease) {
+        // 后台准备全部既有预算，包括首次截图后的完成回执；不等待预热才领取任务。
+        let _=tokio::join!(
+            self.file_channel(session,lease,false,Duration::from_secs(10)),
+            self.file_channel(session,lease,false,Duration::from_secs(10)),
+            self.file_channel(session,lease,false,Duration::from_secs(10)),
+            self.file_channel(session,lease,true,Duration::from_secs(10)),
+            self.control_channel(session,"/v1/session/poll",Duration::from_secs(10)),
+            self.control_channel(session,"/v1/session/poll",Duration::from_secs(10)),
+            self.control_channel(session,"/v1/session/complete",Duration::from_secs(10)),
+            self.control_channel(session,"/v1/session/heartbeat",Duration::from_secs(10))
+        );
+    }
+
+    async fn run_remote_device_tasks<F, Fut>(&self, lease:&RemoteDeviceSessionLease, stop:&AtomicBool,
+        journal:Option<&DeviceTaskReceiptJournal>, execute:&tokio::sync::Mutex<F>)->Result<(),String>
+    where F:FnMut(RemoteDeviceTask)->Fut, Fut:Future<Output=Result<RemoteDeviceTaskResult,String>> {
+        use futures_util::{stream::FuturesUnordered, StreamExt};
+        let desktop=tokio::sync::Mutex::new(());
+        let mut running=FuturesUnordered::new();
+        let mut poll=None;
+        let mut renewal: Option<futures_util::future::BoxFuture<'_, Result<(), String>>>=None;
+        let mut heartbeat=tokio::time::interval(Duration::from_secs(20));
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        heartbeat.tick().await;
         loop {
-            if stop.load(Ordering::Acquire) {
-                return Ok(());
+            if stop.load(Ordering::Acquire) && running.is_empty() && poll.is_none(){return Ok(());}
+            if !stop.load(Ordering::Acquire) && running.len()<16 && poll.is_none(){
+                if let Some(journal)=journal {journal.ensure_room()?;}
+                poll=Some(Box::pin(self.poll_remote_device_task(lease,1000,Duration::from_secs(8))));
             }
-            if let Some(journal) = journal {
-                journal.ensure_room()?;
-            }
-            let Some(task) = self
-                .poll_remote_device_task_lane(lease, 1000, Duration::from_secs(8), lane)
-                .await?
-            else {
-                continue;
-            };
-            let execution = (execute.lock().await)(task.clone());
-            tokio::pin!(execution);
-            let outcome = loop {
-                tokio::select! {
-                    // 含副作用的操作如果无法确认结果，会话关闭会保留原任务为未知。
-                    result = &mut execution => break result?,
-                    _ = tokio::time::sleep(Duration::from_secs(20)) => {
-                        self.heartbeat_remote_device_session(lease, Duration::from_secs(8)).await?;
-                    }
+            tokio::select! {
+                Some(result)=running.next(),if !running.is_empty()=>result?,
+                result=async{match poll.as_mut(){Some(poll)=>poll.as_mut().await,None=>std::future::pending().await}}=>{
+                    poll=None;
+                    let Some(task)=result? else{continue;};
+                    let independent=matches!(task.operation.as_str(),"screen.capture_file"|"window.capture")
+                        || task.operation.starts_with("file.")
+                        || task.operation.starts_with("terminal.");
+                    let future=(execute.lock().await)(task.clone());
+                    let desktop=&desktop;
+                    running.push(async move{
+                        let guard=if independent{None}else{Some(desktop.lock().await)};
+                        let result=future.await;
+                        drop(guard);
+                        self.complete_remote_task_execution(lease,journal,&task,result).await
+                    });
+                },
+                result=async{match renewal.as_mut(){Some(renewal)=>renewal.as_mut().await,None=>std::future::pending().await}}=>{
+                    renewal=None;
+                    result?;
+                },
+                _=heartbeat.tick(),if renewal.is_none()=>{
+                    renewal=Some(Box::pin(self.heartbeat_remote_device_session(lease,Duration::from_secs(8))));
                 }
-            };
-            let outcome = bounded_task_receipt(&task, outcome)?;
-            if let Some(journal) = journal {
-                journal.record(&task, &outcome)?;
-            }
-            self.complete_remote_device_task(
-                lease,
-                &task,
-                outcome.succeeded,
-                outcome.result,
-                Duration::from_secs(10),
-            )
-            .await?;
-            if let Some(journal) = journal {
-                journal.remove(&task.device_id, &task.task_id)?;
             }
         }
+    }
+
+    async fn complete_remote_task_execution(
+        &self,
+        lease: &RemoteDeviceSessionLease,
+        journal: Option<&DeviceTaskReceiptJournal>,
+        task: &RemoteDeviceTask,
+        execution: Result<RemoteDeviceTaskResult, String>,
+    ) -> Result<(), String> {
+        let mut outcome = bounded_task_receipt(task, execution?)?;
+        #[cfg(test)]
+        let measured = std::time::Instant::now();
+        #[cfg(test)]
+        let is_material = outcome.material.is_some();
+        if let Some(journal) = journal {
+            journal.record(task, &outcome)?;
+        }
+        #[cfg(test)]
+        let journal_ms = measured.elapsed().as_secs_f64() * 1000.0;
+        if let Some(material) = outcome.material.take() {
+            match material {
+                RemoteTaskMaterial::Upload(bytes) => self.deliver_task_material(lease, task, &outcome, &bytes).await?,
+                RemoteTaskMaterial::Download(received) => {
+                    validate_remote_device_task(task, lease)?;
+                    let response = tokio::time::timeout(Duration::from_secs(10), received.lane().request(serde_json::json!({
+                        "action":"received", "transfer_id":outcome.result["transfer_id"],
+                        "completion":task_completion_payload(task, outcome.succeeded, &outcome.result),
+                    }))).await.map_err(|_| "文件完成确认超时，原任务不得重放。")??;
+                    if response.status != 200 || response.body["task_id"] != task.task_id
+                        || response.body["transfer_id"] != outcome.result["transfer_id"]
+                        || response.body["bytes"] != received.receipt.bytes
+                        || response.body["sha256"] != received.receipt.sha256
+                        || !matches!(response.body["result"].as_str(), Some("accepted" | "already_completed")) {
+                        return Err("文件与原任务未取得统一完成确认。".into());
+                    }
+                    received.confirm();
+                },
+            }
+        } else {
+            self.complete_remote_device_task(
+                lease, task, outcome.succeeded, outcome.result, Duration::from_secs(10),
+            ).await?;
+        }
+        #[cfg(test)]
+        let confirmed_ms = measured.elapsed().as_secs_f64() * 1000.0;
+        if let Some(journal) = journal {
+            journal.remove(&task.device_id, &task.task_id)?;
+        }
+        #[cfg(test)]
+        if is_material {
+            let mut timings = self.material_timings.lock().unwrap();
+            timings.insert(task.task_id.clone(), [journal_ms, confirmed_ms - journal_ms,
+                measured.elapsed().as_secs_f64() * 1000.0 - confirmed_ms]);
+            while timings.len() > 256 { timings.pop_first(); }
+        }
+        Ok(())
+    }
+
+    async fn deliver_task_material(&self, lease: &RemoteDeviceSessionLease, task: &RemoteDeviceTask,
+        outcome: &RemoteDeviceTaskResult, bytes: &[u8]) -> Result<(), String> {
+        validate_remote_device_task(task, lease)?;
+        let transfer = outcome.result["transfer_id"].as_str().ok_or("材料缺少原传输编号。")?;
+        let parent = task.arguments["parent_request_id"].as_str().unwrap_or(&task.task_id);
+        let session = self.current_session().await?;
+        let lane = self.file_channel(&session, lease, task.operation == "screen.capture_file"
+            || bytes.len() as u64 <= crate::business_channel::SMALL_BYTES, Duration::from_secs(15)).await?;
+        let priority = if task.operation == "screen.capture_file" { crate::business_send::SCREEN }
+            else if bytes.len() as u64 <= crate::business_channel::SMALL_BYTES { crate::business_send::SMALL }
+            else { crate::business_send::BULK };
+        lane.register_prioritized_transfer(transfer, priority)?;
+        let owner = crate::business_files::TransferOwner { lane: lane.clone(),
+            transfer: transfer.to_owned(), finished: false.into() };
+        let delivery = tokio::time::timeout(Duration::from_secs(30), lane.deliver(serde_json::json!({
+            "action":"deliver", "transfer_id":transfer, "parent_request_id":parent,
+            "completion":task_completion_payload(task, outcome.succeeded, &outcome.result),
+        }), transfer, bytes)).await;
+        let response = delivery.map_err(|_| "材料交付超时，原任务不得重放。")??;
+        if response.status != 200 || response.body["task_id"] != task.task_id
+            || response.body["transfer_id"] != transfer || response.body["bytes"] != bytes.len()
+            || response.body["sha256"] != outcome.result["sha256"]
+            || !matches!(response.body["result"].as_str(), Some("accepted" | "already_completed")) {
+            return Err("材料与原任务未取得统一完成确认。".into());
+        }
+        owner.finished.store(true, Ordering::Release);
+        Ok(())
     }
 
     /// submit_pairing_request（签名配对申请）：私钥只从当前项目加密记录读取，不经界面传输。
@@ -3366,6 +3509,7 @@ impl SshDeviceManager {
 
     /// disconnect（断开）：只关闭连接，不重试未结算业务任务。
     pub async fn disconnect(&self) -> Result<bool, String> {
+        self.invalidate_lan_version().await;
         *self.active_lease.lock().await = None;
         let connection = self.connection.lock().await.take();
         match connection {
@@ -3568,7 +3712,7 @@ fn device_request_proof_message_for_method(
                 | "/v1/file-transfer"
                 | "/v1/dsh-console"
         ))
-        || (method == "GET" && matches!(path, "/v1/media" | "/v1/voice" | "/v1/dsh-console"));
+        || (method == "GET" && matches!(path, "/v1/media" | "/v1/voice" | "/v1/dsh-console" | "/v1/observation" | "/v2/control" | "/v2/files"));
     if !device_id_ok || !target_ok || !session_ok || !challenge_ok {
         return Err("设备业务请求签名字段无效。".into());
     }
@@ -3684,25 +3828,6 @@ fn validate_remote_device_task(
         return Err("远端桌面任务与固定设备、代次或操作白名单不匹配。".into());
     }
     Ok(())
-}
-
-fn sign_device_gateway_request(
-    private_key: &PrivateKey,
-    device_id: &str,
-    path: &str,
-    body: &serde_json::Value,
-    challenge: &DeviceGatewayChallenge,
-    timestamp_ms: u64,
-) -> Result<DeviceGatewayAuthHeaders, String> {
-    sign_device_gateway_request_for_method(
-        private_key,
-        "POST",
-        device_id,
-        path,
-        body,
-        challenge,
-        timestamp_ms,
-    )
 }
 
 fn sign_device_gateway_request_for_method(
@@ -3887,7 +4012,21 @@ fn parse_http_response(response: &[u8]) -> Result<GatewayResponse, String> {
 
 #[cfg(test)]
 mod tests {
+    include!("ssh_latency_simulation.rs");
     use super::*;
+
+    #[test]
+    fn task_material_bytes_stay_out_of_control_receipts_and_diagnostics() {
+        let outcome = RemoteDeviceTaskResult::with_material(vec![33; 256], serde_json::json!({
+            "transfer_id":"00000000000000000000000000000000"})).unwrap();
+        let encoded = serde_json::to_value(&outcome).unwrap();
+        assert!(encoded.get("material").is_none());
+        assert_eq!(encoded["result"]["bytes"], 256);
+        let restored: RemoteDeviceTaskResult = serde_json::from_value(encoded).unwrap();
+        assert!(restored.material.is_none());
+        assert_eq!(restored.result, outcome.result);
+        assert!(!format!("{outcome:?}").contains("[33, 33"));
+    }
 
     static PYTHON_GATEWAY_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -3936,6 +4075,7 @@ mod tests {
                     client_device_id: open.client_device_id,
                     session_generation: generation,
                     expires_at_ms: unix_timestamp_ms().unwrap() + 900_000,
+                    product_version: env!("CARGO_PKG_VERSION").into(), build: "fixture-build".into(), native_instance_id: "native-fixture".into(),
                     fields: BTreeMap::new(),
                 };
                 write_management_line(stream.get_mut(), &opened, MAX_RESPONSE_BYTES)
@@ -4111,6 +4251,7 @@ mod tests {
                             "client_device_id": open["client_device_id"].clone(),
                             "session_generation": 7,
                             "expires_at_ms": unix_timestamp_ms().unwrap() + 900_000,
+                            "product_version": env!("CARGO_PKG_VERSION"), "build":"fixture-build", "native_instance_id":"native-fixture",
                             "fields": {},
                         });
                         let mut bytes = serde_json::to_vec(&opened).unwrap();
@@ -4322,6 +4463,7 @@ mod tests {
     #[test]
     fn device_ssh_client_uses_bounded_keepalive_to_detect_lost_sessions() {
         let config = device_ssh_client_config();
+        assert!(config.nodelay);
         assert_eq!(config.keepalive_interval, Some(Duration::from_secs(15)));
         assert_eq!(config.keepalive_max, 3);
     }
@@ -4372,6 +4514,8 @@ mod tests {
         *manager.connection.lock().await = Some(Arc::new(ConnectedDeviceSession {
             connection,
             management: tokio::sync::Mutex::new(None),
+            control: tokio::sync::Mutex::new(None),
+            files: tokio::sync::Mutex::new(None),
             device_id: "test-device".into(),
             identity_credential_ref: "test-only-device-key".into(),
             transport_credential_ref: "test-only-login-key".into(),
@@ -4432,26 +4576,6 @@ mod tests {
         .is_err());
     }
 
-    #[test]
-    fn python_stop_task_poll_fixture_deserializes_with_the_native_client_contract() {
-        let poll: RemoteDeviceTaskPoll = serde_json::from_str(include_str!(
-            "../../../../tests/fixtures/device-playback-stop-task.json"
-        ))
-        .unwrap();
-        assert_eq!(poll.protocol_version, 1);
-        assert_eq!(poll.result, "accepted");
-        assert_eq!(poll.device_id, "device-a");
-        assert_eq!(poll.core_session_id, "playback-core");
-        let task = poll.task.expect("停止播放任务应该存在");
-        assert_eq!(task.request_id, "request-1");
-        assert_eq!(task.task_id, "request-1");
-        assert_eq!(task.connection_generation, 1);
-        assert_eq!(task.executor_generation, 1);
-        assert_eq!(task.sequence, 1);
-        assert_eq!(task.operation, "playback.stop_and_snapshot");
-        assert_eq!(task.arguments["playback_key"], "speech-key");
-    }
-
     struct PythonGatewayProcess(std::process::Child); // child（本地短时测试服务进程）。
 
     impl Drop for PythonGatewayProcess {
@@ -4462,6 +4586,10 @@ mod tests {
     }
 
     async fn start_python_gateway_test_server(public_key: &str) -> PythonGatewayProcess {
+        start_python_gateway_test_server_with_diagnostics(public_key, None).await
+    }
+
+    async fn start_python_gateway_test_server_with_diagnostics(public_key: &str, diagnostic: Option<&Path>) -> PythonGatewayProcess {
         use std::process::{Command, Stdio};
         use tokio::net::TcpStream;
         const TEST_CONTROL_PORT: u16 = 18_766; // TEST_CONTROL_PORT（仅限本机集成测试控制端口）。
@@ -4475,11 +4603,13 @@ mod tests {
         let mut child = Command::new(python)
             .args(["-B", "-X", "utf8"])
             .arg(fixture)
+            .env("TMP", repository.join(".local/tmp"))
+            .env("TEMP", repository.join(".local/tmp"))
             .current_dir(repository)
             .env("VOICE_DEVICE_E2E_ID", "test-device")
             .env("VOICE_DEVICE_E2E_PUBLIC_KEY", public_key)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(match diagnostic { Some(path) => Stdio::from(fs::File::create(path).unwrap()), None => Stdio::null() })
             .spawn()
             .expect("本机 Python 设备网关测试服务应能启动");
         for _ in 0..200 {
@@ -4646,6 +4776,8 @@ mod tests {
                 let Ok(mut target) = tokio::net::TcpStream::connect(gateway).await else {
                     return;
                 };
+                // 与正式 device_bridge 的本机转发一致，避免模拟额外引入 Nagle／延迟确认。
+                target.set_nodelay(true).unwrap();
                 let mut channel = channel.into_stream();
                 let _ = tokio::io::copy_bidirectional(&mut channel, &mut target).await;
             });
@@ -4799,7 +4931,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stop_task_channel_polls_executes_and_completes_over_a_pinned_ssh_tunnel() {
+    async fn desktop_task_channel_polls_executes_and_completes_over_a_pinned_ssh_tunnel() {
         use tokio::net::TcpListener;
         use tokio::sync::oneshot;
 
@@ -4863,6 +4995,8 @@ mod tests {
         *manager.connection.lock().await = Some(Arc::new(ConnectedDeviceSession {
             connection,
             management: tokio::sync::Mutex::new(None),
+            control: tokio::sync::Mutex::new(None),
+            files: tokio::sync::Mutex::new(None),
             device_id: "test-device".into(),
             identity_credential_ref: "test-only-device-key".into(),
             transport_credential_ref: "test-only-login-key".into(),
@@ -4873,56 +5007,100 @@ mod tests {
 
         let lease = manager
             .open_remote_device_session_with_capabilities(
-                vec!["audio_stream".into(), "client_tts".into()],
+                vec!["desktop_control".into(), "file_transfer".into()],
                 Duration::from_secs(10),
             )
             .await
             .unwrap();
         assert_eq!(lease.device_id, "test-device");
-        assert_eq!(lease.capabilities, ["audio_stream", "client_tts"]);
-        assert!(lease.separate_playback_tasks);
+        assert_eq!(lease.capabilities, ["desktop_control", "file_transfer"]);
         assert_eq!(lease.connection_generation, 1);
         assert_eq!(lease.executor_generation, 1);
-        let dispatch = call_python_gateway_test_route("POST", "/__test__/dispatch-stop").await;
+        let prepared = call_python_gateway_test_route("POST", "/__test__/stream-files-prepare").await;
+        assert_eq!(prepared.status, 200, "{prepared:?}");
+        let source = PathBuf::from(prepared.body["source"].as_str().unwrap());
+        let target = PathBuf::from(prepared.body["target"].as_str().unwrap());
+        let ids = &prepared.body["ids"];
+        let session = manager.current_session().await.unwrap();
+        let initial = manager.file_channel(&session, &lease, false, Duration::from_secs(10)).await.unwrap();
+        let lane = initial.channel.clone();
+        drop(initial);
+        let status_body = serde_json::json!({"protocol_version":1});
+        let (uploaded, downloaded, status) = tokio::join!(
+            manager.device_file_upload(&source, ids["stream-upload"].as_str().unwrap(), "stream-upload",
+                lease.connection_generation, lease.executor_generation, 2 * 1024 * 1024 + 7, Duration::from_secs(15)),
+            manager.device_file_download(&target, ids["stream-download"].as_str().unwrap(), "stream-download",
+                lease.connection_generation, lease.executor_generation, prepared.body["download_sha256"].as_str().unwrap(),
+                2 * 1024 * 1024 + 17, Duration::from_secs(15)),
+            manager.post_json("/v1/status", &status_body, Duration::from_secs(5))
+        );
+        assert_eq!(uploaded.unwrap().bytes, 2 * 1024 * 1024 + 7);
+        assert_eq!(downloaded.unwrap().bytes, 2 * 1024 * 1024 + 17);
+        assert_eq!(fs::read(&target).unwrap(), vec![b'd'; 2 * 1024 * 1024 + 17]);
+        assert_eq!(status.unwrap().status, 200);
+        let bulk_a = manager.file_channel(&session, &lease, false, Duration::from_secs(10)).await.unwrap();
+        let bulk_b = manager.file_channel(&session, &lease, false, Duration::from_secs(10)).await.unwrap();
+        let bulk_c = manager.file_channel(&session, &lease, false, Duration::from_secs(10)).await.unwrap();
+        assert!(Arc::ptr_eq(&lane, &bulk_a.channel));
+        assert!(!Arc::ptr_eq(&bulk_a.channel, &bulk_b.channel));
+        let urgent = manager.file_channel(&session, &lease, true, Duration::from_secs(10)).await.unwrap();
+        let urgent_lane = urgent.channel.clone();
+        assert!(!Arc::ptr_eq(&urgent_lane, &bulk_a.channel));
+        drop(urgent);
+        let screen = manager.device_file_upload_bytes(vec![b's'; 8192], ids["stream-screen"].as_str().unwrap(),
+            "stream-screen", lease.connection_generation, lease.executor_generation, Duration::from_secs(10)).await.unwrap();
+        assert_eq!(screen.bytes, 8192);
+        assert!(Arc::ptr_eq(&urgent_lane, &manager.file_channel(&session, &lease, true, Duration::from_secs(5)).await.unwrap().channel));
+        drop((bulk_a, bulk_b, bulk_c));
+        let pool = session.control.lock().await.as_ref().unwrap().clone();
+        let mut ordinary = Vec::new();
+        for _ in 0..32 { ordinary.push(pool.acquire(&[0, 1]).await.unwrap().1); }
+        assert_eq!(manager.post_json("/v1/status", &status_body, Duration::from_secs(5)).await.unwrap().status, 200);
+        let receipt_lane = manager.control_channel(&session, "/v1/session/complete", Duration::from_secs(5)).await.unwrap();
+        assert!(receipt_lane.is_ok());
+        drop((ordinary, receipt_lane));
+        let verified = call_python_gateway_test_route("GET", "/__test__/stream-files-verify").await;
+        assert_eq!(verified.status, 200, "{verified:?}");
+        assert_eq!(verified.body["upload_ready"], true);
+        assert_eq!(verified.body["screen_bytes"], 8192);
+        let dispatch = call_python_gateway_test_route("POST", "/__test__/dispatch-task").await;
         assert_eq!(dispatch.status, 200, "{dispatch:?}");
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_after_execute = stop.clone();
         let execute_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let execute_count_ref = execute_count.clone();
-        let screen_started = Arc::new(tokio::sync::Notify::new());
-        let screen_can_finish = Arc::new(tokio::sync::Notify::new());
+        let independent_finished = Arc::new(tokio::sync::Notify::new());
+        let desktop_started = Arc::new(tokio::sync::Notify::new());
         manager
             .run_remote_device_task_channel_for_lease(lease, stop, move |task| {
                 let stop = stop_after_execute.clone();
                 let execute_count = execute_count_ref.clone();
-                let screen_started = screen_started.clone();
-                let screen_can_finish = screen_can_finish.clone();
+                let independent_finished = independent_finished.clone();
+                let desktop_started = desktop_started.clone();
                 async move {
-                    if task.operation == "screen.capture_file" {
-                        screen_started.notify_one();
-                        tokio::time::timeout(Duration::from_secs(5), screen_can_finish.notified())
-                            .await.expect("截图执行期间播报停止任务应能独立到达");
-                        return Ok(RemoteDeviceTaskResult {
-                            succeeded: true,
-                            result: serde_json::json!({"fields":{}}),
-                        });
+                    if task.operation == "file.stat" {
+                        if execute_count.load(Ordering::Acquire) == 0 {
+                            tokio::time::timeout(Duration::from_secs(5), desktop_started.notified()).await
+                                .expect("并行调度允许文件查询先启动，但桌面任务仍须独立启动");
+                        }
+                        assert_eq!(execute_count.load(Ordering::Acquire), 1);
+                        independent_finished.notify_one();
+                        stop.store(true, Ordering::Release);
+                        return Ok(RemoteDeviceTaskResult { material: None, succeeded:true, result:serde_json::json!({"parallel_file_query":true}) });
                     }
-                    assert_eq!(task.operation, "playback.stop_and_snapshot");
-                    tokio::time::timeout(Duration::from_secs(5), screen_started.notified())
-                        .await.expect("普通任务与播报任务应并行领取");
-                    assert_eq!(task.arguments["playback_key"], "speech-playback-e2e");
+                    assert_eq!(task.operation,"notify");
+                    assert_eq!(task.arguments["title"],"Native task fixture");
+                    assert_eq!(task.arguments["body"],"ordered task channel");
                     assert_eq!(task.connection_generation, 1);
                     assert_eq!(task.executor_generation, 1);
                     execute_count.fetch_add(1, Ordering::AcqRel);
-                    screen_can_finish.notify_one();
-                    stop.store(true, Ordering::Release);
-                    Ok(RemoteDeviceTaskResult {
+                    desktop_started.notify_one();
+                    tokio::time::timeout(Duration::from_secs(5), independent_finished.notified()).await
+                        .expect("桌面任务等待时，独立文件查询仍须执行");
+                    Ok(RemoteDeviceTaskResult { material: None,
                         succeeded: true,
-                        result: serde_json::json!({"playback_key":"speech-playback-e2e",
-                        "enqueued_ms":420,"played_ms":280,"buffered_ms":140,
-                        "output_estimated_ms":240,"started":true,
-                        "device_time_us":9_000_000,"precision":"device_time"}),
+                        result: serde_json::json!({"delivered":true,"marker":"task-channel-e2e"}),
                     })
                 }
             })
@@ -4935,7 +5113,7 @@ mod tests {
         ssh_task.await.unwrap().unwrap();
 
         let status = loop {
-            let response = call_python_gateway_test_route("GET", "/__test__/stop-status").await;
+            let response = call_python_gateway_test_route("GET", "/__test__/task-status").await;
             if response.status != 202 {
                 break response;
             }
@@ -4943,189 +5121,10 @@ mod tests {
         };
         assert_eq!(status.status, 200, "{status:?}");
         assert_eq!(status.body["state"], "succeeded");
-        assert_eq!(
-            status.body["snapshot"]["playback_key"],
-            "speech-playback-e2e"
-        );
-        assert_eq!(status.body["snapshot"]["played_ms"], 280);
-        assert_eq!(status.body["snapshot"]["device_time_us"], 9_000_000);
+        assert_eq!(status.body["result"]["delivered"],true);
+        assert_eq!(status.body["result"]["marker"],"task-channel-e2e");
         let stopped = call_python_gateway_test_route("POST", "/__test__/shutdown").await;
         assert_eq!(stopped.status, 200);
-        for _ in 0..100 {
-            if python_gateway.0.try_wait().unwrap().is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        assert!(
-            python_gateway.0.try_wait().unwrap().is_some(),
-            "Python 设备网关应已退出"
-        );
-    }
-    #[tokio::test]
-    async fn replacement_transactions_round_trip_over_a_pinned_ssh_task_channel() {
-        use tokio::net::TcpListener;
-        use tokio::sync::oneshot;
-
-        let _gateway_lock = PYTHON_GATEWAY_TEST_LOCK.lock().await;
-        let gateway_probe = TcpListener::bind(("127.0.0.1", DEFAULT_GATEWAY_PORT))
-            .await
-            .unwrap();
-        drop(gateway_probe);
-        let control_probe = TcpListener::bind(("127.0.0.1", 18_766)).await.unwrap();
-        drop(control_probe);
-
-        let product_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
-        let product_key_text = product_key.to_openssh(LineEnding::LF).unwrap();
-        let public_key = product_key.public_key().to_openssh().unwrap();
-        let mut python_gateway = start_python_gateway_test_server(&public_key).await;
-        let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
-        let host_fingerprint = host_key
-            .public_key()
-            .fingerprint(HashAlg::Sha256)
-            .to_string();
-        let host_config = Arc::new(russh::server::Config {
-            keys: vec![host_key],
-            inactivity_timeout: Some(Duration::from_secs(30)),
-            auth_rejection_time: Duration::ZERO,
-            auth_rejection_time_initial: Some(Duration::ZERO),
-            ..Default::default()
-        });
-        let (address_tx, address_rx) = oneshot::channel();
-        let ssh_gateway = std::net::SocketAddr::from(([127, 0, 0, 1], DEFAULT_GATEWAY_PORT));
-        let ssh_task = tokio::spawn(async move {
-            let listener = TcpListener::bind("127.0.0.1:0").await?;
-            let address = listener.local_addr()?;
-            let mut server = LoopbackForwardSshServer {
-                gateway: ssh_gateway,
-            };
-            let running = russh::server::Server::run_on_socket(&mut server, host_config, &listener);
-            let handle = running.handle();
-            let _ = address_tx.send((address, handle));
-            running.await
-        });
-        let (ssh_address, ssh_handle) = address_rx.await.unwrap();
-        let target = SshDeviceTarget {
-            address: "127.0.0.1".into(),
-            port: ssh_address.port(),
-            username: "test-device".into(),
-            host_key_sha256: host_fingerprint,
-            gateway_port: DEFAULT_GATEWAY_PORT,
-        };
-        let login_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
-        let login_key_text = login_key.to_openssh(LineEnding::LF).unwrap();
-        let connection = SshDeviceConnection::connect(
-            target.clone(),
-            login_key_text.as_str(),
-            Duration::from_secs(10),
-        )
-        .await
-        .unwrap();
-        let manager = SshDeviceManager::default();
-        *manager.connection.lock().await = Some(Arc::new(ConnectedDeviceSession {
-            connection,
-            management: tokio::sync::Mutex::new(None),
-            device_id: "test-device".into(),
-            identity_credential_ref: "test-only-device-key".into(),
-            transport_credential_ref: "test-only-login-key".into(),
-            target,
-            signing_key_for_test: Some(Zeroizing::new(product_key_text.to_string())),
-            transport_key_for_test: Some(Zeroizing::new(login_key_text.to_string())),
-        }));
-        let lease = manager
-            .open_remote_device_session_with_capabilities(
-                vec!["audio_stream".into()],
-                Duration::from_secs(10),
-            )
-            .await
-            .unwrap();
-        let dispatch =
-            call_python_gateway_test_route("POST", "/__test__/dispatch-replacement").await;
-        assert_eq!(dispatch.status, 200, "{dispatch:?}");
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_after_wait = stop.clone();
-        let replacement_id = Arc::new(std::sync::Mutex::new(None::<String>));
-        let replacement_id_for_task = replacement_id.clone();
-        let task_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let task_count_for_task = task_count.clone();
-        manager.run_remote_device_task_channel_for_lease(lease, stop, move |task| {
-            let stop = stop_after_wait.clone();
-            let replacement_id = replacement_id_for_task.clone();
-            let task_count = task_count_for_task.clone();
-            async move {
-                assert_eq!(task.device_id, "test-device");
-                assert_eq!(task.connection_generation, 1);
-                assert_eq!(task.executor_generation, 1);
-                task_count.fetch_add(1, Ordering::AcqRel);
-                match task.operation.as_str() {
-                    "playback.prepare_replacement" => {
-                        assert_eq!(task.arguments, serde_json::json!({"playback_key":"speech-old","max_ms":300}));
-                        *replacement_id.lock().unwrap() = Some(task.task_id.clone());
-                        Ok(RemoteDeviceTaskResult { succeeded:true, result:serde_json::json!({
-                            "replacement_id":task.task_id,"old_playback_key":"speech-old",
-                            "prepared_device_time_us":9_000_000,
-                            "snapshot":{"playback_key":"speech-old","enqueued_ms":500,"played_ms":120,
-                                "buffered_ms":380,"output_estimated_ms":120,"started":true,
-                                "device_time_us":9_000_000,"precision":"device_time"},
-                        }) })
-                    }
-                    "playback.bind_replacement" => {
-                        assert_eq!(task.arguments["replacement_id"].as_str(), replacement_id.lock().unwrap().as_deref());
-                        assert_eq!(task.arguments["playback_key"], "speech-new");
-                        Ok(RemoteDeviceTaskResult { succeeded:true, result:serde_json::json!({"bound":true}) })
-                    }
-                    "playback.wait_replacement" => {
-                        assert_eq!(task.arguments["replacement_id"].as_str(), replacement_id.lock().unwrap().as_deref());
-                        stop.store(true, Ordering::Release);
-                        Ok(RemoteDeviceTaskResult { succeeded:true, result:serde_json::json!({
-                            "replacement_id":task.arguments["replacement_id"],"reason":"early_handoff",
-                            "started_device_time_us":9_000_000,"finished_device_time_us":9_240_000,
-                            "events_device_time_us":{"cancel_accepted":9_000_000,"old_audio_silenced":9_240_000},
-                            "attenuated_range_ms":[120,300],
-                            "snapshot":{"playback_key":"speech-old","enqueued_ms":500,"played_ms":300,
-                                "buffered_ms":0,"output_estimated_ms":300,"started":true,
-                                "device_time_us":9_240_000,"precision":"device_time"},
-                        }) })
-                    }
-                    operation => panic!("unexpected replacement operation: {operation}"),
-                }
-            }
-        }).await.unwrap();
-        assert_eq!(task_count.load(Ordering::Acquire), 3);
-        manager.disconnect().await.unwrap();
-        ssh_handle.shutdown("replacement integration test completed".into());
-        ssh_task.await.unwrap().unwrap();
-
-        let status = loop {
-            let response =
-                call_python_gateway_test_route("GET", "/__test__/replacement-status").await;
-            if response.status != 202 {
-                break response;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        };
-        assert_eq!(status.status, 200, "{status:?}");
-        assert_eq!(status.body["state"], "succeeded");
-        assert_eq!(status.body["replacement"]["bound"], true);
-        assert_eq!(
-            status.body["replacement"]["ticket"]["replacement_id"].as_str(),
-            replacement_id.lock().unwrap().as_deref()
-        );
-        assert_eq!(
-            status.body["replacement"]["result"]["reason"],
-            "early_handoff"
-        );
-        assert_eq!(
-            status.body["replacement"]["result"]["events_device_time_us"]["old_audio_silenced"],
-            9_240_000
-        );
-        assert_eq!(
-            call_python_gateway_test_route("POST", "/__test__/shutdown")
-                .await
-                .status,
-            200
-        );
         for _ in 0..100 {
             if python_gateway.0.try_wait().unwrap().is_some() {
                 break;
@@ -5202,6 +5201,8 @@ mod tests {
         *manager.connection.lock().await = Some(Arc::new(ConnectedDeviceSession {
             connection,
             management: tokio::sync::Mutex::new(None),
+            control: tokio::sync::Mutex::new(None),
+            files: tokio::sync::Mutex::new(None),
             device_id: "test-device".into(),
             identity_credential_ref: "test-only-device-key".into(),
             transport_credential_ref: "test-only-login-key".into(),
@@ -5234,11 +5235,9 @@ mod tests {
             task.connection_generation,
             first_lease.connection_generation
         );
-        let original_result = RemoteDeviceTaskResult {
+        let original_result = RemoteDeviceTaskResult { material: None,
             succeeded: true,
-            result: serde_json::json!({"playback_key":"speech-reconcile-e2e","played_ms":0,
-                "enqueued_ms":0,"buffered_ms":0,"output_estimated_ms":0,"started":false,
-                "device_time_us":10_500_000,"precision":"unknown"}),
+            result: serde_json::json!({"delivered":true,"marker":"receipt-reconcile-e2e"}),
         };
         let journal_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../../.local/tmp")
@@ -5325,7 +5324,8 @@ mod tests {
             call_python_gateway_test_route("GET", "/__test__/receipt-reconciliation-status").await;
         assert_eq!(settled.status, 200, "{settled:?}");
         assert_eq!(settled.body["state"], "succeeded");
-        assert_eq!(settled.body["result"]["played_ms"], 0);
+        assert_eq!(settled.body["result"]["delivered"],true);
+        assert_eq!(settled.body["result"]["marker"],"receipt-reconcile-e2e");
         assert_eq!(
             call_python_gateway_test_route("POST", "/__test__/shutdown")
                 .await
@@ -5408,6 +5408,8 @@ mod tests {
         *manager.connection.lock().await = Some(Arc::new(ConnectedDeviceSession {
             connection,
             management: tokio::sync::Mutex::new(None),
+            control: tokio::sync::Mutex::new(None),
+            files: tokio::sync::Mutex::new(None),
             device_id: "test-device".into(),
             identity_credential_ref: "test-only-device-key".into(),
             transport_credential_ref: "test-only-login-key".into(),
@@ -5495,6 +5497,7 @@ mod tests {
                 sample_count: 320,
                 device_time_us,
                 audio_codec: AudioCodec::Opus,
+                source_pcm_all_zero: false,
                 discontinuity_before: false,
                 audio_processing: crate::device_protocol::AudioProcessingMetadata {
                     state: crate::device_protocol::AudioProcessingHealth::Ready,
@@ -5559,6 +5562,17 @@ mod tests {
         assert_eq!(header.sample_rate, 16_000);
         assert_eq!(payload, b"\x2a\x00".repeat(320));
 
+        let progress_time = device_clock_us.fetch_add(1, Ordering::AcqRel) / 2 + 1;
+        let sample_fact = |device_time_us:u64, finished:bool| serde_json::json!({
+            "playback_key":header.playback_key,"source_sample_rate":header.sample_rate,
+            "accepted_samples":header.start_sample+header.sample_count,
+            "played_samples":header.start_sample+header.sample_count,
+            "rendered_frames":(header.start_sample+header.sample_count)*48_000/u64::from(header.sample_rate),
+            "output_frames":(header.start_sample+header.sample_count)*48_000/u64::from(header.sample_rate),
+            "output_sample_rate":48_000,"output_generation":1,
+            "input_finished":finished,"output_complete":finished,"device_time_us":device_time_us,
+            "terminal_reason":if finished {Some("completed")} else {None},
+        });
         media
             .send_text(
                 &serde_json::json!({
@@ -5587,10 +5601,62 @@ mod tests {
                     "stream_id":media.stream_id, "playback_key":header.playback_key,
                     "receipt_sequence":1, "sequence":header.sequence,
                     "enqueued_ms":20, "played_ms":20, "buffered_ms":0,
-                    "output_estimated_ms":20, "started":true,
-                    "device_time_us":device_clock_us.fetch_add(1, Ordering::AcqRel) / 2 + 1,
+                    "output_estimated_ms":20, "started":true, "input_finished":false,
+                    "device_time_us":progress_time,"samples":sample_fact(progress_time,false),
                     "precision":"device_time",
-                    "fields":{"type":"控制消息类型","played_ms":"模拟设备已提交输出的时长"},
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+
+        let pending = call_python_gateway_test_route("GET", "/__test__/tts-status").await;
+        assert_eq!(pending.status, 202, "EOF 前的空缓冲不能结算整轮输出：{pending:?}");
+        let stream_end = loop {
+            let message = tokio::time::timeout(Duration::from_secs(10), media.receive())
+                .await
+                .expect("客户端应在音频后收到同一播放事务的输入结束消息")
+                .unwrap();
+            match message {
+                SshMediaMessage::Text(text) => {
+                    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    assert_eq!(value["type"], "media.playback.finish", "{value}");
+                    break value;
+                }
+                SshMediaMessage::Ping(_) | SshMediaMessage::Pong(_) => continue,
+                SshMediaMessage::Binary(_) => panic!("唯一 PCM 播放帧之后不应追加音频"),
+                SshMediaMessage::Closed => panic!("服务端在整轮输入结束前关闭媒体通道"),
+            }
+        };
+        assert_eq!(stream_end["protocol_version"], MEDIA_PROTOCOL_VERSION);
+        assert_eq!(stream_end["device_id"], media.device_id);
+        assert_eq!(stream_end["delivery_device_id"], media.device_id);
+        assert_eq!(stream_end["core_session_id"], media.core_session_id);
+        assert_eq!(stream_end["connection_generation"], media.connection_generation);
+        assert_eq!(stream_end["executor_generation"], media.executor_generation);
+        assert_eq!(stream_end["interaction_generation"], media.interaction_generation);
+        assert_eq!(stream_end["stream_id"], media.stream_id);
+        assert_eq!(stream_end["playback_key"], header.playback_key);
+        assert_eq!(stream_end["end_sample"], header.start_sample + header.sample_count);
+        assert_eq!(stream_end["sample_rate"], header.sample_rate);
+        assert!(stream_end.get("fields").is_none(), "media v6 must not repeat field labels");
+        // 模拟设备在收到并处理本 key 的真实 EOF 后，沿原进度通道确认输入已结束。
+        let finished_time = device_clock_us.fetch_add(2, Ordering::AcqRel) / 2 + 2;
+        media
+            .send_text(
+                &serde_json::json!({
+                    "type":"playback.progress", "protocol_version":MEDIA_PROTOCOL_VERSION,
+                    "device_id":media.device_id, "delivery_device_id":media.device_id,
+                    "core_session_id":media.core_session_id,
+                    "connection_generation":media.connection_generation,
+                    "executor_generation":media.executor_generation,
+                    "interaction_generation":media.interaction_generation,
+                    "stream_id":media.stream_id, "playback_key":stream_end["playback_key"],
+                    "receipt_sequence":2, "sequence":header.sequence,
+                    "enqueued_ms":20, "played_ms":20, "buffered_ms":0,
+                    "output_estimated_ms":20, "started":true, "input_finished":true,
+                    "device_time_us":finished_time,"samples":sample_fact(finished_time,true),
+                    "precision":"device_time",
                 })
                 .to_string(),
             )
@@ -5997,7 +6063,6 @@ mod tests {
             connection_generation: 2,
             executor_generation: 3,
             capabilities: vec!["desktop_control".into()],
-            separate_playback_tasks: false,
         };
         validate_remote_session_lease(&lease).unwrap();
         let task = RemoteDeviceTask {
@@ -6012,45 +6077,6 @@ mod tests {
             arguments: serde_json::json!({"target":{"windowId":7}}),
         };
         validate_remote_device_task(&task, &lease).unwrap();
-        let playback_operations = [
-            (
-                "playback.pause",
-                serde_json::json!({"playback_key":"speech-1"}),
-            ),
-            (
-                "playback.resume",
-                serde_json::json!({"playback_key":"speech-1"}),
-            ),
-            (
-                "playback.stop_and_snapshot",
-                serde_json::json!({"playback_key":"speech-1"}),
-            ),
-            (
-                "playback.prepare_replacement",
-                serde_json::json!({"playback_key":"speech-1","max_ms":400}),
-            ),
-            (
-                "playback.bind_replacement",
-                serde_json::json!({"replacement_id":"replace-1","playback_key":"speech-2"}),
-            ),
-            (
-                "playback.abort_replacement",
-                serde_json::json!({"replacement_id":"replace-1","reason":"cancelled"}),
-            ),
-            (
-                "playback.wait_replacement",
-                serde_json::json!({"replacement_id":"replace-1"}),
-            ),
-        ];
-        for (index, (operation, arguments)) in playback_operations.into_iter().enumerate() {
-            let mut playback_task = task.clone();
-            playback_task.request_id = format!("playback-task-{index}");
-            playback_task.task_id = playback_task.request_id.clone();
-            playback_task.sequence = index as u64 + 1;
-            playback_task.operation = operation.into();
-            playback_task.arguments = arguments;
-            validate_remote_device_task(&playback_task, &lease).unwrap();
-        }
         let mut injected = task.clone();
         injected.operation = "powershell".into();
         assert!(validate_remote_device_task(&injected, &lease).is_err());

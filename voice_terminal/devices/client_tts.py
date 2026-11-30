@@ -15,6 +15,7 @@ from .media_protocol import (
     validate_tts_control,
 )
 from .registry import InteractionLease
+from ..tts.controls import EMOTIONS
 
 
 _ALLOWED_RATES = frozenset({16_000, 24_000, 32_000, 48_000})  # _ALLOWED_RATES（客户端合成允许的 PCM 采样率）。
@@ -54,6 +55,10 @@ class _PlaybackState:
     buffered_samples: int = 0  # buffered_samples（该设备事务尚未输出的 PCM 样本数）。
     output_complete: bool = False  # output_complete（设备是否确认该固定事务已播放结束）。
     device_time_us: int = 0  # device_time_us（最近一次真实设备时钟回执的单调时间）。
+    finish_requested: bool = False  # finish_requested（服务端已提交整个文本输入的唯一 EOF）。
+    finish_received: asyncio.Event = field(default_factory=asyncio.Event)  # finish_received（原生真实输出 EOF 回执）。
+    finish_success: bool = False  # finish_success（真实设备完成整个输入，而非仅完成某个分段）。
+    finish_error: str | None = None  # finish_error（整轮输出无法确认时的固定错误摘要）。
 
 
 @dataclass
@@ -75,6 +80,10 @@ class _RequestState:
     reported_generated_samples: int = 0  # reported_generated_samples（进度回执中已确认生成的 PCM 上界）。
     end_sample: int | None = None  # end_sample（本段结束位置，使用播放事务累计样本时钟）。
     last_progress_sequence: int = 0  # last_progress_sequence（最近接纳的输出进度序号）。
+    accepted_samples: int = 0  # accepted_samples（本请求回执可证明的累计设备接纳上界）。
+    played_samples: int = 0  # played_samples（本请求回执可证明的累计设备已播上界）。
+    device_time_us: int = 0  # device_time_us（同请求内的真实设备单调时钟）。
+    first_audio_ready_at: float | None = None  # first_audio_ready_at（首个非零生成回执的接收时刻）。
     error: str | None = None  # error（不含凭据或合成正文的错误摘要）。
     cancelled: bool = False  # cancelled（客户端已确认取消请求）。
 
@@ -177,6 +186,9 @@ class RemoteClientTtsOutbox:
         playback = self._playbacks.get(playback_key)
         if playback is not None:
             playback.terminal = True
+            if not playback.finish_success:
+                playback.finish_error = "客户端直放授权已撤销，完整输出结果未知。"
+                playback.finish_received.set()
 
     async def next_control(self) -> dict[str, Any] | None:
         """next_control（读取下一条客户端控制消息）：媒体发送循环调用。"""
@@ -241,10 +253,11 @@ class RemoteClientTtsOutbox:
             playback = _PlaybackState(playback_key, authorization_id, sample_rate)
             self._playbacks[playback_key] = playback
         if (playback.authorization_id != authorization_id or playback.sample_rate != sample_rate
-                or playback.terminal or playback.active
+                or playback.terminal or playback.active or playback.finish_requested
                 or playback.next_segment_index != segment_index or playback.next_sample != playback_start_sample):
             raise RemoteClientTtsError("同一 playback_key（播放事务编号）已存在生产者或分段顺序不连续。")
         playback.active = True
+        playback.output_complete = False
         state = _RequestState(
             request_id=request_id, authorization_id=authorization_id, playback_key=playback_key,
             segment_index=segment_index, playback_start_sample=playback_start_sample,
@@ -274,6 +287,29 @@ class RemoteClientTtsOutbox:
             playback.active = False
             raise
         return state
+
+    async def finish(self, playback_key: str, authorization_id: str, segment_count: int, end_sample: int) -> None:
+        """交接完整文本输入 EOF；设备排空由单独的 finished 回执确认。"""
+        playback = self._playbacks.get(playback_key)
+        if (self._closed or playback is None or playback.terminal or playback.active
+                or playback.authorization_id != authorization_id
+                or playback.next_segment_index != segment_count or playback.next_sample != end_sample):
+            raise RemoteClientTtsError("客户端直放输入结束边界与已确认生成分段不一致。")
+        if playback.finish_requested:
+            return
+        playback.finish_requested = True
+        await self._controls.put(self._control("media.tts.finish", {
+            "authorization_id": authorization_id, "playback_key": playback_key,
+            "segment_count": segment_count, "end_sample": end_sample,
+        }))
+
+    async def wait_finished(self, playback_key: str) -> None:
+        playback = self._playbacks.get(playback_key)
+        if playback is None or not playback.finish_requested:
+            raise RemoteClientTtsError("客户端直放尚未交接完整输入结束边界。")
+        await playback.finish_received.wait()
+        if not playback.finish_success:
+            raise RemoteClientTtsError(playback.finish_error or "客户端完整播放输出未确认。")
 
     async def cancel(self, request_id: str, *, timeout_seconds: float = 5.0, reason: str = "stop") -> bool:
         """cancel（请求客户端停止当前分段及播放键）：等待客户端和原生播放器回执。"""
@@ -305,16 +341,17 @@ class RemoteClientTtsOutbox:
         """accept_audio（拒绝旧 PCM 回传帧）：协议第 2 版无客户端音频上行。"""
         raise MediaProtocolError("设备媒体协议第 2 版禁止客户端合成 PCM 回传。")
 
-    def accept_control(self, value: dict[str, Any]) -> None:
+    def accept_control(self, value: dict[str, Any], *, validated: bool = False) -> None:
         """accept_control（接纳客户端直放回执）：验证身份代次、播放键和设备时钟证据。"""
         if self._closed or not isinstance(value, dict):
             raise MediaProtocolError("客户端直放回执属于已关闭租约或格式无效。")
-        validate_tts_control(value)
+        if not validated:
+            validate_tts_control(value)
         kind = value["type"]
         if kind not in {
             "media.tts.authorization_accepted", "media.tts.accepted", "media.tts.started",
             "media.tts.alignment", "media.tts.segment_finished", "media.tts.output_progress",
-            "media.tts.completed", "media.tts.cancelled", "media.tts.failed",
+            "media.tts.completed", "media.tts.cancelled", "media.tts.failed", "media.tts.finished",
         }:
             raise MediaProtocolError("客户端直放回执类型不受支持。")
         self._validate_identity(value)
@@ -324,23 +361,22 @@ class RemoteClientTtsOutbox:
                 raise MediaProtocolError("客户端授权接纳回执没有匹配的等待授权。")
             auth.accepted.set()
             return
-        request_id = value.get("request_id")
-        state = self._requests.get(request_id) if isinstance(request_id, str) else None
+        if kind == "media.tts.finished":
+            self._accept_finished(value)
+            return
+        state = self._requests.get(value["request_id"])
         if (state is None or state.finished.is_set() or value.get("authorization_id") != state.authorization_id
                 or value.get("playback_key") != state.playback_key or value.get("segment_index") != state.segment_index):
             raise MediaProtocolError("客户端直放回执没有匹配的活动播放事务分段。")
         playback = self._playbacks.get(state.playback_key)
-        if playback is None or playback.terminal or not playback.active:
+        if playback is None or playback.terminal:
             raise MediaProtocolError("客户端直放回执属于已停止或被替换的播放事务。")
         if kind == "media.tts.accepted":
             if state.accepted.is_set():
                 raise MediaProtocolError("客户端分段收到重复设备接纳回执。")
             state.accepted.set()
             if value["accepted"] is False:
-                state.error = _bounded_text(value["error"], "error", 300)
-                state.finished.set()
-                playback.active = False
-                playback.terminal = True
+                self._finish_playback(playback, error=value.get("error") or "客户端拒绝了语音分段。")
             return
         if not state.accepted.is_set() or state.error:
             raise MediaProtocolError("客户端分段在设备接纳前返回了后续回执。")
@@ -352,17 +388,19 @@ class RemoteClientTtsOutbox:
         if kind == "media.tts.alignment":
             if not state.started.is_set():
                 raise MediaProtocolError("客户端字词对齐事件早于合成启动回执。")
-            cursor = _nonnegative_int(value["sample_cursor"], "sample_cursor")
-            sentence_start = _nonnegative_int(value["sentence_start_sample"], "sentence_start_sample")
-            generated = _nonnegative_int(value["generated_samples"], "generated_samples")
+            cursor = value["sample_cursor"]
+            sentence_start = value["sentence_start_sample"]
+            generated = value["generated_samples"]
             if (generated < state.reported_generated_samples
                     or cursor > state.playback_start_sample + generated or sentence_start > cursor):
                 raise MediaProtocolError("客户端字词对齐事件引用未来样本位置。")
             state.reported_generated_samples = generated
+            if generated > 0 and state.first_audio_ready_at is None:
+                state.first_audio_ready_at = time.monotonic()
             state.alignment_events.append({
-                "event": _bounded_text(value["event"], "event", 64),
+                "event": value["event"],
                 "audio_returned_ms": cursor * 1000 // state.sample_rate,
-                "sentence_index": _nonnegative_int(value["sentence_index"], "sentence_index"),
+                "sentence_index": value["sentence_index"],
                 "sentence_start_sample": sentence_start,
                 "value": value["alignment"],
             })
@@ -370,61 +408,66 @@ class RemoteClientTtsOutbox:
         if kind == "media.tts.segment_finished":
             if not state.started.is_set() or state.segment_finished.is_set():
                 raise MediaProtocolError("客户端文本段完成回执早于启动或重复。")
-            text_chars = _nonnegative_int(value["text_chars"], "text_chars")
-            start_sample = _nonnegative_int(value["start_sample"], "start_sample")
-            end_sample = _nonnegative_int(value["end_sample"], "end_sample")
-            if (text_chars != state.text_chars or start_sample != state.playback_start_sample
+            text_chars = value["text_chars"]
+            start_sample = value["start_sample"]
+            end_sample = value["end_sample"]
+            if (not playback.active or playback.next_segment_index != state.segment_index
+                    or text_chars != state.text_chars or start_sample != state.playback_start_sample
                     or end_sample <= start_sample or end_sample - start_sample < state.sample_rate * _MIN_OUTPUT_MS // 1000):
                 raise MediaProtocolError("客户端文本段样本范围或最小音频时长无效。")
             state.generated_samples = end_sample - start_sample
             if state.reported_generated_samples > state.generated_samples:
                 raise MediaProtocolError("客户端进度回执报告的生成样本超过最终分段边界。")
+            state.reported_generated_samples = state.generated_samples
             state.end_sample = end_sample
             state.generation_finished_at = time.monotonic()
+            if state.first_audio_ready_at is None:
+                state.first_audio_ready_at = state.generation_finished_at
+            playback.next_segment_index += 1
+            playback.next_sample = end_sample
+            playback.active = False
+            playback.output_complete = False
             state.segment_finished.set()
             return
         if kind == "media.tts.output_progress":
-            sequence = _nonnegative_int(value["progress_sequence"], "progress_sequence")
-            generated = _nonnegative_int(value["generated_samples"], "generated_samples")
+            sequence = value["progress_sequence"]
+            generated = value["generated_samples"]
             if (generated < state.reported_generated_samples
                     or state.segment_finished.is_set() and generated > state.generated_samples):
                 raise MediaProtocolError("客户端输出进度的已生成样本位置无效。")
             state.reported_generated_samples = generated
             upper = state.playback_start_sample + generated
-            accepted = _nonnegative_int(value["accepted_samples"], "accepted_samples")
-            played = _nonnegative_int(value["played_samples"], "played_samples")
-            buffered = _nonnegative_int(value["buffered_samples"], "buffered_samples")
-            device_time_us = _nonnegative_int(value["device_time_us"], "device_time_us")
-            if (sequence <= state.last_progress_sequence or accepted < playback.accepted_samples
-                    or played < playback.played_samples or accepted > upper or played > accepted
-                    or buffered > accepted - played or device_time_us < playback.device_time_us
-                    or value["output_complete"] and (buffered != 0 or played != accepted)):
+            accepted = value["accepted_samples"]
+            played = value["played_samples"]
+            buffered = value["buffered_samples"]
+            device_time_us = value["device_time_us"]
+            if (sequence <= state.last_progress_sequence or accepted < state.accepted_samples
+                    or played < state.played_samples or accepted > upper
+                    or buffered > max(0, accepted - max(played, state.playback_start_sample))
+                    or device_time_us < state.device_time_us
+                    or value["output_complete"] and played != accepted):
                 raise MediaProtocolError("客户端设备输出进度违反固定键或单调时钟约束。")
             state.last_progress_sequence = sequence
-            playback.accepted_samples = accepted
-            playback.played_samples = played
-            playback.buffered_samples = buffered
-            playback.output_complete = value["output_complete"]
-            playback.device_time_us = device_time_us
+            if generated > 0 and state.first_audio_ready_at is None:
+                state.first_audio_ready_at = time.monotonic()
+            state.accepted_samples = accepted
+            state.played_samples = played
+            state.device_time_us = device_time_us
+            self._merge_progress(playback, state)
             return
         if kind == "media.tts.completed":
             self._complete_request(state, playback, value)
             return
         if kind == "media.tts.cancelled":
             self._apply_terminal_progress(playback, value)
-            state.cancelled = True
-            state.finished.set()
-            playback.active = False
-            playback.terminal = True
+            self._finish_playback(playback, cancelled=True)
             self._prune_finished()
             return
         if kind == "media.tts.failed":
             if {"accepted_samples", "played_samples", "buffered_samples", "output_complete", "device_time_us"}.issubset(value):
                 self._apply_terminal_progress(playback, value)
-            state.error = _bounded_text(value["error"], "error", 300)
-            state.finished.set()
-            playback.active = False
-            playback.terminal = True
+            error = value["error"]
+            self._finish_playback(playback, error=error)
             self._prune_finished()
 
     def playback_progress(self, playback_key: str) -> dict[str, int | bool]:
@@ -444,36 +487,80 @@ class RemoteClientTtsOutbox:
     def _complete_request(self, state: _RequestState, playback: _PlaybackState, value: dict[str, Any]) -> None:
         if not state.segment_finished.is_set() or state.end_sample is None or not state.started.is_set():
             raise MediaProtocolError("客户端完成回执缺少合成完成或分段范围确认。")
-        total_samples = _nonnegative_int(value["total_samples"], "total_samples")
-        end_sample = _nonnegative_int(value["playback_end_sample"], "playback_end_sample")
-        accepted = _nonnegative_int(value["accepted_samples"], "accepted_samples")
-        played = _nonnegative_int(value["played_samples"], "played_samples")
-        buffered = _nonnegative_int(value["buffered_samples"], "buffered_samples")
-        device_time_us = _nonnegative_int(value["device_time_us"], "device_time_us")
+        total_samples = value["total_samples"]
+        end_sample = value["playback_end_sample"]
+        accepted = value["accepted_samples"]
+        played = value["played_samples"]
+        buffered = value["buffered_samples"]
+        device_time_us = value["device_time_us"]
         if (total_samples != state.generated_samples or end_sample != state.end_sample
-                or accepted < end_sample or played < end_sample or buffered != 0
-                or played > accepted or not value["output_complete"]
-                or value["output_complete"] and played != accepted
-                or device_time_us < playback.device_time_us):
+                or accepted != end_sample or played != end_sample or not value["output_complete"]
+                or accepted < state.accepted_samples or played < state.played_samples
+                or device_time_us < state.device_time_us):
             raise MediaProtocolError("客户端合成结束没有对应的足量实际设备输出证据。")
-        playback.accepted_samples = accepted
-        playback.played_samples = played
-        playback.buffered_samples = buffered
-        playback.output_complete = True
-        playback.device_time_us = device_time_us
-        playback.next_segment_index += 1
-        playback.next_sample = end_sample
-        playback.active = False
+        state.accepted_samples = accepted
+        state.played_samples = played
+        state.device_time_us = device_time_us
         state.finished.set()
+        self._merge_progress(playback, state)
         self._prune_finished()
 
+    def _merge_progress(self, playback: _PlaybackState, state: _RequestState) -> None:
+        """合并各段真实上界；旧段迟到回执不能倒退新段时钟或提前完成整个播放键。"""
+        playback.accepted_samples = max(playback.accepted_samples, state.accepted_samples)
+        playback.played_samples = max(playback.played_samples, state.played_samples)
+        playback.device_time_us = max(playback.device_time_us, state.device_time_us)
+        playback.buffered_samples = playback.accepted_samples - playback.played_samples
+        playback.output_complete = bool(
+            playback.finish_success and not playback.active and playback.next_sample > 0
+            and playback.accepted_samples == playback.played_samples == playback.next_sample
+            and all(item.finished.is_set() and not item.error and not item.cancelled
+                    for item in self._requests.values() if item.playback_key == playback.playback_key)
+        )
+
+    def _finish_playback(self, playback: _PlaybackState, *, cancelled: bool = False, error: str | None = None) -> None:
+        """一个真实停播快照结算同播放键全部未完成段，包括尚未输出的预取。"""
+        playback.active = False
+        playback.terminal = True
+        playback.output_complete = False
+        playback.finish_error = error or "客户端确认取消了整个播放事务。"
+        playback.finish_received.set()
+        for item in self._requests.values():
+            if item.playback_key == playback.playback_key and not item.finished.is_set():
+                item.cancelled = cancelled
+                item.error = error
+                item.finished.set()
+
+    def _accept_finished(self, value: dict[str, Any]) -> None:
+        playback = self._playbacks.get(value["playback_key"])
+        if (playback is None or playback.terminal or not playback.finish_requested
+                or playback.finish_received.is_set() or value["authorization_id"] != playback.authorization_id
+                or value["end_sample"] != playback.next_sample):
+            raise MediaProtocolError("客户端完整输出结束回执没有匹配的输入 EOF。")
+        if not value["success"]:
+            if {"accepted_samples", "played_samples", "buffered_samples", "output_complete", "device_time_us"}.issubset(value):
+                self._apply_terminal_progress(playback, value)
+            self._finish_playback(playback, error=value["error"])
+            return
+        if (value["accepted_samples"] != playback.next_sample or value["played_samples"] != playback.next_sample
+                or not value["output_complete"]
+                or value["device_time_us"] < playback.device_time_us):
+            raise MediaProtocolError("客户端完整输出结束缺少最终样本的真实设备证据。")
+        playback.accepted_samples = value["accepted_samples"]
+        playback.played_samples = value["played_samples"]
+        playback.buffered_samples = 0
+        playback.device_time_us = value["device_time_us"]
+        playback.finish_success = True
+        playback.finish_received.set()
+        playback.output_complete = all(item.finished.is_set() and not item.error and not item.cancelled
+                                       for item in self._requests.values() if item.playback_key == playback.playback_key)
+
     def _apply_terminal_progress(self, playback: _PlaybackState, value: dict[str, Any]) -> None:
-        accepted = _nonnegative_int(value["accepted_samples"], "accepted_samples")
-        played = _nonnegative_int(value["played_samples"], "played_samples")
-        buffered = _nonnegative_int(value["buffered_samples"], "buffered_samples")
-        device_time_us = _nonnegative_int(value["device_time_us"], "device_time_us")
+        accepted = value["accepted_samples"]
+        played = value["played_samples"]
+        buffered = value["buffered_samples"]
+        device_time_us = value["device_time_us"]
         if (accepted < playback.accepted_samples or played < playback.played_samples
-                or played > accepted or buffered > accepted - played
                 or device_time_us < playback.device_time_us):
             raise MediaProtocolError("客户端停止回执的设备样本进度无效。")
         playback.accepted_samples = accepted
@@ -485,11 +572,8 @@ class RemoteClientTtsOutbox:
     def _validate_identity(self, value: dict[str, Any]) -> None:
         if (value.get("device_id") != self.lease.device_id
                 or value.get("core_session_id") != self.core_session_id
-                or type(value.get("connection_generation")) is not int
                 or value.get("connection_generation") != self.lease.connection_generation
-                or type(value.get("executor_generation")) is not int
                 or value.get("executor_generation") != self.lease.executor_generation
-                or type(value.get("interaction_generation")) is not int
                 or value.get("interaction_generation") != self.lease.interaction_generation
                 or value.get("stream_id") != self.stream_id):
             raise MediaProtocolError("客户端直放回执的身份、流或代次与媒体租约不匹配。")
@@ -538,6 +622,8 @@ class RemoteClientTtsOutbox:
                     playback.terminal = True
         for playback in self._playbacks.values():
             playback.terminal = True
+            playback.finish_error = "远端媒体连接中断，客户端设备输出结果未知。"
+            playback.finish_received.set()
         self._authorizations.clear()
         try:
             self._controls.put_nowait(None)
@@ -553,12 +639,11 @@ class RemoteClientTtsSession:
     """RemoteClientTtsSession（等待设备输出回执的客户端直放语音会话）。"""
 
     transport = "websocket_bidi"  # transport（在线双向合成媒体传输）。
-    scheduling = "direct"  # scheduling（文本直送已授权客户端）。
-    effective_scheduling = "direct"  # effective_scheduling（客户端原生直放调度）。
+    scheduling = "sentence_window"  # scheduling（当前块加一个预取块的有序生成）。
+    effective_scheduling = "sentence_window"  # effective_scheduling（生成与设备输出独立）。
     bidi = True  # bidi（此会话可接收多个有序文本分段）。
     reusable = False  # reusable（单次播放事务独占临时授权和设备租约）。
     direct_playback = True  # direct_playback（PCM 只进入客户端原生播放器，不创建主机 PCM 读取器）。
-    first_audio_ready_at: float | None = None  # first_audio_ready_at（客户端首 PCM 生成回执到达主机的时刻）。
 
     def __init__(
         self,
@@ -594,6 +679,7 @@ class RemoteClientTtsSession:
         self.speed = speed  # speed（固定语速控制）。
         self.volume = volume  # volume（固定音量控制）。
         self.controls = controls  # controls（冻结的语音参数快照）。
+        self.speech_control_reader = None  # speech_control_reader（输出所有者按文本分段提供当前控制值）。
         self.authorization_ttl_ms = authorization_ttl_ms  # authorization_ttl_ms（原生内存授权时长）。
         self.authorization_id: str | None = None  # authorization_id（本事务的服务端授权编号）。
         self._requests: list[_RequestState] = []  # _requests（当前播放事务的有序分段）。
@@ -606,17 +692,24 @@ class RemoteClientTtsSession:
     @property
     def received_bytes(self) -> int:
         """received_bytes（设备已确认生成的 PCM 字节数）：音频正文不在服务端保留。"""
-        return self._generated_bytes
+        return max([self._generated_bytes] + [
+            (state.playback_start_sample + state.reported_generated_samples) * 2 for state in self._requests
+        ])
+
+    @property
+    def first_audio_ready_at(self) -> float | None:
+        return next((state.first_audio_ready_at for state in self._requests
+                     if state.first_audio_ready_at is not None), None)
 
     @property
     def completed_segments(self) -> int:
-        """completed_segments（获得设备真实输出完成回执的文本分段数）。"""
-        return sum(state.finished.is_set() and state.error is None and not state.cancelled for state in self._requests)
+        """completed_segments（获得最终生成边界的文本分段数，独立于设备输出）。"""
+        return sum(state.segment_finished.is_set() and state.error is None and not state.cancelled for state in self._requests)
 
     @property
     def generation_finished(self) -> bool:
-        """generation_finished（所有已提交分段均获客户端终态回执）。"""
-        return bool(self._requests) and all(state.finished.is_set() for state in self._requests)
+        """generation_finished（全部已提交分段均已生成到真实供应商 EOF）。"""
+        return bool(self._requests) and all(state.segment_finished.is_set() for state in self._requests)
 
     @property
     def alignment_events(self) -> tuple[dict[str, Any], ...]:
@@ -649,19 +742,29 @@ class RemoteClientTtsSession:
             raise RemoteClientTtsError("客户端直放会话尚未授权或已经结束。")
         if not isinstance(text, str) or not text.strip():
             raise RemoteClientTtsError("客户端拒绝空文本分段。")
-        if self._requests and not self._requests[-1].finished.is_set():
-            await self._await_segment(self._requests[-1])
+        if self._requests and not self._requests[-1].segment_finished.is_set():
+            await self._await_segment(self._requests[-1], generation_only=True)
         if self._requests:
             previous = self._requests[-1]
             if previous.error:
                 raise RemoteClientTtsError(previous.error)
             if previous.cancelled:
                 raise RemoteClientTtsError("上一播放分段已由客户端确认取消。")
+        unfinished = [state for state in self._requests if not state.finished.is_set()]
+        if len(unfinished) >= 2:
+            # The device may report an old segment's final played position one
+            # receipt before its completed event. Keep the real two-block
+            # capacity until that owner has retired; generation stays parallel.
+            await self._await_segment(unfinished[0])
         if len(self._requests) >= _MAX_REQUESTS:
             raise RemoteClientTtsError("客户端直放单事务分段数达到上限。")
-        progress = self.playback_progress()
-        playback_start_sample = int(progress["accepted_samples"])
+        playback_start_sample = self._requests[-1].end_sample if self._requests else 0
+        if playback_start_sample is None:
+            raise RemoteClientTtsError("上一客户端文本段尚未确认最终生成边界。")
         segment_index = len(self._requests)
+        controls = self.speech_control_reader() if self.speech_control_reader else self.controls
+        guidance = getattr(controls, "guidance", None)
+        emotion = guidance if guidance in EMOTIONS else self.emotion
         state = await self.outbox.submit(
             authorization_id=self.authorization_id,
             playback_key=self.playback_key,
@@ -672,9 +775,9 @@ class RemoteClientTtsSession:
             model=self.model,
             voice_id=self.voice_id,
             sample_rate=self.sample_rate,
-            speed=self.speed,
-            volume=self.volume,
-            emotion=self.emotion,
+            speed=float(getattr(controls, "speed", self.speed)),
+            volume=float(getattr(controls, "volume", self.volume)),
+            emotion=emotion,
         )
         self._requests.append(state)
         waits = {
@@ -710,16 +813,14 @@ class RemoteClientTtsSession:
             raise RemoteClientTtsError("客户端未确认接纳并启动此播放分段。")
 
     async def wait_for_segment(self, previous_count: int) -> dict[str, int]:
-        """wait_for_segment（等待该段生成边界和设备输出完成）：返回真实客户端采样证据。"""
+        """wait_for_segment（仅等待该段最终生成边界）：设备输出在最终阶段独立等待。"""
         if type(previous_count) is not int or previous_count < 0 or previous_count >= len(self._requests):
             raise ValueError("客户端文本段回执索引无效。")
         state = self._requests[previous_count]
-        await self._await_segment(state)
+        await self._await_segment(state, generation_only=True)
         if state.end_sample is None:
             raise RemoteClientTtsError("客户端没有提供有效的文本分段输出边界。")
-        if self.first_audio_ready_at is None:
-            self.first_audio_ready_at = state.generation_finished_at or time.monotonic()
-        self._generated_bytes += state.generated_samples * 2
+        self._generated_bytes = max(self._generated_bytes, state.end_sample * 2)
         return {
             "index": previous_count,
             "text_chars": state.text_chars,
@@ -728,11 +829,12 @@ class RemoteClientTtsSession:
             "end_sample": state.end_sample,
         }
 
-    async def _await_segment(self, state: _RequestState) -> None:
+    async def _await_segment(self, state: _RequestState, *, generation_only: bool = False) -> None:
         loop = asyncio.get_running_loop()
         last_position = None
         deadline = loop.time() + _SEGMENT_STALL_SECONDS
-        while not state.finished.is_set():
+        event = state.segment_finished if generation_only else state.finished
+        while not event.is_set() and not state.finished.is_set():
             position = (state.reported_generated_samples, self.playback_progress()["played_samples"])
             if position != last_position:
                 last_position = position
@@ -741,7 +843,7 @@ class RemoteClientTtsSession:
             if remaining <= 0:
                 raise RemoteClientTtsError("客户端合成与播放没有继续推进，本段输出结果未知。")
             try:
-                await asyncio.wait_for(state.finished.wait(), min(_OUTPUT_PROGRESS_INTERVAL, remaining))
+                await asyncio.wait_for(event.wait(), min(_OUTPUT_PROGRESS_INTERVAL, remaining))
             except TimeoutError:
                 pass
         if state.error:
@@ -755,17 +857,20 @@ class RemoteClientTtsSession:
         yield b""  # Keep this a typed async generator for legacy callers; no frame can be yielded.
 
     async def flush(self) -> None:
-        """flush（关闭文本入口并等待全部设备输出证据）：生成完成不等于设备输出完成。"""
+        """flush（关闭文本入口并交接真实 EOF）：不等待设备播放排空。"""
         if self._audio_eof:
             return
         for state in self._requests:
-            await self._await_segment(state)
+            await self._await_segment(state, generation_only=True)
             if state.end_sample is None:
                 raise RemoteClientTtsError("客户端完成回执缺少设备输出边界。")
+        if self._requests and self.authorization_id is not None:
+            await self.outbox.finish(self.playback_key, self.authorization_id,
+                                     len(self._requests), self._requests[-1].end_sample)
         self._audio_eof = True
 
     async def finish(self) -> None:
-        """finish（结束 TTS 输入）：等待所有分段的设备时钟完成回执。"""
+        """finish（结束 TTS 输入）：生成完成后交接整个播放键的自然 EOF。"""
         await self.flush()
 
     async def wait_until_output_complete(self, *, timeout_seconds: float = 120.0) -> dict[str, int | bool]:
@@ -773,7 +878,12 @@ class RemoteClientTtsSession:
         if not self._requests:
             raise RemoteClientTtsError("客户端直放没有任何已接纳的非空文本分段。")
         try:
-            await asyncio.wait_for(self.flush(), timeout=timeout_seconds)
+            async def wait_output():
+                await self.flush()
+                for state in self._requests:
+                    await self._await_segment(state)
+                await self.outbox.wait_finished(self.playback_key)
+            await asyncio.wait_for(wait_output(), timeout=timeout_seconds)
         except asyncio.TimeoutError as exc:
             raise RemoteClientTtsError("客户端没有在时限内确认播放事务的设备输出完成。") from exc
         progress = self.playback_progress()
@@ -833,17 +943,3 @@ def _validate_playback_key(value: Any) -> None:
     if (not isinstance(value, str) or not value or len(value) > 128 or value != value.strip()
             or "\0" in value):
         raise ValueError("playback_key（播放事务编号）必须为 1 至 128 个非空字符。")
-
-
-def _nonnegative_int(value: Any, field_name: str) -> int:
-    """_nonnegative_int（验证跨语言安全整数）。"""
-    if type(value) is not int or value < 0 or value > (1 << 53) - 1:
-        raise MediaProtocolError(f"客户端直放字段 {field_name}（计数）无效。")
-    return value
-
-
-def _bounded_text(value: Any, field_name: str, maximum: int) -> str:
-    """_bounded_text（验证有界诊断文本）。"""
-    if not isinstance(value, str) or not value or len(value) > maximum or "\0" in value:
-        raise MediaProtocolError(f"客户端直放字段 {field_name}（诊断文本）无效。")
-    return value

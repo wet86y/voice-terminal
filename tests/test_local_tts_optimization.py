@@ -17,7 +17,6 @@ from voice_terminal.controller.speech_pipeline import (
     safe_stream_reserve_ms,
     stream_reserve_clamp_reason,
 )
-from tests.test_audio_cpp_tts import _fake_client, _response, _audio_event, _event
 from tests.test_sentence_scheduling import _sentence_output_harness
 
 
@@ -103,19 +102,6 @@ def test_zero_startup_reserve_plays_partial_first_callback_and_keeps_recovery():
     assert block == b"\x02\x00" * 20
 
 
-def test_local_resampling_keeps_existing_player_clock():
-    import numpy as np
-    import soxr
-    from voice_terminal.providers.audio_cpp_tts import _Pcm16Resampler
-    source = (np.sin(np.arange(4800) * .1) * 10000).astype("int16")
-    resampler = _Pcm16Resampler(48000, 32000)
-    actual = resampler.push(source[:1800].tobytes()) + resampler.push(source[1800:].tobytes()) + resampler.finish()
-    expected = soxr.resample(source, 48000, 32000, quality="HQ").tobytes()
-    # 两次独立int16（16位整数）转换各有取整/抖动，差值最多两个最低有效位。
-    assert len(actual) == len(expected) == 6400
-    difference = np.frombuffer(actual, dtype="<i2").astype(np.int32) - np.frombuffer(expected, dtype="<i2")
-    assert np.abs(difference).max() <= 2
-    assert np.sqrt(np.mean(difference.astype(float) ** 2)) < 1
 
 
 def test_short_clause_preserves_normal_lock_window():
@@ -227,7 +213,7 @@ def test_formal_local_retry_freezes_voice_revision_and_transaction_lease(tmp_pat
         from voice_terminal.tts.voices import ModelVoiceLibraries
         from tests.test_tts_voices import _wav_bytes, _create_voice
         from voice_terminal.providers.aniflive_tts import AnifLiveTtsClient
-        output, _, _, _ = _sentence_output_harness()
+        output, old, _, _ = _sentence_output_harness()
         libraries = ModelVoiceLibraries(tmp_path)
         library = libraries.for_model("test-model")
         library.register_default(_wav_bytes(), "默认转写。")
@@ -236,6 +222,8 @@ def test_formal_local_retry_freezes_voice_revision_and_transaction_lease(tmp_pat
         client = AnifLiveTtsClient(model_id="test-model", voice_library=library)
         output.tts = client
         output.handle = None
+        output._handles_by_token.pop(old.workspace.token)
+        assert not output.speech_busy
         finished = asyncio.Event()
         async def run(handle):
             await finished.wait()
@@ -265,75 +253,107 @@ def test_formal_local_retry_freezes_voice_revision_and_transaction_lease(tmp_pat
 
 
 def test_streaming_segments_do_not_create_continuation_context():
+    from tests.test_aniflive_tts import SpeechService
+    class Service(SpeechService):
+        def __init__(self):
+            super().__init__()
+            self.submissions = []
+        async def handle(self, request):
+            path = request.url.path
+            if path == '/v1/sessions':
+                response = await super().handle(request)
+                session = self.sessions[response.json()['id']]
+                session.ready, session.count = asyncio.Event(), 0
+                return response
+            if '/v1/sessions/' in path:
+                session = self.sessions[path.split('/')[3]]
+                if path.endswith('/segments'):
+                    self.requests.append((request.method, path))
+                    self.submissions.append(json.loads(request.content))
+                    session.count += 1
+                    return httpx.Response(201, json={})
+                if path.endswith('/flush'):
+                    session.ready.set()
+                    return httpx.Response(200, json={})
+                if path.endswith('/audio'):
+                    class Stream(httpx.AsyncByteStream):
+                        async def __aiter__(self):
+                            await session.ready.wait()
+                            for _ in range(session.count):
+                                yield b'\x01\x00' * 20
+                            session.state = 'closed'
+                    return httpx.Response(200, stream=Stream())
+                if request.method == 'GET' and not path.endswith('/health'):
+                    return httpx.Response(200, json={'state': session.state,
+                        'segments': [{'state': 'completed'}] * session.count})
+            return await super().handle(request)
     async def scenario():
-        bodies, released = [], []
-        async def handler(request):
-            body = json.loads(request.content)
-            if request.url.path.endswith("/release"):
-                released.append(body["continuation_id"])
-                return httpx.Response(200, json={"released": True})
-            bodies.append(body)
-            return _response(_audio_event(b"\x01\x00"*20), _event("speech.audio.done"), "data: [DONE]\n\n")
-        client = _fake_client(handler)
-        client.server.capabilities = {"acoustic_continuation": True}
-        for texts in (("第一句。", "第二句。"), ("新事务。",)):
+        service = Service()
+        client = service.client()
+        for texts in (('第一句。', '第二句。'), ('新事务。',)):
             session = client.session()
             await session.start()
             for text in texts:
                 await session.send_text(text)
             await session.finish()
             assert len([chunk async for chunk in session.audio_chunks()]) == len(texts)
+            assert session.completed_segments == len(texts) and session.server_finished
             await session.close()
-        assert [body["input"] for body in bodies] == ["第一句。", "第二句。", "新事务。"]
-        assert all("continuation_id" not in body for body in bodies)
-        assert all("prompt_audio" not in body for body in bodies)
-        assert released == []
+        assert [body['text'] for body in service.submissions] == ['第一句。', '第二句。', '新事务。']
+        assert all('continuation_id' not in body and 'prompt_audio' not in body for body in service.submissions)
+        assert not any(path.endswith('/release') for _, path in service.requests)
         await client.close()
     asyncio.run(scenario())
+
 
 
 def test_noncontinuation_failure_is_not_retried():
+    from tests.test_aniflive_tts import SpeechService
+    from voice_terminal.providers.aniflive_tts import AnifLiveTtsError
     async def scenario():
-        calls = []
+        service, calls = SpeechService(), []
+        original = service.handle
         async def handler(request):
-            if request.url.path.endswith("/release"):
-                return httpx.Response(200, json={"released": True})
-            calls.append(json.loads(request.content))
-            if len(calls) == 1:
-                return httpx.Response(500, json={"error": "invalid context"})
-            return _response(_audio_event(b"\x01\x00"*5), _event("speech.audio.done"), "data: [DONE]\n\n")
-        client = _fake_client(handler)
-        client.server.capabilities = {"acoustic_continuation": True}
+            if request.url.path.endswith('/segments'):
+                calls.append(json.loads(request.content))
+                return httpx.Response(500, json={'error': 'invalid segment'})
+            return await original(request)
+        service.handle = handler
+        client = service.client()
         session = client.session()
         await session.start()
-        with pytest.raises(httpx.HTTPStatusError):
-            await session.send_text("新尾巴。")
-        assert len(calls) == 1
-        assert "continuation_id" not in calls[0]
+        with pytest.raises(AnifLiveTtsError, match='invalid segment') as failure:
+            await session.send_text('新尾巴。')
+        assert failure.value.__cause__.response.status_code == 500
+        assert len(calls) == 1 and calls[0]['text'] == '新尾巴。'
+        assert 'continuation_id' not in calls[0]
         await session.close()
         await client.close()
     asyncio.run(scenario())
+
 
 
 def test_partial_audio_failure_never_replays_the_segment():
+    from tests.test_aniflive_tts import SpeechService
+    from voice_terminal.providers.aniflive_tts import AnifLiveTtsError
     async def scenario():
-        calls = []
-        async def handler(request):
-            if request.url.path.endswith("/release"):
-                return httpx.Response(200, json={"released": True})
-            calls.append(request)
-            return _response(_audio_event(b"\x01\x00"*5), _event("error", message="decode failed"))
-        client = _fake_client(handler)
-        client.server.capabilities = {"acoustic_continuation": True}
+        service = SpeechService(fail=True)
+        client = service.client()
         session = client.session()
         await session.start()
-        import pytest
-        with pytest.raises(Exception):
-            await session.send_text("不会重复播放。")
-        assert len(calls) == 1
+        await session.send_text('不会重复播放。')
+        await session.finish()
+        received = bytearray()
+        with pytest.raises(AnifLiveTtsError, match='未成功完成'):
+            async for pcm in session.audio_chunks():
+                received.extend(pcm)
+        assert received == b'\x01\x00\x02\x00'
+        assert len([path for _, path in service.requests if path.endswith('/segments')]) == 1
+        assert session.completed_segments == 0 and not session.server_finished
         await session.close()
         await client.close()
     asyncio.run(scenario())
+
 
 
 def test_legacy_optimization_cannot_disable_generic_synthesis(tmp_path):
@@ -346,54 +366,8 @@ def test_legacy_optimization_cannot_disable_generic_synthesis(tmp_path):
     assert store.effective_config().tts.local_optimization is True
 
 
-def test_idle_prewarm_is_bounded_context_free_and_real_request_preempts():
-    async def scenario():
-        warm_entered = asyncio.Event()
-        requests = []
-        async def handler(request):
-            if request.url.path.endswith("/release"):
-                return httpx.Response(200, json={"released": True})
-            body = json.loads(request.content)
-            requests.append(body)
-            if body["options"].get("max_tokens") == 8:
-                warm_entered.set()
-                await asyncio.Event().wait()
-            return _response(_audio_event(b"\x01\x00"*5), _event("speech.audio.done"), "data: [DONE]\n\n")
-        client = _fake_client(handler)
-        client.server.capabilities = {"acoustic_continuation": True}
-        warm = asyncio.create_task(client.prewarm())
-        await asyncio.wait_for(warm_entered.wait(), 1)
-        session = client.session()
-        await session.start()
-        await asyncio.wait_for(session.send_text("真实请求优先。"), 1)
-        assert warm.cancelled()
-        assert "continuation_id" not in requests[0]
-        assert requests[1]["options"]["max_tokens"] > 8, "正式回答使用独立预算，不能沿用预热的八令牌上限"
-        assert client._real_waiters == 0
-        assert client._warm_task is None
-        assert (await client.prewarm())["reason"] == "already_warmed"
-        await session.close()
-        await client.close()
-    asyncio.run(scenario())
 
 
-def test_held_audio_limit_fails_without_blocking_and_cancel_discards_all():
-    async def scenario():
-        from voice_terminal.providers.audio_cpp_tts import AudioCppTtsError
-        import pytest
-        client = _fake_client(lambda request: _response())
-        session = client.session()
-        await session.start()
-        await session._queue_pcm(b"\x01\x00"*10)
-        session._buffered_bytes = 32*1024*1024
-        with pytest.raises(AudioCppTtsError, match="32 MiB"):
-            await asyncio.wait_for(session._queue_pcm(b"\x02\x00"), 1)
-        await session.cancel()
-        assert session._buffered_bytes == 0
-        assert [pcm async for pcm in session.audio_chunks()] == []
-        await session.close()
-        await client.close()
-    asyncio.run(scenario())
 
 
 # --- C／D／E：播放储备死锁护栏、自适应恢复门槛、每轮降级信号 -------------------
@@ -440,13 +414,12 @@ async def _pump_callbacks(player, *, frames, until, timeout=3.0):
 
 def test_pipeline_plays_first_pcm_before_segment_completes_with_zero_startup(caplog):
     """真实播放管线在首段仍生成时直接播放首块，并保留恢复闸门。"""
-    from voice_terminal.providers.audio_cpp_tts import AudioCppTtsClient
 
     async def scenario():
         output, handle, session, _ = _sentence_output_harness(min_effective_chars=1)
         _arm_local_stream_gate(
-            output, startup_ms=AudioCppTtsClient.playback_startup_buffer_ms,
-            resume_ms=AudioCppTtsClient.playback_resume_buffer_ms,
+            output, startup_ms=0,
+            resume_ms=400,
             cap_ms=2000, prefetch_ms=3000,
         )
         player = output.player = PcmPlayer(sample_rate=1000, channels=1, output_device=None)
@@ -669,7 +642,7 @@ def test_degraded_turn_emits_single_warning_with_gpu_snapshot(caplog) -> None:
                     "clock_mhz": 2767, "sm_clock_mhz": 2745,
                     "power_w": 36.4, "utilization_percent": 41,
                     "external_processes": [{"pid": 4242, "name": "game.exe", "kind": "graphics"}],
-                    "own_processes": [{"pid": 4243, "name": "audiocpp_server.exe", "kind": "compute"}],
+                    "own_processes": [{"pid": 4243, "name": "VoiceTerminalDesktop.exe", "kind": "compute"}],
                     "scheduling": {"hwschmode": 2, "enabled": True, "note": "2=hardware-scheduling"},
                     "reason": None,
                 }

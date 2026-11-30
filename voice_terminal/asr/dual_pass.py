@@ -33,7 +33,7 @@ class OfflineParaformer:
     def __call__(self, pcm: bytes, *, hotwords: list[str] | None = None, purpose: str = "conversation") -> dict:
         from ..audio.allocation import pcm_samples
         from .text import normalize_asr_text
-        if purpose not in {"conversation", "reference"}:
+        if purpose not in {"conversation", "reference", "observation"}:
             raise ValueError("purpose（调用用途）无效")
         targets = hotwords or [] if purpose == "conversation" else []
         if not isinstance(targets, list) or len(targets) > 5000 or any(

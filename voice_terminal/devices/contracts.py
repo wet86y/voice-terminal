@@ -64,9 +64,11 @@ class ProcessingPort(Protocol):
     @property
     def protected_interruption_available(self) -> bool: ...
 
-    def process(self, pcm: bytes) -> bytes: ...
+    def process(self, pcm: bytes, *, adc_at: float | None = None) -> bytes: ...
 
     def push_reverse(self, pcm: bytes) -> None: ...
+
+    def push_rendered(self, pcm: bytes, dac_at: float) -> None: ...
 
     def reclock_reverse(self, sample_rate: int) -> None: ...
 
@@ -180,7 +182,7 @@ class PlaybackOutcomeUnknown(RuntimeError):
 
 
 def _playback_snapshot_wire(snapshot: "PlaybackSnapshot") -> dict:
-    """_playback_snapshot_wire（播放状态协议载荷）：只输出设备协议 v1 定义的可信字段。"""
+    """_playback_snapshot_wire（播放状态表示）：毫秒用于显示，精确输出沿采样事实结算。"""
     return {
         "playback_key": snapshot.key,
         "enqueued_ms": snapshot.enqueued_ms,

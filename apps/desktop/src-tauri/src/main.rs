@@ -1,4 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#[cfg(feature = "ssh-device")]
+mod observation_channel;
 include!("commands.rs");
 // desktop_handler（正式命令分发）：与构建期权限及调试目录共用注册表。
 macro_rules! desktop_handler {
@@ -19,6 +21,14 @@ use integrity_commands::{
 };
 #[cfg(feature = "ssh-device")]
 mod client_tts_relay;
+#[cfg(feature = "ssh-device")]
+mod native_media;
+#[cfg(feature = "ssh-device")]
+mod native_downlink;
+#[cfg(feature = "ssh-device")]
+mod media_playback_control;
+#[cfg(feature = "ssh-device")]
+use native_media::NativeCapturePacket;
 mod credential_commands;
 mod device_operation;
 mod environment_commands;
@@ -184,50 +194,63 @@ struct RemoteVoiceForwarder {
 
 #[cfg(feature = "ssh-device")]
 enum MediaWriteCommand {
-    Binary(Arc<Vec<u8>>), // binary（有界设备音频帧）。
+    Binary(Arc<Vec<u8>>), // Explicit non-capture binary traffic.
+    Capture(NativeCapturePacket), // Holds the shared upload permit until sent.
+    Control(EncodedMediaControl), // Producer failures stay within the original TTS task.
     Text(String),    // text（有界媒体确认控制消息）。
     Pong(Vec<u8>),   // pong（回应主机 WebSocket 保活探测）。
     Close,           // close（关闭媒体 WebSocket）。
 }
 
 #[cfg(feature = "ssh-device")]
+struct EncodedMediaControl {
+    encoded:String,
+    message:serde_json::Value,
+}
+
+#[cfg(feature = "ssh-device")]
+fn encode_media_control(value: serde_json::Value) -> Result<EncodedMediaControl, String> {
+    let encoded = serde_json::to_string(&value).map_err(|_| "客户端媒体回执编码失败。".to_string())?;
+    if encoded.len() > voice_desktop_common::device_protocol::MAX_CONTROL_BYTES {
+        return Err("客户端媒体回执超过 16 KiB 字节上限。".into());
+    }
+    Ok(EncodedMediaControl{encoded,message:value})
+}
+
+#[cfg(feature = "ssh-device")]
 enum MediaReadEvent {
+    Control { text:String,value:serde_json::Value,_budget:tokio::sync::OwnedSemaphorePermit },
     Message(voice_desktop_common::ssh_device::SshMediaMessage), // message（主机媒体控制或下行数据）。
     Failed(String),                                             // failed（媒体读通道错误）。
 }
 
 #[cfg(feature = "ssh-device")]
-#[derive(Clone, Copy)]
-struct PlaybackSnapshotBaseline {
-    enqueued_ms: u64,         // enqueued_ms（当前播放事务开始前的设备累计入队时长）。
-    played_ms: u64,           // played_ms（当前播放事务开始前的设备累计提交时长）。
-    output_estimated_ms: u64, // output_estimated_ms（当前播放事务开始前的设备时钟输出位置）。
-    isolated: bool,           // isolated（开始前无旧音缓冲，快照可归属当前播放键）。
-}
+const MEDIA_UPLINK_QUEUE_FRAMES: usize = 64;
 
 #[cfg(feature = "ssh-device")]
-impl PlaybackSnapshotBaseline {
-    fn measure(self, current: PlaybackSnapshotView, accepted_ms: u64) -> (u64, u64, bool) {
-        let submitted = current.played_ms.saturating_sub(self.played_ms);
-        let output = current.output_estimated_ms.saturating_sub(self.output_estimated_ms);
-        let drained = self.isolated && current.buffered_ms == 0
-            && output >= current.enqueued_ms.saturating_sub(self.enqueued_ms);
-        if drained {
-            return (accepted_ms, accepted_ms, current.started);
+async fn next_media_write(
+    control: &mut tokio::sync::mpsc::Receiver<MediaWriteCommand>,
+    audio: &mut tokio::sync::mpsc::Receiver<NativeCapturePacket>,
+    capture: &tokio::sync::watch::Receiver<Option<(bool, String)>>,
+) -> Option<MediaWriteCommand> {
+    loop {
+        // Fair selection prevents a stream of playback receipts starving input.
+        tokio::select! {
+            command = control.recv() => return command,
+            frame = audio.recv() => {
+                let packet = frame?;
+                if matches!(capture.borrow().as_ref(), Some((true, stream)) if stream == &packet.stream_id) {
+                    return Some(MediaWriteCommand::Capture(packet));
+                }
+            }
         }
-        (submitted.min(accepted_ms), output.min(submitted).min(accepted_ms), output > 0)
     }
 }
 
 #[cfg(feature = "ssh-device")]
 #[derive(Clone, Copy, Default)]
 struct PlaybackSnapshotView {
-    enqueued_ms: u64,         // enqueued_ms（设备累计接受时长）。
-    played_ms: u64,           // played_ms（已提交给 WASAPI 的累计时长）。
     buffered_ms: u64,         // buffered_ms（端点和本地队列缓冲时长）。
-    output_estimated_ms: u64, // output_estimated_ms（按设备时钟估计的输出位置）。
-    started: bool,            // started（设备输出时钟是否已推进）。
-    device_time_us: u64,      // device_time_us（WASAPI 对应的 QPC 时刻，微秒）。
 }
 
 #[cfg(feature = "ssh-device")]
@@ -236,13 +259,12 @@ struct ClientTtsPlaybackLedger {
     sample_rate: u32,                   // sample_rate（固定播放事务的 PCM 采样率）。
     accepted_samples: u64,              // accepted_samples（该事务已加入原生播放器的累计样本数）。
     played_samples: u64,                // played_samples（该事务已经确认输出的累计样本数）。
-    baseline: PlaybackSnapshotBaseline, // baseline（首次入队前采集的设备时钟基线）。
 }
 
 #[cfg(feature = "ssh-device")]
 #[derive(Clone)]
 struct RemotePlaybackStopReceipt {
-    snapshot: serde_json::Value, // snapshot（用于通用停播任务的设备快照）。
+    snapshot: serde_json::Value, // snapshot（原播放键已确认的控制终态）。
     client_tts: Option<voice_desktop_common::device_protocol::ClientTtsPlaybackProgress>, // client_tts（直放停播时的精确采样进度）。
 }
 
@@ -324,8 +346,25 @@ impl RemoteOpusPlaybackDecoder {
 }
 
 #[cfg(feature = "ssh-device")]
+struct MediaOwnership(Arc<AtomicBool>);
+#[cfg(feature = "ssh-device")]
+impl Default for MediaOwnership {
+    fn default()->Self {Self(Arc::new(AtomicBool::new(true)))}
+}
+#[cfg(feature = "ssh-device")]
+impl Drop for MediaOwnership {
+    fn drop(&mut self) {self.0.store(false,Ordering::Release);}
+}
+
+#[cfg(feature = "ssh-device")]
 #[derive(Default)]
 struct RemotePlaybackControlState {
+    media_owner:MediaOwnership,
+    closing:bool,
+    admissions: HashMap<String, Arc<AtomicBool>>, // Existing source owners; no audio is buffered here.
+    media_commands: HashMap<String, media_playback_control::Command>,
+    media_results: HashMap<String, media_playback_control::SettledCommand>,
+    stream_id: Option<String>, // Exact authenticated media owner, including same-generation reconnects.
     device_id: Option<String>, // device_id（当前控制状态绑定的本机设备编号）。
     core_session_id: Option<String>, // core_session_id（当前媒体流所属权威核心编号）。
     connection_generation: u64, // connection_generation（固定媒体流连接代次）。
@@ -342,18 +381,29 @@ struct RemotePlaybackControlState {
     replaced_keys: HashSet<String>, // replaced_keys（已进入替换事务并丢弃迟到帧的旧播放键）。
     replaced_key_order: VecDeque<String>, // replaced_key_order（已替换播放键的有界淘汰顺序）。
     pending_replacement: Option<RemoteReplacementBinding>, // pending_replacement（需按设备事实结算的单一替换事务）。
-    settled_replacements: HashMap<String, serde_json::Value>, // settled_replacements（有界窗口内可重复读取的替换结算回执）。
-    settled_replacement_order: VecDeque<String>, // settled_replacement_order（替换回执的有界淘汰顺序）。
-    baselines: HashMap<String, PlaybackSnapshotBaseline>, // baselines（播放键开始前的设备快照）。
     samples: HashMap<String, (u32, u64)>,        // samples（各播放键采样率与实际接收入队采样数）。
     client_tts: HashMap<String, ClientTtsPlaybackLedger>, // client_tts（同一媒体租约内的直放采样台账）。
-    client_tts_cancellation: Option<(String, voice_desktop_common::client_tts::MiniMaxTtsCancellation)>, // client_tts_cancellation（当前唯一直放分段的取消信号）。
+    client_tts_cancellation: Option<(String, Vec<voice_desktop_common::client_tts::MiniMaxTtsCancellation>)>, // 同一播放键的生成及预取取消信号。
     opus_decoders: HashMap<String, RemoteOpusPlaybackDecoder>, // opus_decoders（按播放键隔离的下行 Opus 解码状态）。
 }
 
 #[cfg(feature = "ssh-device")]
 impl RemotePlaybackControlState {
+    fn admission(&mut self,key:&str)->Arc<AtomicBool> {
+        self.admissions.entry(key.to_owned()).or_insert_with(||Arc::new(AtomicBool::new(true))).clone()
+    }
+    fn revoke_admission(&mut self,key:&str) {
+        if let Some(live)=self.admissions.remove(key) { live.store(false,Ordering::Release); }
+    }
+    fn revoke_all_admissions(&mut self) {
+        for (_,live) in self.admissions.drain() { live.store(false,Ordering::Release); }
+    }
+    fn admits(&self,key:&str,live:&Arc<AtomicBool>)->bool {
+        live.load(Ordering::Acquire) && !remote_playback_key_is_terminal(self,key)
+            && self.admissions.get(key).is_some_and(|current|Arc::ptr_eq(current,live))
+    }
     fn forget_client_tts(&mut self, playback_key: &str) {
+        self.revoke_admission(playback_key);
         if self.client_tts.remove(playback_key).is_some()
             && self.active_key.as_deref() == Some(playback_key)
         {
@@ -368,41 +418,6 @@ impl RemotePlaybackControlState {
         }
     }
 
-    fn snapshot_value(
-        &self,
-        playback_key: &str,
-        current: PlaybackSnapshotView,
-    ) -> Result<serde_json::Value, String> {
-        let (baseline, sample_rate, sample_count) =
-            if let Some(tts) = self.client_tts.get(playback_key) {
-                (tts.baseline, tts.sample_rate, tts.accepted_samples)
-            } else {
-                let baseline = *self
-                    .baselines
-                    .get(playback_key)
-                    .ok_or("播放键缺少设备快照基线")?;
-                let (rate, count) = *self
-                    .samples
-                    .get(playback_key)
-                    .ok_or("播放键缺少已接收采样计数")?;
-                (baseline, rate, count)
-            };
-        if sample_rate == 0 {
-            return Err("播放键采样率无效".into());
-        }
-        let enqueued_ms = sample_count.saturating_mul(1_000) / u64::from(sample_rate);
-        let (played_ms, output_estimated_ms, started) = baseline.measure(current, enqueued_ms);
-        Ok(serde_json::json!({
-            "playback_key":playback_key,
-            "enqueued_ms":enqueued_ms,
-            "played_ms":played_ms,
-            "buffered_ms":current.buffered_ms,
-            "output_estimated_ms":output_estimated_ms,
-            "started":baseline.isolated && !self.control_uncertain && started,
-            "device_time_us":current.device_time_us,
-            "precision":if baseline.isolated && !self.control_uncertain{"device_time"}else{"unknown"},
-        }))
-    }
 }
 
 struct LogFlushState {
@@ -568,13 +583,14 @@ struct Desktop {
     development: bool,                     // development（是否显式源码调试）。
     instance_identifier: String, // instance_identifier（工作区单实例标识；演示单独隔离）。
     service: Mutex<Option<Service>>,
+    #[cfg(feature = "ssh-device")]
+    media_receipt_journal: Mutex<Option<(PathBuf, Arc<voice_desktop_common::device_receipts::DeviceTaskReceiptJournal>)>>,
     device_worker: Mutex<Option<voice_desktop_common::device_worker::ManagedWorker>>, // device_worker（设备工作进程）：独立于核心服务的受管生命周期。
     #[cfg(feature = "ssh-device")]
+    window_capture: voice_desktop_common::native_screen::WindowCaptureRuntime,
+    screen_capture: voice_desktop_common::native_screen::ScreenCaptureRuntime,
+    #[cfg(feature = "ssh-device")]
     remote_desktop_helper: Mutex<Option<voice_desktop_common::device_helper::DeviceHelper>>, // remote_desktop_helper（远端桌面辅助进程）：与录放音隔离。
-    #[cfg(all(test, feature = "ssh-device"))]
-    playback_worker_test_responses: Mutex<VecDeque<serde_json::Value>>, // playback_worker_test_responses（Tauri 替换任务单元测试的设备回执序列）。
-    #[cfg(all(test, feature = "ssh-device"))]
-    playback_worker_test_operations: Mutex<Vec<String>>, // playback_worker_test_operations（已调用的替换设备操作顺序）。
     #[cfg(feature = "ssh-device")]
     ssh_device: Arc<voice_desktop_common::ssh_device::SshDeviceManager>, // ssh_device（SSH 设备管理器）：私钥仅由原生层读取。
     #[cfg(feature = "ssh-device")]
@@ -605,9 +621,13 @@ struct Desktop {
     #[cfg(feature = "ssh-device")]
     device_terminal: voice_desktop_common::device_terminal::DeviceTerminalManager, // device_terminal（设备终端）：受限命令任务与增量输出。
     #[cfg(feature = "ssh-device")]
+    screen_observation: voice_desktop_common::observation_client::ObservationManager, // screen_observation（当前客户端持续观察周期）。
+    #[cfg(feature = "ssh-device")]
     remote_task_channel: Mutex<Option<RemoteDeviceTaskChannel>>, // remote_task_channel（当前远端设备任务通道）。
     #[cfg(feature = "ssh-device")]
     remote_task_channel_starting: AtomicBool, // remote_task_channel_starting（防止并行建立会话）。
+    #[cfg(feature = "ssh-device")]
+    remote_channel_transition: tokio::sync::Mutex<()>, // 建立通道与偏好交接共用所有者；状态和停止不排队。
     #[cfg(feature = "ssh-device")]
     remote_task_channel_error: Mutex<Option<String>>, // remote_task_channel_error（最近一次通道错误，界面可见）。
     #[cfg(feature = "ssh-device")]
@@ -797,6 +817,8 @@ impl Desktop {
         }
         #[cfg(feature = "ssh-device")]
         self.device_terminal.shutdown();
+        #[cfg(feature = "ssh-device")]
+        self.screen_observation.shutdown();
         #[cfg(feature = "ssh-device")]
         if let Ok(channel) = self.remote_task_channel.lock() {
             if let Some(channel) = channel.as_ref() {
@@ -1040,6 +1062,9 @@ fn publish_floating_model(
         .floating_model
         .lock()
         .map_err(|error| error.to_string())? = projection.clone();
+    if let Some(windows) = app.try_state::<Arc<floating_windows::FloatingWindows>>() {
+        windows.update_voice(&app, &projection["caption"], session_active)?;
+    }
     let _ = app.emit_to("floating", "voice-terminal:floating-model", projection);
     Ok(())
 }
@@ -1111,7 +1136,7 @@ fn start_floating_drag(
     windows.inner().begin_drag(&window, floating_geometry::Point {
         x: (cursor.x - bounds.origin.x) / scale,
         y: (cursor.y - bounds.origin.y) / scale,
-    })
+    }, None)
 }
 
 fn device_runtime_status(state: &Desktop, data_root: &Path) -> serde_json::Value {
@@ -1301,35 +1326,40 @@ async fn device_worker_start(
     }
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let mut slot = state
-            .device_worker
-            .lock()
-            .map_err(|error| error.to_string())?;
-        if state.stopping.load(Ordering::Acquire) {
-            return Err("应用正在退出。".into());
-        }
-        if slot.is_none() {
-            let helper = state
-                .context()
-                .and_then(|context| packaged_device_helper_path(&context));
-            *slot = Some(
-                voice_desktop_common::device_worker::ManagedWorker::start_with_helper_path(
-                    helper.as_deref(),
-                )?,
-            );
-        }
-        if state.stopping.load(Ordering::Acquire) {
-            slot.take();
-            return Err("应用正在退出。".into());
-        }
-        let result = slot.as_mut().expect("设备进程已建立").status();
-        if result.is_err() {
-            slot.take();
-        }
+        let client = {
+            let mut slot = state.device_worker.lock().map_err(|error| error.to_string())?;
+            if state.stopping.load(Ordering::Acquire) {
+                return Err("应用正在退出。".into());
+            }
+            if slot.is_none() {
+                let helper = state.context().and_then(|context| packaged_device_helper_path(&context));
+                *slot = Some(voice_desktop_common::device_worker::ManagedWorker::start_with_helper_path(helper.as_deref())?);
+            }
+            if state.stopping.load(Ordering::Acquire) {
+                let retired = slot.take();
+                drop(slot);
+                drop(retired);
+                return Err("应用正在退出。".into());
+            }
+            slot.as_ref().expect("设备进程已建立").client()
+        };
+        let result = client.status();
+        if result.is_err() { retire_device_worker_if_current(&state,&client)?; }
         result.map(|_| serde_json::json!({"state":"ready", "fields":{"state":"设备工作进程状态"}}))
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    }).await.map_err(|error| error.to_string())?
+}
+
+fn device_worker_client(state: &Desktop) -> Result<Option<voice_desktop_common::device_worker::WorkerClient>, String> {
+    Ok(state.device_worker.lock().map_err(|error| error.to_string())?.as_ref().map(|worker| worker.client()))
+}
+
+fn retire_device_worker_if_current(state: &Desktop, client: &voice_desktop_common::device_worker::WorkerClient) -> Result<(), String> {
+    let retired = {
+        let mut slot = state.device_worker.lock().map_err(|error| error.to_string())?;
+        if slot.as_ref().is_some_and(|worker| worker.client().is_same_worker(client)) { slot.take() } else { None }
+    };
+    drop(retired); // Process cleanup must not retain the worker slot lock.
+    Ok(())
 }
 
 /// packaged_device_helper_path（已安装桌面辅助脚本）：只接受应用内受管插件包中的普通文件。
@@ -1383,21 +1413,11 @@ async fn device_worker_desktop_helper_health(
     if state.mode != FrontendMode::Product {
         return Err("只有正式程序可以查询桌面辅助进程。".into());
     }
-    let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut slot = state
-            .device_worker
-            .lock()
-            .map_err(|error| error.to_string())?;
-        match slot.as_mut() {
-            None => {
-                Ok(serde_json::json!({"state":"stopped","fields":{"state":"设备工作进程状态"}}))
-            }
-            Some(worker) => worker.desktop_helper_health(),
-        }
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    let client = device_worker_client(&state)?;
+    tauri::async_runtime::spawn_blocking(move || match client {
+        None => Ok(serde_json::json!({"state":"stopped","fields":{"state":"设备工作进程状态"}})),
+        Some(worker) => worker.desktop_helper_health(),
+    }).await.map_err(|error| error.to_string())?
 }
 
 /// device_worker_status（设备进程状态）：查询不会隐式启动或重建设备。
@@ -1411,28 +1431,15 @@ async fn device_worker_status(
         return Err("只有正式程序可以查询设备工作进程。".into());
     }
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut slot = state
-            .device_worker
-            .lock()
-            .map_err(|error| error.to_string())?;
-        match slot.as_mut() {
-            None => {
-                Ok(serde_json::json!({"state":"stopped", "fields":{"state":"设备工作进程状态"}}))
-            }
-            Some(worker) => {
-                let result = worker.status();
-                if result.is_err() {
-                    slot.take();
-                }
-                result.map(
-                    |_| serde_json::json!({"state":"ready", "fields":{"state":"设备工作进程状态"}}),
-                )
-            }
+    let client = device_worker_client(&state)?;
+    tauri::async_runtime::spawn_blocking(move || match client {
+        None => Ok(serde_json::json!({"state":"stopped", "fields":{"state":"设备工作进程状态"}})),
+        Some(worker) => {
+            let result = worker.status();
+            if result.is_err() { retire_device_worker_if_current(&state,&worker)?; }
+            result.map(|_| serde_json::json!({"state":"ready", "fields":{"state":"设备工作进程状态"}}))
         }
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    }).await.map_err(|error| error.to_string())?
 }
 
 /// device_worker_audio_devices（默认音频端点状态）：仅读取格式与周期，不启动录放音。
@@ -1445,17 +1452,13 @@ async fn device_worker_audio_devices(
     if state.mode != FrontendMode::Product {
         return Err("只有正式程序可以读取设备音频能力。".into());
     }
-    let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut slot = state.device_worker.lock().map_err(|error| error.to_string())?;
-        match slot.as_mut() {
-            None => Ok(serde_json::json!({"state":"stopped","devices":[],
-                "fields":{"state":"设备工作进程状态","devices":"默认音频端点格式列表"}})),
-            Some(worker) => worker.audio_devices().map(|value| serde_json::json!({
-                "state":"ready","devices":value.get("devices").cloned().unwrap_or(serde_json::Value::Null),
-                "fields":value.get("fields").cloned().unwrap_or(serde_json::Value::Null),
-            })),
-        }
+    let client = device_worker_client(&state)?;
+    tauri::async_runtime::spawn_blocking(move || match client {
+        None => Ok(serde_json::json!({"state":"stopped","devices":[],"fields":{"state":"设备工作进程状态","devices":"默认音频端点格式列表"}})),
+        Some(worker) => worker.audio_devices().map(|value| serde_json::json!({
+            "state":"ready","devices":value.get("devices").cloned().unwrap_or(serde_json::Value::Null),
+            "fields":value.get("fields").cloned().unwrap_or(serde_json::Value::Null),
+        })),
     }).await.map_err(|error| error.to_string())?
 }
 
@@ -1469,15 +1472,12 @@ async fn device_worker_capture_start(
     if state.mode != FrontendMode::Product {
         return Err("只有正式程序可以启动设备采集。".into());
     }
-    let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut slot = state.device_worker.lock().map_err(|error| error.to_string())?;
-        let worker = slot.as_mut().ok_or("设备工作进程尚未启动")?;
+    device_worker_action(state.inner().clone(), |worker| {
         let result = worker.capture_start()?;
         Ok(serde_json::json!({"state":"capturing","capturing":true,
             "audio_processing":result.get("audio_processing").cloned().unwrap_or(serde_json::Value::Null),
             "fields":{"state":"采集流状态；capturing 表示麦克风已打开","audio_processing":"AEC、降噪、近端 VAD 健康与参考状态"}}))
-    }).await.map_err(|error| error.to_string())?
+    }).await
 }
 
 /// device_worker_capture_next（读取一帧）：最多等待指定毫秒，不采集时返回错误。
@@ -1491,19 +1491,15 @@ async fn device_worker_capture_next(
     if state.mode != FrontendMode::Product {
         return Err("只有正式程序可以读取设备采集帧。".into());
     }
-    if !(1..=250).contains(&wait_ms) {
-        return Err("采集帧等待时间只允许在 1 至 250 毫秒之间。".into());
+    if wait_ms > 250 {
+        return Err("采集帧等待时间只允许在 0 至 250 毫秒之间。".into());
     }
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut slot = state.device_worker.lock().map_err(|error| error.to_string())?;
-        let worker = slot.as_mut().ok_or("设备工作进程尚未启动")?;
-        let frame = worker.capture_next(wait_ms)?;
-        Ok(serde_json::json!({"frame":frame,"fields":{"frame":"本次读取到的一帧 16 kHz 单声道 PCM 或空值",
+    let frame = device_worker_action(state, move |worker| worker.capture_next(wait_ms)).await?;
+    Ok(serde_json::json!({"frame":frame,"fields":{"frame":"本次读取到的一帧 16 kHz 单声道 PCM 或空值",
             "sequence":"连续采集帧编号","start_sample":"16 kHz 设备流首个采样位置",
             "device_time_us":"设备单调采集时刻，微秒","discontinuity_before":"帧前是否检测到采样缺口",
             "pcm_le_bytes":"小端 16 位单声道 PCM 字节数组"}}))
-    }).await.map_err(|error| error.to_string())?
 }
 
 /// device_worker_capture_stop（停止麦克风采集）：释放默认输入端点及采集线程。
@@ -1516,22 +1512,11 @@ async fn device_worker_capture_stop(
     if state.mode != FrontendMode::Product {
         return Err("只有正式程序可以停止设备采集。".into());
     }
-    let state = state.inner().clone();
+    let client = device_worker_client(&state)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let mut slot = state
-            .device_worker
-            .lock()
-            .map_err(|error| error.to_string())?;
-        match slot.as_mut() {
-            None => Ok(serde_json::json!({"state":"stopped","fields":{"state":"采集流状态"}})),
-            Some(worker) => {
-                worker.capture_stop()?;
-                Ok(serde_json::json!({"state":"stopped","fields":{"state":"采集流状态"}}))
-            }
-        }
-    })
-    .await
-    .map_err(|error| error.to_string())?
+        if let Some(worker) = client { worker.capture_stop()?; }
+        Ok(serde_json::json!({"state":"stopped","fields":{"state":"采集流状态"}}))
+    }).await.map_err(|error| error.to_string())?
 }
 
 /// device_worker_playback_start（显式启动扬声器）：不会隐式启动设备工作进程。
@@ -1544,15 +1529,12 @@ async fn device_worker_playback_start(
     if state.mode != FrontendMode::Product {
         return Err("只有正式程序可以启动设备播放。".into());
     }
-    let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut slot = state.device_worker.lock().map_err(|error| error.to_string())?;
-        let worker = slot.as_mut().ok_or("设备工作进程尚未启动")?;
+    device_worker_action(state.inner().clone(), |worker| {
         let result = worker.playback_start()?;
         Ok(serde_json::json!({"state":"playing","playing":true,
             "audio_processing":result.get("audio_processing").cloned().unwrap_or(serde_json::Value::Null),
             "fields":{"state":"播放流状态；playing 表示默认输出端点已打开","audio_processing":"AEC 反向参考状态"}}))
-    }).await.map_err(|error| error.to_string())?
+    }).await
 }
 
 /// device_worker_playback_enqueue（加入 PCM 播放）：只接受明确采样率和有界小端采样。
@@ -1574,17 +1556,7 @@ async fn device_worker_playback_enqueue(
     {
         return Err("PCM 播放采样率或数据长度无效。".into());
     }
-    let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut slot = state
-            .device_worker
-            .lock()
-            .map_err(|error| error.to_string())?;
-        let worker = slot.as_mut().ok_or("设备工作进程尚未启动")?;
-        worker.playback_enqueue(sample_rate, &pcm_le_bytes)
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    device_worker_action(state.inner().clone(), move |worker| worker.playback_enqueue(sample_rate,&pcm_le_bytes)).await
 }
 
 /// device_worker_playback_snapshot（播放状态快照）：读取设备线程缓存的时钟和储备。
@@ -1597,21 +1569,11 @@ async fn device_worker_playback_snapshot(
     if state.mode != FrontendMode::Product {
         return Err("只有正式程序可以读取设备播放状态。".into());
     }
-    let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut slot = state
-            .device_worker
-            .lock()
-            .map_err(|error| error.to_string())?;
-        match slot.as_mut() {
-            None => Ok(
-                serde_json::json!({"playing":false,"fields":{"playing":"默认输出端点是否已打开"}}),
-            ),
-            Some(worker) => worker.playback_snapshot(),
-        }
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    let client = device_worker_client(&state)?;
+    tauri::async_runtime::spawn_blocking(move || match client {
+        None => Ok(serde_json::json!({"playing":false,"fields":{"playing":"默认输出端点是否已打开"}})),
+        Some(worker) => worker.playback_snapshot(),
+    }).await.map_err(|error| error.to_string())?
 }
 
 /// device_worker_playback_stop（停止默认播放）：释放扬声器端点和工作线程。
@@ -1624,16 +1586,10 @@ async fn device_worker_playback_stop(
     if state.mode != FrontendMode::Product {
         return Err("只有正式程序可以停止设备播放。".into());
     }
-    let state = state.inner().clone();
+    let client = device_worker_client(&state)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let mut slot = state.device_worker.lock().map_err(|error| error.to_string())?;
-        match slot.as_mut() {
-            None => Ok(serde_json::json!({"playing":false,"fields":{"playing":"默认输出端点是否已打开"}})),
-            Some(worker) => {
-                worker.playback_stop()?;
-                Ok(serde_json::json!({"playing":false,"fields":{"playing":"默认输出端点是否已打开"}}))
-            }
-        }
+        if let Some(worker) = client { worker.playback_stop()?; }
+        Ok(serde_json::json!({"playing":false,"fields":{"playing":"默认输出端点是否已打开"}}))
     }).await.map_err(|error| error.to_string())?
 }
 /// device_config_status（读取设备角色配置）：不返回密钥，只返回主机公开信任字段。
@@ -1788,6 +1744,70 @@ fn device_core_restart_required(
                         && old.host != next.host
             },
         )
+}
+
+#[cfg(feature = "ssh-device")]
+fn remote_audio_preference_changes(
+    previous: Option<&voice_desktop_common::device_config::DeviceConfig>,
+    next: &voice_desktop_common::device_config::DeviceConfig,
+) -> (bool, bool) {
+    use voice_desktop_common::device_config::RunMode;
+    let Some(old) = previous.filter(|old| old.mode == RunMode::Remote && next.mode == RunMode::Remote
+        && old.device_id == next.device_id && old.host == next.host) else { return (false, false); };
+    let task = old.client_online_tts_local != next.client_online_tts_local;
+    let media = task || old.audio_compression != next.audio_compression || old.audio_mode != next.audio_mode;
+    (task, media)
+}
+
+#[cfg(feature = "ssh-device")]
+async fn with_remote_channel_transition<T>(
+    transition: &tokio::sync::Mutex<()>,
+    exclusive: bool,
+    work: impl Future<Output = T>,
+) -> T {
+    let _owner = if exclusive { Some(transition.lock().await) } else { None };
+    work.await
+}
+
+#[cfg(feature = "ssh-device")]
+async fn apply_remote_audio_preferences(
+    state: Arc<Desktop>,
+    app: tauri::AppHandle,
+    previous: Option<&voice_desktop_common::device_config::DeviceConfig>,
+    next: &voice_desktop_common::device_config::DeviceConfig,
+    operation: &device_operation::DeviceOperationGuard<'_>,
+) -> Result<(), String> {
+    let (task_changed, media_changed) = remote_audio_preference_changes(previous, next);
+    if !media_changed { return Ok(()); }
+    with_remote_channel_transition(&state.remote_channel_transition, true, async {
+        // Use native owners, not a page's last status poll. Preferences do not
+        // restart the core, the authenticated SSH connection or management lanes.
+        let resume_media = state.remote_media_channel.lock().map_err(|error| error.to_string())?
+            .as_ref().is_some_and(|channel| channel.running.load(Ordering::Acquire));
+        let resume_task = task_changed && (resume_media || state.remote_task_channel.lock()
+            .map_err(|error| error.to_string())?.as_ref()
+            .is_some_and(|channel| channel.running.load(Ordering::Acquire)));
+        if !resume_media && !resume_task { return Ok(()); }
+        operation.phase("reconfiguring_audio", "正在应用远程语音设置");
+        let result = async {
+            if resume_media { stop_remote_media_channel(&state).await?; }
+            if resume_task {
+                stop_remote_device_task_channel(&state).await?;
+                let result = remote_task_channel_action(state.clone(), app.clone(), "start".into()).await?;
+                if result["state"] != "running" {
+                    return Err("远程任务会话未能恢复。".to_owned());
+                }
+            }
+            if resume_media {
+                let result = remote_media_channel_action(state.clone(), app, "start".into()).await?;
+                if result["state"] != "running" && result["state"] != "standby" {
+                    return Err("远程语音媒体通道未能恢复。".to_owned());
+                }
+            }
+            Ok(())
+        }.await;
+        result.map_err(|error| format!("设置已保存，但远程语音通道交接失败：{error}"))
+    }).await
 }
 
 #[cfg(feature = "ssh-device")]
@@ -2017,6 +2037,10 @@ async fn save_device_config_inner(
         "previous_client_online_tts_local":old_config.as_ref().map(|value| value.client_online_tts_local),
         "previous_audio_compression":old_config.as_ref().map(|value| value.audio_compression),"trigger":"device-config-save"}),
     );
+    #[cfg(feature = "ssh-device")]
+    if !runtime_change {
+        apply_remote_audio_preferences(state.clone(), app.clone(), old_config.as_ref(), &config, operation).await?;
+    }
     if runtime_change {
         operation.phase("starting", "正在启动目标运行模式");
         state
@@ -2226,7 +2250,7 @@ async fn device_inbound_control(
                 let cleanup_token = trust.record_token(&device_id).ok_or("客户端撤销登记缺失。")?;
                 let cleanup_public_key = trust.snapshot().devices.into_iter().find(|record| record.device_id == device_id)
                     .ok_or("客户端撤销公钥缺失。")?.public_key;
-                let build = voice_desktop_common::resources::load(&context.program.join("release.json"))?["build"].as_str()
+                let build = voice_desktop_common::resources::load(&context.installed_program().join("release.json"))?["build"].as_str()
                     .filter(|value| !value.is_empty()).ok_or("正式程序缺少有效构建编号。")?.to_owned();
                 let executable = std::env::current_exe().map_err(|error| error.to_string())?;
                 let owner_sid = voice_desktop_common::system_feature::current_user_sid()?;
@@ -2437,7 +2461,7 @@ async fn device_pairing_window_open(
             .account_sid
             .clone()
             .ok_or("当前 Windows 账户 SID 不可用。")?;
-        let build = voice_desktop_common::resources::load(&context.program.join("release.json"))?
+        let build = voice_desktop_common::resources::load(&context.installed_program().join("release.json"))?
             .get("build")
             .and_then(serde_json::Value::as_str)
             .filter(|value| !value.is_empty())
@@ -3631,11 +3655,14 @@ const REMOTE_BUSINESS_OPERATIONS: &[&str] = &[
         "system.ssh.enable",
         "product.devices.select",
         "settings.screen_capture.save",
+        "settings.screen_observation.save",
+        "screen_observation.control",
         "product.snapshot",
         "product.devices",
         "product.compute_status",
         "product.compute_status.refresh",
         "product.dsh_status",
+        "approval.decide",
         "dsh.approval.decide",
         "product.wake_tasks",
         "wake_task.create",
@@ -4722,27 +4749,10 @@ async fn remote_desktop_helper_call(
 }
 
 #[cfg(feature = "ssh-device")]
-struct ScreenCaptureFile {
-    path: PathBuf, // path（客户端双图暂存文件）：由本机生成，生命周期绑定原截图任务。
-    local: PathBuf, // local（合并前的局部图文件）：用于写失败时的作用域回收。
-}
-
-#[cfg(feature = "ssh-device")]
-impl Drop for ScreenCaptureFile {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.local);
-        let _ = fs::remove_file(&self.path);
-        if let Some(directory) = self.path.parent() {
-            let _ = fs::remove_dir(directory);
-        }
-    }
-}
-
-#[cfg(feature = "ssh-device")]
 async fn capture_remote_screen_file(
     state: Arc<Desktop>,
     task: &voice_desktop_common::ssh_device::RemoteDeviceTask,
-) -> Result<serde_json::Value, String> {
+) -> Result<voice_desktop_common::ssh_device::RemoteDeviceTaskResult, String> {
     use serde_json::{json, Value};
     let arguments = task.arguments.as_object().ok_or("截屏任务参数必须是对象。")?;
     let transfer_id = arguments.get("transfer_id").and_then(Value::as_str)
@@ -4758,43 +4768,35 @@ async fn capture_remote_screen_file(
     if arguments.len() != 4 || state.stopping.load(Ordering::Acquire) {
         return Err("截屏参数无效或应用已开始退出。".into());
     }
-    let context = state.context().ok_or("缺少正式工作区")?;
-    let (file, bytes, capture) = tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
-        let root = context.install.join("tmp");
-        voice_desktop_common::device_file_channel::reject_reparse_chain(&root)?;
-        fs::create_dir_all(&root).map_err(|error| error.to_string())?;
-        let suffix: String = rand::random::<[u8; 16]>()
-            .iter()
-            .map(|value| format!("{value:02x}"))
-            .collect();
-        let directory = root.join(format!("remote-screen-{suffix}"));
-        fs::create_dir(&directory).map_err(|error| error.to_string())?;
-        let file = ScreenCaptureFile {
-            path: directory.join("capture.bin"),
-            local: directory.join("local.png"),
-        };
-        let capture = voice_desktop_common::native_screen::capture_to_file(
-            &file.path, &file.local, max_side as i32, (crop_width as i32, crop_height as i32),
-        )?;
-        let bytes = fs::metadata(&file.path).map_err(|error| error.to_string())?.len();
-        if !capture.get("global_bytes").and_then(Value::as_u64).is_some_and(|first| first > 0 && first < bytes) {
-            return Err("原生截屏返回了无效的双图文件偏移。".into());
-        }
-        let _ = fs::remove_file(&file.local);
-        Ok((file, bytes, capture))
-    })
-    .await
-    .map_err(|error| error.to_string())??;
-    let receipt = state.ssh_device.device_file_upload(
-        &file.path, transfer_id, &task.task_id, task.connection_generation, task.executor_generation, bytes,
+    let capture_state = state.clone();
+    let (data, capture) = tauri::async_runtime::spawn_blocking(move ||
+        voice_desktop_common::native_screen::capture_with_runtime(&capture_state.screen_capture,
+            max_side as i32, (crop_width as i32, crop_height as i32)))
+        .await.map_err(|error| error.to_string())??;
+    let bytes=data.len() as u64;
+    if bytes <= voice_desktop_common::business_channel::DELIVERY_BYTES {
+        return voice_desktop_common::ssh_device::RemoteDeviceTaskResult::with_material(data,
+            json!({"transfer_id":transfer_id,"capture":capture}));
+    }
+    let receipt = state.ssh_device.device_file_upload_bytes(
+        data, transfer_id, &task.task_id, task.connection_generation, task.executor_generation,
         std::time::Duration::from_secs(25),
     ).await?;
     if receipt.path != format!("transfer:{transfer_id}") || receipt.bytes != bytes {
         return Err("双图文件上传回执与原任务不匹配。".into());
     }
-    Ok(json!({"transfer_id":transfer_id,"bytes":receipt.bytes,"sha256":receipt.sha256,"capture":capture,
+    Ok(voice_desktop_common::ssh_device::RemoteDeviceTaskResult { material: None, succeeded: true,
+        result: json!({"transfer_id":transfer_id,"bytes":receipt.bytes,"sha256":receipt.sha256,"capture":capture,
         "fields":{"transfer_id":"原双图上传编号","bytes":"双图的完整字节数","sha256":"完整双图文件摘要",
-        "capture":"产生双图时的屏幕与裁剪信息"}}))
+        "capture":"产生双图时的屏幕与裁剪信息"}}) })
+}
+
+#[cfg(feature = "ssh-device")]
+async fn execute_observation_task(
+    state: Arc<Desktop>,
+    task: &voice_desktop_common::ssh_device::RemoteDeviceTask,
+) -> Result<serde_json::Value, String> {
+    observation_channel::start(state, task).await
 }
 
 #[cfg(feature = "ssh-device")]
@@ -4802,27 +4804,42 @@ async fn execute_remote_device_task(
     state: Arc<Desktop>,
     task: voice_desktop_common::ssh_device::RemoteDeviceTask,
 ) -> Result<voice_desktop_common::ssh_device::RemoteDeviceTaskResult, String> {
-    if task.operation.starts_with("playback.") {
-        return execute_remote_playback_task(state, task).await;
-    }
-    if task.operation == "screen.capture_file" {
-        let outcome = capture_remote_screen_file(state, &task).await;
-        return Ok(voice_desktop_common::ssh_device::RemoteDeviceTaskResult {
-            succeeded: outcome.is_ok(),
-            result: outcome.unwrap_or_else(|error| serde_json::json!({
-                "error": error.chars().take(240).collect::<String>(),
-                "fields": {"error":"截图采集或双图文件上传失败原因"}
-            })),
+    if task.operation == "window.capture" {
+        let context = state.context().ok_or("缺少正式工作区")?;
+        let root = context.install.join("tmp");
+        let arguments = task.arguments.clone();
+        let outcome = tauri::async_runtime::spawn_blocking(move ||
+            voice_desktop_common::native_screen::capture_window(&state.window_capture, &root, &arguments))
+            .await.map_err(|e| e.to_string())?;
+        return Ok(voice_desktop_common::ssh_device::RemoteDeviceTaskResult { material: None,
+            succeeded: outcome.is_ok(), result: outcome.unwrap_or_else(|error| serde_json::json!({"error":error})),
         });
     }
+    if task.operation == "observation.control" {
+        let outcome = execute_observation_task(state, &task).await;
+        return Ok(voice_desktop_common::ssh_device::RemoteDeviceTaskResult { material: None,
+            succeeded: outcome.is_ok(),
+            result: outcome.unwrap_or_else(|error| serde_json::json!({"error":error,
+                "fields":{"error":"持续观察控制或冻结传输失败原因"}})),
+        });
+    }
+
+    if task.operation == "screen.capture_file" {
+        let outcome = capture_remote_screen_file(state, &task).await;
+        return Ok(outcome.unwrap_or_else(|error| voice_desktop_common::ssh_device::RemoteDeviceTaskResult {
+            material: None, succeeded: false, result: serde_json::json!({
+                "error": error.chars().take(240).collect::<String>(),
+                "fields": {"error":"截图采集或双图文件上传失败原因"}
+            }) }));
+    }
     if task.operation.starts_with("terminal.") {
-        let outcome = state.device_terminal.execute(
+        let outcome = tauri::async_runtime::spawn_blocking(move || state.device_terminal.execute(
             &task.operation,
             &task.arguments,
             task.connection_generation,
             task.executor_generation,
-        );
-        return Ok(voice_desktop_common::ssh_device::RemoteDeviceTaskResult {
+        )).await.map_err(|error| error.to_string())?;
+        return Ok(voice_desktop_common::ssh_device::RemoteDeviceTaskResult { material: None,
             succeeded: outcome.is_ok(),
             result: match outcome {
                 Ok(value) => value,
@@ -4856,24 +4873,22 @@ async fn execute_remote_device_task(
                 .and_then(serde_json::Value::as_u64)
                 .filter(|value| (1..=4 * 1024 * 1024 * 1024).contains(value))
                 .ok_or("固定文件通道任务大小上限无效。")?;
-            let generations = (task.connection_generation, task.executor_generation);
-            let receipt = if task.operation == "file.sftp.upload" {
+            if task.operation == "file.sftp.upload" {
                 if arguments.len() != 4 || !arguments.contains_key("local_path") {
                     return Err("固定文件通道上传任务字段无效。".into());
                 }
                 let local_path = std::path::PathBuf::from(read_string("local_path")?);
-                state
+                return state
                     .ssh_device
-                    .device_file_upload(
+                    .execute_file_upload_task(
+                        &task,
                         &local_path,
                         transfer_id,
                         parent_request_id,
-                        generations.0,
-                        generations.1,
                         maximum_bytes,
                         std::time::Duration::from_secs(480),
                     )
-                    .await?
+                    .await;
             } else {
                 if arguments.len() != 5
                     || !arguments.contains_key("local_path")
@@ -4883,34 +4898,27 @@ async fn execute_remote_device_task(
                 }
                 let local_path = std::path::PathBuf::from(read_string("local_path")?);
                 let sha256 = read_string("sha256")?;
-                state
+                return state
                     .ssh_device
-                    .device_file_download(
+                    .execute_file_download_task(
+                        &task,
                         &local_path,
                         transfer_id,
                         parent_request_id,
-                        generations.0,
-                        generations.1,
                         sha256,
                         maximum_bytes,
                         std::time::Duration::from_secs(480),
                     )
-                    .await?
-            };
-            return Ok(voice_desktop_common::ssh_device::RemoteDeviceTaskResult {
-                succeeded: true,
-                result: serde_json::json!({"path":receipt.path,"bytes":receipt.bytes,"sha256":receipt.sha256,
-                    "transfer_id":transfer_id,"fields":{"path":"固定传输编号，不含远端文件系统路径","bytes":"已复核的原始字节数",
-                        "sha256":"已复核的原始字节摘要","transfer_id":"不可重用的原传输编号"}}),
-            });
+                    .await;
+            }
         }
-        let outcome = voice_desktop_common::device_files::DeviceFileManager.execute(
+        let outcome = tauri::async_runtime::spawn_blocking(move || voice_desktop_common::device_files::DeviceFileManager.execute(
             &task.operation,
             &task.arguments,
             task.connection_generation,
             task.executor_generation,
-        );
-        return Ok(voice_desktop_common::ssh_device::RemoteDeviceTaskResult {
+        )).await.map_err(|error| error.to_string())?;
+        return Ok(voice_desktop_common::ssh_device::RemoteDeviceTaskResult { material: None,
             succeeded: outcome.is_ok(),
             result: match outcome {
                 Ok(value) => value,
@@ -4943,7 +4951,7 @@ async fn execute_remote_device_task(
         } else {
             response.get("error").cloned().unwrap_or(response)
         };
-        return Ok(voice_desktop_common::ssh_device::RemoteDeviceTaskResult { succeeded, result });
+        return Ok(voice_desktop_common::ssh_device::RemoteDeviceTaskResult { material: None, succeeded, result });
     }
 
     let steps = task
@@ -5025,7 +5033,7 @@ async fn execute_remote_device_task(
     }
     let succeeded =
         completed.iter().all(|step| step["ok"] == true) && completed.len() == steps.len();
-    Ok(voice_desktop_common::ssh_device::RemoteDeviceTaskResult {
+    Ok(voice_desktop_common::ssh_device::RemoteDeviceTaskResult { material: None,
         succeeded,
         result: serde_json::json!({
             "completed_steps": completed,
@@ -5034,114 +5042,6 @@ async fn execute_remote_device_task(
             "continued_after_failure": continue_on_error,
         }),
     })
-}
-
-#[cfg(feature = "ssh-device")]
-async fn execute_remote_playback_task(
-    state: Arc<Desktop>,
-    task: voice_desktop_common::ssh_device::RemoteDeviceTask,
-) -> Result<voice_desktop_common::ssh_device::RemoteDeviceTaskResult, String> {
-    use voice_desktop_common::ssh_device::RemoteDeviceTaskResult;
-    if task.operation == "playback.pause" {
-        return execute_remote_playback_pause_resume(state, task, true).await;
-    }
-    if task.operation == "playback.resume" {
-        return execute_remote_playback_pause_resume(state, task, false).await;
-    }
-    if task.operation == "playback.prepare_replacement" {
-        return execute_remote_playback_replacement_prepare(state, task).await;
-    }
-    if task.operation == "playback.bind_replacement" {
-        return execute_remote_playback_replacement_bind(state, task).await;
-    }
-    if task.operation == "playback.abort_replacement" {
-        return execute_remote_playback_replacement_abort(state, task).await;
-    }
-    if task.operation == "playback.wait_replacement" {
-        return execute_remote_playback_replacement_wait(state, task).await;
-    }
-    if task.operation != "playback.stop_and_snapshot" {
-        return Ok(RemoteDeviceTaskResult {
-            succeeded: false,
-            result: serde_json::json!({"error":"此客户端版本尚未实现该播放控制操作。",
-                "fields":{"error":"受支持的远端播放控制范围；此请求结果必须视为未知"}}),
-        });
-    }
-    let arguments = task
-        .arguments
-        .as_object()
-        .ok_or("远端播放控制参数必须是对象。")?;
-    if arguments.len() != 1 || !arguments.contains_key("playback_key") {
-        return Err("远端停止快照任务字段不匹配。".into());
-    }
-    let requested_key = match arguments.get("playback_key") {
-        Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::String(value))
-            if !value.is_empty() && value.len() <= 128 && value.trim() == value =>
-        {
-            Some(value.clone())
-        }
-        _ => return Err("远端停止快照的播放键无效。".into()),
-    };
-    let mut control = state.remote_playback_control.lock().await;
-    let stopping_key = requested_key.clone().or_else(|| control.active_key.clone());
-    let was_active = stopping_key.is_some() && stopping_key == control.active_key;
-    let snapshot_state = state.clone();
-    let stop_state = state.clone();
-    let result =
-        execute_remote_playback_stop(
-            &mut control,
-            &task,
-            requested_key,
-            move || read_remote_playback_snapshot(snapshot_state),
-            move || async move {
-                device_worker_action(stop_state, |worker| worker.playback_stop()).await
-            },
-        )
-        .await;
-    if was_active
-        && stopping_key
-            .as_ref()
-            .is_some_and(|key| control.stopped_keys.contains(key))
-    {
-        state
-            .remote_playback_stop_epoch
-            .fetch_add(1, Ordering::AcqRel);
-    }
-    result
-}
-
-#[cfg(feature = "ssh-device")]
-fn remote_playback_task_context_matches(
-    control: &RemotePlaybackControlState,
-    task: &voice_desktop_common::ssh_device::RemoteDeviceTask,
-) -> bool {
-    control.device_id.as_deref() == Some(task.device_id.as_str())
-        && control.core_session_id.as_deref() == Some(task.core_session_id.as_str())
-        && control.connection_generation == task.connection_generation
-        && control.executor_generation == task.executor_generation
-}
-
-#[cfg(feature = "ssh-device")]
-fn cache_settled_replacement(
-    control: &mut RemotePlaybackControlState,
-    replacement_id: &str,
-    result: serde_json::Value,
-) {
-    control
-        .settled_replacement_order
-        .retain(|value| value != replacement_id);
-    control
-        .settled_replacement_order
-        .push_back(replacement_id.to_owned());
-    control
-        .settled_replacements
-        .insert(replacement_id.to_owned(), result);
-    while control.settled_replacement_order.len() > 128 {
-        if let Some(expired) = control.settled_replacement_order.pop_front() {
-            control.settled_replacements.remove(&expired);
-        }
-    }
 }
 
 #[cfg(feature = "ssh-device")]
@@ -5162,6 +5062,7 @@ fn remember_remote_playback_tombstone(
 
 #[cfg(feature = "ssh-device")]
 fn remember_remote_stopped_key(control: &mut RemotePlaybackControlState, key: &str) {
+    control.revoke_admission(key);
     let RemotePlaybackControlState {
         stopped_keys,
         stopped_key_order,
@@ -5175,6 +5076,7 @@ fn remember_remote_stopped_key(control: &mut RemotePlaybackControlState, key: &s
 
 #[cfg(feature = "ssh-device")]
 fn remember_remote_replaced_key(control: &mut RemotePlaybackControlState, key: &str) {
+    control.revoke_admission(key);
     let RemotePlaybackControlState {
         replaced_keys,
         replaced_key_order,
@@ -5193,19 +5095,17 @@ fn prune_remote_playback_tracking(
     control: &RemotePlaybackControlState,
     sample_positions: &mut HashMap<String, u64>,
     latest_sequences: &mut HashMap<String, u64>,
-    baselines: &mut HashMap<String, PlaybackSnapshotBaseline>,
 ) {
     let terminal: HashSet<String> = sample_positions
         .keys()
         .chain(latest_sequences.keys())
-        .chain(baselines.keys())
+
         .filter(|key| remote_playback_key_is_terminal(control, key))
         .cloned()
         .collect();
     for key in terminal {
         sample_positions.remove(&key);
         latest_sequences.remove(&key);
-        baselines.remove(&key);
     }
 }
 
@@ -5214,14 +5114,13 @@ fn prune_remote_opus_decoder_states(
     control: &mut RemotePlaybackControlState,
     sample_positions: &HashMap<String, u64>,
     latest_sequences: &HashMap<String, u64>,
-    baselines: &HashMap<String, PlaybackSnapshotBaseline>,
 ) {
     let mut retained = control
         .samples
         .keys()
         .chain(sample_positions.keys())
         .chain(latest_sequences.keys())
-        .chain(baselines.keys())
+
         .chain(control.stopped_keys.iter())
         .chain(control.replaced_keys.iter())
         .cloned()
@@ -5240,897 +5139,25 @@ fn prune_remote_opus_decoder_states(
         .retain(|key, _| retained.contains(key));
 }
 
-#[cfg(feature = "ssh-device")]
-fn replacement_task_failure(
-    error: String,
-) -> voice_desktop_common::ssh_device::RemoteDeviceTaskResult {
-    voice_desktop_common::ssh_device::RemoteDeviceTaskResult {
-        succeeded: false,
-        result: serde_json::json!({"error":error,
-            "fields":{"error":"设备明确拒绝的播放替换请求原因"}}),
-    }
-}
-
-#[cfg(feature = "ssh-device")]
-fn worker_response_error(response: &serde_json::Value, fallback: &str) -> String {
-    response
-        .get("data")
-        .and_then(|value| value.get("error"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or(fallback)
-        .to_owned()
-}
-
-#[cfg(feature = "ssh-device")]
-fn worker_replacement_progress(
-    response: &serde_json::Value,
-    replacement_id: &str,
-) -> Result<voice_desktop_common::wasapi_render::PlaybackReplacementProgress, String> {
-    if response.get("ok").and_then(serde_json::Value::as_bool) != Some(true)
-        || response.get("state").and_then(serde_json::Value::as_str) != Some("ready")
-    {
-        return Err(worker_response_error(response, "设备未确认播放替换状态"));
-    }
-    let value = response
-        .get("data")
-        .and_then(|data| data.get("replacement"))
-        .cloned()
-        .ok_or("设备替换回执缺少替换状态")?;
-    let progress: voice_desktop_common::wasapi_render::PlaybackReplacementProgress =
-        serde_json::from_value(value).map_err(|_| "设备替换状态字段无效")?;
-    if progress.replacement_id != replacement_id {
-        return Err("设备替换回执与原替换编号不匹配".into());
-    }
-    Ok(progress)
-}
-
-#[cfg(feature = "ssh-device")]
-fn remote_replacement_result_value(
-    control: &RemotePlaybackControlState,
-    progress: &voice_desktop_common::wasapi_render::PlaybackReplacementProgress,
-    snapshot: PlaybackSnapshotView,
-) -> Result<serde_json::Value, String> {
-    if !progress.done {
-        return Err("设备尚未确认旧播放键结算完成".into());
-    }
-    let reason = progress
-        .reason
-        .as_deref()
-        .filter(|value| !value.is_empty() && value.trim() == *value)
-        .ok_or("替换结算缺少已确认结束原因")?;
-    let finished_device_time_us = progress
-        .finished_device_time_us
-        .filter(|value| *value >= progress.started_device_time_us)
-        .ok_or("替换结算缺少有效结束设备时钟")?;
-    let baseline = control
-        .baselines
-        .get(&progress.old_playback_key)
-        .ok_or("替换旧播放键缺少设备输出基线")?;
-    let enqueued_ms = control
-        .samples
-        .get(&progress.old_playback_key)
-        .map(|(rate, samples)| samples.saturating_mul(1_000) / u64::from((*rate).max(1)))
-        .ok_or("替换旧播放键缺少已接收采样计数")?;
-    let mut snapshot_value = control.snapshot_value(&progress.old_playback_key, snapshot)?;
-    let finished_output_estimated_ms = progress
-        .finished_output_estimated_ms
-        .filter(|value| *value >= baseline.output_estimated_ms)
-        .ok_or("替换结算缺少旧音结束时的设备输出估计")?;
-    snapshot_value["played_ms"] = serde_json::json!(snapshot_value["played_ms"]
-        .as_u64()
-        .unwrap_or(0)
-        .min(enqueued_ms));
-    snapshot_value["buffered_ms"] = serde_json::json!(0);
-    snapshot_value["output_estimated_ms"] = serde_json::json!(finished_output_estimated_ms
-        .saturating_sub(baseline.output_estimated_ms)
-        .min(enqueued_ms));
-    snapshot_value["device_time_us"] = serde_json::json!(finished_device_time_us);
-    let snapshot = snapshot_value;
-    let attenuated_start_ms = u64::from(progress.attenuated_range_ms[0])
-        .saturating_sub(baseline.played_ms)
-        .min(enqueued_ms) as u32;
-    let attenuated_end_ms = u64::from(progress.attenuated_range_ms[1])
-        .saturating_sub(baseline.played_ms)
-        .min(enqueued_ms)
-        .max(u64::from(attenuated_start_ms)) as u32;
-    Ok(serde_json::json!({
-        "replacement_id":progress.replacement_id,
-        "reason":reason,
-        "started_device_time_us":progress.started_device_time_us,
-        "finished_device_time_us":finished_device_time_us,
-        "events_device_time_us":progress.events_device_time_us,
-        "attenuated_range_ms":[attenuated_start_ms,attenuated_end_ms],
-        "snapshot":snapshot,
-    }))
-}
-
-#[cfg(feature = "ssh-device")]
-async fn execute_remote_playback_replacement_prepare(
-    state: Arc<Desktop>,
-    task: voice_desktop_common::ssh_device::RemoteDeviceTask,
-) -> Result<voice_desktop_common::ssh_device::RemoteDeviceTaskResult, String> {
-    use voice_desktop_common::ssh_device::RemoteDeviceTaskResult;
-    let arguments = task
-        .arguments
-        .as_object()
-        .ok_or("远端替换准备参数必须是对象。")?;
-    if arguments.len() != 2
-        || !arguments.contains_key("playback_key")
-        || !arguments.contains_key("max_ms")
-    {
-        return Err("远端替换准备任务字段不匹配。".into());
-    }
-    let old_playback_key = arguments
-        .get("playback_key")
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| !value.is_empty() && value.len() <= 128 && value.trim() == *value)
-        .ok_or("远端替换准备缺少有效旧播放键。")?
-        .to_owned();
-    let max_ms = arguments
-        .get("max_ms")
-        .and_then(serde_json::Value::as_u64)
-        .filter(|value| (1..=600).contains(value))
-        .ok_or("远端替换准备的收尾时限无效。")? as u32;
-    let replacement_id = task.task_id.clone();
-    if replacement_id.is_empty()
-        || replacement_id.len() > 128
-        || replacement_id.trim() != replacement_id
-    {
-        return Err("远端替换准备任务编号无效。".into());
-    }
-    let mut control = state.remote_playback_control.lock().await;
-    if !remote_playback_task_context_matches(&control, &task) {
-        return Err("替换请求与当前媒体设备、核心或连接/执行器代次不匹配。".into());
-    }
-    if control.control_uncertain {
-        return Err("现有播放控制结果未知，不能安全准备替换。".into());
-    }
-    if control.pending_replacement.is_some() {
-        return Ok(replacement_task_failure(
-            "当前设备已有未结算的播放替换事务。".into(),
-        ));
-    }
-    if control.active_key.as_deref() != Some(old_playback_key.as_str())
-        || control.stopped_keys.contains(&old_playback_key)
-        || control.replaced_keys.contains(&old_playback_key)
-    {
-        return Ok(replacement_task_failure(
-            "旧播放键不再是当前设备的活跃输出目标。".into(),
-        ));
-    }
-    remember_remote_replaced_key(&mut control, &old_playback_key);
-    control.pending_replacement = Some(RemoteReplacementBinding {
-        replacement_id: replacement_id.clone(),
-        old_playback_key: old_playback_key.clone(),
-        successor_playback_key: None,
-        candidate_successor_key: None,
-        candidate_next_sample: 0,
-    });
-
-    let worker_state = state.clone();
-    let worker_replacement_id = replacement_id.clone();
-    let worker_old_playback_key = old_playback_key.clone();
-    let worker_response =
-        match remote_playback_worker_action(worker_state, "prepare_replacement", move |worker| {
-            worker.playback_prepare_replacement(
-                &worker_replacement_id,
-                &worker_old_playback_key,
-                max_ms,
-            )
-        })
-        .await
-        {
-            Ok(response) => response,
-            Err(error) => return Err(format!("替换准备设备回执未知：{error}")),
-        };
-    let response_state = worker_response
-        .get("state")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("unknown");
-    if worker_response
-        .get("ok")
-        .and_then(serde_json::Value::as_bool)
-        != Some(true)
-        || response_state != "ready"
-    {
-        let error = worker_response_error(&worker_response, "设备未确认替换准备");
-        if matches!(response_state, "rejected" | "unavailable" | "unsupported") {
-            if control
-                .pending_replacement
-                .as_ref()
-                .is_some_and(|item| item.replacement_id == task.task_id)
-            {
-                control.pending_replacement = None;
-                control.replaced_keys.remove(&old_playback_key);
-                control
-                    .replaced_key_order
-                    .retain(|key| key != &old_playback_key);
-            }
-            return Ok(replacement_task_failure(error));
-        }
-        return Err(format!("替换准备设备回执未知：{error}"));
-    }
-
-    let progress = worker_replacement_progress(&worker_response, &task.task_id)?;
-    if progress.old_playback_key != old_playback_key {
-        return Err("设备替换回执的旧播放键与原请求不匹配。".into());
-    }
-    let raw_snapshot = worker_response
-        .get("data")
-        .and_then(|data| data.get("snapshot"))
-        .cloned()
-        .ok_or("替换准备回执缺少设备时钟快照")?;
-    let current_snapshot =
-        decode_worker_playback_snapshot(&serde_json::json!({"snapshot":raw_snapshot}))?;
-    if !remote_playback_task_context_matches(&control, &task)
-        || !control.pending_replacement.as_ref().is_some_and(|item| {
-            item.replacement_id == task.task_id && item.old_playback_key == old_playback_key
-        })
-    {
-        return Err("替换准备后设备或任务代次已变化，结果未知。".into());
-    }
-    let ticket_snapshot = control.snapshot_value(&old_playback_key, current_snapshot)?;
-    Ok(RemoteDeviceTaskResult {
-        succeeded: true,
-        result: serde_json::json!({
-            "replacement_id":progress.replacement_id,
-            "old_playback_key":progress.old_playback_key,
-            "prepared_device_time_us":progress.started_device_time_us,
-            "snapshot":ticket_snapshot,
-        }),
-    })
-}
-
-#[cfg(feature = "ssh-device")]
-async fn execute_remote_playback_replacement_bind(
-    state: Arc<Desktop>,
-    task: voice_desktop_common::ssh_device::RemoteDeviceTask,
-) -> Result<voice_desktop_common::ssh_device::RemoteDeviceTaskResult, String> {
-    use voice_desktop_common::ssh_device::RemoteDeviceTaskResult;
-    let arguments = task
-        .arguments
-        .as_object()
-        .ok_or("远端后继绑定参数必须是对象。")?;
-    if arguments.len() != 2
-        || !arguments.contains_key("replacement_id")
-        || !arguments.contains_key("playback_key")
-    {
-        return Err("远端后继绑定任务字段不匹配。".into());
-    }
-    let replacement_id = arguments
-        .get("replacement_id")
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| !value.is_empty() && value.len() <= 128 && value.trim() == *value)
-        .ok_or("远端后继绑定缺少有效替换编号。")?
-        .to_owned();
-    let successor_key = arguments
-        .get("playback_key")
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| !value.is_empty() && value.len() <= 128 && value.trim() == *value)
-        .ok_or("远端后继绑定缺少有效播放键。")?
-        .to_owned();
-    let mut control = state.remote_playback_control.lock().await;
-    if !remote_playback_task_context_matches(&control, &task) {
-        return Err("后继绑定与当前设备或连接/执行器代次不匹配。".into());
-    }
-    let Some(pending) = control.pending_replacement.as_ref() else {
-        return Ok(replacement_task_failure(
-            "设备没有可绑定的替换事务。".into(),
-        ));
-    };
-    if pending.replacement_id != replacement_id || pending.old_playback_key == successor_key {
-        return Ok(replacement_task_failure(
-            "后继播放键与原替换事务不匹配。".into(),
-        ));
-    }
-    if pending
-        .successor_playback_key
-        .as_deref()
-        .is_some_and(|value| value != successor_key)
-    {
-        return Ok(replacement_task_failure(
-            "替换事务已绑定到不同的后继播放键。".into(),
-        ));
-    }
-    let worker_state = state.clone();
-    let worker_replacement_id = replacement_id.clone();
-    let worker_successor_key = successor_key.clone();
-    let response = remote_playback_worker_action(worker_state, "bind_replacement", move |worker| {
-        worker.playback_bind_replacement(&worker_replacement_id, &worker_successor_key)
-    })
-    .await
-    .map_err(|error| format!("后继绑定设备回执未知：{error}"))?;
-    if response.get("ok").and_then(serde_json::Value::as_bool) != Some(true)
-        || response.get("state").and_then(serde_json::Value::as_str) != Some("ready")
-    {
-        let error = worker_response_error(&response, "设备未确认后继绑定");
-        if matches!(
-            response.get("state").and_then(serde_json::Value::as_str),
-            Some("rejected" | "unavailable" | "unsupported")
-        ) {
-            return Ok(replacement_task_failure(error));
-        }
-        return Err(format!("后继绑定设备回执未知：{error}"));
-    }
-    let data = response.get("data").ok_or("后继绑定回执缺少数据")?;
-    if data.get("bound").and_then(serde_json::Value::as_bool) != Some(true) {
-        return Ok(replacement_task_failure(
-            "设备拒绝该后继播放键绑定。".into(),
-        ));
-    }
-    let pending = control
-        .pending_replacement
-        .as_mut()
-        .ok_or("替换事务在设备绑定过程中已变化")?;
-    if pending.replacement_id != replacement_id {
-        return Err("替换事务在设备绑定过程中已变化，结果未知。".into());
-    }
-    if pending.candidate_successor_key.as_deref() != Some(successor_key.as_str()) {
-        pending.candidate_successor_key = None;
-        pending.candidate_next_sample = 0;
-    }
-    pending.successor_playback_key = Some(successor_key);
-    Ok(RemoteDeviceTaskResult {
-        succeeded: true,
-        result: serde_json::json!({"bound":true}),
-    })
-}
-
-#[cfg(feature = "ssh-device")]
-async fn execute_remote_playback_replacement_abort(
-    state: Arc<Desktop>,
-    task: voice_desktop_common::ssh_device::RemoteDeviceTask,
-) -> Result<voice_desktop_common::ssh_device::RemoteDeviceTaskResult, String> {
-    let arguments = task
-        .arguments
-        .as_object()
-        .ok_or("远端替换撤销参数必须是对象。")?;
-    if arguments.len() != 2
-        || !arguments.contains_key("replacement_id")
-        || !arguments.contains_key("reason")
-    {
-        return Err("远端替换撤销任务字段不匹配。".into());
-    }
-    let replacement_id = arguments
-        .get("replacement_id")
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| !value.is_empty() && value.len() <= 128 && value.trim() == *value)
-        .ok_or("远端替换撤销编号无效。")?
-        .to_owned();
-    let reason = arguments
-        .get("reason")
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| !value.is_empty() && value.len() <= 128 && value.trim() == *value)
-        .ok_or("远端替换撤销原因无效。")?
-        .to_owned();
-    let old_playback_key = {
-        let control = state.remote_playback_control.lock().await;
-        if !remote_playback_task_context_matches(&control, &task) {
-            return Err("替换撤销与当前设备或连接/执行器代次不匹配。".into());
-        }
-        if let Some(result) = control.settled_replacements.get(&replacement_id) {
-            return Ok(voice_desktop_common::ssh_device::RemoteDeviceTaskResult {
-                succeeded: true,
-                result: result.clone(),
-            });
-        }
-        let Some(pending) = control
-            .pending_replacement
-            .as_ref()
-            .filter(|item| item.replacement_id == replacement_id)
-        else {
-            return Err("替换撤销没有可查询的原设备事务，结果未知。".into());
-        };
-        pending.old_playback_key.clone()
-    };
-    let worker_state = state.clone();
-    let worker_replacement_id = replacement_id.clone();
-    let response =
-        remote_playback_worker_action(worker_state, "abort_replacement", move |worker| {
-            worker.playback_abort_replacement(&worker_replacement_id, &reason)
-        })
-        .await
-        .map_err(|error| format!("替换撤销设备回执未知：{error}"))?;
-    let progress = worker_replacement_progress(&response, &replacement_id)
-        .map_err(|error| format!("替换撤销设备回执未知：{error}"))?;
-    if progress.old_playback_key != old_playback_key {
-        return Err("替换撤销回执的旧播放键不匹配，结果未知。".into());
-    }
-    let snapshot_state = state.clone();
-    let snapshot_value =
-        remote_playback_worker_action(snapshot_state, "playback_snapshot", |worker| {
-            worker.playback_snapshot()
-        })
-        .await
-        .map_err(|error| format!("替换撤销后设备快照未知：{error}"))?;
-    let snapshot = decode_worker_playback_snapshot(&snapshot_value)?;
-    let mut control = state.remote_playback_control.lock().await;
-    if !remote_playback_task_context_matches(&control, &task)
-        || !control
-            .pending_replacement
-            .as_ref()
-            .is_some_and(|item| item.replacement_id == replacement_id)
-    {
-        return Err("替换撤销后设备任务代次已变化，结果未知。".into());
-    }
-    let result = remote_replacement_result_value(&control, &progress, snapshot)?;
-    cache_settled_replacement(&mut control, &replacement_id, result.clone());
-    control.baselines.remove(&old_playback_key);
-    control.samples.remove(&old_playback_key);
-    control.pending_replacement = None;
-    Ok(voice_desktop_common::ssh_device::RemoteDeviceTaskResult {
-        succeeded: true,
-        result,
-    })
-}
-
-#[cfg(feature = "ssh-device")]
-async fn execute_remote_playback_replacement_wait(
-    state: Arc<Desktop>,
-    task: voice_desktop_common::ssh_device::RemoteDeviceTask,
-) -> Result<voice_desktop_common::ssh_device::RemoteDeviceTaskResult, String> {
-    let arguments = task
-        .arguments
-        .as_object()
-        .ok_or("远端替换等待参数必须是对象。")?;
-    if arguments.len() != 1 || !arguments.contains_key("replacement_id") {
-        return Err("远端替换等待任务字段不匹配。".into());
-    }
-    let replacement_id = arguments
-        .get("replacement_id")
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| !value.is_empty() && value.len() <= 128 && value.trim() == *value)
-        .ok_or("远端替换等待编号无效。")?
-        .to_owned();
-    {
-        let control = state.remote_playback_control.lock().await;
-        if !remote_playback_task_context_matches(&control, &task) {
-            return Err("替换等待与当前设备或连接/执行器代次不匹配。".into());
-        }
-        if let Some(result) = control.settled_replacements.get(&replacement_id) {
-            return Ok(voice_desktop_common::ssh_device::RemoteDeviceTaskResult {
-                succeeded: true,
-                result: result.clone(),
-            });
-        }
-        if !control
-            .pending_replacement
-            .as_ref()
-            .is_some_and(|item| item.replacement_id == replacement_id)
-        {
-            return Err("替换等待没有可查询的原设备事务，结果未知。".into());
-        }
-    }
-    let deadline = Instant::now() + Duration::from_secs(4);
-    let progress = loop {
-        let worker_state = state.clone();
-        let worker_replacement_id = replacement_id.clone();
-        let response =
-            remote_playback_worker_action(worker_state, "replacement_status", move |worker| {
-                worker.playback_replacement_status(&worker_replacement_id)
-            })
-            .await
-            .map_err(|error| format!("替换等待设备状态未知：{error}"))?;
-        let progress = worker_replacement_progress(&response, &replacement_id)
-            .map_err(|error| format!("替换等待设备状态未知：{error}"))?;
-        if progress.done {
-            break progress;
-        }
-        if Instant::now() >= deadline {
-            return Err("替换旧音结算超时，原设备事务仍须查询。".into());
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
-    let snapshot_state = state.clone();
-    let raw_snapshot =
-        remote_playback_worker_action(snapshot_state, "playback_snapshot", |worker| {
-            worker.playback_snapshot()
-        })
-        .await
-        .map_err(|error| format!("替换结算后设备快照未知：{error}"))?;
-    let snapshot = decode_worker_playback_snapshot(&raw_snapshot)?;
-    let mut control = state.remote_playback_control.lock().await;
-    if !remote_playback_task_context_matches(&control, &task)
-        || !control
-            .pending_replacement
-            .as_ref()
-            .is_some_and(|item| item.replacement_id == replacement_id)
-    {
-        return Err("替换结算期间设备或原事务发生变化，结果未知。".into());
-    }
-    let result = remote_replacement_result_value(&control, &progress, snapshot)?;
-    cache_settled_replacement(&mut control, &replacement_id, result.clone());
-    control.baselines.remove(&progress.old_playback_key);
-    control.samples.remove(&progress.old_playback_key);
-    control.pending_replacement = None;
-    Ok(voice_desktop_common::ssh_device::RemoteDeviceTaskResult {
-        succeeded: true,
-        result,
-    })
-}
-
-#[cfg(feature = "ssh-device")]
-async fn execute_remote_playback_pause_resume(
-    state: Arc<Desktop>,
-    task: voice_desktop_common::ssh_device::RemoteDeviceTask,
-    requested_paused: bool,
-) -> Result<voice_desktop_common::ssh_device::RemoteDeviceTaskResult, String> {
-    let arguments = task
-        .arguments
-        .as_object()
-        .ok_or("远端播放暂停/恢复参数必须是对象。")?;
-    if arguments.len() != 1 || !arguments.contains_key("playback_key") {
-        return Err("远端播放暂停/恢复任务字段不匹配。".into());
-    }
-    let playback_key = arguments
-        .get("playback_key")
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| !value.is_empty() && value.len() <= 128 && value.trim() == *value)
-        .ok_or("远端播放暂停/恢复任务的播放键无效。")?
-        .to_owned();
-    let mut control = state.remote_playback_control.lock().await;
-    let worker_state = state.clone();
-    execute_remote_playback_transition(
-        &mut control,
-        &task,
-        playback_key,
-        requested_paused,
-        move || async move {
-            let value = if requested_paused {
-                device_worker_action(worker_state, |worker| worker.playback_pause()).await?
-            } else {
-                device_worker_action(worker_state, |worker| worker.playback_resume()).await?
-            };
-            if value.get("playing").and_then(serde_json::Value::as_bool) == Some(true)
-                && value.get("paused").and_then(serde_json::Value::as_bool)
-                    == Some(requested_paused)
-            {
-                Ok(())
-            } else {
-                Err("设备播放暂停/恢复回执与操作目标不匹配".into())
-            }
-        },
-    )
-    .await
-}
-
-#[cfg(feature = "ssh-device")]
-async fn execute_remote_playback_transition<F, FFuture>(
-    control: &mut RemotePlaybackControlState,
-    task: &voice_desktop_common::ssh_device::RemoteDeviceTask,
-    playback_key: String,
-    requested_paused: bool,
-    transition: F,
-) -> Result<voice_desktop_common::ssh_device::RemoteDeviceTaskResult, String>
-where
-    F: FnOnce() -> FFuture,
-    FFuture: Future<Output = Result<(), String>>,
-{
-    use voice_desktop_common::ssh_device::RemoteDeviceTaskResult;
-    if control.device_id.as_deref() != Some(task.device_id.as_str())
-        || control.core_session_id.as_deref() != Some(task.core_session_id.as_str())
-        || control.connection_generation != task.connection_generation
-        || control.executor_generation != task.executor_generation
-    {
-        return Err("播放暂停/恢复请求与当前媒体设备、核心或执行器代次不匹配。".into());
-    }
-    if control.active_key.as_deref() != Some(playback_key.as_str())
-        || control.stopped_keys.contains(&playback_key)
-    {
-        return Ok(RemoteDeviceTaskResult {
-            succeeded: false,
-            result: serde_json::json!({"error":"指定播放键不再拥有当前设备输出。",
-                "fields":{"error":"不能改变其它或已停止播放键的设备状态"}}),
-        });
-    }
-    if control.control_uncertain {
-        return Err("播放控制结果未知，须先通过停止任务隔离当前播放键。".into());
-    }
-    if control.paused == requested_paused {
-        return Ok(RemoteDeviceTaskResult {
-            succeeded: true,
-            result: serde_json::json!({"playback_key":playback_key,"paused":requested_paused,
-                "fields":{"playback_key":"固定播放事务编号","paused":"设备确认的暂停状态"}}),
-        });
-    }
-    if let Err(error) = transition().await {
-        control.control_uncertain = true;
-        return Err(format!("设备播放暂停/恢复回执未知：{error}"));
-    }
-    control.paused = requested_paused;
-    Ok(RemoteDeviceTaskResult {
-        succeeded: true,
-        result: serde_json::json!({"playback_key":playback_key,"paused":requested_paused,
-            "fields":{"playback_key":"固定播放事务编号","paused":"设备线程已确认的暂停状态"}}),
-    })
-}
-
-#[cfg(feature = "ssh-device")]
-async fn execute_remote_playback_stop<FRead, FReadFuture, FStop, FStopFuture>(
-    control: &mut RemotePlaybackControlState,
-    task: &voice_desktop_common::ssh_device::RemoteDeviceTask,
-    requested_key: Option<String>,
-    read_snapshot: FRead,
-    stop_device: FStop,
-) -> Result<voice_desktop_common::ssh_device::RemoteDeviceTaskResult, String>
-where
-    FRead: FnOnce() -> FReadFuture,
-    FReadFuture: std::future::Future<Output = Result<PlaybackSnapshotView, String>>,
-    FStop: FnOnce() -> FStopFuture,
-    FStopFuture: std::future::Future<Output = Result<(), String>>,
-{
-    use voice_desktop_common::ssh_device::RemoteDeviceTaskResult;
-    if control.device_id.as_deref() != Some(task.device_id.as_str())
-        || control.core_session_id.as_deref() != Some(task.core_session_id.as_str())
-        || control.connection_generation != task.connection_generation
-        || control.executor_generation != task.executor_generation
-    {
-        return Err("播放控制请求与当前媒体设备、核心或执行器代次不匹配。".into());
-    }
-    let playback_key = requested_key
-        .or_else(|| control.active_key.clone())
-        .ok_or("没有可停止的当前播放事务。")?;
-    let stopped = stop_remote_playback(control, &playback_key, read_snapshot, stop_device).await?;
-    Ok(match stopped {
-        Some(receipt) => RemoteDeviceTaskResult {
-            succeeded: true,
-            result: receipt.snapshot,
-        },
-        None => RemoteDeviceTaskResult {
-            succeeded: false,
-            result: serde_json::json!({"error":"指定播放键不再拥有当前设备输出；停止结果未知。",
-                "fields":{"error":"不能停止其它播放键或推断其输出状态"}}),
-        },
-    })
-}
-
-#[cfg(feature = "ssh-device")]
-async fn stop_remote_playback<FRead, FReadFuture, FStop, FStopFuture>(
-    control: &mut RemotePlaybackControlState,
-    playback_key: &str,
-    read_snapshot: FRead,
-    stop_device: FStop,
-) -> Result<Option<RemotePlaybackStopReceipt>, String>
-where
-    FRead: FnOnce() -> FReadFuture,
-    FReadFuture: Future<Output = Result<PlaybackSnapshotView, String>>,
-    FStop: FnOnce() -> FStopFuture,
-    FStopFuture: Future<Output = Result<(), String>>,
-{
-    if let Some(receipt) = control.stopped_receipts.get(playback_key) {
-        return Ok(Some(receipt.clone()));
-    }
-    let owns_output = control.active_key.as_deref() == Some(playback_key);
-    let unplayed_client_tts = control
-        .client_tts
-        .get(playback_key)
-        .is_some_and(|tts| tts.accepted_samples == 0);
-    if control.stopped_keys.contains(playback_key) || (!owns_output && !unplayed_client_tts) {
-        return Ok(None);
-    }
-    if let Some((key, cancellation)) = &control.client_tts_cancellation {
-        if key == playback_key {
-            cancellation.request_cancel();
-        }
-    }
-    let current = if owns_output {
-        read_snapshot().await
-    } else {
-        Ok(PlaybackSnapshotView::default())
-    };
-    let receipt = current.and_then(|current| {
-        let snapshot = control.snapshot_value(playback_key, current)?;
-        let client_tts = control
-            .client_tts
-            .get_mut(playback_key)
-            .map(|tts| tts.progress(playback_key, current, true))
-            .transpose()?;
-        Ok(RemotePlaybackStopReceipt {
-            snapshot,
-            client_tts,
-        })
-    });
-    remember_remote_stopped_key(control, playback_key);
-    if owns_output {
-        control.active_key = None;
-    }
-    if owns_output {
-        if let Err(error) = stop_device().await {
-            // 设备可能已经停止，保留终态标记以拒绝迟到帧。
-            control.control_uncertain = true;
-            return Err(format!("设备停止回执未知：{error}"));
-        }
-        if let Some(replacement) = control.pending_replacement.take() {
-            remember_remote_stopped_key(control, &replacement.old_playback_key);
-            control.baselines.remove(&replacement.old_playback_key);
-            control.samples.remove(&replacement.old_playback_key);
-            if let Some(successor) = replacement.successor_playback_key {
-                remember_remote_stopped_key(control, &successor);
-                control.baselines.remove(&successor);
-                control.samples.remove(&successor);
-            }
-        }
-        control.paused = false;
-        control.control_uncertain = false;
-    }
-    control.baselines.remove(playback_key);
-    control.samples.remove(playback_key);
-    let receipt = receipt?;
-    control
-        .stopped_receipts
-        .insert(playback_key.to_owned(), receipt.clone());
-    Ok(Some(receipt))
-}
-
-#[cfg(feature = "ssh-device")]
 async fn device_worker_action<T, F>(state: Arc<Desktop>, action: F) -> Result<T, String>
 where
     T: Send + 'static,
-    F: FnOnce(&mut voice_desktop_common::device_worker::ManagedWorker) -> Result<T, String>
+    F: FnOnce(&voice_desktop_common::device_worker::WorkerClient) -> Result<T, String>
         + Send
         + 'static,
 {
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut slot = state
-            .device_worker
-            .lock()
-            .map_err(|error| error.to_string())?;
-        let worker = slot.as_mut().ok_or("设备工作进程尚未启动")?;
-        action(worker)
-    })
+    let client = state.device_worker.lock().map_err(|error| error.to_string())?
+        .as_ref().ok_or("设备工作进程尚未启动")?.client();
+    tauri::async_runtime::spawn_blocking(move || action(&client))
     .await
     .map_err(|error| error.to_string())?
-}
-
-#[cfg(feature = "ssh-device")]
-async fn remote_playback_worker_action<F>(
-    state: Arc<Desktop>,
-    operation: &'static str,
-    action: F,
-) -> Result<serde_json::Value, String>
-where
-    F: FnOnce(
-            &mut voice_desktop_common::device_worker::ManagedWorker,
-        ) -> Result<serde_json::Value, String>
-        + Send
-        + 'static,
-{
-    #[cfg(test)]
-    {
-        let response = state
-            .playback_worker_test_responses
-            .lock()
-            .map_err(|_| "播放设备测试回执队列不可用")?
-            .pop_front();
-        if let Some(response) = response {
-            state
-                .playback_worker_test_operations
-                .lock()
-                .map_err(|_| "播放设备测试操作记录不可用")?
-                .push(operation.to_owned());
-            return Ok(response);
-        }
-    }
-    let _ = operation;
-    device_worker_action(state, action).await
-}
-
-#[cfg(feature = "ssh-device")]
-fn encode_worker_media_frame(
-    device_id: &str,
-    core_session_id: &str,
-    stream_id: &str,
-    connection_generation: u64,
-    executor_generation: u64,
-    interaction_generation: u64,
-    frame: &serde_json::Value,
-) -> Result<Vec<u8>, String> {
-    let (_, _, _, pcm) = decode_worker_capture_pcm(frame)?;
-    encode_worker_media_packet(
-        device_id,
-        core_session_id,
-        stream_id,
-        connection_generation,
-        executor_generation,
-        interaction_generation,
-        frame,
-        voice_desktop_common::device_protocol::AudioCodec::Pcm,
-        pcm,
-    )
-}
-
-#[cfg(feature = "ssh-device")]
-fn encode_worker_media_packet(
-    device_id: &str,
-    core_session_id: &str,
-    stream_id: &str,
-    connection_generation: u64,
-    executor_generation: u64,
-    interaction_generation: u64,
-    frame: &serde_json::Value,
-    audio_codec: voice_desktop_common::device_protocol::AudioCodec,
-    payload: Vec<u8>,
-) -> Result<Vec<u8>, String> {
-    let sequence = frame
-        .get("sequence")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or("设备采集帧缺少序号")?;
-    let start_sample = frame
-        .get("start_sample")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or("设备采集帧缺少采样位置")?;
-    let device_time_us = frame
-        .get("device_time_us")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or("设备采集帧缺少 QPC 时钟")?;
-    let audio_processing: voice_desktop_common::device_protocol::AudioProcessingMetadata =
-        serde_json::from_value(
-            frame
-                .get("audio_processing")
-                .cloned()
-                .ok_or("设备采集帧缺少 audio_processing（设备前处理状态）")?,
-        )
-        .map_err(|_| "设备采集帧的 audio_processing（设备前处理状态）字段无效")?;
-    let header = voice_desktop_common::device_protocol::MediaHeader {
-        protocol_version: voice_desktop_common::device_protocol::MEDIA_PROTOCOL_VERSION,
-        device_id: device_id.to_owned(),
-        core_session_id: core_session_id.to_owned(),
-        connection_generation,
-        executor_generation,
-        interaction_generation,
-        stream_id: stream_id.to_owned(),
-        sequence,
-        start_sample,
-        sample_count: 320,
-        device_time_us,
-        audio_codec,
-        discontinuity_before: frame.get("discontinuity_before")
-            .and_then(serde_json::Value::as_bool)
-            .ok_or("设备采集帧缺少间断标记。")?,
-        audio_processing,
-    };
-    voice_desktop_common::device_protocol::encode_frame(&header, &payload)
-}
-
-#[cfg(feature = "ssh-device")]
-fn decode_worker_capture_pcm(
-    frame: &serde_json::Value,
-) -> Result<(u64, u64, u64, Vec<u8>), String> {
-    let sequence = frame
-        .get("sequence")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or("设备采集帧缺少序号")?;
-    let start_sample = frame
-        .get("start_sample")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or("设备采集帧缺少采样位置")?;
-    let device_time_us = frame
-        .get("device_time_us")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or("设备采集帧缺少 QPC 时钟")?;
-    let raw_pcm = frame
-        .get("pcm_le_bytes")
-        .and_then(serde_json::Value::as_array)
-        .ok_or("设备采集帧缺少 PCM 字节")?;
-    if raw_pcm.len() != 640 {
-        return Err("设备采集帧必须包含 320 个 16 位单声道样本。".into());
-    }
-    let mut pcm = Vec::with_capacity(raw_pcm.len());
-    for value in raw_pcm {
-        let byte = value
-            .as_u64()
-            .filter(|byte| *byte <= 255)
-            .ok_or("设备采集帧包含无效 PCM 字节")?;
-        pcm.push(byte as u8);
-    }
-    Ok((sequence, start_sample, device_time_us, pcm))
 }
 
 #[cfg(all(feature = "ssh-device", feature = "native-audio"))]
 enum OpusEncoderRequest {
     Encode {
         pcm: Vec<u8>, // pcm（一个 20 毫秒的 16 kHz 单声道小端 PCM 帧）。
-        response: tokio::sync::oneshot::Sender<Result<Vec<u8>, String>>, // response（与该输入帧一一对应的编码结果回执）。
+        response: tokio::sync::oneshot::Sender<Result<(Vec<u8>, bool), String>>, // 编码包及同一原 PCM 范围的严格零事实。
     },
 }
 
@@ -6167,11 +5194,16 @@ impl OpusEncoderWorker {
                             let result = if pcm.len() != 640 || pcm.len() % 2 != 0 {
                                 Err("Opus 编码工作线程收到的 PCM 帧长度无效。".into())
                             } else {
+                                let mut source_pcm_all_zero = true;
                                 let samples = pcm
                                     .chunks_exact(2)
-                                    .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+                                    .map(|pair| {
+                                        let sample = i16::from_le_bytes([pair[0], pair[1]]);
+                                        source_pcm_all_zero &= sample == 0;
+                                        sample
+                                    })
                                     .collect::<Vec<_>>();
-                                encoder.encode(&samples)
+                                encoder.encode(&samples).map(|packet| (packet, source_pcm_all_zero))
                             };
                             let _ = response.send(result);
                         }
@@ -6193,7 +5225,7 @@ impl OpusEncoderWorker {
         })
     }
 
-    async fn encode(&self, pcm: Vec<u8>) -> Result<Vec<u8>, String> {
+    async fn encode(&self, pcm: Vec<u8>) -> Result<(Vec<u8>, bool), String> {
         let (response, result) = tokio::sync::oneshot::channel();
         self.sender
             .as_ref()
@@ -6223,48 +5255,6 @@ impl Drop for OpusEncoderWorker {
     }
 }
 
-#[cfg(all(feature = "ssh-device", feature = "native-audio"))]
-fn encode_worker_media_frame_with_codec(
-    device_id: &str,
-    core_session_id: &str,
-    stream_id: &str,
-    connection_generation: u64,
-    executor_generation: u64,
-    interaction_generation: u64,
-    frame: &serde_json::Value,
-    audio_codec: voice_desktop_common::device_protocol::AudioCodec,
-    mut opus_encoder: Option<&mut voice_desktop_common::native_opus::OpusEncoder>,
-) -> Result<Vec<u8>, String> {
-    let (_, _, _, pcm) = decode_worker_capture_pcm(frame)?;
-    let payload = match (audio_codec, opus_encoder.as_deref_mut()) {
-        (voice_desktop_common::device_protocol::AudioCodec::Pcm, None) => pcm,
-        (voice_desktop_common::device_protocol::AudioCodec::Pcm, Some(_)) => {
-            return Err("PCM 媒体帧不能绑定 Opus 编码器。".into());
-        }
-        (voice_desktop_common::device_protocol::AudioCodec::Opus, Some(encoder)) => {
-            let samples = pcm
-                .chunks_exact(2)
-                .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
-                .collect::<Vec<_>>();
-            encoder.encode(&samples)?
-        }
-        (voice_desktop_common::device_protocol::AudioCodec::Opus, None) => {
-            return Err("Opus 媒体帧缺少该流的有状态编码器。".into());
-        }
-    };
-    encode_worker_media_packet(
-        device_id,
-        core_session_id,
-        stream_id,
-        connection_generation,
-        executor_generation,
-        interaction_generation,
-        frame,
-        audio_codec,
-        payload,
-    )
-}
-
 #[cfg(feature = "ssh-device")]
 fn decode_worker_playback_snapshot(
     value: &serde_json::Value,
@@ -6278,76 +5268,29 @@ fn decode_worker_playback_snapshot(
             .and_then(serde_json::Value::as_u64)
             .ok_or_else(|| format!("设备播放快照缺少有效字段 {name}（数值）"))
     };
-    let started = snapshot
-        .get("started")
-        .and_then(serde_json::Value::as_bool)
-        .ok_or("设备播放快照缺少 started（是否起播）状态")?;
     Ok(PlaybackSnapshotView {
-        enqueued_ms: counter("enqueued_ms")?,
-        played_ms: counter("played_ms")?,
         buffered_ms: counter("buffered_ms")?,
-        output_estimated_ms: counter("output_estimated_ms")?,
-        started,
-        device_time_us: counter("device_time_us")?,
     })
 }
 
 #[cfg(feature = "ssh-device")]
 impl ClientTtsPlaybackLedger {
-    fn progress(
-        &mut self,
-        playback_key: &str,
-        snapshot: PlaybackSnapshotView,
-        stopped: bool,
-    ) -> Result<voice_desktop_common::device_protocol::ClientTtsPlaybackProgress, String> {
-        let output_ms = snapshot
-            .output_estimated_ms
-            .saturating_sub(self.baseline.output_estimated_ms);
-        let drained = self.accepted_samples > 0
-            && self.baseline.isolated
-            && snapshot.started
-            && snapshot.device_time_us > 0
-            && snapshot.buffered_ms == 0
-            && output_ms
-                >= snapshot
-                    .enqueued_ms
-                    .saturating_sub(self.baseline.enqueued_ms);
-        let played_samples = if drained {
-            self.accepted_samples
-        } else {
-            (output_ms.saturating_mul(u64::from(self.sample_rate)) / 1_000)
-                .min(self.accepted_samples)
+    fn progress_from_fact(&mut self, fact:&voice_desktop_common::device_worker::PlaybackEvent, stopped:bool)
+        ->Result<voice_desktop_common::device_protocol::ClientTtsPlaybackProgress,String> {
+        if fact.source_sample_rate!=self.sample_rate || fact.played_samples>fact.accepted_samples {
+            return Err("原生源采样事实与播放事务不匹配。".into());
         }
-        .max(self.played_samples);
-        self.played_samples = played_samples;
-        let buffered_samples = if stopped {
-            0
-        } else {
-            (snapshot
-                .buffered_ms
-                .saturating_mul(u64::from(self.sample_rate))
-                / 1_000)
-                .min(self.accepted_samples - played_samples)
-        };
-        let progress = voice_desktop_common::device_protocol::ClientTtsPlaybackProgress {
-            playback_key: playback_key.to_owned(),
-            accepted_samples: self.accepted_samples,
-            played_samples,
-            buffered_samples,
-            output_complete: drained && !stopped,
-            device_time_us: snapshot.device_time_us,
-        };
-        progress.validate().map_err(str::to_owned)?;
-        Ok(progress)
+        self.accepted_samples=self.accepted_samples.max(fact.accepted_samples);
+        self.played_samples=self.played_samples.max(fact.played_samples).min(self.accepted_samples);
+        Ok(voice_desktop_common::device_protocol::ClientTtsPlaybackProgress {
+            playback_key:fact.playback_key.clone(), accepted_samples:self.accepted_samples,
+            played_samples:self.played_samples,
+            buffered_samples:if stopped || fact.terminal_reason.is_some(){0}else{self.accepted_samples-self.played_samples},
+            output_complete:fact.output_complete && !stopped && self.played_samples==self.accepted_samples,
+            device_time_us:fact.device_time_us,
+        })
     }
-}
 
-#[cfg(feature = "ssh-device")]
-async fn read_remote_playback_snapshot(
-    state: Arc<Desktop>,
-) -> Result<PlaybackSnapshotView, String> {
-    let value = device_worker_action(state, |worker| worker.playback_snapshot()).await?;
-    decode_worker_playback_snapshot(&value)
 }
 
 #[cfg(feature = "ssh-device")]
@@ -6356,7 +5299,8 @@ async fn client_tts_playback_control<'a>(
     identity: &client_tts_relay::MediaIdentity,
 ) -> Result<tokio::sync::MutexGuard<'a, RemotePlaybackControlState>, String> {
     let control = state.remote_playback_control.lock().await;
-    if control.device_id.as_deref() != Some(identity.device_id.as_str())
+    if control.stream_id.as_deref()!=Some(identity.stream_id.as_str())
+        || control.device_id.as_deref() != Some(identity.device_id.as_str())
         || control.core_session_id.as_deref() != Some(identity.core_session_id.as_str())
         || control.connection_generation != identity.connection_generation
         || control.executor_generation != identity.executor_generation
@@ -6368,19 +5312,35 @@ async fn client_tts_playback_control<'a>(
 }
 
 #[cfg(feature = "ssh-device")]
+async fn scoped_client_tts_playback_control<'a>(
+    state: &'a Desktop,
+    identity: &client_tts_relay::MediaIdentity,
+    scope: &Arc<AtomicBool>,
+) -> Result<tokio::sync::MutexGuard<'a, RemotePlaybackControlState>, String> {
+    let control=client_tts_playback_control(state,identity).await?;
+    if control.closing||!scope.load(Ordering::Acquire)||!Arc::ptr_eq(scope,&control.media_owner.0) {
+        return Err("原本机媒体所有者已经退休".into());
+    }
+    Ok(control)
+}
+
+#[cfg(feature = "ssh-device")]
 fn client_tts_playback_callbacks(
     state: Arc<Desktop>,
     identity: client_tts_relay::MediaIdentity,
+    scope:Arc<AtomicBool>,
 ) -> client_tts_relay::DirectPlaybackCallbacks {
     let identity = Arc::new(identity);
     let begin_state = state.clone();
     let begin_identity = identity.clone();
+    let begin_scope=scope.clone();
     let begin = Arc::new(
         move |playback_key: String, sample_rate: u32, cancellation| {
             let state = begin_state.clone();
             let identity = begin_identity.clone();
+            let scope=begin_scope.clone();
             Box::pin(async move {
-                let mut control = client_tts_playback_control(&state, &identity).await?;
+                let mut control = scoped_client_tts_playback_control(&state, &identity,&scope).await?;
                 if remote_playback_key_is_terminal(&control, &playback_key) {
                     return Err("客户端直放播放键已经终止。".into());
                 }
@@ -6398,16 +5358,14 @@ fn client_tts_playback_callbacks(
                             sample_rate,
                             accepted_samples: 0,
                             played_samples: 0,
-                            baseline: PlaybackSnapshotBaseline {
-                                enqueued_ms: 0,
-                                played_ms: 0,
-                                output_estimated_ms: 0,
-                                isolated: true,
-                            },
+
                         },
                     );
                 }
-                control.client_tts_cancellation = Some((playback_key, cancellation));
+                match &mut control.client_tts_cancellation {
+                    Some((key, cancellations)) if key == &playback_key => cancellations.push(cancellation),
+                    _ => control.client_tts_cancellation = Some((playback_key, vec![cancellation])),
+                }
                 Ok(())
             }) as client_tts_relay::PlaybackFuture<()>
         },
@@ -6415,61 +5373,36 @@ fn client_tts_playback_callbacks(
 
     let enqueue_state = state.clone();
     let enqueue_identity = identity.clone();
+    let enqueue_scope=scope.clone();
     let enqueue_pcm = Arc::new(
         move |playback_key: String, sample_rate: u32, pcm: Vec<u8>| {
             let state = enqueue_state.clone();
             let identity = enqueue_identity.clone();
+            let scope=enqueue_scope.clone();
             Box::pin(async move {
-                if pcm.is_empty() || pcm.len() % 2 != 0 {
-                    return Err("客户端直放拒绝空或不完整 PCM（原始音频采样）。".into());
+                if pcm.is_empty() || pcm.len()%2!=0 { return Err("客户端直放拒绝空或不完整PCM".into()); }
+                let (live,first_audio,client)={
+                    let mut control=scoped_client_tts_playback_control(&state,&identity,&scope).await?;
+                    if control.control_uncertain||remote_playback_key_is_terminal(&control,&playback_key) {
+                        return Err("客户端直放播放键已经终止或设备控制结果未知".into());
+                    }
+                    let entry=control.client_tts.get(&playback_key).ok_or("客户端直放播放键已经清除")?;
+                    if entry.sample_rate!=sample_rate { return Err("客户端直放采样率与播放键不匹配".into()); }
+                    let first=entry.accepted_samples==0;
+                    if !first&&control.active_key.as_deref()!=Some(playback_key.as_str()) { return Err("客户端直放播放键已失去设备输出".into()); }
+                    let client=device_worker_client(&state)?.ok_or("设备工作进程尚未启动")?;
+                    (control.admission(&playback_key),first,client)
+                };
+                let reply=native_downlink::submit_pcm(client.clone(),live.clone(),playback_key.clone(),sample_rate,pcm,first_audio).await?;
+                let fact=serde_json::from_value::<voice_desktop_common::device_worker::PlaybackEvent>(reply["playback_fact"].clone())
+                    .map_err(|_|"客户端直放受理回执缺少原生采样事实")?;
+                let mut control=scoped_client_tts_playback_control(&state,&identity,&scope).await?;
+                if !control.admits(&playback_key,&live)||!native_downlink::current_worker(&state,&client) {
+                    return Err("客户端直放的原播放所有者已经退休".into());
                 }
-                let mut control = client_tts_playback_control(&state, &identity).await?;
-                if control.control_uncertain
-                    || remote_playback_key_is_terminal(&control, &playback_key)
-                {
-                    return Err("客户端直放播放键已经终止或设备控制结果未知。".into());
-                }
-                let entry = control
-                    .client_tts
-                    .get(&playback_key)
-                    .ok_or("客户端直放播放键已经清除。")?;
-                if entry.sample_rate != sample_rate {
-                    return Err("客户端直放采样率与播放键不匹配。".into());
-                }
-                let first_audio = entry.accepted_samples == 0;
-                let accepted_samples = entry
-                    .accepted_samples
-                    .checked_add((pcm.len() / 2) as u64)
-                    .ok_or("客户端直放播放键累计样本数溢出。")?;
-                if first_audio {
-                    device_worker_action(state.clone(), |worker| worker.playback_start()).await?;
-                    let snapshot = read_remote_playback_snapshot(state.clone()).await?;
-                    let entry = control
-                        .client_tts
-                        .get_mut(&playback_key)
-                        .ok_or("客户端直放播放键已经清除。")?;
-                    entry.baseline = PlaybackSnapshotBaseline {
-                        enqueued_ms: snapshot.enqueued_ms,
-                        played_ms: snapshot.played_ms,
-                        output_estimated_ms: snapshot.output_estimated_ms,
-                        isolated: snapshot.buffered_ms == 0,
-                    };
-                } else if control.active_key.as_deref() != Some(playback_key.as_str()) {
-                    return Err("客户端直放播放键已失去设备输出。".into());
-                }
-                let enqueue_key = playback_key.clone();
-                device_worker_action(state.clone(), move |worker| {
-                    worker
-                        .playback_enqueue_for_key(&enqueue_key, sample_rate, &pcm)
-                        .map(|_| ())
-                })
-                .await?;
-                let entry = control
-                    .client_tts
-                    .get_mut(&playback_key)
-                    .ok_or("客户端直放播放键已经清除。")?;
-                entry.accepted_samples = accepted_samples;
-                control.active_key = Some(playback_key);
+                let entry=control.client_tts.get_mut(&playback_key).ok_or("客户端直放播放键已经清除")?;
+                entry.accepted_samples=entry.accepted_samples.max(fact.accepted_samples);
+                control.active_key=Some(playback_key);
                 Ok(())
             }) as client_tts_relay::PlaybackFuture<()>
         },
@@ -6477,58 +5410,67 @@ fn client_tts_playback_callbacks(
 
     let progress_state = state.clone();
     let progress_identity = identity.clone();
+    let progress_scope=scope.clone();
     let progress = Arc::new(move |playback_key: String, sample_rate: u32| {
         let state = progress_state.clone();
         let identity = progress_identity.clone();
+        let scope=progress_scope.clone();
         Box::pin(async move {
-            let mut control = client_tts_playback_control(&state, &identity).await?;
-            let owns_output = control.active_key.as_deref() == Some(playback_key.as_str());
-            let entry = control
-                .client_tts
-                .get_mut(&playback_key)
-                .ok_or("客户端直放播放键已经清除。")?;
-            if sample_rate != entry.sample_rate {
-                return Err("客户端直放采样率与播放键不匹配。".into());
-            }
-            let snapshot = if entry.accepted_samples == 0 {
-                PlaybackSnapshotView::default()
-            } else if owns_output {
-                read_remote_playback_snapshot(state.clone()).await?
-            } else {
-                return Err("客户端直放播放键已失去设备输出。".into());
+            let client={
+                let control=scoped_client_tts_playback_control(&state,&identity,&scope).await?;
+                let entry=control.client_tts.get(&playback_key).ok_or("客户端直放播放键已经清除。")?;
+                if sample_rate!=entry.sample_rate { return Err("客户端直放采样率与原键不匹配。".into()); }
+                if entry.accepted_samples==0 {
+                    return Ok(voice_desktop_common::device_protocol::ClientTtsPlaybackProgress {
+                        playback_key,accepted_samples:0,played_samples:0,buffered_samples:0,
+                        output_complete:false,device_time_us:0});
+                }
+                device_worker_client(&state)?.ok_or("设备工作进程尚未启动")?
             };
-            entry.progress(&playback_key, snapshot, false)
-        })
-            as client_tts_relay::PlaybackFuture<
-                voice_desktop_common::device_protocol::ClientTtsPlaybackProgress,
-            >
+            let key=playback_key.clone();
+            let query=client.clone();
+            let fact=tauri::async_runtime::spawn_blocking(move||query.playback_fact(&key)).await.map_err(|error|error.to_string())??;
+            let mut control=scoped_client_tts_playback_control(&state,&identity,&scope).await?;
+            if !native_downlink::current_worker(&state,&client) {
+                return Err("客户端输出进度的原播放所有者已经退休".into());
+            }
+            let entry=control.client_tts.get_mut(&playback_key).ok_or("客户端直放播放键已经清除。")?;
+            entry.progress_from_fact(&fact,false)
+        }) as client_tts_relay::PlaybackFuture<voice_desktop_common::device_protocol::ClientTtsPlaybackProgress>
     });
 
-    let stop_and_snapshot = Arc::new(move |playback_key: String| {
+    let finish_state = state.clone();
+    let finish_identity = identity.clone();
+    let finish_scope=scope.clone();
+    let finish = Arc::new(move |playback_key: String| {
+        let state = finish_state.clone();
+        let identity = finish_identity.clone();
+        let scope=finish_scope.clone();
+        Box::pin(async move {
+            let (live,client)={
+                let control=scoped_client_tts_playback_control(&state,&identity,&scope).await?;
+                if control.active_key.as_deref()!=Some(playback_key.as_str())||remote_playback_key_is_terminal(&control,&playback_key) {
+                    return Err("客户端自然结束的播放事务已失去输出".into());
+                }
+                (control.admissions.get(&playback_key).cloned().ok_or("客户端播放输入所有者已撤销")?,
+                    device_worker_client(&state)?.ok_or("设备工作进程尚未启动")?)
+            };
+            let key=playback_key.clone();let owned_live=live.clone();let query=client.clone();
+            tauri::async_runtime::spawn_blocking(move||query.playback_finish_if_live(&key,&owned_live)).await.map_err(|error|error.to_string())??;
+            let control=scoped_client_tts_playback_control(&state,&identity,&scope).await?;
+            if !control.admits(&playback_key,&live)||!native_downlink::current_worker(&state,&client) {
+                return Err("客户端自然结束的原播放所有者已经退休".into());
+            }
+            Ok(())
+        }) as client_tts_relay::PlaybackFuture<()>
+    });
+    let stop_and_snapshot = Arc::new(move |playback_key: String, preserve_replacement: bool| {
         let state = state.clone();
         let identity = identity.clone();
+        let scope=scope.clone();
         Box::pin(async move {
-            let mut control = client_tts_playback_control(&state, &identity).await?;
-            let was_active = control.active_key.as_deref() == Some(playback_key.as_str());
-            let result = stop_remote_playback(
-                &mut control,
-                &playback_key,
-                || read_remote_playback_snapshot(state.clone()),
-                || device_worker_action(state.clone(), |worker| worker.playback_stop()),
-            )
-            .await;
-            if was_active && control.stopped_keys.contains(&playback_key) {
-                state
-                    .remote_playback_stop_epoch
-                    .fetch_add(1, Ordering::AcqRel);
-            }
-            result?
-                .and_then(|receipt| receipt.client_tts)
-                .ok_or_else(|| "客户端直放播放键没有已确认的停止回执。".into())
-        })
-            as client_tts_relay::PlaybackFuture<
-                voice_desktop_common::device_protocol::ClientTtsPlaybackProgress,
-            >
+            media_playback_control::stop_client_source(state, &identity,&scope, &playback_key, preserve_replacement).await
+        }) as client_tts_relay::PlaybackFuture<voice_desktop_common::device_protocol::ClientTtsPlaybackProgress>
     });
 
     client_tts_relay::DirectPlaybackCallbacks {
@@ -6536,74 +5478,14 @@ fn client_tts_playback_callbacks(
         enqueue_pcm,
         progress,
         stop_and_snapshot,
+        finish,
     }
 }
 
 #[cfg(feature = "ssh-device")]
-fn remote_playback_progress_value(
-    device_id: &str,
-    core_session_id: &str,
-    stream_id: &str,
-    connection_generation: u64,
-    executor_generation: u64,
-    interaction_generation: u64,
-    playback_key: &str,
-    sequence: u64,
-    receipt_sequence: u64,
-    baseline: PlaybackSnapshotBaseline,
-    snapshot: PlaybackSnapshotView,
-    accepted_ms: u64,
-) -> serde_json::Value {
-    let (played_ms, output_estimated_ms, started) = baseline.measure(snapshot, accepted_ms);
-    serde_json::json!({
-        "type":"playback.progress", "protocol_version":voice_desktop_common::device_protocol::MEDIA_PROTOCOL_VERSION,
-        "device_id":device_id, "delivery_device_id":device_id,
-        "core_session_id":core_session_id,
-        "connection_generation":connection_generation,
-        "executor_generation":executor_generation,
-        "interaction_generation":interaction_generation,
-        "stream_id":stream_id, "playback_key":playback_key,
-        "receipt_sequence":receipt_sequence, "sequence":sequence,
-        "enqueued_ms":accepted_ms,
-        "played_ms":played_ms,
-        "buffered_ms":snapshot.buffered_ms,
-        "output_estimated_ms":output_estimated_ms,
-        "started":baseline.isolated && started,
-        "device_time_us":snapshot.device_time_us,
-        "precision":if baseline.isolated{"device_time"}else{"unknown"},
-        "fields":{"type":"控制消息类型","protocol_version":"设备媒体协议版本",
-            "device_id":"通过认证的远端设备编号","delivery_device_id":"固定播放输出设备编号",
-            "core_session_id":"权威核心运行编号","connection_generation":"设备连接代次",
-            "executor_generation":"设备执行器代次","interaction_generation":"语音媒体租约代次",
-            "stream_id":"连续媒体通道编号","playback_key":"固定播放事务编号",
-            "receipt_sequence":"本连接内递增的快照回执序号","sequence":"最近已接纳播放帧序号",
-            "enqueued_ms":"该播放键的设备入队时长","played_ms":"该播放键已提交给输出端点的时长",
-            "buffered_ms":"设备当前缓冲时长","output_estimated_ms":"按设备时钟估算已输出时长",
-            "started":"当前播放键是否有可归属的实际输出证据",
-            "device_time_us":"WASAPI 设备时钟映射到的 QPC 时刻，微秒",
-            "precision":"设备时钟证据精度"}
-    })
-}
-
-#[cfg(feature = "ssh-device")]
-fn decode_remote_playback_frame_for_lease(
-    bytes: &[u8],
-    device_id: &str,
-    core_session_id: &str,
-    stream_id: &str,
-    connection_generation: u64,
-    executor_generation: u64,
-    interaction_generation: u64,
-    next_sequence: u64,
-) -> Result<
-    (
-        voice_desktop_common::device_protocol::PlaybackMediaHeader,
-        Vec<u8>,
-    ),
-    String,
-> {
-    let (header, pcm) = voice_desktop_common::device_protocol::decode_playback_frame(bytes)
-        .map_err(|error| format!("主机下行播放帧无效：{error}"))?;
+fn bind_remote_playback_header(header:&voice_desktop_common::device_protocol::PlaybackMediaHeader,
+    device_id:&str,core_session_id:&str,stream_id:&str,connection_generation:u64,
+    executor_generation:u64,interaction_generation:u64,next_sequence:u64)->Result<(),String> {
     if header.device_id != device_id
         || header.delivery_device_id != device_id
         || header.core_session_id != core_session_id
@@ -6615,187 +5497,35 @@ fn decode_remote_playback_frame_for_lease(
     {
         return Err("主机下行播放帧与固定设备、事务通道或代次不匹配。".into());
     }
-    Ok((header, pcm.to_vec()))
-}
-
-#[cfg(feature = "ssh-device")]
-async fn enqueue_remote_playback_to_worker<
-    Start,
-    StartFuture,
-    Snapshot,
-    SnapshotFuture,
-    Enqueue,
-    EnqueueFuture,
->(
-    playback_control: &mut RemotePlaybackControlState,
-    playback_baselines: &mut HashMap<String, PlaybackSnapshotBaseline>,
-    playback_started: &mut bool,
-    header: &voice_desktop_common::device_protocol::PlaybackMediaHeader,
-    sample_rate: u32,
-    pcm: Vec<u8>,
-    start_playback: Start,
-    read_snapshot: Snapshot,
-    enqueue: Enqueue,
-) -> Result<(), String>
-where
-    Start: FnOnce() -> StartFuture,
-    StartFuture: Future<Output = Result<(), String>> + Send,
-    Snapshot: FnOnce() -> SnapshotFuture,
-    SnapshotFuture: Future<Output = Result<PlaybackSnapshotView, String>> + Send,
-    Enqueue: FnOnce(String, u32, Vec<u8>) -> EnqueueFuture,
-    EnqueueFuture: Future<Output = Result<(), String>> + Send,
-{
-    let playback_key = &header.playback_key;
-    if !playback_control.samples.contains_key(playback_key)
-        && playback_control.samples.len() >= MAX_REMOTE_PLAYBACK_KEYS
-    {
-        return Err("未结算远端播放键达到上限；为保留原设备事务已拒绝新播放。".into());
-    }
-    if playback_control
-        .samples
-        .get(playback_key)
-        .is_some_and(|(rate, _)| *rate != sample_rate)
-    {
-        return Err("同一播放键在输出期间更换了采样率。".into());
-    }
-    if !*playback_started {
-        start_playback().await?;
-        *playback_started = true;
-    }
-    if !playback_baselines.contains_key(playback_key) {
-        let before = read_snapshot().await.ok();
-        let baseline = before
-            .map(|snapshot| PlaybackSnapshotBaseline {
-                enqueued_ms: snapshot.enqueued_ms,
-                played_ms: snapshot.played_ms,
-                output_estimated_ms: snapshot.output_estimated_ms,
-                isolated: snapshot.buffered_ms == 0,
-            })
-            .unwrap_or(PlaybackSnapshotBaseline {
-                enqueued_ms: 0,
-                played_ms: 0,
-                output_estimated_ms: 0,
-                isolated: false,
-            });
-        if !playback_baselines.is_empty() {
-            for previous in playback_baselines.values_mut() {
-                previous.isolated = false;
-            }
-        }
-        playback_baselines.insert(playback_key.clone(), baseline);
-        playback_control
-            .baselines
-            .insert(playback_key.clone(), baseline);
-    }
-    enqueue(playback_key.clone(), sample_rate, pcm).await?;
-    let entry = playback_control
-        .samples
-        .entry(playback_key.clone())
-        .or_insert((sample_rate, 0));
-    entry.1 = entry.1.saturating_add(u64::from(header.sample_count));
-    playback_control.active_key = Some(playback_key.clone());
     Ok(())
-}
-
-#[cfg(feature = "ssh-device")]
-enum RemotePlaybackFrameOutcome {
-    Cancelled {
-        message: String,
-        error: Option<String>,
-    }, // message（播放键已停止后的丢弃回执）。
-    Accepted {
-        message: String,      // message（帧已加入播放队列的接纳回执）。
-    },
-}
-
-#[cfg(feature = "ssh-device")]
-fn cancel_remote_playback_frame(
-    header: &voice_desktop_common::device_protocol::PlaybackMediaHeader,
-    reason: &str,
-    next_playback_sequence: &mut u64,
-) -> RemotePlaybackFrameOutcome {
-    *next_playback_sequence = next_playback_sequence.saturating_add(1);
-    let message = serde_json::json!({
-        "type":"playback.cancelled", "protocol_version":voice_desktop_common::device_protocol::MEDIA_PROTOCOL_VERSION,
-        "device_id":header.device_id, "delivery_device_id":header.delivery_device_id,
-        "core_session_id":header.core_session_id,
-        "connection_generation":header.connection_generation,
-        "executor_generation":header.executor_generation,
-        "interaction_generation":header.interaction_generation,
-        "stream_id":header.stream_id, "sequence":header.sequence, "reason":reason,
-        "fields":{"type":"控制消息类型","protocol_version":"设备媒体协议版本",
-            "device_id":"通过认证的远端设备编号","delivery_device_id":"固定播放输出设备编号",
-            "core_session_id":"权威核心运行编号","connection_generation":"设备连接代次",
-            "executor_generation":"设备执行器代次","interaction_generation":"语音媒体租约代次",
-            "stream_id":"连续媒体流编号","sequence":"未加入输出队列的媒体帧序号",
-            "reason":"设备拒收该帧的稳定原因编号"}
-    })
-    .to_string();
-    RemotePlaybackFrameOutcome::Cancelled { message, error: None }
 }
 
 #[cfg(feature = "ssh-device")]
 fn fail_remote_playback(control: &mut RemotePlaybackControlState, key: &str) {
     remember_remote_stopped_key(control, key);
     control.samples.remove(key);
-    control.baselines.remove(key);
+
     if control.active_key.as_deref() == Some(key) {
         control.active_key = None;
     }
 }
 
 #[cfg(feature = "ssh-device")]
-async fn process_remote_playback_frame_for_lease<
-    Start,
-    StartFuture,
-    Snapshot,
-    SnapshotFuture,
-    Enqueue,
-    EnqueueFuture,
->(
-    bytes: &[u8],
-    device_id: &str,
-    core_session_id: &str,
-    stream_id: &str,
-    connection_generation: u64,
-    executor_generation: u64,
-    interaction_generation: u64,
-    next_playback_sequence: &mut u64,
-    playback_sample_positions: &mut HashMap<String, u64>,
-    playback_latest_sequences: &mut HashMap<String, u64>,
-    playback_control: &mut RemotePlaybackControlState,
-    playback_baselines: &mut HashMap<String, PlaybackSnapshotBaseline>,
-    playback_started: &mut bool,
-    start_playback: Start,
-    read_snapshot: Snapshot,
-    enqueue: Enqueue,
-) -> Result<RemotePlaybackFrameOutcome, String>
-where
-    Start: FnOnce() -> StartFuture,
-    StartFuture: Future<Output = Result<(), String>> + Send,
-    Snapshot: FnOnce() -> SnapshotFuture,
-    SnapshotFuture: Future<Output = Result<PlaybackSnapshotView, String>> + Send,
-    Enqueue: FnOnce(String, u32, Vec<u8>) -> EnqueueFuture,
-    EnqueueFuture: Future<Output = Result<(), String>> + Send,
-{
-    let (header, encoded_payload) = decode_remote_playback_frame_for_lease(
-        bytes,
-        device_id,
-        core_session_id,
-        stream_id,
-        connection_generation,
-        executor_generation,
-        interaction_generation,
-        *next_playback_sequence,
-    )?;
-    let control_matches = playback_control.device_id.as_deref() == Some(device_id)
-        && playback_control.core_session_id.as_deref() == Some(core_session_id)
-        && playback_control.connection_generation == connection_generation
-        && playback_control.executor_generation == executor_generation
-        && playback_control.interaction_generation == interaction_generation;
-    if !control_matches {
-        return Err("播放控制状态与当前媒体租约不匹配。".into());
-    }
+enum PreparedRemotePlayback {
+    Cancelled {header:voice_desktop_common::device_protocol::PlaybackMediaHeader,reason:&'static str},
+    Frame { header:voice_desktop_common::device_protocol::PlaybackMediaHeader, pcm:Vec<u8>, next_sample:u64 },
+}
+
+#[cfg(feature = "ssh-device")]
+fn prepare_remote_playback_frame(
+    header:voice_desktop_common::device_protocol::PlaybackMediaHeader,encoded_payload:Vec<u8>,
+    device_id:&str,core_session_id:&str,stream_id:&str,connection_generation:u64,
+    executor_generation:u64,interaction_generation:u64,next_playback_sequence:&mut u64,
+    playback_sample_positions:&mut HashMap<String,u64>,playback_latest_sequences:&mut HashMap<String,u64>,
+    playback_control:&mut RemotePlaybackControlState,
+)->Result<PreparedRemotePlayback,String> {
+    bind_remote_playback_header(&header,device_id,core_session_id,stream_id,connection_generation,
+        executor_generation,interaction_generation,*next_playback_sequence)?;
     if header.audio_codec != playback_control.downlink_codec {
         return Err("主机下行帧编码与签名媒体握手协商结果不一致。".into());
     }
@@ -6803,16 +5533,20 @@ where
         playback_control,
         playback_sample_positions,
         playback_latest_sequences,
-        playback_baselines,
     );
     prune_remote_opus_decoder_states(
         playback_control,
         playback_sample_positions,
         playback_latest_sequences,
-        playback_baselines,
     );
     if playback_control.control_uncertain {
-        return Ok(cancel_remote_playback_frame(&header, "output_unavailable", next_playback_sequence));
+        return Ok(PreparedRemotePlayback::Cancelled {header,reason:"output_unavailable"});
+    }
+    if playback_control.replaced_keys.contains(&header.playback_key) {
+        return Ok(PreparedRemotePlayback::Cancelled {header,reason:"superseded"});
+    }
+    if playback_control.stopped_keys.contains(&header.playback_key) {
+        return Ok(PreparedRemotePlayback::Cancelled {header,reason:"stopped"});
     }
     let pcm = match header.audio_codec {
         voice_desktop_common::device_protocol::AudioCodec::Pcm => encoded_payload,
@@ -6842,31 +5576,10 @@ where
                 .decode_valid_pcm(&encoded_payload, header.sample_count)?
         }
     };
-    if playback_control
-        .replaced_keys
-        .contains(&header.playback_key)
-    {
-        return Ok(cancel_remote_playback_frame(
-            &header,
-            "superseded",
-            next_playback_sequence,
-        ));
-    }
-    if playback_control.stopped_keys.contains(&header.playback_key) {
-        return Ok(cancel_remote_playback_frame(
-            &header,
-            "stopped",
-            next_playback_sequence,
-        ));
-    }
     if let Some(replacement) = playback_control.pending_replacement.as_mut() {
         match replacement.successor_playback_key.as_deref() {
             Some(successor) if successor != header.playback_key => {
-                return Ok(cancel_remote_playback_frame(
-                    &header,
-                    "replacement_target_mismatch",
-                    next_playback_sequence,
-                ));
+                return Ok(PreparedRemotePlayback::Cancelled {header,reason:"replacement_target_mismatch"});
             }
             None => {
                 if replacement.candidate_successor_key.is_none() {
@@ -6887,11 +5600,7 @@ where
                         .checked_add(u64::from(header.sample_count))
                         .ok_or("未绑定替换后继采样位置溢出")?;
                 }
-                return Ok(cancel_remote_playback_frame(
-                    &header,
-                    "replacement_not_bound",
-                    next_playback_sequence,
-                ));
+                return Ok(PreparedRemotePlayback::Cancelled {header,reason:"replacement_not_bound"});
             }
             _ => {}
         }
@@ -6915,63 +5624,13 @@ where
         .checked_add(u64::from(header.sample_count))
         .ok_or("主机下行播放帧采样位置溢出")?;
 
-    let enqueue_result = enqueue_remote_playback_to_worker(
-        playback_control,
-        playback_baselines,
-        playback_started,
-        &header,
-        header.sample_rate,
-        pcm,
-        start_playback,
-        read_snapshot,
-        enqueue,
-    )
-    .await;
-    if let Err(error) = enqueue_result {
-        fail_remote_playback(playback_control, &header.playback_key);
-        let mut receipt = cancel_remote_playback_frame(&header, "output_unavailable", next_playback_sequence);
-        if let RemotePlaybackFrameOutcome::Cancelled { error: reason, .. } = &mut receipt {
-            *reason = Some(error);
-        }
-        return Ok(receipt);
-    }
-    playback_sample_positions.insert(header.playback_key.clone(), next_sample);
-    playback_latest_sequences.insert(header.playback_key.clone(), header.sequence);
-    if let Some(replacement) = playback_control
-        .pending_replacement
-        .as_mut()
-        .filter(|replacement| {
-            replacement.candidate_successor_key.as_deref() == Some(header.playback_key.as_str())
-        })
-    {
-        replacement.candidate_successor_key = None;
-        replacement.candidate_next_sample = 0;
-    }
-    *next_playback_sequence = next_playback_sequence.saturating_add(1);
-    let message = serde_json::json!({
-        "type":"playback.accepted", "protocol_version":voice_desktop_common::device_protocol::MEDIA_PROTOCOL_VERSION,
-        "device_id":header.device_id, "delivery_device_id":header.delivery_device_id,
-        "core_session_id":header.core_session_id,
-        "connection_generation":header.connection_generation,
-        "executor_generation":header.executor_generation,
-        "interaction_generation":header.interaction_generation,
-        "stream_id":header.stream_id, "sequence":header.sequence,
-        "fields":{"type":"控制消息类型","protocol_version":"设备媒体协议版本",
-            "device_id":"通过认证的远端设备编号","delivery_device_id":"固定播放输出设备编号",
-            "core_session_id":"权威核心运行编号","connection_generation":"设备连接代次",
-            "executor_generation":"设备执行器代次","interaction_generation":"语音媒体租约代次",
-            "stream_id":"连续媒体流编号","sequence":"已加入本机有界 WASAPI 播放队列的帧序号"}
-    })
-    .to_string();
-    Ok(RemotePlaybackFrameOutcome::Accepted {
-        message,
-    })
+    Ok(PreparedRemotePlayback::Frame {header,pcm,next_sample})
 }
 
 fn client_event(state: &Desktop, event: &str, details: serde_json::Value) {
     if let Some(context) = state.context() {
         // 诊断落盘失败不能中止连接或音频；日志只接收固定元数据，不接收报文正文。
-        let _ = voice_desktop_common::logs::record_client_event(&context.install, event, &details);
+        let _ = voice_desktop_common::logs::record_client_event_background(&context.install, event, &details);
     }
 }
 
@@ -6993,15 +5652,7 @@ async fn run_remote_media_channel(
     let uplink_codec = channel.uplink_codec;
     let downlink_codec = channel.downlink_codec;
     let downlink_encoder_pre_skip_samples = channel.downlink_encoder_pre_skip_samples;
-    #[cfg(feature = "native-audio")]
     let encoder_pre_skip_samples = channel.encoder_pre_skip_samples;
-    #[cfg(feature = "native-audio")]
-    let mut uplink_encoder = match uplink_codec {
-        voice_desktop_common::device_protocol::AudioCodec::Pcm => None,
-        voice_desktop_common::device_protocol::AudioCodec::Opus => {
-            Some(OpusEncoderWorker::start(encoder_pre_skip_samples)?)
-        }
-    };
     #[cfg(not(feature = "native-audio"))]
     if uplink_codec == voice_desktop_common::device_protocol::AudioCodec::Opus {
         return Err("当前构建没有原生 Opus 编码能力。".into());
@@ -7010,9 +5661,11 @@ async fn run_remote_media_channel(
     if downlink_codec == voice_desktop_common::device_protocol::AudioCodec::Opus {
         return Err("当前构建没有原生 Opus 下行解码能力。".into());
     }
-    {
+    let media_scope = {
         let mut playback = state.remote_playback_control.lock().await;
+        playback.revoke_all_admissions();
         *playback = RemotePlaybackControlState {
+            stream_id:Some(stream_id.clone()),
             device_id: Some(device_id.clone()),
             core_session_id: Some(core_session_id.clone()),
             connection_generation,
@@ -7022,92 +5675,74 @@ async fn run_remote_media_channel(
             downlink_encoder_pre_skip_samples,
             ..RemotePlaybackControlState::default()
         };
-    }
-    let mut playback_stop_epoch = state.remote_playback_stop_epoch.load(Ordering::Acquire);
-    let mut capture_active = channel.capture_active;
-    let mut capture_stream_id = stream_id.clone(); // capture_stream_id（当前输入编号）：独立于固定播放媒体连接。
+        playback.media_owner.0.clone()
+    };
     let media_started_at = Instant::now();
+    let initial_capture_active = channel.capture_active;
     client_event(&state, "client.media_ready", serde_json::json!({
         "device_id":device_id,"stream_id":stream_id,"core_session_id":core_session_id,
         "connection_generation":connection_generation,"executor_generation":executor_generation,
         "interaction_generation":interaction_generation,"state":"ready"}));
+    let tts_identity = client_tts_relay::MediaIdentity {
+        device_id:device_id.clone(),core_session_id:core_session_id.clone(),
+        connection_generation,executor_generation,interaction_generation,stream_id:stream_id.clone(),
+    };
     let (mut reader, writer, guard) = channel.into_parts();
     let (write_sender, mut write_receiver) = tokio::sync::mpsc::channel::<MediaWriteCommand>(6);
-    let (audio_sender, mut audio_receiver) = tokio::sync::watch::channel::<Option<Arc<Vec<u8>>>>(None);
+    let (audio_sender, mut audio_receiver) = tokio::sync::mpsc::channel::<NativeCapturePacket>(MEDIA_UPLINK_QUEUE_FRAMES);
+    let (capture_request, capture_requested) = tokio::sync::watch::channel(Some((initial_capture_active, stream_id.clone())));
+    let writer_capture_state = capture_requested.clone();
     let (read_sender, mut read_receiver) = tokio::sync::mpsc::channel::<MediaReadEvent>(16);
     let (writer_error_sender, mut writer_error_receiver) = tokio::sync::mpsc::channel::<String>(1);
     let reader_writer = write_sender.clone();
-
-    let reader_task = tauri::async_runtime::spawn(async move {
-        loop {
-            match reader.receive().await {
-                Ok(SshMediaMessage::Ping(payload)) => {
-                    if reader_writer
-                        .send(MediaWriteCommand::Pong(payload))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                Ok(SshMediaMessage::Pong(_payload)) => {}
-                Ok(SshMediaMessage::Closed) => {
-                    let _ = read_sender
-                        .send(MediaReadEvent::Message(SshMediaMessage::Closed))
-                        .await;
-                    break;
-                }
-                Ok(message) => {
-                    let closed = matches!(message, SshMediaMessage::Closed);
-                    if read_sender
-                        .send(MediaReadEvent::Message(message))
-                        .await
-                        .is_err()
-                        || closed
-                    {
-                        break;
-                    }
-                }
-                Err(error) => {
-                    let _ = read_sender.send(MediaReadEvent::Failed(error)).await;
-                    break;
-                }
-            }
-        }
+    let (downlink_sender,downlink_receiver)=tokio::sync::mpsc::channel::<native_downlink::Input>(native_downlink::AUDIO_FRAMES+native_downlink::CONTROL_MARKERS);
+    let downlink_budget=Arc::new(tokio::sync::Semaphore::new(native_downlink::AUDIO_FRAMES));
+    let control_budget=Arc::new(tokio::sync::Semaphore::new(native_downlink::CONTROL_MARKERS));
+    let downlink_state=state.clone();let downlink_identity=tts_identity.clone();let downlink_scope=media_scope.clone();
+    let downlink_writer=write_sender.clone();let downlink_stop=stop.clone();let downlink_error=writer_error_sender.clone();
+    let mut downlink_task=tokio::spawn(async move {
+        let result=native_downlink::run(downlink_state,downlink_identity,downlink_scope,downlink_receiver,downlink_writer,downlink_stop).await;
+        if let Err(error)=&result { let _=downlink_error.try_send(error.clone()); }
+        result
+    });
+    let router=native_downlink::Router {state:state.clone(),identity:tts_identity.clone(),scope:media_scope.clone(),audio:downlink_sender,
+        controls:read_sender,writer:reader_writer,audio_budget:downlink_budget,control_budget};
+    let reader_error=writer_error_sender.clone();
+    let reader_task=tauri::async_runtime::spawn(async move {
+        let result=async {
+            loop { if !router.receive(reader.receive().await?).await? { break; } }
+            Ok::<(),String>(())
+        }.await;
+        if let Err(error)=result { let _=reader_error.try_send(error); }
     });
 
     let writer_log_state = state.clone();
+    let writer_media_scope=media_scope.clone();
     let mut writer: SshMediaWriter = writer;
     let mut writer_task = tauri::async_runtime::spawn(async move {
         loop {
-            let command = tokio::select! {
-                biased;
-                command = write_receiver.recv() => match command {
-                    Some(command) => command,
-                    None => break,
-                },
-                changed = audio_receiver.changed() => {
-                    if changed.is_err() { break; }
-                    match audio_receiver.borrow_and_update().clone() {
-                        Some(bytes) => MediaWriteCommand::Binary(bytes),
-                        None => continue,
-                    }
-                }
-            };
+            let Some(command) = next_media_write(&mut write_receiver, &mut audio_receiver, &writer_capture_state).await else { break; };
             let closing = matches!(&command, MediaWriteCommand::Close);
+            let mut finished_control=None;
             let result = tokio::time::timeout(Duration::from_secs(2), async {
                 match command {
                 MediaWriteCommand::Binary(bytes) => writer.send_binary(&bytes).await,
-                MediaWriteCommand::Text(value) => {
+                MediaWriteCommand::Capture(packet) => writer.send_binary(&packet.bytes).await,
+                MediaWriteCommand::Text(value) => writer.send_text(&value).await,
+                MediaWriteCommand::Control(EncodedMediaControl{message:control,encoded:value}) => {
                     let result = writer.send_text(&value).await;
-                    if let Ok(control) = serde_json::from_str::<serde_json::Value>(&value) {
                         let kind = control["type"].as_str().unwrap_or("");
-                        if matches!(kind, "media.tts.authorization_accepted" | "media.tts.started" | "media.tts.completed" | "media.tts.failed" | "media.tts.cancelled") {
+                        if matches!(kind, "media.tts.authorization_accepted" | "media.tts.started" | "media.tts.segment_finished" | "media.tts.completed" | "media.tts.failed" | "media.tts.cancelled" | "media.tts.finished") {
                             client_event(&writer_log_state, "client.tts_receipt", serde_json::json!({
                                 "device_id":control["device_id"],"stream_id":control["stream_id"],
                                 "playback_key":control["playback_key"],"request_id":control["request_id"],
-                                "state":kind,"result":if result.is_ok(){"sent"}else{"failed"}}));
+                                "state":kind,"result":if result.is_ok(){"sent"}else{"failed"},
+                                "reason":control["error"],"accepted_samples":control["accepted_samples"],
+                                "played_samples":control["played_samples"],"end_sample":control["end_sample"],
+                                "output_complete":control["output_complete"]}));
                         }
+                    if result.is_ok() && kind=="media.tts.finished" && control["output_complete"]==true {
+                        finished_control=Some(control);
                     }
                     result
                 },
@@ -7119,30 +5754,18 @@ async fn run_remote_media_channel(
                 let _ = writer_error_sender.send(error).await;
                 break;
             }
+            if let Some(message)=finished_control {
+                // This is only the short owner/ledger retirement. It does not
+                // query native state or extend the network write timeout.
+                media_playback_control::retire_finished_control(&writer_log_state,&writer_media_scope,&message).await;
+            }
             if closing { break; }
         }
     });
 
-    let mut capture_started = false;
-    let mut playback_started = false;
-    let mut next_playback_sequence = 0_u64;
-    let mut playback_sample_positions: HashMap<String, u64> = HashMap::new();
-    let mut playback_latest_sequences: HashMap<String, u64> = HashMap::new(); // playback_latest_sequences（各播放键最近接纳帧序号）。
-    let mut playback_baselines: HashMap<String, PlaybackSnapshotBaseline> = HashMap::new();
-    let mut playback_receipt_sequence = 1_u64;
-    let mut last_playback_snapshot_at = Instant::now(); // last_playback_snapshot_at（最近设备时钟采样时刻）。
-    let mut last_buffer_report = (0_u64, 0_u64, false); // last_buffer_report（上次上报的接收边界、设备储备和暂停状态）。
-    let tts_identity = client_tts_relay::MediaIdentity {
-        device_id: device_id.clone(),
-        core_session_id: core_session_id.clone(),
-        connection_generation,
-        executor_generation,
-        interaction_generation,
-        stream_id: stream_id.clone(),
-    };
     let mut client_tts_authorizations = client_tts_relay::ClientTtsAuthorizationStore::default();
     let mut revoked_client_tts_keys = HashSet::new(); // revoked_client_tts_keys（撤销后等待当前分段退出的播放键）。
-    let client_tts_playback = client_tts_playback_callbacks(state.clone(), tts_identity.clone());
+    let client_tts_playback = client_tts_playback_callbacks(state.clone(), tts_identity.clone(),media_scope.clone());
     let mut client_tts_cancellations: HashMap<
         String,
         (
@@ -7154,22 +5777,34 @@ async fn run_remote_media_channel(
     > = HashMap::new();
     let mut client_tts_tasks: HashMap<String, tauri::async_runtime::JoinHandle<()>> =
         HashMap::new();
+    let mut client_tts_eof_tasks: HashMap<String, tauri::async_runtime::JoinHandle<()>> = HashMap::new();
+    let mut client_tts_cancel_tasks: HashMap<String, tauri::async_runtime::JoinHandle<()>> = HashMap::new();
     let (client_tts_finished_sender, mut client_tts_finished_receiver) =
         tokio::sync::mpsc::unbounded_channel::<String>();
     let mut outcome = Ok(());
-    let mut capture_retry_at = Instant::now();
-    let mut capture_failure = None::<String>;
-    let mut capture_sequence_base = 0_u64;
-    let mut capture_sample_base = 0_u64;
-    let mut next_capture_sequence = 0_u64;
-    let mut next_capture_sample = 0_u64;
-    let mut capture_gap_pending = false;
+    media_playback_control::replay_results(state.clone(), &device_id, write_sender.clone());
+    let mut pending_media_event = None;
+    let mut pending_finished_request = None;
+    let capture_state = state.clone();
+    let capture_identity = tts_identity.clone();
+    let capture_physical = physical_capture.clone();
+    let mut capture_task = tokio::spawn(async move {
+        native_media::run_remote_capture_uplink(capture_state, capture_requested, audio_sender,
+            capture_physical, capture_identity, uplink_codec, encoder_pre_skip_samples).await
+    });
 
     while outcome.is_ok() && !stop.load(Ordering::Acquire) {
-        while let Ok(request_id) = client_tts_finished_receiver.try_recv() {
+        client_tts_eof_tasks.retain(|_, task| !task.inner().is_finished());
+        client_tts_cancel_tasks.retain(|_, task| !task.inner().is_finished());
+        if capture_task.is_finished() {
+            outcome = Err("设备采集任务已退出。".into());
+            break;
+        }
+        while let Some(request_id) = pending_finished_request.take()
+            .or_else(|| client_tts_finished_receiver.try_recv().ok()) {
             if let Some((_, key, _, _)) = client_tts_cancellations.remove(&request_id) {
                 if revoked_client_tts_keys.remove(&key) {
-                    if let Ok(mut control) = client_tts_playback_control(&state, &tts_identity).await {
+                    if let Ok(mut control) = scoped_client_tts_playback_control(&state, &tts_identity,&media_scope).await {
                         control.forget_client_tts(&key);
                     }
                 }
@@ -7183,7 +5818,7 @@ async fn run_remote_media_channel(
             break;
         }
         loop {
-            match read_receiver.try_recv() {
+            match pending_media_event.take().map(Ok).unwrap_or_else(|| read_receiver.try_recv()) {
                 Ok(MediaReadEvent::Failed(error)) => {
                     outcome = Err(error);
                     break;
@@ -7192,113 +5827,13 @@ async fn run_remote_media_channel(
                     outcome = Err("主机关闭了语音媒体通道。".into());
                     break;
                 }
-                Ok(MediaReadEvent::Message(SshMediaMessage::Binary(bytes))) => {
-                    let stop_epoch = state.remote_playback_stop_epoch.load(Ordering::Acquire);
-                    if stop_epoch != playback_stop_epoch {
-                        playback_started = false;
-                        playback_stop_epoch = stop_epoch;
-                    }
-                    let mut playback_control = state.remote_playback_control.lock().await;
-                    let playback_state = state.clone();
-                    let enqueue_state = playback_state.clone();
-                    let frame_outcome = process_remote_playback_frame_for_lease(
-                        &bytes,
-                        &device_id,
-                        &core_session_id,
-                        &stream_id,
-                        connection_generation,
-                        executor_generation,
-                        interaction_generation,
-                        &mut next_playback_sequence,
-                        &mut playback_sample_positions,
-                        &mut playback_latest_sequences,
-                        &mut playback_control,
-                        &mut playback_baselines,
-                        &mut playback_started,
-                        || {
-                            let state = playback_state.clone();
-                            async move {
-                                device_worker_action(state, |worker| {
-                                    worker.playback_start().map(|_| ())
-                                })
-                                .await
-                            }
-                        },
-                        || {
-                            let state = playback_state.clone();
-                            async move {
-                                let value = device_worker_action(state, |worker| {
-                                    worker.playback_snapshot()
-                                })
-                                .await?;
-                                decode_worker_playback_snapshot(&value)
-                            }
-                        },
-                        move |playback_key, sample_rate, pcm| {
-                            let state = enqueue_state.clone();
-                            async move {
-                                device_worker_action(state, move |worker| {
-                                    worker
-                                        .playback_enqueue_for_key(&playback_key, sample_rate, &pcm)
-                                        .map(|_| ())
-                                })
-                                .await
-                            }
-                        },
-                    )
-                    .await;
-                    let frame_outcome = match frame_outcome {
-                        Ok(frame_outcome) => frame_outcome,
-                        Err(error) => {
-                            outcome = Err(error);
-                            break;
-                        }
-                    };
-                    drop(playback_control);
-                    match frame_outcome {
-                        RemotePlaybackFrameOutcome::Cancelled { message, error } => {
-                            if write_sender
-                                .send(MediaWriteCommand::Text(message))
-                                .await
-                                .is_err()
-                            {
-                                outcome = Err("无法提交设备播放丢弃回执。".into());
-                                break;
-                            }
-                            if let Some(error) = error {
-                                let _ = device_worker_action(state.clone(), |worker| worker.playback_stop()).await;
-                                playback_started = false;
-                                client_event(&state, "client.playback_failed", serde_json::json!({
-                                    "device_id":device_id,"stream_id":stream_id,"reason":error,
-                                }));
-                            }
-                            continue;
-                        }
-                        RemotePlaybackFrameOutcome::Accepted {
-                            message,
-                            ..
-                        } => {
-                            if write_sender
-                                .send(MediaWriteCommand::Text(message))
-                                .await
-                                .is_err()
-                            {
-                                outcome = Err("无法提交设备播放接纳回执。".into());
-                                break;
-                            }
-                        }
-                    }
+                Ok(MediaReadEvent::Message(SshMediaMessage::Binary(_)|SshMediaMessage::Text(_)))=>{
+                    outcome=Err("媒体消息未经过唯一接收路由".into());break;
                 }
-                Ok(MediaReadEvent::Message(SshMediaMessage::Text(mut text))) => {
-                    let mut message = match serde_json::from_str::<serde_json::Value>(&text) {
-                        Ok(value) => value,
-                        Err(_) => {
-                            outcome = Err("主机媒体控制消息不是有效 JSON。".into());
-                            break;
-                        }
-                    };
+                Ok(MediaReadEvent::Control {mut text,value:mut message,_budget})=>{
                     match message.get("type").and_then(serde_json::Value::as_str) {
                         Some("clock.sync.request") => {
+                            media_playback_control::acknowledge_results(state.clone(), &message);
                             let response = (|| {
                                 let received = voice_desktop_common::wasapi_capture::monotonic_device_time_us()?;
                                 let sent = voice_desktop_common::wasapi_capture::monotonic_device_time_us()?;
@@ -7333,34 +5868,7 @@ async fn run_remote_media_channel(
                                 outcome = Err("主机输入流编号为空或超过长度上限。".into());
                                 break;
                             }
-                            let input_changed = next_stream_id != capture_stream_id;
-                            if desired != capture_active || input_changed {
-                                if capture_started && (!desired || input_changed) {
-                                    let _ = device_worker_action(state.clone(), |worker| worker.capture_stop()).await;
-                                    capture_started = false;
-                                    physical_capture.store(false, Ordering::Release);
-                                }
-                                if input_changed {
-                                    #[cfg(feature = "native-audio")]
-                                    if desired && uplink_codec == voice_desktop_common::device_protocol::AudioCodec::Opus {
-                                        uplink_encoder = match OpusEncoderWorker::start(encoder_pre_skip_samples) {
-                                            Ok(encoder) => Some(encoder),
-                                            Err(error) => { outcome = Err(error); break; }
-                                        };
-                                    }
-                                    next_capture_sequence = 0;
-                                    next_capture_sample = 0;
-                                    capture_gap_pending = false;
-                                }
-                                audio_sender.send_replace(None);
-                                capture_retry_at = Instant::now();
-                                capture_failure = None;
-                                capture_active = desired;
-                                capture_stream_id = next_stream_id;
-                                client_event(&state, "client.capture_state", serde_json::json!({
-                                    "device_id":device_id,"stream_id":stream_id,"capture_stream_id":capture_stream_id,
-                                    "state":if desired {"requested"} else {"stopped"}}));
-                            }
+                            capture_request.send_replace(Some((desired, next_stream_id)));
                         }
                         Some("media.pong") => {}
                         Some("media.tts.authorize") => {
@@ -7417,10 +5925,12 @@ async fn run_remote_media_channel(
                                             active = true;
                                         }
                                     }
-                                    if active {
-                                        let _ = (client_tts_playback.stop_and_snapshot)(revoked_key.clone()).await;
+                                    let owns_output = scoped_client_tts_playback_control(&state, &tts_identity,&media_scope).await
+                                        .ok().is_some_and(|control| control.active_key.as_deref() == Some(revoked_key.as_str()));
+                                    if active || owns_output {
+                                        let _ = (client_tts_playback.stop_and_snapshot)(revoked_key.clone(), false).await;
                                         revoked_client_tts_keys.insert(revoked_key);
-                                    } else if let Ok(mut control) = client_tts_playback_control(&state, &tts_identity).await {
+                                    } else if let Ok(mut control) = scoped_client_tts_playback_control(&state, &tts_identity,&media_scope).await {
                                         control.forget_client_tts(&revoked_key);
                                     }
                                 }
@@ -7448,7 +5958,7 @@ async fn run_remote_media_channel(
                                 "device_id":device_id,"stream_id":stream_id,"playback_key":playback_key,
                                 "request_id":request_id,"state":"received"}));
                             let failure_request = parsed.clone();
-                            if client_tts_tasks.len() >= client_tts_relay::MAX_ACTIVE_REQUESTS {
+                            if client_tts_authorizations.pending_outputs() >= client_tts_relay::MAX_ACTIVE_REQUESTS {
                                 let _ = client_tts_relay::send_start_failure(
                                     &write_sender,
                                     &tts_identity,
@@ -7491,6 +6001,18 @@ async fn run_remote_media_channel(
                                 }
                             }
                         }
+                        Some("media.tts.finish") => {
+                            let parsed = match client_tts_relay::parse_finish(&message, &tts_identity) {
+                                Ok(parsed) => parsed,
+                                Err(error) => { outcome=Err(error); break; }
+                            };
+                            let key = parsed.playback_key.clone();
+                            match client_tts_relay::finish_playback(parsed, tts_identity.clone(), &mut client_tts_authorizations,
+                                client_tts_playback.clone(), write_sender.clone()) {
+                                Ok(task) => { client_tts_eof_tasks.insert(key, task); }
+                                Err(error) => { outcome=Err(error); break; }
+                            }
+                        }
                         Some("media.tts.cancel") => {
                             let parsed =
                                 match client_tts_relay::parse_cancel(&message, &tts_identity) {
@@ -7515,10 +6037,20 @@ async fn run_remote_media_channel(
                                     outcome = Err("客户端取消请求的播放任务编号不匹配。".into());
                                     break;
                                 }
-                                cancellation.request_cancel();
-                                let _ =
-                                    (client_tts_playback.stop_and_snapshot)(playback_key.clone())
-                                        .await;
+                                let key = playback_key.clone();
+                                for (_, active_key, _, active_cancel) in client_tts_cancellations.values() {
+                                    if active_key == &key { active_cancel.request_cancel(); }
+                                }
+                                client_tts_authorizations.cancel_key(&key);
+                                let preserve_replacement = parsed.preserves_replacement();
+                                if preserve_replacement {
+                                    let stop = client_tts_playback.stop_and_snapshot.clone();
+                                    client_tts_cancel_tasks.entry(key.clone()).or_insert_with(|| {
+                                        tauri::async_runtime::spawn(async move { let _ = stop(key, true).await; })
+                                    });
+                                } else {
+                                    let _ = (client_tts_playback.stop_and_snapshot)(key, false).await;
+                                }
                             }
                         }
                         _ => {
@@ -7539,256 +6071,49 @@ async fn run_remote_media_channel(
         if outcome.is_err() {
             break;
         }
-        let stop_epoch = state.remote_playback_stop_epoch.load(Ordering::Acquire);
-        if stop_epoch != playback_stop_epoch {
-            playback_started = false;
-            playback_stop_epoch = stop_epoch;
-        }
-        if last_playback_snapshot_at.elapsed() >= Duration::from_millis(80)
-            && (next_playback_sequence != last_buffer_report.0
-                || last_buffer_report.1 > 0 || !playback_latest_sequences.is_empty())
-        {
-            let (buffered_ms, paused, progress, failed) = {
-                let mut control = state.remote_playback_control.lock().await;
-                prune_remote_playback_tracking(
-                    &control,
-                    &mut playback_sample_positions,
-                    &mut playback_latest_sequences,
-                    &mut playback_baselines,
-                );
-                prune_remote_opus_decoder_states(
-                    &mut control,
-                    &playback_sample_positions,
-                    &playback_latest_sequences,
-                    &playback_baselines,
-                );
-                if !playback_started {
-                    (0, false, None, None)
-                } else {
-                    let result = device_worker_action(state.clone(), |worker| worker.playback_snapshot())
-                        .await.and_then(|value| decode_worker_playback_snapshot(&value));
-                    match result {
-                        Ok(snapshot) => {
-                            let progress = control.active_key.as_ref().and_then(|key| {
-                                let sequence = *playback_latest_sequences.get(key)?;
-                                let baseline = *playback_baselines.get(key)?;
-                                let (rate, samples) = control.samples.get(key)?;
-                                let accepted_ms = samples.saturating_mul(1_000) / u64::from(*rate);
-                                let value = remote_playback_progress_value(
-                                    &device_id, &core_session_id, &stream_id, connection_generation,
-                                    executor_generation, interaction_generation, key, sequence,
-                                    playback_receipt_sequence, baseline, snapshot, accepted_ms,
-                                );
-                                if snapshot.buffered_ms == 0 {
-                                    playback_latest_sequences.remove(key);
-                                }
-                                Some(value)
-                            });
-                            (snapshot.buffered_ms, control.paused, progress, None)
-                        }
-                        Err(error) => {
-                            playback_started = false;
-                            let failed = control.active_key.clone().map(|key| {
-                                fail_remote_playback(&mut control, &key);
-                                (key, error)
-                            });
-                            (0, false, None, failed)
-                        }
-                    }
-                }
-            };
-            let buffer_report = (next_playback_sequence, buffered_ms, paused);
-            if buffer_report != last_buffer_report || buffered_ms > 0 {
-                let buffer = serde_json::json!({
-                    "type":"playback.buffer",
-                    "next_sequence":next_playback_sequence, "buffered_ms":buffered_ms, "paused":paused,
-                    "fields":{"type":"播放储备回执", "next_sequence":"下一播放帧序号",
-                        "buffered_ms":"未输出的内容时长，毫秒", "paused":"设备是否已确认暂停"},
-                });
-                if write_sender.send(MediaWriteCommand::Text(buffer.to_string())).await.is_err() {
-                    outcome = Err("无法提交设备播放储备回执。".into());
-                    break;
-                }
-                last_buffer_report = buffer_report;
-            }
-            if let Some((key, error)) = failed {
-                client_event(&state, "client.playback_failed", serde_json::json!({
-                    "device_id":device_id,"stream_id":stream_id,"reason":error,
-                }));
-                let failure = serde_json::json!({
-                    "type":"playback.failed", "playback_key":key,
-                    "fields":{"type":"设备播放失败回执", "playback_key":"受影响的播放事务编号"},
-                });
-                if write_sender.send(MediaWriteCommand::Text(failure.to_string())).await.is_err() {
-                    outcome = Err("无法提交设备播放故障回执。".into());
-                    break;
-                }
-            }
-            if let Some(progress) = progress {
-                if write_sender.send(MediaWriteCommand::Text(progress.to_string())).await.is_err() {
-                    outcome = Err("无法提交设备播放时钟回执。".into());
-                    break;
-                }
-                playback_receipt_sequence = playback_receipt_sequence.saturating_add(1);
-            }
-            last_playback_snapshot_at = Instant::now();
-        }
         if outcome.is_err() {
             break;
         }
-        if !capture_active {
-            tokio::time::sleep(Duration::from_millis(15)).await;
-            continue;
+        tokio::select! {
+            event = read_receiver.recv() => match event {
+                Some(event) => pending_media_event = Some(event),
+                None => outcome = Err("SSH 媒体读取任务已退出。".into()),
+            },
+            request_id = client_tts_finished_receiver.recv() => {
+                pending_finished_request = request_id;
+            },
+            error = writer_error_receiver.recv() => {
+                outcome = Err(error.unwrap_or_else(|| "媒体写入任务已退出。".into()));
+            },
+            _ = tokio::time::sleep(Duration::from_millis(80)) => {},
         }
-        if !capture_started {
-            if Instant::now() < capture_retry_at {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                continue;
-            }
-            match device_worker_action(state.clone(), |worker| worker.capture_start().map(|_| ())).await {
-                Ok(()) => {
-                    capture_started = true;
-                    physical_capture.store(true, Ordering::Release);
-                    capture_failure = None;
-                    capture_sequence_base = next_capture_sequence;
-                    capture_sample_base = next_capture_sample;
-                    client_event(&state, "client.capture_state", serde_json::json!({
-                        "device_id":device_id,"stream_id":stream_id,"capture_stream_id":capture_stream_id,"state":"started"}));
-                }
-                Err(error) => {
-                    if capture_failure.as_ref() != Some(&error) {
-                        client_event(&state, "client.capture_unavailable", serde_json::json!({
-                            "device_id":device_id,"stream_id":stream_id,"capture_stream_id":capture_stream_id,"reason":error}));
-                    }
-                    capture_failure = Some(error);
-                    capture_retry_at = Instant::now() + Duration::from_secs(1);
-                    continue;
-                }
-            }
+    }
+    // Capture the physical owners before revoking source writes or dropping observers.
+    let teardown=if let Ok(mut control)=scoped_client_tts_playback_control(&state,&tts_identity,&media_scope).await {
+        let client=device_worker_client(&state).ok().flatten();
+        let keys=native_downlink::capture_teardown_keys(&mut control);
+        Some((client,media_scope.clone(),keys))
+    }else{None};
+    downlink_task.abort();let _=(&mut downlink_task).await;
+    capture_request.send_replace(None);
+    for (_,_,_,cancellation) in client_tts_cancellations.values() {cancellation.request_cancel();}
+    if let Some((client,scope,keys))=teardown {
+        if let Err(error)=native_downlink::teardown_output(state.clone(),&tts_identity,client,scope,keys).await {
+            if outcome.is_ok(){outcome=Err(error);}
         }
-        let next_state = state.clone();
-        let frame = match device_worker_action(next_state, |worker| worker.capture_next(20)).await {
-            Ok(frame) => frame,
-            Err(error) => {
-                let _ = device_worker_action(state.clone(), |worker| worker.capture_stop()).await;
-                physical_capture.store(false, Ordering::Release);
-                capture_started = false;
-                audio_sender.send_replace(None);
-                capture_gap_pending = true;
-                capture_retry_at = Instant::now() + Duration::from_secs(1);
-                client_event(&state, "client.capture_unavailable", serde_json::json!({
-                    "device_id":device_id,"stream_id":stream_id,"capture_stream_id":capture_stream_id,"reason":error}));
-                continue;
-            }
-        };
-        let Some(mut frame) = frame else {
-            continue;
-        };
-        if let Some(sequence) = frame["sequence"].as_u64() {
-            let sequence = sequence.saturating_add(capture_sequence_base);
-            frame["sequence"] = serde_json::json!(sequence);
-            next_capture_sequence = sequence.saturating_add(1);
+    }
+    match tokio::time::timeout(Duration::from_secs(3), &mut capture_task).await {
+        Ok(Ok(Ok(()))) => {},
+        Ok(Ok(Err(error))) => outcome = Err(error),
+        Ok(Err(error)) => outcome = Err(error.to_string()),
+        Err(_) => {
+            capture_task.abort();
+            let _ = capture_task.await;
+            if outcome.is_ok() { outcome = Err("设备采集任务未能及时退出。".into()); }
         }
-        if let Some(sample) = frame["start_sample"].as_u64() {
-            let sample = sample.saturating_add(capture_sample_base);
-            frame["start_sample"] = serde_json::json!(sample);
-            next_capture_sample = sample.saturating_add(320);
-        }
-        if std::mem::take(&mut capture_gap_pending) {
-            frame["discontinuity_before"] = serde_json::json!(true);
-        }
-        #[cfg(feature = "native-audio")]
-        let binary_result = match uplink_codec {
-            voice_desktop_common::device_protocol::AudioCodec::Pcm => encode_worker_media_frame(
-                &device_id,
-                &core_session_id,
-                &capture_stream_id,
-                connection_generation,
-                executor_generation,
-                interaction_generation,
-                &frame,
-            ),
-            voice_desktop_common::device_protocol::AudioCodec::Opus => {
-                match decode_worker_capture_pcm(&frame) {
-                    Ok((_, _, _, pcm)) => match uplink_encoder.as_ref() {
-                        Some(encoder) => match encoder.encode(pcm).await {
-                            Ok(packet) => encode_worker_media_packet(
-                                &device_id,
-                                &core_session_id,
-                                &capture_stream_id,
-                                connection_generation,
-                                executor_generation,
-                                interaction_generation,
-                                &frame,
-                                voice_desktop_common::device_protocol::AudioCodec::Opus,
-                                packet,
-                            ),
-                            Err(error) => Err(error),
-                        },
-                        None => Err("Opus 媒体通道缺少独占编码工作线程。".into()),
-                    },
-                    Err(error) => Err(error),
-                }
-            }
-        };
-        #[cfg(not(feature = "native-audio"))]
-        let binary_result = encode_worker_media_frame(
-            &device_id,
-            &core_session_id,
-            &capture_stream_id,
-            connection_generation,
-            executor_generation,
-            interaction_generation,
-            &frame,
-        );
-        let binary = match binary_result {
-            Ok(binary) => binary,
-            Err(error) => {
-                outcome = Err(error);
-                break;
-            }
-        };
-        audio_sender.send_replace(Some(Arc::new(binary)));
     }
     physical_capture.store(false, Ordering::Release);
 
-    if capture_started {
-        if let Err(error) =
-            device_worker_action(state.clone(), |worker| worker.capture_stop()).await
-        {
-            if outcome.is_ok() {
-                outcome = Err(error);
-            }
-        }
-    }
-    for (_, _, _, cancellation) in client_tts_cancellations.values() {
-        cancellation.request_cancel();
-    }
-    let active_client_tts_key = {
-        let control = client_tts_playback_control(&state, &tts_identity).await;
-        control.ok().and_then(|control| {
-            control
-                .active_key
-                .as_ref()
-                .filter(|key| control.client_tts.contains_key(*key))
-                .cloned()
-        })
-    };
-    if let Some(key) = active_client_tts_key {
-        if let Err(error) = (client_tts_playback.stop_and_snapshot)(key).await {
-            if outcome.is_ok() {
-                outcome = Err(error);
-            }
-        }
-    } else if playback_started {
-        if let Err(error) =
-            device_worker_action(state.clone(), |worker| worker.playback_stop()).await
-        {
-            if outcome.is_ok() {
-                outcome = Err(error);
-            }
-        }
-    }
     for (_, mut task) in client_tts_tasks.drain() {
         if tokio::time::timeout(Duration::from_secs(3), &mut task)
             .await
@@ -7799,11 +6124,14 @@ async fn run_remote_media_channel(
         }
     }
     client_tts_authorizations.clear();
+    for (_, task) in client_tts_eof_tasks.drain() { task.abort(); let _ = task.await; }
+    for (_, task) in client_tts_cancel_tasks.drain() { task.abort(); let _ = task.await; }
     if let Ok(mut control) = client_tts_playback_control(&state, &tts_identity).await {
-        control.client_tts.clear();
-        control.client_tts_cancellation = None;
+        if Arc::ptr_eq(&control.media_owner.0,&media_scope) {
+            control.client_tts.clear();
+            control.client_tts_cancellation = None;
+        }
     }
-    audio_sender.send_replace(None);
     let _ = write_sender.try_send(MediaWriteCommand::Close);
     drop(write_sender);
     let mut reader_task = reader_task;
@@ -7894,6 +6222,10 @@ async fn stop_remote_device_task_channel(state: &Arc<Desktop>) -> Result<bool, S
         return Ok(false);
     };
     channel.stop.store(true, Ordering::Release);
+    let observer = state.clone();
+    let generations = (channel.connection_generation, channel.executor_generation);
+    tauri::async_runtime::spawn_blocking(move || observer.screen_observation.shutdown_generation(generations))
+        .await.map_err(|error| error.to_string())?;
     channel.task.await.map_err(|error| error.to_string())?;
     Ok(true)
 }
@@ -7921,162 +6253,184 @@ async fn device_ssh_task_channel(
     #[cfg(feature = "ssh-device")]
     {
         let desktop = state.inner().clone();
-        match action.as_str() {
-            "status" => {
-                let channel = desktop
-                    .remote_task_channel
-                    .lock()
-                    .map_err(|error| error.to_string())?;
-                let error = desktop
-                    .remote_task_channel_error
-                    .lock()
-                    .map_err(|error| error.to_string())?;
-                return Ok(remote_device_task_status(
-                    channel.as_ref(),
-                    error.as_deref(),
-                ));
-            }
-            "stop" => {
-                let stopped = stop_remote_device_task_channel(&desktop).await?;
-                return Ok(serde_json::json!({"state":"stopped","stopped":stopped,
-                    "fields":{"state":"远端设备任务通道状态","stopped":"本次是否停止了受管任务轮询"}}));
-            }
-            "start" => {}
-            _ => return Err("远端设备任务通道操作必须为 start、status 或 stop。".into()),
-        }
-        lan_update::require_compatible(&desktop).await?;
-        if desktop.stopping.load(Ordering::Acquire) {
-            return Err("应用正在退出。".into());
-        }
-        if !desktop.ssh_device.connected().await {
-            return Err("请先连接并认证共享主机。".into());
-        }
-        {
-            let channel = desktop
-                .remote_task_channel
-                .lock()
-                .map_err(|error| error.to_string())?;
-            if let Some(active) = channel
-                .as_ref()
-                .filter(|channel| channel.running.load(Ordering::Acquire))
-            {
-                return Ok(remote_device_task_status(Some(active), None));
-            }
-        }
-        if desktop
-            .remote_task_channel_starting
-            .swap(true, Ordering::AcqRel)
-        {
-            return Err("远端设备任务通道正在建立。".into());
-        }
-        let _starting = ResetFlag(&desktop.remote_task_channel_starting);
-        let context = desktop.context().ok_or("缺少正式工作区")?;
-        let receipt_journal = Arc::new(
-            voice_desktop_common::device_receipts::DeviceTaskReceiptJournal::new(
-                context.data.clone(),
-            ),
-        );
-        let config = match voice_desktop_common::device_config::load_from_root(&context.data) {
-            voice_desktop_common::device_config::LoadResult::Valid(config) => config,
-            voice_desktop_common::device_config::LoadResult::Missing => {
-                return Err("尚未保存设备角色配置。".into());
-            }
-            voice_desktop_common::device_config::LoadResult::Invalid(error) => return Err(error),
-        };
-        if config.desired_role != voice_desktop_common::device_config::Role::RemoteClient {
-            return Err("只有远端客户端角色可以开启桌面任务通道。".into());
-        }
-        let desktop_control = ensure_remote_desktop_helper(desktop.clone())
-            .await
-            .map_err(|error| error.chars().take(240).collect::<String>());
-        let mut capabilities = vec![
-            "audio_stream".to_owned(),
-            "file_transfer".to_owned(),
-            "terminal_control".to_owned(),
-        ];
-        if desktop_control.is_ok() {
-            capabilities.push("desktop_control".to_owned());
-        }
-        if voice_desktop_common::native_screen::interactive_session() {
-            capabilities.push("screen_capture".to_owned());
-        }
-        // client_tts（客户端原生直放能力）由开关和原生播放器支持决定；供应商凭据由服务端在线语音设置提供。
-        if remote_client_tts_playback_enabled(&config) {
-            capabilities.push("client_tts".to_owned());
-        }
-        capabilities.sort();
-        let lease = desktop
-            .ssh_device
-            .open_remote_device_session_with_capabilities(
-                capabilities,
-                std::time::Duration::from_secs(10),
-            )
-            .await?;
-        let connection_generation = lease.connection_generation;
-        let executor_generation = lease.executor_generation;
-        *desktop
-            .remote_task_channel_error
-            .lock()
-            .map_err(|error| error.to_string())? = None;
-        let stop = Arc::new(AtomicBool::new(false));
-        let task_stop = stop.clone();
-        let running = Arc::new(AtomicBool::new(true));
-        let task_running = running.clone();
-        let task_state = desktop.clone();
-        let task_receipt_journal = receipt_journal.clone();
-        let task_app = window.app_handle().clone();
-        let loop_handle = tauri::async_runtime::spawn(async move {
-            let executor_state = task_state.clone();
-            let outcome = task_state
-                .ssh_device
-                .run_remote_device_task_channel_for_lease_with_receipts(
-                    lease,
-                    task_stop.clone(),
-                    &task_receipt_journal,
-                    move |task| {
-                        let state = executor_state.clone();
-                        async move { execute_remote_device_task(state, task).await }
-                    },
-                )
-                .await;
-            task_stop.store(true, Ordering::Release);
-            task_running.store(false, Ordering::Release);
-            let error = outcome
-                .err()
-                .map(|error| error.chars().take(240).collect::<String>());
-            if let Ok(mut slot) = task_state.remote_task_channel_error.lock() {
-                *slot = error.clone();
-            }
-            let state_name = if error.is_some() { "error" } else { "stopped" };
-            let _ = task_app.emit(
-                "desktop://remote-device-task-channel",
-                serde_json::json!({
-                    "state":state_name,"error":error,
-                    "fields":{"state":"受管远端桌面任务通道状态","error":"最近一次通道错误"}
-                }),
-            );
-        });
-        let channel = RemoteDeviceTaskChannel {
-            stop,
-            running,
-            device_id: config.device_id,
-            connection_generation,
-            executor_generation,
-            desktop_control,
-            task: loop_handle,
-        };
-        let response = remote_device_task_status(Some(&channel), None);
-        *desktop
-            .remote_task_channel
-            .lock()
-            .map_err(|error| error.to_string())? = Some(channel);
-        Ok(response)
+        with_remote_channel_transition(&desktop.remote_channel_transition, action == "start",
+            remote_task_channel_action(desktop.clone(), window.app_handle().clone(), action)).await
     }
     #[cfg(not(feature = "ssh-device"))]
     {
         let _ = action;
         Err("当前产品构建未包含 SSH 设备任务通道能力。".into())
     }
+}
+
+#[cfg(feature = "ssh-device")]
+async fn remote_task_channel_action(
+    desktop: Arc<Desktop>,
+    app: tauri::AppHandle,
+    action: String,
+) -> Result<serde_json::Value, String> {
+    match action.as_str() {
+        "status" => {
+            let channel = desktop
+                .remote_task_channel
+                .lock()
+                .map_err(|error| error.to_string())?;
+            let error = desktop
+                .remote_task_channel_error
+                .lock()
+                .map_err(|error| error.to_string())?;
+            return Ok(remote_device_task_status(
+                channel.as_ref(),
+                error.as_deref(),
+            ));
+        }
+        "stop" => {
+            let stopped = stop_remote_device_task_channel(&desktop).await?;
+            return Ok(serde_json::json!({"state":"stopped","stopped":stopped,
+                "fields":{"state":"远端设备任务通道状态","stopped":"本次是否停止了受管任务轮询"}}));
+        }
+        "start" => {}
+        _ => return Err("远端设备任务通道操作必须为 start、status 或 stop。".into()),
+    }
+    lan_update::require_compatible(&desktop).await?;
+    if desktop.stopping.load(Ordering::Acquire) {
+        return Err("应用正在退出。".into());
+    }
+    if !desktop.ssh_device.connected().await {
+        return Err("请先连接并认证共享主机。".into());
+    }
+    {
+        let channel = desktop
+            .remote_task_channel
+            .lock()
+            .map_err(|error| error.to_string())?;
+        if let Some(active) = channel
+            .as_ref()
+            .filter(|channel| channel.running.load(Ordering::Acquire))
+        {
+            return Ok(remote_device_task_status(Some(active), None));
+        }
+    }
+    if desktop
+        .remote_task_channel_starting
+        .swap(true, Ordering::AcqRel)
+    {
+        return Err("远端设备任务通道正在建立。".into());
+    }
+    let _starting = ResetFlag(&desktop.remote_task_channel_starting);
+    let context = desktop.context().ok_or("缺少正式工作区")?;
+    let receipt_journal = Arc::new(
+        voice_desktop_common::device_receipts::DeviceTaskReceiptJournal::new(
+            context.data.clone(),
+        ),
+    );
+    let config = match voice_desktop_common::device_config::load_from_root(&context.data) {
+        voice_desktop_common::device_config::LoadResult::Valid(config) => config,
+        voice_desktop_common::device_config::LoadResult::Missing => {
+            return Err("尚未保存设备角色配置。".into());
+        }
+        voice_desktop_common::device_config::LoadResult::Invalid(error) => return Err(error),
+    };
+    if config.desired_role != voice_desktop_common::device_config::Role::RemoteClient {
+        return Err("只有远端客户端角色可以开启桌面任务通道。".into());
+    }
+    let desktop_control = ensure_remote_desktop_helper(desktop.clone())
+        .await
+        .map_err(|error| error.chars().take(240).collect::<String>());
+    let mut capabilities = vec![
+        "audio_stream".to_owned(),
+        "file_transfer".to_owned(),
+        "terminal_control".to_owned(),
+    ];
+    if desktop_control.is_ok() {
+        capabilities.push("desktop_control".to_owned());
+    }
+    if voice_desktop_common::native_screen::interactive_session() {
+        capabilities.push("screen_capture".to_owned());
+    }
+    // client_tts（客户端原生直放能力）由开关和原生播放器支持决定；供应商凭据由服务端在线语音设置提供。
+    if remote_client_tts_playback_enabled(&config) {
+        capabilities.push("client_tts".to_owned());
+    }
+    capabilities.sort();
+    let lease = desktop
+        .ssh_device
+        .open_remote_device_session_with_capabilities(
+            capabilities,
+            std::time::Duration::from_secs(10),
+        )
+        .await?;
+    let connection_generation = lease.connection_generation;
+    let executor_generation = lease.executor_generation;
+    desktop.screen_observation.activate_generation((connection_generation, executor_generation));
+    *desktop
+        .remote_task_channel_error
+        .lock()
+        .map_err(|error| error.to_string())? = None;
+    let stop = Arc::new(AtomicBool::new(false));
+    let task_stop = stop.clone();
+    let running = Arc::new(AtomicBool::new(true));
+    let task_running = running.clone();
+    let task_state = desktop.clone();
+    let task_receipt_journal = receipt_journal.clone();
+    let task_app = app;
+    let task_device_id = lease.device_id.clone();
+    let loop_handle = tauri::async_runtime::spawn(async move {
+        let executor_state = task_state.clone();
+        let outcome = task_state
+            .ssh_device
+            .run_remote_device_task_channel_for_lease_with_receipts(
+                lease,
+                task_stop.clone(),
+                &task_receipt_journal,
+                move |task| {
+                    let state = executor_state.clone();
+                    async move { execute_remote_device_task(state, task).await }
+                },
+            )
+            .await;
+        let error = outcome
+            .err()
+            .map(|error| error.chars().take(240).collect::<String>());
+        let state_name = if error.is_some() { "error" } else { "stopped" };
+        // Preserve the original terminal cause before supervision can replace
+        // this channel and clear its visible error; diagnostics never gate it.
+        client_event(&task_state, "client.task_channel_closed", serde_json::json!({
+            "device_id":task_device_id,"connection_generation":connection_generation,
+            "executor_generation":executor_generation,"state":state_name,"reason":error,
+        }));
+        let observer = task_state.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            observer.screen_observation.shutdown_generation((connection_generation, executor_generation));
+        }).await;
+        task_stop.store(true, Ordering::Release);
+        task_running.store(false, Ordering::Release);
+        if let Ok(mut slot) = task_state.remote_task_channel_error.lock() {
+            *slot = error.clone();
+        }
+        let _ = task_app.emit(
+            "desktop://remote-device-task-channel",
+            serde_json::json!({
+                "state":state_name,"error":error,
+                "fields":{"state":"受管远端桌面任务通道状态","error":"最近一次通道错误"}
+            }),
+        );
+    });
+    let channel = RemoteDeviceTaskChannel {
+        stop,
+        running,
+        device_id: config.device_id,
+        connection_generation,
+        executor_generation,
+        desktop_control,
+        task: loop_handle,
+    };
+    let response = remote_device_task_status(Some(&channel), None);
+    *desktop
+        .remote_task_channel
+        .lock()
+        .map_err(|error| error.to_string())? = Some(channel);
+    Ok(response)
 }
 
 #[cfg(feature = "ssh-device")]
@@ -8101,6 +6455,16 @@ async fn device_ssh_media_channel(
         return Err("只有正式程序可以管理远端语音媒体通道。".into());
     }
     let desktop = state.inner().clone();
+    with_remote_channel_transition(&desktop.remote_channel_transition, action == "start",
+        remote_media_channel_action(desktop.clone(), window.app_handle().clone(), action)).await
+}
+
+#[cfg(feature = "ssh-device")]
+async fn remote_media_channel_action(
+    desktop: Arc<Desktop>,
+    app: tauri::AppHandle,
+    action: String,
+) -> Result<serde_json::Value, String> {
     let stop_revision = desktop.remote_media_stop_revision.load(Ordering::Acquire);
     match action.as_str() {
         "status" => {
@@ -8278,7 +6642,8 @@ async fn device_ssh_media_channel(
             .lock()
             .map_err(|error| error.to_string())?;
         if slot.is_none() {
-            *slot = Some(voice_desktop_common::device_worker::ManagedWorker::start()?);
+            let helper = worker_state.context().and_then(|context| packaged_device_helper_path(&context));
+            *slot = Some(voice_desktop_common::device_worker::ManagedWorker::start_with_helper_path(helper.as_deref())?);
         }
         Ok::<(), String>(()) // 工作进程只在此预热；媒体计时不再以额外 IPC（进程通信）读数作准入条件。
     })
@@ -8346,7 +6711,7 @@ async fn device_ssh_media_channel(
             let task_running = running.clone();
             let task_capture = capture_active.clone();
             let task_state = desktop.clone();
-            let task_app = window.app_handle().clone();
+            let task_app = app;
             let media = pending_media.take().expect("media pending");
             let task = tauri::async_runtime::spawn(async move {
                 let outcome = run_remote_media_channel(
@@ -9657,7 +8022,7 @@ fn start_service_for(
         *state.error.lock().unwrap() = None;
         let device_snapshot = voice_desktop_common::device_config::inspect(&context.data);
         if product_startup_kind(device_snapshot.mode) == ProductStartupKind::RemoteClient {
-            let build = voice_desktop_common::resources::load(&context.program.join("release.json")).ok()
+            let build = voice_desktop_common::resources::load(&context.installed_program().join("release.json")).ok()
                 .and_then(|value| value.get("build").cloned());
             client_event(&state, "client.start", serde_json::json!({"version":env!("CARGO_PKG_VERSION"),
                 "build":build,"device_id":device_snapshot.device_id,"mode":"remote"}));
@@ -10118,6 +8483,17 @@ fn start_service_for(
                             Err("桌面设备请求字段、设备目标或时限无效。".to_owned())
                         } else if response_state.stopping.load(Ordering::Acquire) {
                             Err("应用正在退出。".to_owned())
+                        } else if operation == "window.capture" {
+                            #[cfg(feature = "ssh-device")]
+                            {
+                                (|| {
+                                    let context = response_state.context().ok_or("缺少正式工作区")?;
+                                    let result = voice_desktop_common::native_screen::capture_window(&response_state.window_capture, &context.install.join("tmp"), &arguments)?;
+                                    Ok(serde_json::json!({"protocol_version":1,"request_id":request_id,"ok":true,"result":result}))
+                                })()
+                            }
+                            #[cfg(not(feature = "ssh-device"))]
+                            { Err("本机构建未包含窗口图像能力".to_owned()) }
                         } else if operation.starts_with("file.") {
                             voice_desktop_common::device_files::DeviceFileManager.execute(
                                 &operation, &arguments, connection_generation.unwrap_or_default(),
@@ -10607,13 +8983,14 @@ fn run() -> Result<(), String> {
         development,
         instance_identifier,
         service: Mutex::new(None),
+        #[cfg(feature = "ssh-device")]
+        media_receipt_journal: Mutex::new(None),
         device_worker: Mutex::new(None),
         #[cfg(feature = "ssh-device")]
+        window_capture: Default::default(),
+        screen_capture: Default::default(),
+        #[cfg(feature = "ssh-device")]
         remote_desktop_helper: Mutex::new(None),
-        #[cfg(all(test, feature = "ssh-device"))]
-        playback_worker_test_responses: Mutex::new(VecDeque::new()),
-        #[cfg(all(test, feature = "ssh-device"))]
-        playback_worker_test_operations: Mutex::new(Vec::new()),
         #[cfg(feature = "ssh-device")]
         ssh_device: Arc::new(voice_desktop_common::ssh_device::SshDeviceManager::default()),
         #[cfg(feature = "ssh-device")]
@@ -10636,9 +9013,13 @@ fn run() -> Result<(), String> {
         #[cfg(feature = "ssh-device")]
         device_terminal: voice_desktop_common::device_terminal::DeviceTerminalManager::default(),
         #[cfg(feature = "ssh-device")]
+        screen_observation: voice_desktop_common::observation_client::ObservationManager::default(),
+        #[cfg(feature = "ssh-device")]
         remote_task_channel: Mutex::new(None),
         #[cfg(feature = "ssh-device")]
         remote_task_channel_starting: AtomicBool::new(false),
+        #[cfg(feature = "ssh-device")]
+        remote_channel_transition: tokio::sync::Mutex::new(()),
         #[cfg(feature = "ssh-device")]
         remote_task_channel_error: Mutex::new(None),
         #[cfg(feature = "ssh-device")]
@@ -10766,6 +9147,12 @@ fn run() -> Result<(), String> {
             let maintenance=build_state.context().map(|context|voice_desktop_common::component_maintenance::pending_repairs(&context).map(|pending|pending||context.install.join("tmp/native-install.json").exists())).transpose().map_err(std::io::Error::other)?.unwrap_or(false);
             create_window(app.handle(),build_state.clone(),maintenance).map_err(std::io::Error::other)?;
             if build_state.mode == FrontendMode::Product {
+                let warm = build_state.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    if let Err(error) = warm.screen_capture.prepare() {
+                        eprintln!("截图编码器后台预热失败，按需捕获仍可重试：{error}");
+                    }
+                });
                 app.add_capability(floating_capability(REMOTE_STATIC_PRODUCT_ORIGIN, 0).to_string())?;
                 app.add_capability(floating_display_capability(REMOTE_STATIC_PRODUCT_ORIGIN, 0).to_string())?;
             }
@@ -10889,6 +9276,22 @@ fn main() {
         };
         std::process::exit(code);
     }
+    #[cfg(all(windows, feature = "ssh-device"))]
+    if std::env::args().nth(1).as_deref() == Some("--screen-capture") {
+        if let Err(error) = voice_desktop_common::native_screen::capture_command(&std::env::args().skip(2).collect::<Vec<_>>()) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(all(windows, feature = "ssh-device"))]
+    if let Some(result) = voice_desktop_common::observation_client::dispatch() {
+        if let Err(error) = result {
+            eprintln!("持续观察工作进程失败：{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Some(result) = voice_desktop_common::device_worker::dispatch() {
         let code = match result {
             Ok(()) => 0,
@@ -10962,6 +9365,7 @@ mod tests {
     #[cfg(feature = "ssh-device")]
     #[test]
     fn dsh_approval_decision_is_a_fixed_remote_business_operation() {
+        assert!(remote_business_operation_allowed("approval.decide"));
         assert!(remote_business_operation_allowed("dsh.approval.decide"));
         assert!(!remote_business_operation_allowed("dsh.approval.execute"));
         assert!(!remote_business_operation_allowed(
@@ -11336,148 +9740,6 @@ mod tests {
 
     #[cfg(all(feature = "ssh-device", feature = "native-audio"))]
     #[test]
-    fn remote_capture_opus_encoder_preserves_twenty_millisecond_frame_metadata() {
-        use super::encode_worker_media_frame_with_codec;
-        use voice_desktop_common::{
-            device_protocol::{decode_frame, AudioCodec},
-            native_opus::{OpusDecoder, OpusEncoder},
-        };
-
-        let make_frame = |sequence: u64| {
-            let pcm_le_bytes = (0..320_u64)
-                .flat_map(|index| {
-                    let sample = (8_000.0_f64
-                        * (2.0 * std::f64::consts::PI * 330.0 * (sequence * 320 + index) as f64
-                            / 16_000.0)
-                            .sin()) as i16;
-                    sample.to_le_bytes()
-                })
-                .map(u8::from)
-                .collect::<Vec<_>>();
-            serde_json::json!({
-                "sequence":sequence,
-                "start_sample":sequence * 320,
-                "device_time_us":(sequence + 1) * 20_000,
-                "discontinuity_before":false,
-                "pcm_le_bytes":pcm_le_bytes,
-                "audio_processing":{
-                    "state":"ready", "near_end_voice":false,
-                    "protected_interruption_available":true, "reverse_generation":4, "error":null,
-                    "fields":{"state":"AEC、降噪与 VAD 健康状态",
-                        "near_end_voice":"近端 VAD 判断汇总",
-                        "protected_interruption_available":"是否允许受保护打断",
-                        "reverse_generation":"播放参考格式代次", "error":"前处理故障摘要"}
-                },
-            })
-        };
-
-        let mut encoder = OpusEncoder::new(16_000, None).unwrap();
-        let mut decoder = OpusDecoder::new(16_000).unwrap();
-        assert!(encoder.lookahead_samples() > 0);
-        for sequence in 0..8_u64 {
-            let bytes = encode_worker_media_frame_with_codec(
-                "device-a",
-                "core-a",
-                "media-a",
-                2,
-                3,
-                4,
-                &make_frame(sequence),
-                AudioCodec::Opus,
-                Some(&mut encoder),
-            )
-            .unwrap();
-            let (header, packet) = decode_frame(&bytes).unwrap();
-            assert_eq!(header.audio_codec, AudioCodec::Opus);
-            assert_eq!(header.sequence, sequence);
-            assert_eq!(header.start_sample, sequence * 320);
-            assert_eq!(header.sample_count, 320);
-            assert_eq!(header.audio_processing.reverse_generation, 4);
-            assert_eq!(header.audio_processing.near_end_voice.0, Some(false));
-            assert!(!packet.is_empty() && packet.len() <= 1275);
-            assert_eq!(decoder.decode(packet).unwrap().len(), 320);
-        }
-
-        assert!(encode_worker_media_frame_with_codec(
-            "device-a",
-            "core-a",
-            "media-a",
-            2,
-            3,
-            4,
-            &make_frame(8),
-            AudioCodec::Opus,
-            None,
-        )
-        .is_err());
-    }
-
-    #[cfg(feature = "ssh-device")]
-    #[test]
-    fn remote_capture_media_encoder_requires_valid_same_frame_processing_metadata() {
-        use super::encode_worker_media_frame;
-        use voice_desktop_common::device_protocol::{decode_frame, AudioCodec};
-
-        let frame = |processing: serde_json::Value| {
-            serde_json::json!({
-                "sequence":0, "start_sample":0, "device_time_us":20_000,
-                "discontinuity_before":false, "pcm_le_bytes":vec![0_u8; 640],
-                "audio_processing":processing,
-            })
-        };
-        let healthy = serde_json::json!({
-            "state":"ready", "near_end_voice":true, "protected_interruption_available":true,
-            "reverse_generation":7, "error":null,
-            "fields":{"state":"AEC 与降噪健康状态", "near_end_voice":"近端语音结论",
-                "protected_interruption_available":"受保护打断资格",
-                "reverse_generation":"反向参考代次", "error":"前处理错误摘要"}
-        });
-        let bytes =
-            encode_worker_media_frame("device-a", "core-a", "stream-a", 1, 2, 3, &frame(healthy))
-                .unwrap();
-        let (header, _) = decode_frame(&bytes).unwrap();
-        assert_eq!(header.audio_codec, AudioCodec::Pcm);
-        assert_eq!(header.audio_processing.reverse_generation, 7);
-        assert_eq!(header.audio_processing.near_end_voice.0, Some(true));
-
-        let missing_field = serde_json::json!({
-            "state":"ready", "protected_interruption_available":true,
-            "reverse_generation":7, "error":null,
-            "fields":{"state":"AEC 状态", "near_end_voice":"近端语音",
-                "protected_interruption_available":"打断保护", "reverse_generation":"参考代次",
-                "error":"故障摘要"}
-        });
-        assert!(encode_worker_media_frame(
-            "device-a",
-            "core-a",
-            "stream-a",
-            1,
-            2,
-            3,
-            &frame(missing_field),
-        )
-        .is_err());
-        let invalid_health = serde_json::json!({
-            "state":"degraded", "near_end_voice":null, "protected_interruption_available":true,
-            "reverse_generation":7, "error":"处理器降级",
-            "fields":{"state":"AEC 状态", "near_end_voice":"近端语音",
-                "protected_interruption_available":"打断保护", "reverse_generation":"参考代次",
-                "error":"故障摘要"}
-        });
-        assert!(encode_worker_media_frame(
-            "device-a",
-            "core-a",
-            "stream-a",
-            1,
-            2,
-            3,
-            &frame(invalid_health),
-        )
-        .is_err());
-    }
-
-    #[cfg(all(feature = "ssh-device", feature = "native-audio"))]
-    #[test]
     fn opus_uplink_worker_keeps_the_stateful_encoder_on_its_owned_thread() {
         use super::OpusEncoderWorker;
         use voice_desktop_common::native_opus::{OpusDecoder, OpusEncoder};
@@ -11504,7 +9766,8 @@ mod tests {
                         sample.to_le_bytes()
                     })
                     .collect::<Vec<_>>();
-                let packet = worker.encode(pcm).await.unwrap();
+                let (packet, source_pcm_all_zero) = worker.encode(pcm).await.unwrap();
+                assert!(!source_pcm_all_zero);
                 total_decoded_samples += decoder.decode(&packet).unwrap().len();
             }
             assert_eq!(total_decoded_samples, 8 * 320);
@@ -11543,9 +9806,8 @@ mod tests {
     }
 
     #[cfg(feature = "ssh-device")]
-    fn replacement_test_desktop(responses: Vec<serde_json::Value>) -> Arc<super::Desktop> {
+    pub(super) fn replacement_test_desktop() -> Arc<super::Desktop> {
         replacement_test_desktop_with_manager(
-            responses,
             voice_desktop_common::ssh_device::SshDeviceManager::default(),
         )
     }
@@ -11559,7 +9821,7 @@ mod tests {
             .join(format!("native-connection-notice-{}", voice_desktop_common::workspace::new_id()));
         std::fs::create_dir_all(&root).unwrap();
         let data = root.join("data");
-        let desktop = replacement_test_desktop(Vec::new());
+        let desktop = replacement_test_desktop();
         *desktop.context.lock().unwrap() = Some(voice_desktop_common::LaunchContext {
             channel: voice_desktop_common::LaunchChannel::Product, workspace_id: "notice-test".into(),
             install: root.clone(), program: root.clone(), data: data.clone(), python: root.join("missing-python.exe"),
@@ -11609,7 +9871,6 @@ mod tests {
 
     #[cfg(feature = "ssh-device")]
     fn replacement_test_desktop_with_manager(
-        responses: Vec<serde_json::Value>,
         ssh_device: voice_desktop_common::ssh_device::SshDeviceManager,
     ) -> Arc<super::Desktop> {
         Arc::new(super::Desktop {
@@ -11624,11 +9885,14 @@ mod tests {
             development: false,
             instance_identifier: "replacement-test".into(),
             service: std::sync::Mutex::new(None),
+            #[cfg(feature = "ssh-device")]
+            media_receipt_journal: std::sync::Mutex::new(None),
             device_worker: std::sync::Mutex::new(None),
             #[cfg(feature = "ssh-device")]
+            window_capture: Default::default(),
+            screen_capture: Default::default(),
+            #[cfg(feature = "ssh-device")]
             remote_desktop_helper: std::sync::Mutex::new(None),
-            playback_worker_test_responses: std::sync::Mutex::new(responses.into()),
-            playback_worker_test_operations: std::sync::Mutex::new(Vec::new()),
             ssh_device: std::sync::Arc::new(ssh_device),
             pairing_window: std::sync::Mutex::new(None),
             pairing_listener: tokio::sync::Mutex::new(None),
@@ -11643,8 +9907,10 @@ mod tests {
             discovery_search_expires_at_ms: std::sync::atomic::AtomicU64::new(0),
             device_terminal: voice_desktop_common::device_terminal::DeviceTerminalManager::default(
             ),
+            screen_observation: voice_desktop_common::observation_client::ObservationManager::default(),
             remote_task_channel: std::sync::Mutex::new(None),
             remote_task_channel_starting: AtomicBool::new(false),
+            remote_channel_transition: tokio::sync::Mutex::new(()),
             remote_task_channel_error: std::sync::Mutex::new(None),
             remote_media_channel: std::sync::Mutex::new(None),
             remote_media_channel_starting: AtomicBool::new(false),
@@ -11978,181 +10244,6 @@ mod tests {
 
     #[cfg(feature = "ssh-device")]
     #[test]
-    fn tauri_replacement_handler_executes_real_tasks_over_a_pinned_ssh_channel() {
-        use russh::keys::ssh_key::LineEnding;
-        use russh::keys::{Algorithm, PrivateKey};
-        use std::collections::HashMap;
-        use std::sync::atomic::AtomicUsize;
-        use voice_desktop_common::{
-            ssh_device::{RemoteDeviceTaskResult, SshDeviceTarget},
-            wasapi_render::PlaybackReplacementProgress,
-        };
-
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let product_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
-            let product_key_text = product_key.to_openssh(LineEnding::LF).unwrap();
-            let public_key = product_key.public_key().to_openssh().unwrap();
-            let gateway = TauriTestPythonGateway::start(&public_key).await;
-            let tunnel = TauriTestSshTunnel::start(
-                std::net::SocketAddr::from(([127, 0, 0, 1], gateway.gateway_port)),
-            ).await;
-            let login_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
-            let login_key_text = login_key.to_openssh(LineEnding::LF).unwrap();
-            let target = SshDeviceTarget {
-                address: "127.0.0.1".into(),
-                port: tunnel.port,
-                username: "test-device".into(),
-                host_key_sha256: tunnel.host_key_sha256.clone(),
-                gateway_port: gateway.gateway_port,
-            };
-            let manager = voice_desktop_common::ssh_device::SshDeviceManager::default();
-            manager.connect_with_test_credentials(
-                "test-device", target, &product_key_text, &login_key_text, Duration::from_secs(10),
-            ).await.expect("Tauri 测试客户端应通过 SSH 固定主机指纹并连接产品网关");
-            let lease = manager.open_remote_device_session_with_capabilities(
-                vec!["audio_stream".into()], Duration::from_secs(10),
-            ).await.expect("Python 产品网关应登记当前设备会话");
-            assert_eq!(lease.device_id, "test-device");
-            assert_eq!(lease.connection_generation, 1);
-            assert_eq!(lease.executor_generation, 1);
-
-            let management_request_id = "a".repeat(32);
-            let management = manager.post_json("/v1/management", &serde_json::json!({
-                "protocol_version":1,
-                "request_id":management_request_id,
-                "target_host_id":"test-host",
-                "session_generation":lease.connection_generation,
-                "operation":"product.snapshot",
-                "arguments":{},
-                "fields":{
-                    "protocol_version":"远程管理协议版本",
-                    "request_id":"唯一操作编号",
-                    "target_host_id":"目标服务端设备编号",
-                    "session_generation":"当前管理会话代次",
-                    "operation":"固定业务操作编号",
-                    "arguments":"类型化操作参数",
-                },
-            }), Duration::from_secs(10)).await
-                .expect("固定 SSH 通道应把远程产品读取送到服务端业务处理器");
-            assert_eq!(management.status, 200);
-            assert_eq!(management.body["request_id"], "a".repeat(32));
-            assert_eq!(management.body["target_host_id"], "test-host");
-            assert_eq!(management.body["session_generation"], lease.connection_generation);
-            assert_eq!(management.body["operation"], "product.snapshot");
-            assert_eq!(management.body["status"], 200);
-            assert!(management.body["body"]["settings"].is_object());
-
-            let mut events = std::collections::BTreeMap::new();
-            events.insert("cancel_accepted".into(), 9_000_000);
-            events.insert("old_audio_silenced".into(), 9_240_000);
-            let completed_progress = PlaybackReplacementProgress {
-                replacement_id:"replace-a".into(), old_playback_key:"speech-old".into(),
-                successor_playback_key:Some("speech-new".into()), reason:Some("early_handoff".into()),
-                started_device_time_us:9_000_000, finished_device_time_us:Some(9_240_000),
-                finished_output_estimated_ms:Some(400), events_device_time_us:events,
-                attenuated_range_ms:[120,300], done:true,
-            };
-            let prepared_progress = PlaybackReplacementProgress {
-                reason:None, finished_device_time_us:None, finished_output_estimated_ms:None,
-                events_device_time_us:std::collections::BTreeMap::from([("cancel_accepted".into(), 9_000_000)]),
-                attenuated_range_ms:[120,500], done:false,
-                ..completed_progress.clone()
-            };
-            let prepared_snapshot = serde_json::json!({
-                "enqueued_ms":500,"played_ms":200,"buffered_ms":300,
-                "output_estimated_ms":200,"started":true,"device_time_us":9_000_000,
-            });
-            let final_snapshot = serde_json::json!({
-                "enqueued_ms":800,"played_ms":400,"buffered_ms":40,
-                "output_estimated_ms":400,"started":true,"device_time_us":9_240_000,
-            });
-            let desktop = replacement_test_desktop_with_manager(vec![
-                serde_json::json!({"ok":true,"state":"ready","data":{
-                    "replacement":prepared_progress,"snapshot":prepared_snapshot,
-                }}),
-                serde_json::json!({"ok":true,"state":"ready","data":{"bound":true}}),
-                serde_json::json!({"ok":true,"state":"ready","data":{"replacement":{
-                    "replacement_id":"replace-a","old_playback_key":"speech-old",
-                    "successor_playback_key":"speech-new","reason":"early_handoff",
-                    "started_device_time_us":9_000_000,"finished_device_time_us":9_240_000,
-                    "finished_output_estimated_ms":400,
-                    "events_device_time_us":{"cancel_accepted":9_000_000,"old_audio_silenced":9_240_000},
-                    "attenuated_range_ms":[120,300],"done":true,
-                }}}),
-                serde_json::json!({"snapshot":final_snapshot}),
-            ], manager);
-            {
-                let mut control = desktop.remote_playback_control.lock().await;
-                *control = super::RemotePlaybackControlState {
-                    device_id:Some(lease.device_id.clone()),
-                    core_session_id:Some(lease.core_session_id.clone()),
-                    connection_generation:lease.connection_generation,
-                    executor_generation:lease.executor_generation,
-                    interaction_generation:4,
-                    active_key:Some("speech-old".into()),
-                    baselines:HashMap::from([("speech-old".into(), super::PlaybackSnapshotBaseline {
-                        enqueued_ms:100, played_ms:80, output_estimated_ms:100, isolated:true,
-                    })]),
-                    samples:HashMap::from([("speech-old".into(), (16_000, 8_000))]),
-                    ..super::RemotePlaybackControlState::default()
-                };
-            }
-            let (dispatch_status, dispatch_body) = gateway.request("POST", "/__test__/dispatch-replacement").await;
-            assert_eq!(dispatch_status, 200, "{dispatch_body}");
-
-            let stop = Arc::new(AtomicBool::new(false));
-            let execute_stop = stop.clone();
-            let execute_count = Arc::new(AtomicUsize::new(0));
-            let execute_count_ref = execute_count.clone();
-            let execute_state = desktop.clone();
-            desktop.ssh_device.run_remote_device_task_channel_for_lease(
-                lease, stop, move |task| {
-                    let state = execute_state.clone();
-                    let stop = execute_stop.clone();
-                    let count = execute_count_ref.clone();
-                    async move {
-                        assert_eq!(task.device_id, "test-device");
-                        assert_eq!(task.connection_generation, 1);
-                        assert_eq!(task.executor_generation, 1);
-                        let finish = task.operation == "playback.wait_replacement";
-                        count.fetch_add(1, Ordering::AcqRel);
-                        let result = super::execute_remote_device_task(state, task).await?;
-                        if finish { stop.store(true, Ordering::Release); }
-                        Ok::<RemoteDeviceTaskResult, String>(result)
-                    }
-                },
-            ).await.expect("Tauri 实际设备任务分派器应经 SSH 轮询、执行并提交原任务回执");
-            assert_eq!(execute_count.load(Ordering::Acquire), 3);
-            assert_eq!(*desktop.playback_worker_test_operations.lock().unwrap(), vec![
-                "prepare_replacement","bind_replacement","replacement_status","playback_snapshot",
-            ]);
-            desktop.ssh_device.disconnect().await.unwrap();
-            tunnel.shutdown().await;
-
-            let status = loop {
-                let (status, body) = gateway.request("GET", "/__test__/replacement-status").await;
-                if status != 202 { break (status, body); }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            };
-            assert_eq!(status.0, 200, "{}", status.1);
-            assert_eq!(status.1["state"], "succeeded");
-            assert_eq!(status.1["replacement"]["bound"], true);
-            let replacement_id = status.1["replacement"]["ticket"]["replacement_id"].as_str().unwrap();
-            assert_eq!(status.1["replacement"]["result"]["replacement_id"], replacement_id);
-            assert_eq!(status.1["replacement"]["result"]["reason"], "early_handoff");
-            assert_eq!(status.1["replacement"]["result"]["snapshot"]["playback_key"], "speech-old");
-            assert_eq!(status.1["replacement"]["result"]["snapshot"]["buffered_ms"], 0);
-            gateway.shutdown().await;
-        });
-    }
-
-    #[cfg(feature = "ssh-device")]
-    #[test]
     fn tauri_task_result_survives_disconnect_and_reconciles_without_reexecution() {
         use russh::keys::ssh_key::LineEnding;
         use russh::keys::{Algorithm, PrivateKey};
@@ -12197,27 +10288,15 @@ mod tests {
                 .expect("Tauri 回执恢复客户端应验证 SSH 主机指纹");
             let first_lease = manager
                 .open_remote_device_session_with_capabilities(
-                    vec!["audio_stream".into()],
+                    vec!["desktop_control".into()],
                     Duration::from_secs(10),
                 )
                 .await
                 .unwrap();
-            let desktop = replacement_test_desktop_with_manager(Vec::new(), manager);
-            {
-                let mut control = desktop.remote_playback_control.lock().await;
-                *control = super::RemotePlaybackControlState {
-                    device_id: Some(first_lease.device_id.clone()),
-                    core_session_id: Some(first_lease.core_session_id.clone()),
-                    connection_generation: first_lease.connection_generation,
-                    executor_generation: first_lease.executor_generation,
-                    active_key: Some("speech-reconcile-e2e".into()),
-                    paused: true,
-                    ..super::RemotePlaybackControlState::default()
-                };
-            }
+            let desktop = replacement_test_desktop_with_manager(manager);
 
             let (dispatch_status, dispatch_body) = gateway
-                .request("POST", "/__test__/dispatch-receipt-reconciliation")
+                .request("POST", "/__test__/dispatch-file-receipt-reconciliation")
                 .await;
             assert_eq!(dispatch_status, 200, "{dispatch_body}");
             let task = loop {
@@ -12230,11 +10309,17 @@ mod tests {
                     break task;
                 }
             };
+            assert_eq!(task.operation,"file.stat");
+            let mut unsupported=task.clone();
+            unsupported.operation="unregistered-operation".into();
+            assert!(super::execute_remote_device_task(desktop.clone(),unsupported).await.is_err());
+
             let outcome = super::execute_remote_device_task(desktop.clone(), task.clone())
                 .await
                 .unwrap();
             assert!(outcome.succeeded);
-            assert_eq!(outcome.result["paused"], true);
+            assert_eq!(outcome.result["name"],"receipt-probe.txt");
+            assert_eq!(outcome.result["bytes"],9);
 
             let journal_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../../../.local/tmp")
@@ -12275,7 +10360,7 @@ mod tests {
             let second_lease = desktop
                 .ssh_device
                 .open_remote_device_session_with_capabilities(
-                    vec!["audio_stream".into()],
+                    vec!["desktop_control".into()],
                     Duration::from_secs(10),
                 )
                 .await
@@ -12304,7 +10389,8 @@ mod tests {
                 .await;
             assert_eq!(status, 200, "{settled}");
             assert_eq!(settled["state"], "succeeded");
-            assert_eq!(settled["result"]["paused"], true);
+            assert_eq!(settled["result"],outcome.result);
+            assert_eq!(settled["result"]["bytes"],9);
             desktop.ssh_device.disconnect().await.unwrap();
             tunnel.shutdown().await;
             gateway.shutdown().await;
@@ -12365,7 +10451,7 @@ mod tests {
                     voice_desktop_common::workspace::new_id()
                 ));
             let journal = DeviceTaskReceiptJournal::new(journal_root.clone());
-            let outcome = RemoteDeviceTaskResult {
+            let outcome = RemoteDeviceTaskResult { material: None,
                 succeeded: true,
                 result: serde_json::json!({"ok":true}),
             };
@@ -12381,7 +10467,7 @@ mod tests {
                             connection_generation: 1,
                             executor_generation: 1,
                             sequence,
-                            operation: "playback.stop_and_snapshot".into(),
+                            operation: "notify".into(),
                             arguments: serde_json::json!({}),
                         },
                         &outcome,
@@ -12710,8 +10796,11 @@ mod tests {
                 let owned = tauri::ipc::Origin::Remote {
                     url: tauri::Url::parse("http://127.0.0.1:45001/").unwrap(),
                 };
+                // 入站与配对也只随设备连接功能登记，最小构建必须拒绝这些页面命令。
+                let requires_device_connection = ["device_ssh_", "device_inbound_", "device_pairing_"]
+                    .iter().any(|&prefix| command.starts_with(prefix));
                 let remote_product_allowed = mode == FrontendMode::Product
-                    && (!command.starts_with("device_ssh_") || cfg!(feature = "ssh-device"));
+                    && (!requires_device_connection || cfg!(feature = "ssh-device"));
                 let mode_name = if mode == FrontendMode::Product {
                     "Product"
                 } else {
@@ -13122,1653 +11211,486 @@ mod tests {
     }
 
     #[cfg(feature = "ssh-device")]
-    #[test]
-    fn remote_playback_worker_adapter_starts_snapshots_and_queues_in_order() {
-        use super::{
-            enqueue_remote_playback_to_worker, PlaybackSnapshotBaseline, PlaybackSnapshotView,
-            RemotePlaybackControlState, MAX_REMOTE_PLAYBACK_KEYS,
+    #[tokio::test]
+    async fn native_downlink_routes_twenty_frame_window_and_urgent_control_while_audio_owner_waits() {
+        use super::{native_downlink,MediaReadEvent,RemotePlaybackControlState,ClientTtsPlaybackLedger};
+        use voice_desktop_common::{device_protocol::{PlaybackMediaHeader,AudioCodec,MEDIA_PROTOCOL_VERSION,encode_playback_frame},ssh_device::SshMediaMessage};
+        let state=replacement_test_desktop();
+        let identity=super::client_tts_relay::MediaIdentity {device_id:"device-a".into(),core_session_id:"core-a".into(),
+            connection_generation:2,executor_generation:3,interaction_generation:4,stream_id:"media-a".into()};
+        *state.remote_playback_control.lock().await=RemotePlaybackControlState {
+            stream_id:Some(identity.stream_id.clone()),device_id:Some(identity.device_id.clone()),core_session_id:Some(identity.core_session_id.clone()),
+            connection_generation:2,executor_generation:3,interaction_generation:4,
+            client_tts:std::collections::HashMap::from([("not-started".into(),ClientTtsPlaybackLedger {sample_rate:16_000,accepted_samples:0,played_samples:0,
+                })]),
+            ..Default::default()
         };
-        use std::collections::HashMap;
-        use std::sync::atomic::AtomicUsize;
-        use std::sync::{Arc, Mutex};
-        use voice_desktop_common::device_protocol::PlaybackMediaHeader;
-
-        let header = |sequence, start_sample| PlaybackMediaHeader {
-            protocol_version: voice_desktop_common::device_protocol::MEDIA_PROTOCOL_VERSION,
-            direction: "playback".into(),
-            device_id: "device-a".into(),
-            delivery_device_id: "device-a".into(),
-            core_session_id: "core-a".into(),
-            connection_generation: 2,
-            executor_generation: 3,
-            interaction_generation: 4,
-            stream_id: "media-a".into(),
-            playback_key: "speech-a".into(),
-            sequence,
-            start_sample,
-            sample_count: 320,
-            sample_rate: 16_000,
-            host_send_time_us: 100 + sequence,
-            audio_codec: voice_desktop_common::device_protocol::AudioCodec::Pcm,
+        let (audio,mut pending_audio)=tokio::sync::mpsc::channel(native_downlink::AUDIO_FRAMES+native_downlink::CONTROL_MARKERS);
+        let (controls,mut pending_controls)=tokio::sync::mpsc::channel(16);
+        let (writer,mut replies)=tokio::sync::mpsc::channel(6);
+        let budget=Arc::new(tokio::sync::Semaphore::new(20));
+        let scope=state.remote_playback_control.lock().await.media_owner.0.clone();
+        let router=native_downlink::Router {state:state.clone(),identity:identity.clone(),scope,audio,controls,writer,
+            audio_budget:budget.clone(),control_budget:Arc::new(tokio::sync::Semaphore::new(16))};
+        let frame=|sequence| {
+            let header=PlaybackMediaHeader {protocol_version:MEDIA_PROTOCOL_VERSION,direction:"playback".into(),device_id:identity.device_id.clone(),
+                delivery_device_id:identity.device_id.clone(),core_session_id:identity.core_session_id.clone(),connection_generation:2,executor_generation:3,
+                interaction_generation:4,stream_id:identity.stream_id.clone(),playback_key:"host-key".into(),sequence,start_sample:sequence*320,
+                sample_count:320,sample_rate:16_000,host_send_time_us:1,audio_codec:AudioCodec::Pcm};
+            SshMediaMessage::Binary(encode_playback_frame(&header,&[0;640]).unwrap())
         };
-        let mut control = RemotePlaybackControlState {
-            device_id: Some("device-a".into()),
-            core_session_id: Some("core-a".into()),
-            connection_generation: 2,
-            executor_generation: 3,
-            interaction_generation: 4,
-            ..RemotePlaybackControlState::default()
-        };
-        let mut baselines: HashMap<String, PlaybackSnapshotBaseline> = HashMap::new();
-        let mut started = false;
-        let starts = Arc::new(AtomicUsize::new(0));
-        let snapshots = Arc::new(AtomicUsize::new(0));
-        let enqueued = Arc::new(Mutex::new(Vec::<(String, u32, Vec<u8>)>::new()));
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-
-        for (sequence, start_sample) in [(0, 0), (1, 320)] {
-            let start_count = starts.clone();
-            let snapshot_count = snapshots.clone();
-            let enqueue_rows = enqueued.clone();
-            runtime
-                .block_on(enqueue_remote_playback_to_worker(
-                    &mut control,
-                    &mut baselines,
-                    &mut started,
-                    &header(sequence, start_sample),
-                    16_000,
-                    vec![sequence as u8; 640],
-                    move || async move {
-                        start_count.fetch_add(1, Ordering::AcqRel);
-                        Ok(())
-                    },
-                    move || async move {
-                        snapshot_count.fetch_add(1, Ordering::AcqRel);
-                        Ok(PlaybackSnapshotView {
-                            enqueued_ms: 40,
-                            played_ms: 40,
-                            buffered_ms: 0,
-                            output_estimated_ms: 40,
-                            started: true,
-                            device_time_us: 9_000_000,
-                        })
-                    },
-                    move |playback_key, sample_rate, pcm| async move {
-                        enqueue_rows
-                            .lock()
-                            .unwrap()
-                            .push((playback_key, sample_rate, pcm));
-                        Ok(())
-                    },
-                ))
-                .unwrap();
-        }
-
-        assert!(started);
-        assert_eq!(starts.load(Ordering::Acquire), 1);
-        assert_eq!(snapshots.load(Ordering::Acquire), 1);
-        assert_eq!(baselines["speech-a"].isolated, true);
-        assert_eq!(control.samples["speech-a"], (16_000, 640));
-        assert_eq!(control.active_key.as_deref(), Some("speech-a"));
-        let rows = enqueued.lock().unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0], ("speech-a".into(), 16_000, vec![0; 640]));
-        assert_eq!(rows[1], ("speech-a".into(), 16_000, vec![1; 640]));
-
-        for index in 0..(MAX_REMOTE_PLAYBACK_KEYS - control.samples.len()) {
-            control
-                .samples
-                .insert(format!("unsettled-{index}"), (16_000, 320));
-        }
-        assert_eq!(control.samples.len(), MAX_REMOTE_PLAYBACK_KEYS);
-        let mut over_capacity = header(2, 640);
-        over_capacity.playback_key = "speech-over-capacity".into();
-        let rejected_calls = Arc::new(AtomicUsize::new(0));
-        let start_count = rejected_calls.clone();
-        let snapshot_count = rejected_calls.clone();
-        let enqueue_count = rejected_calls.clone();
-        let rejected = runtime.block_on(enqueue_remote_playback_to_worker(
-            &mut control,
-            &mut baselines,
-            &mut started,
-            &over_capacity,
-            16_000,
-            vec![2; 640],
-            move || async move {
-                start_count.fetch_add(1, Ordering::AcqRel);
-                Ok(())
-            },
-            move || async move {
-                snapshot_count.fetch_add(1, Ordering::AcqRel);
-                Ok(PlaybackSnapshotView {
-                    enqueued_ms: 40,
-                    played_ms: 40,
-                    buffered_ms: 0,
-                    output_estimated_ms: 40,
-                    started: true,
-                    device_time_us: 9_000_000,
-                })
-            },
-            move |_, _, _| async move {
-                enqueue_count.fetch_add(1, Ordering::AcqRel);
-                Ok(())
-            },
-        ));
-        assert!(rejected.unwrap_err().contains("播放键达到上限"));
-        assert_eq!(rejected_calls.load(Ordering::Acquire), 0);
-        assert!(!control.samples.contains_key("speech-over-capacity"));
+        router.receive(frame(0)).await.unwrap();
+        let first=pending_audio.recv().await.unwrap(); // One physical owner waits for its slow start, retaining its original slot.
+        for sequence in 1..20 { router.receive(frame(sequence)).await.unwrap(); }
+        assert_eq!(budget.available_permits(),0);
+        router.receive(SshMediaMessage::Text(serde_json::json!({"type":"media.playback.finish","playback_key":"host-key"}).to_string())).await.unwrap();
+        router.receive(SshMediaMessage::Text(serde_json::json!({"type":"media.tts.request"}).to_string())).await.unwrap();
+        assert!(matches!(pending_controls.try_recv().unwrap(),MediaReadEvent::Control {value,..} if value["type"]=="media.tts.request"));
+        let command=serde_json::json!({"type":"media.playback.command","protocol_version":MEDIA_PROTOCOL_VERSION,
+            "device_id":identity.device_id,"core_session_id":identity.core_session_id,"connection_generation":2,"executor_generation":3,
+            "interaction_generation":4,"stream_id":identity.stream_id,"command_id":"cancel-unstarted","operation":"stop",
+            "playback_key":"not-started","successor_playback_key":null,"fade_ms":0});
+        tokio::time::timeout(std::time::Duration::from_millis(200),router.receive(SshMediaMessage::Text(command.to_string()))).await.unwrap().unwrap();
+        assert!(state.remote_playback_control.lock().await.replaced_keys.contains("not-started"));
+        assert!(router.receive(frame(20)).await.unwrap_err().contains("400"));
+        let _=tokio::time::timeout(std::time::Duration::from_secs(1),replies.recv()).await.unwrap().unwrap();
+        drop(first);
+        for sequence in 1..20 { assert!(matches!(pending_audio.recv().await.unwrap(),native_downlink::Input::Frame {header,..} if header.sequence==sequence)); }
+        assert!(matches!(pending_audio.recv().await.unwrap(),native_downlink::Input::Finish {..}));
+        assert_eq!(budget.available_permits(),20);
     }
 
     #[cfg(feature = "ssh-device")]
-    #[test]
-    fn remote_playback_frame_injected_endpoint_queues_and_emits_receipts() {
-        use super::{
-            process_remote_playback_frame_for_lease, remote_playback_progress_value,
-            PlaybackSnapshotBaseline, PlaybackSnapshotView, RemotePlaybackControlState,
-            RemotePlaybackFrameOutcome,
+    #[tokio::test]
+    async fn native_downlink_old_admission_and_same_generation_stream_cannot_commit_into_successor() {
+        let state=replacement_test_desktop();
+        let old=super::client_tts_relay::MediaIdentity {device_id:"device-a".into(),core_session_id:"core-a".into(),
+            connection_generation:2,executor_generation:3,interaction_generation:4,stream_id:"old-stream".into()};
+        let prior={
+            let mut control=state.remote_playback_control.lock().await;
+            *control=super::RemotePlaybackControlState {stream_id:Some(old.stream_id.clone()),device_id:Some(old.device_id.clone()),core_session_id:Some(old.core_session_id.clone()),
+                connection_generation:2,executor_generation:3,interaction_generation:4,..Default::default()};
+            let token=control.admission("old-key");
+            super::remember_remote_replaced_key(&mut control,"old-key");
+            let next=control.admission("next-key");control.active_key=Some("next-key".into());
+            assert!(!control.admits("old-key",&token));assert!(control.admits("next-key",&next));
+            control.revoke_all_admissions();control.stream_id=Some("new-stream".into());
+            assert!(!control.admits("next-key",&next));
+            token
         };
-        use std::collections::HashMap;
-        use std::sync::atomic::AtomicUsize;
-        use std::sync::{Arc, Mutex};
-        use voice_desktop_common::device_protocol::{encode_playback_frame, PlaybackMediaHeader};
-
-        let header = PlaybackMediaHeader {
-            protocol_version: voice_desktop_common::device_protocol::MEDIA_PROTOCOL_VERSION,
-            direction: "playback".into(),
-            device_id: "device-a".into(),
-            delivery_device_id: "device-a".into(),
-            core_session_id: "core-a".into(),
-            connection_generation: 2,
-            executor_generation: 3,
-            interaction_generation: 4,
-            stream_id: "media-a".into(),
-            playback_key: "speech-a".into(),
-            sequence: 0,
-            start_sample: 0,
-            sample_count: 320,
-            sample_rate: 16_000,
-            host_send_time_us: 100,
-            audio_codec: voice_desktop_common::device_protocol::AudioCodec::Pcm,
-        };
-        let pcm = vec![7_u8; 640];
-        let bytes = encode_playback_frame(&header, &pcm).unwrap();
-        let mut control = RemotePlaybackControlState {
-            device_id: Some("device-a".into()),
-            core_session_id: Some("core-a".into()),
-            connection_generation: 2,
-            executor_generation: 3,
-            interaction_generation: 4,
-            ..RemotePlaybackControlState::default()
-        };
-        let mut next_sequence = 0;
-        let mut sample_positions = HashMap::new();
-        let mut latest_sequences = HashMap::new();
-        let mut baselines: HashMap<String, PlaybackSnapshotBaseline> = HashMap::new();
-        let mut started = false;
-        let starts = Arc::new(AtomicUsize::new(0));
-        let snapshots = Arc::new(AtomicUsize::new(0));
-        let enqueued = Arc::new(Mutex::new(Vec::<(String, u32, Vec<u8>)>::new()));
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-
-        let start_count = starts.clone();
-        let snapshot_count = snapshots.clone();
-        let enqueue_rows = enqueued.clone();
-        let outcome = runtime
-            .block_on(process_remote_playback_frame_for_lease(
-                &bytes,
-                "device-a",
-                "core-a",
-                "media-a",
-                2,
-                3,
-                4,
-                &mut next_sequence,
-                &mut sample_positions,
-                &mut latest_sequences,
-                &mut control,
-                &mut baselines,
-                &mut started,
-                move || async move {
-                    start_count.fetch_add(1, Ordering::AcqRel);
-                    Ok(())
-                },
-                move || async move {
-                    snapshot_count.fetch_add(1, Ordering::AcqRel);
-                    Ok(PlaybackSnapshotView {
-                        enqueued_ms: 0,
-                        played_ms: 0,
-                        buffered_ms: 0,
-                        output_estimated_ms: 0,
-                        started: false,
-                        device_time_us: 9_000_000,
-                    })
-                },
-                move |playback_key, sample_rate, pcm| async move {
-                    enqueue_rows
-                        .lock()
-                        .unwrap()
-                        .push((playback_key, sample_rate, pcm));
-                    Ok(())
-                },
-            ))
-            .unwrap();
-
-        let RemotePlaybackFrameOutcome::Accepted { message } = outcome
-        else {
-            panic!("模拟播放端点应接纳有效帧");
-        };
-        let accepted: serde_json::Value = serde_json::from_str(&message).unwrap();
-        assert_eq!(accepted["type"], "playback.accepted");
-        assert_eq!(accepted["delivery_device_id"], "device-a");
-        assert_eq!(accepted["connection_generation"], 2);
-        assert_eq!(accepted["executor_generation"], 3);
-        assert_eq!(accepted["interaction_generation"], 4);
-        assert_eq!(accepted["sequence"], 0);
-        assert_eq!(next_sequence, 1);
-        assert_eq!(sample_positions["speech-a"], 320);
-        assert_eq!(latest_sequences["speech-a"], 0);
-        assert!(started);
-        assert_eq!(starts.load(Ordering::Acquire), 1);
-        assert_eq!(snapshots.load(Ordering::Acquire), 1);
-        assert_eq!(control.samples["speech-a"], (16_000, 320));
-        assert_eq!(
-            enqueued.lock().unwrap().as_slice(),
-            &[("speech-a".into(), 16_000, pcm.clone())]
-        );
-
-        let progress = remote_playback_progress_value(
-            "device-a",
-            "core-a",
-            "media-a",
-            2,
-            3,
-            4,
-            "speech-a",
-            0,
-            1,
-            baselines["speech-a"],
-            PlaybackSnapshotView {
-                enqueued_ms: 20,
-                played_ms: 20,
-                buffered_ms: 0,
-                output_estimated_ms: 20,
-                started: true,
-                device_time_us: 9_020_000,
-            },
-            20,
-        );
-        assert_eq!(progress["type"], "playback.progress");
-        assert_eq!(progress["delivery_device_id"], "device-a");
-        assert_eq!(progress["playback_key"], "speech-a");
-        assert_eq!(progress["receipt_sequence"], 1);
-        assert_eq!(progress["sequence"], 0);
-        assert_eq!(progress["enqueued_ms"], 20);
-        assert_eq!(progress["played_ms"], 20);
-        assert_eq!(progress["output_estimated_ms"], 20);
-        assert_eq!(progress["started"], true);
-        assert_eq!(progress["device_time_us"], 9_020_000);
-        assert_eq!(progress["precision"], "device_time");
-
-        control.control_uncertain = true;
-        let mut next_header = header;
-        next_header.sequence = 1;
-        next_header.start_sample = 320;
-        let next_bytes = encode_playback_frame(&next_header, &pcm).unwrap();
-        let forbidden_calls = Arc::new(AtomicUsize::new(0));
-        let start_count = forbidden_calls.clone();
-        let snapshot_count = forbidden_calls.clone();
-        let enqueue_count = forbidden_calls.clone();
-        let dropped = runtime
-            .block_on(process_remote_playback_frame_for_lease(
-                &next_bytes,
-                "device-a",
-                "core-a",
-                "media-a",
-                2,
-                3,
-                4,
-                &mut next_sequence,
-                &mut sample_positions,
-                &mut latest_sequences,
-                &mut control,
-                &mut baselines,
-                &mut started,
-                move || async move {
-                    start_count.fetch_add(1, Ordering::AcqRel);
-                    Ok(())
-                },
-                move || async move {
-                    snapshot_count.fetch_add(1, Ordering::AcqRel);
-                    Ok(PlaybackSnapshotView {
-                        enqueued_ms: 20,
-                        played_ms: 20,
-                        buffered_ms: 0,
-                        output_estimated_ms: 20,
-                        started: true,
-                        device_time_us: 9_020_000,
-                    })
-                },
-                move |_playback_key, _sample_rate, _pcm| async move {
-                    enqueue_count.fetch_add(1, Ordering::AcqRel);
-                    Ok(())
-                },
-            ))
-            .unwrap();
-        let RemotePlaybackFrameOutcome::Cancelled { message, error: None } = dropped else {
-            panic!("停止结果未知时必须返回该帧的明确取消回执");
-        };
-        let receipt: serde_json::Value = serde_json::from_str(&message).unwrap();
-        assert_eq!(receipt["type"], "playback.cancelled");
-        assert_eq!(receipt["sequence"], 1);
-        assert_eq!(receipt["reason"], "output_unavailable");
-        assert_eq!(forbidden_calls.load(Ordering::Acquire), 0);
-
-        control.control_uncertain = false;
-        let mut discontinuous_header = next_header.clone();
-        discontinuous_header.sequence = 2;
-        discontinuous_header.start_sample = 321;
-        let discontinuous_bytes = encode_playback_frame(&discontinuous_header, &pcm).unwrap();
-        let discontinuity_calls = Arc::new(AtomicUsize::new(0));
-        let start_count = discontinuity_calls.clone();
-        let snapshot_count = discontinuity_calls.clone();
-        let enqueue_count = discontinuity_calls.clone();
-        assert!(runtime
-            .block_on(process_remote_playback_frame_for_lease(
-                &discontinuous_bytes,
-                "device-a",
-                "core-a",
-                "media-a",
-                2,
-                3,
-                4,
-                &mut next_sequence,
-                &mut sample_positions,
-                &mut latest_sequences,
-                &mut control,
-                &mut baselines,
-                &mut started,
-                move || async move {
-                    start_count.fetch_add(1, Ordering::AcqRel);
-                    Ok(())
-                },
-                move || async move {
-                    snapshot_count.fetch_add(1, Ordering::AcqRel);
-                    Ok(PlaybackSnapshotView {
-                        enqueued_ms: 20,
-                        played_ms: 20,
-                        buffered_ms: 0,
-                        output_estimated_ms: 20,
-                        started: true,
-                        device_time_us: 9_020_000,
-                    })
-                },
-                move |_playback_key, _sample_rate, _pcm| async move {
-                    enqueue_count.fetch_add(1, Ordering::AcqRel);
-                    Ok(())
-                },
-            ))
-            .is_err());
-        assert_eq!(discontinuity_calls.load(Ordering::Acquire), 0);
-        assert_eq!(next_sequence, 2);
+        assert!(!prior.load(std::sync::atomic::Ordering::Acquire));
+        assert!(super::client_tts_playback_control(&state,&old).await.is_err());
+        assert_eq!(state.remote_playback_control.lock().await.active_key.as_deref(),Some("next-key"));
     }
 
     #[cfg(feature = "ssh-device")]
-    #[test]
-    fn remote_replacement_drops_old_and_unbound_frames_then_accepts_the_fixed_successor() {
-        use super::{
-            process_remote_playback_frame_for_lease, remember_remote_replaced_key,
-            PlaybackSnapshotBaseline, PlaybackSnapshotView, RemotePlaybackControlState,
-            RemotePlaybackFrameOutcome, RemoteReplacementBinding,
-        };
-        use std::collections::HashMap;
-        use std::sync::atomic::AtomicUsize;
-        use std::sync::{Arc, Mutex};
-        use voice_desktop_common::device_protocol::{encode_playback_frame, PlaybackMediaHeader};
+    #[tokio::test]
+    async fn native_downlink_disconnect_captures_first_pcm_before_reply_commits_the_active_key() {
+        let mut control=super::RemotePlaybackControlState::default();
+        control.samples.insert("completed-history".into(),(16_000,640));
+        control.admission("completed-history");
+        control.samples.insert("first-pcm-written".into(),(16_000,0));
+        let first=control.admission("first-pcm-written");
+        assert!(control.active_key.is_none(),"a native reply has not committed the first PCM yet");
+        let scope=control.media_owner.0.clone();
+        let keys=super::native_downlink::capture_teardown_keys(&mut control);
+        assert_eq!(keys,vec!["first-pcm-written"]);
+        assert!(!first.load(std::sync::atomic::Ordering::Acquire));
+        assert!(control.admissions.is_empty());
+        assert!(control.closing,"new source preparation closes under the same lock as owner capture");
+        assert!(scope.load(std::sync::atomic::Ordering::Acquire),"the captured stop may still be written before a successor owns the slot");
+        control=super::RemotePlaybackControlState::default();
+        assert!(!scope.load(std::sync::atomic::Ordering::Acquire),"replacing even the same wire identity retires old physical writes");
+        assert!(control.media_owner.0.load(std::sync::atomic::Ordering::Acquire));
+    }
 
-        let make_frame = |key: &str, sequence: u64, start_sample: u64| {
-            let header = PlaybackMediaHeader {
-                protocol_version: voice_desktop_common::device_protocol::MEDIA_PROTOCOL_VERSION,
-                direction: "playback".into(),
-                device_id: "device-a".into(),
-                delivery_device_id: "device-a".into(),
-                core_session_id: "core-a".into(),
-                connection_generation: 2,
-                executor_generation: 3,
-                interaction_generation: 4,
-                stream_id: "media-a".into(),
-                playback_key: key.into(),
-                sequence,
-                start_sample,
-                sample_count: 320,
-                sample_rate: 16_000,
-                host_send_time_us: 100 + sequence,
-                audio_codec: voice_desktop_common::device_protocol::AudioCodec::Pcm,
-            };
-            encode_playback_frame(&header, &vec![5; 640]).unwrap()
+    #[cfg(feature = "ssh-device")]
+    #[tokio::test]
+    async fn native_downlink_retired_setup_scope_cannot_adopt_same_identity_successor() {
+        use super::{native_downlink,RemotePlaybackControlState};
+        let (state,identity,_)=replacement_direct_tail_test_state().await;
+        let scope=state.remote_playback_control.lock().await.media_owner.0.clone();
+        let callbacks=super::client_tts_playback_callbacks(state.clone(),identity.clone(),scope.clone());
+        let (audio,input)=tokio::sync::mpsc::channel(36);
+        let (controls,mut control_events)=tokio::sync::mpsc::channel(16);
+        let (writer,_)=tokio::sync::mpsc::channel(6);
+        let router=native_downlink::Router {state:state.clone(),identity:identity.clone(),scope:scope.clone(),audio,controls,writer:writer.clone(),
+            audio_budget:Arc::new(tokio::sync::Semaphore::new(20)),control_budget:Arc::new(tokio::sync::Semaphore::new(16))};
+        *state.remote_playback_control.lock().await=RemotePlaybackControlState {
+            device_id:Some(identity.device_id.clone()),core_session_id:Some(identity.core_session_id.clone()),stream_id:Some(identity.stream_id.clone()),
+            connection_generation:identity.connection_generation,executor_generation:identity.executor_generation,interaction_generation:identity.interaction_generation,
+            active_key:Some("new-key".into()),..Default::default()
         };
-        let mut control = RemotePlaybackControlState {
-            device_id: Some("device-a".into()),
-            core_session_id: Some("core-a".into()),
-            connection_generation: 2,
-            executor_generation: 3,
-            interaction_generation: 4,
+        assert!(router.receive(voice_desktop_common::ssh_device::SshMediaMessage::Text("{\"type\":\"media.tts.request\"}".into())).await.is_err());
+        assert!(control_events.try_recv().is_err());
+        let cancellation=voice_desktop_common::client_tts::MiniMaxTtsCancellation::pending_for_test();
+        assert!((callbacks.begin)("old-provider".into(),24_000,cancellation).await.is_err());
+        native_downlink::run(state.clone(),identity,scope,input,writer,Arc::new(std::sync::atomic::AtomicBool::new(false))).await.unwrap();
+        let control=state.remote_playback_control.lock().await;
+        assert_eq!(control.active_key.as_deref(),Some("new-key"));
+        assert!(control.client_tts.is_empty());
+        assert!(control.media_owner.0.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[cfg(feature = "ssh-device")]
+    #[tokio::test]
+    async fn native_downlink_close_rejects_provider_that_had_not_prepared_first_pcm() {
+        let (state,identity,_)=replacement_direct_tail_test_state().await;
+        let scope=state.remote_playback_control.lock().await.media_owner.0.clone();
+        let callbacks=super::client_tts_playback_callbacks(state.clone(),identity,scope.clone());
+        let cancellation=voice_desktop_common::client_tts::MiniMaxTtsCancellation::pending_for_test();
+        (callbacks.begin)("pending-provider".into(),24_000,cancellation).await.unwrap();
+        {
+            let mut control=state.remote_playback_control.lock().await;
+            assert!(!control.admissions.contains_key("pending-provider"));
+            let keys=super::native_downlink::capture_teardown_keys(&mut control);
+            assert!(!keys.iter().any(|key|key=="pending-provider"));
+        }
+        assert!(scope.load(std::sync::atomic::Ordering::Acquire),"cleanup retains physical write permission for its captured keys");
+        assert!((callbacks.enqueue_pcm)("pending-provider".into(),24_000,vec![0;640]).await.is_err());
+        let control=state.remote_playback_control.lock().await;
+        assert!(control.closing);
+        assert!(!control.admissions.contains_key("pending-provider"));
+        assert_eq!(control.client_tts["pending-provider"].accepted_samples,0);
+    }
+
+    #[cfg(feature = "ssh-device")]
+    async fn replacement_direct_tail_test_state() -> (Arc<super::Desktop>, super::client_tts_relay::MediaIdentity,
+        voice_desktop_common::device_worker::PlaybackEvent) {
+        use super::{ClientTtsPlaybackLedger,  RemotePlaybackControlState, RemoteReplacementBinding};
+        let state = replacement_test_desktop();
+        let identity = super::client_tts_relay::MediaIdentity {
+            device_id: "device-a".into(), core_session_id: "core-a".into(),
+            connection_generation: 2, executor_generation: 3, interaction_generation: 4,
+            stream_id: "media-a".into(),
+        };
+        *state.remote_playback_control.lock().await = RemotePlaybackControlState {
+            stream_id:Some(identity.stream_id.clone()),
+            device_id: Some(identity.device_id.clone()), core_session_id: Some(identity.core_session_id.clone()),
+            connection_generation: 2, executor_generation: 3, interaction_generation: 4,
+            active_key: Some("speech-old".into()), paused: true,
+            replaced_keys: std::collections::HashSet::from(["speech-old".into()]),
             pending_replacement: Some(RemoteReplacementBinding {
-                replacement_id: "replacement-a".into(),
-                old_playback_key: "speech-old".into(),
-                successor_playback_key: None,
-                candidate_successor_key: None,
-                candidate_next_sample: 0,
+                replacement_id: "interrupt-a".into(), old_playback_key: "speech-old".into(),
+                successor_playback_key: None, candidate_successor_key: None, candidate_next_sample: 0,
             }),
+            client_tts: std::collections::HashMap::from([("speech-old".into(), ClientTtsPlaybackLedger {
+                sample_rate: 24_000, accepted_samples: 80_000, played_samples: 320,
+
+            })]),
             ..RemotePlaybackControlState::default()
         };
-        remember_remote_replaced_key(&mut control, "speech-old");
-        let mut next_sequence = 0;
-        let mut sample_positions = HashMap::new();
-        let mut latest_sequences = HashMap::new();
-        let mut baselines: HashMap<String, PlaybackSnapshotBaseline> = HashMap::new();
-        let mut started = false;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let start_count = calls.clone();
-        let snapshot_count = calls.clone();
-        let enqueue_count = calls.clone();
-        let old_result = runtime
-            .block_on(process_remote_playback_frame_for_lease(
-                &make_frame("speech-old", 0, 0),
-                "device-a",
-                "core-a",
-                "media-a",
-                2,
-                3,
-                4,
-                &mut next_sequence,
-                &mut sample_positions,
-                &mut latest_sequences,
-                &mut control,
-                &mut baselines,
-                &mut started,
-                move || async move {
-                    start_count.fetch_add(1, Ordering::AcqRel);
-                    Ok(())
-                },
-                move || async move {
-                    snapshot_count.fetch_add(1, Ordering::AcqRel);
-                    Err("must not read".into())
-                },
-                move |_, _, _| async move {
-                    enqueue_count.fetch_add(1, Ordering::AcqRel);
-                    Err("must not enqueue".into())
-                },
-            ))
-            .unwrap();
-        let RemotePlaybackFrameOutcome::Cancelled { message, .. } = old_result else {
-            panic!("旧播放键必须被拒绝")
+        let fact = voice_desktop_common::device_worker::PlaybackEvent {
+            playback_key:"speech-old".into(),source_sample_rate:24_000,accepted_samples:80_000,
+            played_samples:44_583,rendered_frames:89_166,output_frames:89_166,output_sample_rate:48_000,
+            output_generation:9,input_finished:false,output_complete:false,device_time_us:9_120_000,
+            terminal_reason:Some("replaced".into()),
         };
-        let old_ack: serde_json::Value = serde_json::from_str(&message).unwrap();
-        assert_eq!(old_ack["reason"], "superseded");
-        assert!(!sample_positions.contains_key("speech-old"));
-        assert_eq!(next_sequence, 1);
-        assert_eq!(calls.load(Ordering::Acquire), 0);
-
-        let unbound_calls = Arc::new(AtomicUsize::new(0));
-        let start_count = unbound_calls.clone();
-        let snapshot_count = unbound_calls.clone();
-        let enqueue_count = unbound_calls.clone();
-        let unbound_result = runtime
-            .block_on(process_remote_playback_frame_for_lease(
-                &make_frame("speech-new", 1, 0),
-                "device-a",
-                "core-a",
-                "media-a",
-                2,
-                3,
-                4,
-                &mut next_sequence,
-                &mut sample_positions,
-                &mut latest_sequences,
-                &mut control,
-                &mut baselines,
-                &mut started,
-                move || async move {
-                    start_count.fetch_add(1, Ordering::AcqRel);
-                    Ok(())
-                },
-                move || async move {
-                    snapshot_count.fetch_add(1, Ordering::AcqRel);
-                    Err("must not read".into())
-                },
-                move |_, _, _| async move {
-                    enqueue_count.fetch_add(1, Ordering::AcqRel);
-                    Err("must not enqueue".into())
-                },
-            ))
-            .unwrap();
-        let RemotePlaybackFrameOutcome::Cancelled { message, .. } = unbound_result else {
-            panic!("未绑定后继键必须被拒绝")
-        };
-        let unbound_ack: serde_json::Value = serde_json::from_str(&message).unwrap();
-        assert_eq!(unbound_ack["reason"], "replacement_not_bound");
-        assert!(!sample_positions.contains_key("speech-new"));
-        assert_eq!(
-            control
-                .pending_replacement
-                .as_ref()
-                .unwrap()
-                .candidate_next_sample,
-            320
-        );
-        assert_eq!(next_sequence, 2);
-        assert_eq!(unbound_calls.load(Ordering::Acquire), 0);
-
-        control
-            .pending_replacement
-            .as_mut()
-            .unwrap()
-            .successor_playback_key = Some("speech-new".into());
-        let accepted_rows = Arc::new(Mutex::new(Vec::<(String, u32, Vec<u8>)>::new()));
-        let enqueue_rows = accepted_rows.clone();
-        let accepted = runtime
-            .block_on(process_remote_playback_frame_for_lease(
-                &make_frame("speech-new", 2, 320),
-                "device-a",
-                "core-a",
-                "media-a",
-                2,
-                3,
-                4,
-                &mut next_sequence,
-                &mut sample_positions,
-                &mut latest_sequences,
-                &mut control,
-                &mut baselines,
-                &mut started,
-                || async { Ok(()) },
-                || async {
-                    Ok(PlaybackSnapshotView {
-                        enqueued_ms: 0,
-                        played_ms: 0,
-                        buffered_ms: 0,
-                        output_estimated_ms: 0,
-                        started: false,
-                        device_time_us: 9_000_000,
-                    })
-                },
-                move |key, rate, pcm| async move {
-                    enqueue_rows.lock().unwrap().push((key, rate, pcm));
-                    Ok(())
-                },
-            ))
-            .unwrap();
-        assert!(matches!(
-            accepted,
-            RemotePlaybackFrameOutcome::Accepted { .. }
-        ));
-        assert_eq!(accepted_rows.lock().unwrap()[0].0, "speech-new");
-        assert_eq!(sample_positions["speech-new"], 640);
-        assert_eq!(control.samples["speech-new"], (16_000, 320));
-        assert_eq!(next_sequence, 3);
+        (state, identity, fact)
     }
 
     #[cfg(feature = "ssh-device")]
-    #[test]
-    fn remote_replacement_tasks_execute_once_and_reuse_the_settled_receipt() {
-        use super::{
-            execute_remote_playback_replacement_bind, execute_remote_playback_replacement_prepare,
-            execute_remote_playback_replacement_wait, PlaybackSnapshotBaseline,
-            RemotePlaybackControlState,
-        };
-        use std::collections::HashMap;
-        use voice_desktop_common::{
-            ssh_device::RemoteDeviceTask, wasapi_render::PlaybackReplacementProgress,
-        };
+    #[tokio::test]
+    async fn remote_replacement_provider_cleanup_shares_the_unbound_device_tail_receipt() {
+        let (state, identity, fact) = replacement_direct_tail_test_state().await;
+        let scope=state.remote_playback_control.lock().await.media_owner.0.clone();
+        let callbacks = super::client_tts_playback_callbacks(state.clone(), identity.clone(),scope.clone());
+        assert!((callbacks.enqueue_pcm)("speech-old".into(), 24_000, vec![0; 640]).await.is_err());
+        let started=Arc::new(tokio::sync::Notify::new());
+        let terminal=Arc::new(tokio::sync::Notify::new());
+        let wait_started=started.clone();let terminal_event=terminal.clone();let expected=fact.clone();
+        let cleanup_state=state.clone();let cleanup_identity=identity.clone();
+        let cleanup=tokio::spawn(async move {
+            super::media_playback_control::stop_client_source_with_facts(cleanup_state,&cleanup_identity,&scope,
+                "speech-old",true,None,
+                async move {wait_started.notify_one();terminal_event.notified().await;Ok(expected)},
+                |_| async {panic!("preserving the original fade must not issue another native stop")}).await
+        });
+        started.notified().await;
+        assert!(!cleanup.is_finished());
+        assert_eq!(state.remote_playback_control.lock().await.active_key.as_deref(),Some("speech-old"));
+        terminal.notify_one();
+        let cancelled=cleanup.await.unwrap().unwrap();
+        assert_eq!(cancelled.accepted_samples,80_000);
+        assert_eq!(cancelled.played_samples,44_583);
+        assert_eq!(cancelled.buffered_samples,0);
+        assert!(!cancelled.output_complete);
+        assert_eq!(cancelled.device_time_us,9_120_000);
+        {
+            let mut control=state.remote_playback_control.lock().await;
+            assert!(control.active_key.is_none());assert!(!control.paused);
+            assert!(control.pending_replacement.is_none());assert!(!control.client_tts.contains_key("speech-old"));
+            assert_eq!(control.stopped_receipts["speech-old"].client_tts.as_ref().unwrap(),&cancelled);
+            control.active_key=Some("speech-new".into());
+        }
+        assert_eq!(state.remote_playback_stop_epoch.load(Ordering::Acquire),1);
+        let late=(callbacks.stop_and_snapshot)("speech-old".into(),false).await.unwrap();
+        assert_eq!(late,cancelled);
+        assert_eq!(state.remote_playback_control.lock().await.active_key.as_deref(),Some("speech-new"));
+    }
 
-        let mut events = std::collections::BTreeMap::new();
-        events.insert("cancel_accepted".into(), 9_000_000);
-        events.insert("old_audio_silenced".into(), 9_240_000);
-        let completed_progress = PlaybackReplacementProgress {
-            replacement_id: "replace-a".into(),
-            old_playback_key: "speech-old".into(),
-            successor_playback_key: Some("speech-new".into()),
-            reason: Some("early_handoff".into()),
-            started_device_time_us: 9_000_000,
-            finished_device_time_us: Some(9_240_000),
-            finished_output_estimated_ms: Some(400),
-            events_device_time_us: events,
-            attenuated_range_ms: [120, 300],
-            done: true,
-        };
-        let prepared_progress = PlaybackReplacementProgress {
-            reason: None,
-            finished_device_time_us: None,
-            finished_output_estimated_ms: None,
-            events_device_time_us: std::collections::BTreeMap::from([(
-                "cancel_accepted".into(),
-                9_000_000,
-            )]),
-            attenuated_range_ms: [120, 500],
-            done: false,
-            ..completed_progress.clone()
-        };
-        let worker_snapshot = serde_json::json!({
-            "enqueued_ms":500,"played_ms":200,"buffered_ms":300,
-            "output_estimated_ms":200,"started":true,"device_time_us":9_000_000,
+    #[cfg(feature = "ssh-device")]
+    #[tokio::test]
+    async fn remote_replacement_hard_stop_preempts_provider_tail_settlement() {
+        let (state,identity,mut stopped_fact)=replacement_direct_tail_test_state().await;
+        let scope=state.remote_playback_control.lock().await.media_owner.0.clone();
+        let cleanup_scope=scope.clone();
+        stopped_fact.played_samples=44_576;stopped_fact.device_time_us=9_040_000;
+        stopped_fact.terminal_reason=Some("stopped".into());
+        let started=Arc::new(tokio::sync::Notify::new());let terminal=Arc::new(tokio::sync::Notify::new());
+        let wait_started=started.clone();let terminal_event=terminal.clone();let expected=stopped_fact.clone();
+        let cleanup_state=state.clone();let cleanup_identity=identity.clone();
+        let provider_cleanup=tokio::spawn(async move {
+            super::media_playback_control::stop_client_source_with_facts(cleanup_state,&cleanup_identity,&cleanup_scope,
+                "speech-old",true,None,
+                async move {wait_started.notify_one();terminal_event.notified().await;Ok(expected)},
+                |_| async {panic!("preserving cleanup cannot start another stop")}).await
         });
-        let final_worker_snapshot = serde_json::json!({
-            "enqueued_ms":800,"played_ms":400,"buffered_ms":40,
-            "output_estimated_ms":400,"started":true,"device_time_us":9_240_000,
+        started.notified().await;
+        assert!(!provider_cleanup.is_finished());
+        let native_fact=stopped_fact.clone();
+        let stopped=tokio::time::timeout(std::time::Duration::from_millis(200),
+            super::media_playback_control::stop_client_source_with_facts(state.clone(),&identity,&scope,"speech-old",false,None,
+                async {panic!("hard stop cannot wait for an unrelated tail observer")},
+                move |_| async move {Ok(native_fact)})).await.unwrap().unwrap();
+        assert_eq!(stopped.played_samples,44_576);assert_eq!(stopped.buffered_samples,0);
+        assert!(!stopped.output_complete);
+        state.remote_playback_control.lock().await.active_key=Some("speech-new".into());
+        terminal.notify_one();
+        assert_eq!(provider_cleanup.await.unwrap().unwrap(),stopped);
+        let control=state.remote_playback_control.lock().await;
+        assert_eq!(control.active_key.as_deref(),Some("speech-new"));
+        assert!(control.pending_replacement.is_none());
+    }
+
+    #[cfg(feature = "ssh-device")]
+    #[tokio::test]
+    async fn remote_channel_reconfiguration_serializes_recovery_but_leaves_stop_direct() {
+        use std::sync::{Arc, Mutex};
+        let transition = Arc::new(tokio::sync::Mutex::new(()));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        let startup_owner = transition.clone();
+        let startup_events = events.clone();
+        let startup = tokio::spawn(async move {
+            super::with_remote_channel_transition(&startup_owner, true, async {
+                startup_events.lock().unwrap().push("recovery-start");
+                entered.send(()).unwrap();
+                resume.await.unwrap();
+                startup_events.lock().unwrap().push("recovery-finished");
+            }).await;
         });
-        let state = replacement_test_desktop(vec![
-            serde_json::json!({"ok":true,"state":"ready","data":{
-                "replacement":prepared_progress,"snapshot":worker_snapshot,
-            }}),
-            serde_json::json!({"ok":true,"state":"ready","data":{"bound":true}}),
-            serde_json::json!({"ok":true,"state":"ready","data":{"replacement":completed_progress}}),
-            serde_json::json!({"snapshot":final_worker_snapshot}),
-        ]);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let mut control = state.remote_playback_control.lock().await;
-            *control = RemotePlaybackControlState {
-                device_id: Some("device-a".into()),
-                core_session_id: Some("core-a".into()),
-                connection_generation: 2,
-                executor_generation: 3,
-                interaction_generation: 4,
-                active_key: Some("speech-old".into()),
-                baselines: HashMap::from([(
-                    "speech-old".into(),
-                    PlaybackSnapshotBaseline {
-                        enqueued_ms: 100,
-                        played_ms: 80,
-                        output_estimated_ms: 100,
-                        isolated: true,
-                    },
-                )]),
-                samples: HashMap::from([("speech-old".into(), (16_000, 8_000))]),
-                ..RemotePlaybackControlState::default()
-            };
+        started.await.unwrap();
+        let preference_owner = transition.clone();
+        let preference_events = events.clone();
+        let preference = tokio::spawn(async move {
+            super::with_remote_channel_transition(&preference_owner, true, async {
+                preference_events.lock().unwrap().push("preference-reconfigure");
+            }).await;
         });
-        let task =
-            |request_id: &str, sequence: u64, operation: &str, arguments: serde_json::Value| {
-                RemoteDeviceTask {
-                    request_id: request_id.into(),
-                    device_id: "device-a".into(),
-                    core_session_id: "core-a".into(),
-                    task_id: request_id.into(),
-                    connection_generation: 2,
-                    executor_generation: 3,
-                    sequence,
-                    operation: operation.into(),
-                    arguments,
+        tokio::task::yield_now().await;
+        assert!(!preference.is_finished());
+        // The same coordinator is used by registered commands. A stop/status
+        // action must still enter while a slow connection owns the start lane.
+        tokio::time::timeout(std::time::Duration::from_millis(200),
+            super::with_remote_channel_transition(&transition, false, async {
+                events.lock().unwrap().push("stop");
+            })).await.unwrap();
+        release.send(()).unwrap();
+        startup.await.unwrap();
+        preference.await.unwrap();
+        assert_eq!(*events.lock().unwrap(), ["recovery-start", "stop", "recovery-finished", "preference-reconfigure"]);
+    }
+
+    #[cfg(feature = "ssh-device")]
+    #[tokio::test]
+    async fn structured_tts_controls_preserve_the_existing_writer_order_and_audio_frames() {
+        use super::{encode_media_control,next_media_write,MediaWriteCommand,NativeCapturePacket};
+        let (controls,mut control)=tokio::sync::mpsc::channel(4);
+        let (sender,mut audio)=tokio::sync::mpsc::channel(4);
+        let (_request,capture)=tokio::sync::watch::channel(Some((true,"input-a".to_owned())));
+        for sequence in 0..2 {
+            controls.send(MediaWriteCommand::Control(encode_media_control(serde_json::json!({"sequence":sequence,"text":"控制回执"})).unwrap())).await.unwrap();
+        }
+        for sequence in 0..4_u8 {
+            sender.send(NativeCapturePacket{stream_id:"input-a".into(),bytes:Arc::new(vec![sequence]),budget:None}).await.unwrap();
+        }
+        let mut receipts=Vec::new();let mut frames=Vec::new();
+        for _ in 0..6 {
+            match next_media_write(&mut control,&mut audio,&capture).await.unwrap() {
+                MediaWriteCommand::Control(super::EncodedMediaControl{message:value,encoded})=> {
+                    assert_eq!(serde_json::from_str::<serde_json::Value>(&encoded).unwrap(),value);
+                    receipts.push(value["sequence"].as_u64().unwrap());
                 }
-            };
-
-        let ticket_result = runtime
-            .block_on(execute_remote_playback_replacement_prepare(
-                state.clone(),
-                task(
-                    "replace-a",
-                    1,
-                    "playback.prepare_replacement",
-                    serde_json::json!({"playback_key":"speech-old","max_ms":300}),
-                ),
-            ))
-            .unwrap();
-        assert!(ticket_result.succeeded);
-        assert_eq!(ticket_result.result["replacement_id"], "replace-a");
-        assert_eq!(
-            ticket_result.result["snapshot"]["playback_key"],
-            "speech-old"
-        );
-
-        let bind_result = runtime
-            .block_on(execute_remote_playback_replacement_bind(
-                state.clone(),
-                task(
-                    "bind-a",
-                    2,
-                    "playback.bind_replacement",
-                    serde_json::json!({"replacement_id":"replace-a","playback_key":"speech-new"}),
-                ),
-            ))
-            .unwrap();
-        assert!(bind_result.succeeded);
-        assert_eq!(bind_result.result["bound"], true);
-
-        let wait_task = || {
-            task(
-                "wait-a",
-                3,
-                "playback.wait_replacement",
-                serde_json::json!({"replacement_id":"replace-a"}),
-            )
-        };
-        let wait_result = runtime
-            .block_on(execute_remote_playback_replacement_wait(
-                state.clone(),
-                wait_task(),
-            ))
-            .unwrap();
-        assert!(wait_result.succeeded);
-        assert_eq!(wait_result.result["reason"], "early_handoff");
-        assert_eq!(
-            wait_result.result["attenuated_range_ms"],
-            serde_json::json!([40, 220])
-        );
-        assert_eq!(wait_result.result["snapshot"]["output_estimated_ms"], 300);
-        assert_eq!(wait_result.result["snapshot"]["buffered_ms"], 0);
-
-        let repeated = runtime
-            .block_on(execute_remote_playback_replacement_wait(
-                state.clone(),
-                task(
-                    "wait-again",
-                    4,
-                    "playback.wait_replacement",
-                    serde_json::json!({"replacement_id":"replace-a"}),
-                ),
-            ))
-            .unwrap();
-        assert_eq!(repeated, wait_result);
-        assert_eq!(
-            *state.playback_worker_test_operations.lock().unwrap(),
-            vec![
-                "prepare_replacement",
-                "bind_replacement",
-                "replacement_status",
-                "playback_snapshot",
-            ]
-        );
+                MediaWriteCommand::Capture(packet)=>frames.push(packet.bytes[0]),
+                _=>panic!("unexpected writer command"),
+            }
+        }
+        assert_eq!(receipts,[0,1]);assert_eq!(frames,[0,1,2,3]);
+        assert!(encode_media_control(serde_json::json!({"text":"x".repeat(
+            voice_desktop_common::device_protocol::MAX_CONTROL_BYTES)})).is_err());
     }
 
     #[cfg(feature = "ssh-device")]
-    #[test]
-    fn remote_replacement_result_matches_the_strict_python_wire_shape() {
-        use super::{
-            remote_replacement_result_value, PlaybackSnapshotBaseline, PlaybackSnapshotView,
-            RemotePlaybackControlState,
-        };
-        use std::collections::HashMap;
-        use voice_desktop_common::wasapi_render::PlaybackReplacementProgress;
+    #[tokio::test]
+    async fn remote_media_uplink_preserves_every_frame_while_writer_is_stalled() {
+        use super::{next_media_write, MediaWriteCommand, MEDIA_UPLINK_QUEUE_FRAMES};
+        use std::sync::Arc;
+        let (_controls, mut control) = tokio::sync::mpsc::channel(6);
+        let (sender, mut audio) = tokio::sync::mpsc::channel(MEDIA_UPLINK_QUEUE_FRAMES);
+        let (_request, capture) = tokio::sync::watch::channel(Some((true, "input-a".to_owned())));
+        // A writer waiting for transport completion cannot read its next item.
+        // Feed the same 400 ms source window that used to collapse to one watch value.
+        for sequence in 0..20_u8 {
+            sender.try_send(super::NativeCapturePacket { stream_id:"input-a".into(), bytes:Arc::new(vec![sequence]), budget:None }).unwrap();
+        }
+        for sequence in 0..20_u8 {
+            match next_media_write(&mut control, &mut audio, &capture).await {
+                Some(MediaWriteCommand::Capture(packet)) => assert_eq!(&**packet.bytes, &[sequence]),
+                _ => panic!("input frame was replaced or lost"),
+            }
+        }
+        assert!(audio.is_empty());
+    }
 
-        let mut control = RemotePlaybackControlState::default();
-        control.baselines.insert(
-            "speech-old".into(),
-            PlaybackSnapshotBaseline {
-                enqueued_ms: 0,
-                played_ms: 80,
-                output_estimated_ms: 0,
-                isolated: true,
-            },
-        );
-        control.samples.insert("speech-old".into(), (16_000, 8_000));
-        let mut events = HashMap::new();
-        events.insert("cancel_accepted".into(), 9_000_000);
-        events.insert("old_audio_silenced".into(), 9_250_000);
-        let progress = PlaybackReplacementProgress {
-            replacement_id: "replacement-a".into(),
-            old_playback_key: "speech-old".into(),
-            successor_playback_key: Some("speech-new".into()),
-            reason: Some("early_handoff".into()),
-            started_device_time_us: 9_000_000,
-            finished_device_time_us: Some(9_250_000),
-            finished_output_estimated_ms: Some(300),
-            events_device_time_us: events.into_iter().collect(),
-            attenuated_range_ms: [120, 300],
-            done: true,
-        };
-        let result = remote_replacement_result_value(
-            &control,
-            &progress,
-            PlaybackSnapshotView {
-                enqueued_ms: 500,
-                played_ms: 320,
-                buffered_ms: 30,
-                output_estimated_ms: 300,
-                started: true,
-                device_time_us: 9_250_000,
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            result
-                .as_object()
-                .unwrap()
-                .keys()
-                .map(String::as_str)
-                .collect::<std::collections::BTreeSet<_>>(),
-            [
-                "replacement_id",
-                "reason",
-                "started_device_time_us",
-                "finished_device_time_us",
-                "events_device_time_us",
-                "attenuated_range_ms",
-                "snapshot"
-            ]
-            .into_iter()
-            .collect()
-        );
-        assert_eq!(result["snapshot"]["playback_key"], "speech-old");
-        assert_eq!(result["snapshot"]["precision"], "device_time");
-        assert_eq!(result["attenuated_range_ms"], serde_json::json!([40, 220]));
+    #[cfg(feature = "ssh-device")]
+    #[tokio::test]
+    async fn remote_media_uplink_drops_only_retired_capture_streams() {
+        use super::{next_media_write, MediaWriteCommand, MEDIA_UPLINK_QUEUE_FRAMES};
+        use std::sync::Arc;
+        let (_controls, mut control) = tokio::sync::mpsc::channel(6);
+        let (sender, mut audio) = tokio::sync::mpsc::channel(MEDIA_UPLINK_QUEUE_FRAMES);
+        let (request, capture) = tokio::sync::watch::channel(Some((true, "old-input".to_owned())));
+        sender.try_send(super::NativeCapturePacket { stream_id:"old-input".into(), bytes:Arc::new(vec![1]), budget:None }).unwrap();
+        request.send_replace(Some((true, "new-input".into())));
+        sender.try_send(super::NativeCapturePacket { stream_id:"new-input".into(), bytes:Arc::new(vec![2]), budget:None }).unwrap();
+        match next_media_write(&mut control, &mut audio, &capture).await {
+            Some(MediaWriteCommand::Capture(packet)) => assert_eq!(&**packet.bytes, &[2]),
+            _ => panic!("new capture stream was not delivered"),
+        }
+        assert!(audio.is_empty());
     }
 
     #[cfg(feature = "ssh-device")]
     #[test]
     fn remote_media_playback_frame_is_bound_to_lease_and_global_sequence() {
-        use super::decode_remote_playback_frame_for_lease;
-        use voice_desktop_common::device_protocol::{encode_playback_frame, PlaybackMediaHeader};
-
+        use super::bind_remote_playback_header;
+        use voice_desktop_common::device_protocol::{decode_playback_frame, encode_playback_frame, PlaybackMediaHeader};
         let header = PlaybackMediaHeader {
             protocol_version: voice_desktop_common::device_protocol::MEDIA_PROTOCOL_VERSION,
-            direction: "playback".into(),
-            device_id: "device-a".into(),
-            delivery_device_id: "device-a".into(),
-            core_session_id: "core-a".into(),
-            connection_generation: 2,
-            executor_generation: 3,
-            interaction_generation: 4,
-            stream_id: "media-a".into(),
-            playback_key: "speech-a".into(),
-            sequence: 0,
-            start_sample: 0,
-            sample_count: 320,
-            sample_rate: 16_000,
-            host_send_time_us: 100,
+            direction: "playback".into(), device_id: "device-a".into(), delivery_device_id: "device-a".into(),
+            core_session_id: "core-a".into(), connection_generation: 2, executor_generation: 3,
+            interaction_generation: 4, stream_id: "media-a".into(), playback_key: "speech-a".into(),
+            sequence: 0, start_sample: 0, sample_count: 320, sample_rate: 16_000, host_send_time_us: 100,
             audio_codec: voice_desktop_common::device_protocol::AudioCodec::Pcm,
         };
         let pcm = [7_u8; 640];
         let bytes = encode_playback_frame(&header, &pcm).unwrap();
-        let (decoded, received) = decode_remote_playback_frame_for_lease(
-            &bytes, "device-a", "core-a", "media-a", 2, 3, 4, 0,
-        )
-        .unwrap();
-        assert_eq!(decoded.playback_key, "speech-a");
-        assert_eq!(received, pcm);
-
-        let mut wrong_target = header.clone();
-        wrong_target.device_id = "device-b".into();
-        wrong_target.delivery_device_id = "device-b".into();
-        let bytes = encode_playback_frame(&wrong_target, &pcm).unwrap();
-        assert!(decode_remote_playback_frame_for_lease(
-            &bytes, "device-a", "core-a", "media-a", 2, 3, 4, 0,
-        )
-        .is_err());
-
-        let mut wrong_generation = header.clone();
-        wrong_generation.executor_generation += 1;
-        let bytes = encode_playback_frame(&wrong_generation, &pcm).unwrap();
-        assert!(decode_remote_playback_frame_for_lease(
-            &bytes, "device-a", "core-a", "media-a", 2, 3, 4, 0,
-        )
-        .is_err());
-
-        let mut out_of_sequence = header.clone();
-        out_of_sequence.sequence = 1;
-        let bytes = encode_playback_frame(&out_of_sequence, &pcm).unwrap();
-        assert!(decode_remote_playback_frame_for_lease(
-            &bytes, "device-a", "core-a", "media-a", 2, 3, 4, 0,
-        )
-        .is_err());
+        let (decoded, received) = decode_playback_frame(&bytes).unwrap();
+        bind_remote_playback_header(&decoded,"device-a","core-a","media-a",2,3,4,0).unwrap();
+        assert_eq!(decoded.playback_key,"speech-a");
+        assert_eq!(received,pcm);
+        let mut invalid=header.clone(); invalid.device_id="device-b".into(); invalid.delivery_device_id="device-b".into();
+        assert!(bind_remote_playback_header(&invalid,"device-a","core-a","media-a",2,3,4,0).is_err());
+        let mut invalid=header.clone(); invalid.executor_generation+=1;
+        assert!(bind_remote_playback_header(&invalid,"device-a","core-a","media-a",2,3,4,0).is_err());
+        let mut invalid=header; invalid.sequence=1;
+        assert!(bind_remote_playback_header(&invalid,"device-a","core-a","media-a",2,3,4,0).is_err());
     }
 
     #[cfg(feature = "ssh-device")]
     #[test]
     fn remote_playback_rejects_opus_that_was_not_negotiated() {
-        use super::{
-            process_remote_playback_frame_for_lease, PlaybackSnapshotBaseline,
-            PlaybackSnapshotView, RemotePlaybackControlState,
-        };
+        use super::{prepare_remote_playback_frame,RemotePlaybackControlState};
         use std::collections::HashMap;
-        use std::sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc,
+        use voice_desktop_common::device_protocol::{AudioCodec,PlaybackMediaHeader,MEDIA_PROTOCOL_VERSION};
+        let header=PlaybackMediaHeader {
+            protocol_version:MEDIA_PROTOCOL_VERSION,direction:"playback".into(),device_id:"device-a".into(),
+            delivery_device_id:"device-a".into(),core_session_id:"core-a".into(),connection_generation:2,
+            executor_generation:3,interaction_generation:4,stream_id:"media-a".into(),playback_key:"speech-opus".into(),
+            sequence:0,start_sample:0,sample_count:648,sample_rate:48_000,host_send_time_us:100,audio_codec:AudioCodec::Opus,
         };
-        use voice_desktop_common::device_protocol::{
-            encode_playback_frame, AudioCodec, PlaybackMediaHeader,
-        };
-
-        let header = PlaybackMediaHeader {
-            protocol_version: voice_desktop_common::device_protocol::MEDIA_PROTOCOL_VERSION,
-            direction: "playback".into(),
-            device_id: "device-a".into(),
-            delivery_device_id: "device-a".into(),
-            core_session_id: "core-a".into(),
-            connection_generation: 2,
-            executor_generation: 3,
-            interaction_generation: 4,
-            stream_id: "media-a".into(),
-            playback_key: "speech-opus".into(),
-            sequence: 0,
-            start_sample: 0,
-            sample_count: 648,
-            sample_rate: 48_000,
-            host_send_time_us: 100,
-            audio_codec: AudioCodec::Opus,
-        };
-        let packet = vec![0x5a; 500];
-        let bytes = encode_playback_frame(&header, &packet).unwrap();
-        let mut next_sequence = 0;
-        let mut sample_positions = HashMap::new();
-        let mut latest_sequences = HashMap::new();
-        let mut playback_control = RemotePlaybackControlState {
-            device_id: Some("device-a".into()),
-            core_session_id: Some("core-a".into()),
-            connection_generation: 2,
-            executor_generation: 3,
-            interaction_generation: 4,
-            ..RemotePlaybackControlState::default()
-        };
-        let mut baselines = HashMap::<String, PlaybackSnapshotBaseline>::new();
-        let mut playback_started = false;
-        let invoked = Arc::new(AtomicUsize::new(0));
-        let start_invoked = invoked.clone();
-        let snapshot_invoked = invoked.clone();
-        let enqueue_invoked = invoked.clone();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let result = runtime.block_on(process_remote_playback_frame_for_lease(
-            &bytes,
-            "device-a",
-            "core-a",
-            "media-a",
-            2,
-            3,
-            4,
-            &mut next_sequence,
-            &mut sample_positions,
-            &mut latest_sequences,
-            &mut playback_control,
-            &mut baselines,
-            &mut playback_started,
-            move || async move {
-                start_invoked.fetch_add(1, Ordering::AcqRel);
-                Ok(())
-            },
-            move || async move {
-                snapshot_invoked.fetch_add(1, Ordering::AcqRel);
-                Ok(PlaybackSnapshotView {
-                    enqueued_ms: 0,
-                    played_ms: 0,
-                    buffered_ms: 0,
-                    output_estimated_ms: 0,
-                    started: false,
-                    device_time_us: 100,
-                })
-            },
-            move |_key, _rate, _pcm| async move {
-                enqueue_invoked.fetch_add(1, Ordering::AcqRel);
-                Ok(())
-            },
-        ));
-        let error = result
-            .err()
-            .expect("与签名握手不匹配的 Opus 播放编码应被拒绝");
+        let mut sequence=0;
+        let mut positions=HashMap::new(); let mut latest=HashMap::new();
+        let mut control=RemotePlaybackControlState::default();
+        let error=prepare_remote_playback_frame(header,vec![0x5a;500],"device-a","core-a","media-a",2,3,4,
+            &mut sequence,&mut positions,&mut latest,&mut control).err().expect("未协商Opus须在输出受理前拒绝");
         assert!(error.contains("协商结果不一致"));
-        assert_eq!(invoked.load(Ordering::Acquire), 0);
-        assert_eq!(next_sequence, 0);
-        assert!(!playback_started);
-        assert!(playback_control.samples.is_empty());
+        assert_eq!(sequence,0);
+        assert!(control.samples.is_empty());
+        assert!(control.opus_decoders.is_empty());
     }
 
     #[cfg(all(feature = "ssh-device", feature = "native-audio"))]
     #[test]
-    fn remote_playback_decodes_opus_per_key_drops_pre_skip_once_and_advances_cancelled_frames() {
-        use super::{
-            process_remote_playback_frame_for_lease, PlaybackSnapshotBaseline,
-            PlaybackSnapshotView, RemotePlaybackControlState, RemotePlaybackFrameOutcome,
-        };
+    fn remote_playback_decodes_opus_per_key_drops_pre_skip_once_and_rejects_retired_frames() {
+        use super::{prepare_remote_playback_frame,PreparedRemotePlayback,RemotePlaybackControlState};
         use std::collections::HashMap;
-        use std::sync::{Arc, Mutex};
-        use voice_desktop_common::{
-            device_protocol::{encode_playback_frame, AudioCodec, PlaybackMediaHeader},
-            native_opus::{OpusDecoder, OpusEncoder},
+        use voice_desktop_common::{device_protocol::{AudioCodec,PlaybackMediaHeader,MEDIA_PROTOCOL_VERSION},
+            native_opus::{OpusDecoder,OpusEncoder}};
+        let mut encoder=OpusEncoder::new(48_000,None).unwrap();
+        let pre_skip=encoder.lookahead_samples();
+        let mut reference=OpusDecoder::new(48_000).unwrap();
+        let mut sequence=0; let mut positions=HashMap::new(); let mut latest=HashMap::new();
+        let mut control=RemotePlaybackControlState {downlink_codec:AudioCodec::Opus,
+            downlink_encoder_pre_skip_samples:pre_skip,..RemotePlaybackControlState::default()};
+        let make_header=|sequence,start_sample,sample_count|PlaybackMediaHeader {
+            protocol_version:MEDIA_PROTOCOL_VERSION,direction:"playback".into(),device_id:"device-a".into(),
+            delivery_device_id:"device-a".into(),core_session_id:"core-a".into(),connection_generation:2,
+            executor_generation:3,interaction_generation:4,stream_id:"media-a".into(),playback_key:"speech-opus".into(),
+            sequence,start_sample,sample_count,sample_rate:48_000,host_send_time_us:100+sequence,audio_codec:AudioCodec::Opus,
         };
-
-        let mut encoder = OpusEncoder::new(48_000, None).unwrap();
-        let pre_skip = encoder.lookahead_samples();
-        let first_source = (0..960)
-            .map(|index| ((index as f64 * 0.07).sin() * 7_000.0) as i16)
-            .collect::<Vec<_>>();
-        let second_source = (960..1_920)
-            .map(|index| ((index as f64 * 0.07).sin() * 7_000.0) as i16)
-            .collect::<Vec<_>>();
-        let first_packet = encoder.encode(&first_source).unwrap();
-        let second_packet = encoder.encode(&second_source).unwrap();
-        let third_source = (1_920..2_880)
-            .map(|index| ((index as f64 * 0.07).sin() * 7_000.0) as i16)
-            .collect::<Vec<_>>();
-        let third_packet = encoder.encode(&third_source).unwrap();
-        let mut reference_decoder = OpusDecoder::new(48_000).unwrap();
-        let first_reference = reference_decoder.decode(&first_packet).unwrap();
-        let second_reference = reference_decoder.decode(&second_packet).unwrap();
-        let first_expected = first_reference[pre_skip as usize..]
-            .iter()
-            .flat_map(|sample| sample.to_le_bytes())
-            .collect::<Vec<_>>();
-        let second_expected = second_reference
-            .iter()
-            .flat_map(|sample| sample.to_le_bytes())
-            .collect::<Vec<_>>();
-
-        let header = |sequence, start_sample, sample_count, payload: &[u8]| {
-            let header = PlaybackMediaHeader {
-                protocol_version: voice_desktop_common::device_protocol::MEDIA_PROTOCOL_VERSION,
-                direction: "playback".into(),
-                device_id: "device-a".into(),
-                delivery_device_id: "device-a".into(),
-                core_session_id: "core-a".into(),
-                connection_generation: 2,
-                executor_generation: 3,
-                interaction_generation: 4,
-                stream_id: "media-a".into(),
-                playback_key: "speech-opus".into(),
-                sequence,
-                start_sample,
-                sample_count,
-                sample_rate: 48_000,
-                host_send_time_us: 100 + sequence,
-                audio_codec: AudioCodec::Opus,
-            };
-            encode_playback_frame(&header, payload).unwrap()
-        };
-        let packets = [
-            (
-                header(0, 0, 960 - u64::from(pre_skip), &first_packet),
-                first_expected,
-            ),
-            (
-                header(1, 960 - u64::from(pre_skip), 960, &second_packet),
-                second_expected,
-            ),
-        ];
-        let mut next_sequence = 0;
-        let mut sample_positions = HashMap::new();
-        let mut latest_sequences = HashMap::new();
-        let mut playback_control = RemotePlaybackControlState {
-            device_id: Some("device-a".into()),
-            core_session_id: Some("core-a".into()),
-            connection_generation: 2,
-            executor_generation: 3,
-            interaction_generation: 4,
-            downlink_codec: AudioCodec::Opus,
-            downlink_encoder_pre_skip_samples: pre_skip,
-            ..RemotePlaybackControlState::default()
-        };
-        let mut baselines = HashMap::<String, PlaybackSnapshotBaseline>::new();
-        let mut playback_started = false;
-        let captured = Arc::new(Mutex::new(Vec::<(u32, Vec<u8>)>::new()));
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-
-        for (bytes, _expected) in &packets {
-            let output = captured.clone();
-            let result = runtime
-                .block_on(process_remote_playback_frame_for_lease(
-                    bytes,
-                    "device-a",
-                    "core-a",
-                    "media-a",
-                    2,
-                    3,
-                    4,
-                    &mut next_sequence,
-                    &mut sample_positions,
-                    &mut latest_sequences,
-                    &mut playback_control,
-                    &mut baselines,
-                    &mut playback_started,
-                    || async { Ok(()) },
-                    || async {
-                        Ok(PlaybackSnapshotView {
-                            enqueued_ms: 0,
-                            played_ms: 0,
-                            buffered_ms: 0,
-                            output_estimated_ms: 0,
-                            started: false,
-                            device_time_us: 100,
-                        })
-                    },
-                    move |_key, rate, pcm| async move {
-                        output.lock().unwrap().push((rate, pcm));
-                        Ok(())
-                    },
-                ))
-                .unwrap();
-            assert!(matches!(
-                result,
-                RemotePlaybackFrameOutcome::Accepted { .. }
-            ));
-        }
-        let captured = captured.lock().unwrap();
-        assert_eq!(captured.len(), 2);
-        assert_eq!(captured[0], (48_000, packets[0].1.clone()));
-        assert_eq!(captured[1], (48_000, packets[1].1.clone()));
-        assert_eq!(playback_control.samples["speech-opus"], (48_000, 1_608));
-        assert_eq!(next_sequence, 2);
-
-        playback_control.stopped_keys.insert("speech-opus".into());
-        let late_frame = header(2, 1_608, 960, &third_packet);
-        let cancelled = runtime
-            .block_on(process_remote_playback_frame_for_lease(
-                &late_frame,
-                "device-a",
-                "core-a",
-                "media-a",
-                2,
-                3,
-                4,
-                &mut next_sequence,
-                &mut sample_positions,
-                &mut latest_sequences,
-                &mut playback_control,
-                &mut baselines,
-                &mut playback_started,
-                || async { panic!("已停止的 Opus 播放键不能重启输出") },
-                || async { panic!("已停止的 Opus 播放键不能查询输出快照") },
-                |_key, _rate, _pcm| async {
-                    panic!("已停止的 Opus 帧不能进入输出队列")
+        for n in 0..2_u64 {
+            let source=(n*960..(n+1)*960).map(|index|((index as f64*0.07).sin()*7_000.0) as i16).collect::<Vec<_>>();
+            let packet=encoder.encode(&source).unwrap();
+            let decoded=reference.decode(&packet).unwrap();
+            let expected=decoded[if n==0 {pre_skip as usize}else{0}..].iter().flat_map(|s|s.to_le_bytes()).collect::<Vec<_>>();
+            let from=positions.get("speech-opus").copied().unwrap_or(0);
+            let count=if n==0 {960-u64::from(pre_skip)}else{960};
+            let prepared=prepare_remote_playback_frame(make_header(n,from,count),packet,"device-a","core-a","media-a",2,3,4,
+                &mut sequence,&mut positions,&mut latest,&mut control).unwrap();
+            match prepared {
+                PreparedRemotePlayback::Frame {header,pcm,next_sample}=>{
+                    assert_eq!(pcm,expected); assert_eq!(header.sample_rate,48_000);
+                    assert_eq!(next_sample,from+count);
+                    // The audio owner commits only after real enqueue; this codec fixture advances its accepted source cursor.
+                    positions.insert(header.playback_key.clone(),next_sample);
+                    latest.insert(header.playback_key,header.sequence);
+                    sequence+=1;
                 },
-            ))
-            .unwrap();
-        assert!(matches!(
-            cancelled,
-            RemotePlaybackFrameOutcome::Cancelled { .. }
-        ));
-        assert_eq!(next_sequence, 3);
-        assert_eq!(
-            playback_control.opus_decoders["speech-opus"].pre_skip_remaining,
-            0
-        );
+                _=>panic!("有效Opus包不应取消"),
+            }
+        }
+        assert_eq!(positions["speech-opus"],1_608);
+        assert_eq!(sequence,2);
+        control.stopped_keys.insert("speech-opus".into());control.opus_decoders.remove("speech-opus");
+        assert!(pre_skip>0,"重建解码器会错误重复裁预延迟");
+        let packet=encoder.encode(&vec![0;960]).unwrap();
+        let cancelled=prepare_remote_playback_frame(make_header(2,1_608,960),packet,"device-a","core-a","media-a",2,3,4,
+            &mut sequence,&mut positions,&mut latest,&mut control).unwrap();
+        assert!(matches!(cancelled,PreparedRemotePlayback::Cancelled {header,reason:"stopped"} if header.sequence==2));
+        assert!(!positions.contains_key("speech-opus"));
+        assert!(!control.opus_decoders.contains_key("speech-opus"));
     }
 
     #[cfg(feature = "ssh-device")]
     #[test]
     fn remote_playback_tracking_prunes_terminal_maps_and_bounds_tombstones() {
-        use super::{
-            prune_remote_playback_tracking, remember_remote_stopped_key, PlaybackSnapshotBaseline,
-            RemotePlaybackControlState,
-        };
+        use super::{prune_remote_playback_tracking,remember_remote_stopped_key,RemotePlaybackControlState};
         use std::collections::HashMap;
-
-        let mut control = RemotePlaybackControlState::default();
-        let mut sample_positions = HashMap::new();
-        let mut latest_sequences = HashMap::new();
-        let mut baselines = HashMap::new();
+        let mut control=RemotePlaybackControlState::default();
+        let mut positions=HashMap::new();let mut latest=HashMap::new();
         for index in 0_u64..300 {
-            let key = format!("speech-{index}");
-            remember_remote_stopped_key(&mut control, &key);
-            sample_positions.insert(key.clone(), index);
-            latest_sequences.insert(key.clone(), index);
-            baselines.insert(
-                key.clone(),
-                PlaybackSnapshotBaseline {
-                    enqueued_ms: 20,
-                    played_ms: 0,
-                    output_estimated_ms: 0,
-                    isolated: false,
-                },
-            );
-            prune_remote_playback_tracking(
-                &control,
-                &mut sample_positions,
-                &mut latest_sequences,
-                &mut baselines,
-            );
+            let key=format!("speech-{index}");remember_remote_stopped_key(&mut control,&key);
+            positions.insert(key.clone(),index);latest.insert(key,index);
+            prune_remote_playback_tracking(&control,&mut positions,&mut latest);
         }
-        assert_eq!(control.stopped_keys.len(), 256);
-        assert_eq!(control.stopped_key_order.len(), 256);
-        assert!(!control.stopped_keys.contains("speech-0"));
-        assert!(control.stopped_keys.contains("speech-299"));
-        assert!(sample_positions.is_empty());
-        assert!(latest_sequences.is_empty());
-        assert!(baselines.is_empty());
+        assert_eq!(control.stopped_keys.len(),256);assert_eq!(control.stopped_key_order.len(),256);
+        assert!(!control.stopped_keys.contains("speech-0"));assert!(control.stopped_keys.contains("speech-299"));
+        assert!(positions.is_empty());assert!(latest.is_empty());
     }
 
-    #[cfg(feature = "ssh-device")]
-    #[test]
-    fn remote_playback_stop_snapshot_is_bound_to_the_key_baseline() {
-        use super::{PlaybackSnapshotBaseline, PlaybackSnapshotView, RemotePlaybackControlState};
-        let mut state = RemotePlaybackControlState::default();
-        state.baselines.insert(
-            "speech-key".into(),
-            PlaybackSnapshotBaseline {
-                enqueued_ms: 120,
-                played_ms: 90,
-                output_estimated_ms: 80,
-                isolated: true,
-            },
-        );
-        state.samples.insert("speech-key".into(), (16_000, 320));
-        let snapshot = state
-            .snapshot_value(
-                "speech-key",
-                PlaybackSnapshotView {
-                    enqueued_ms: 140,
-                    played_ms: 110,
-                    buffered_ms: 30,
-                    output_estimated_ms: 100,
-                    started: true,
-                    device_time_us: 9_000_000,
-                },
-            )
-            .unwrap();
-        assert_eq!(snapshot["playback_key"], "speech-key");
-        assert_eq!(snapshot["enqueued_ms"], 20);
-        assert_eq!(snapshot["played_ms"], 20);
-        assert_eq!(snapshot["buffered_ms"], 30);
-        assert_eq!(snapshot["output_estimated_ms"], 20);
-        assert_eq!(snapshot["started"], true);
-        assert_eq!(snapshot["device_time_us"], 9_000_000);
-        assert_eq!(snapshot["precision"], "device_time");
-    }
-
-    #[cfg(feature = "ssh-device")]
-    #[test]
-    fn remote_playback_pause_resume_is_idempotent_and_quarantines_unknown() {
-        use super::{execute_remote_playback_transition, RemotePlaybackControlState};
-        use std::sync::{atomic::AtomicUsize, Arc};
-        use voice_desktop_common::ssh_device::RemoteDeviceTask;
-
-        let task = RemoteDeviceTask {
-            request_id: "request-a".into(),
-            task_id: "task-a".into(),
-            device_id: "device-a".into(),
-            core_session_id: "core-a".into(),
-            connection_generation: 2,
-            executor_generation: 3,
-            sequence: 1,
-            operation: "playback.pause".into(),
-            arguments: serde_json::json!({"playback_key":"speech-a"}),
-        };
-        let mut control = RemotePlaybackControlState {
-            device_id: Some("device-a".into()),
-            core_session_id: Some("core-a".into()),
-            connection_generation: 2,
-            executor_generation: 3,
-            active_key: Some("speech-a".into()),
-            ..RemotePlaybackControlState::default()
-        };
-        let calls = Arc::new(AtomicUsize::new(0));
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-
-        let transition_calls = calls.clone();
-        let paused = runtime
-            .block_on(execute_remote_playback_transition(
-                &mut control,
-                &task,
-                "speech-a".into(),
-                true,
-                move || async move {
-                    transition_calls.fetch_add(1, Ordering::AcqRel);
-                    Ok(())
-                },
-            ))
-            .unwrap();
-        assert!(paused.succeeded);
-        assert_eq!(paused.result["paused"], true);
-        assert!(control.paused);
-
-        let transition_calls = calls.clone();
-        let repeated = runtime
-            .block_on(execute_remote_playback_transition(
-                &mut control,
-                &task,
-                "speech-a".into(),
-                true,
-                move || async move {
-                    transition_calls.fetch_add(1, Ordering::AcqRel);
-                    Ok(())
-                },
-            ))
-            .unwrap();
-        assert!(repeated.succeeded);
-        assert_eq!(calls.load(Ordering::Acquire), 1);
-
-        let failed = runtime.block_on(execute_remote_playback_transition(
-            &mut control,
-            &task,
-            "speech-a".into(),
-            false,
-            || async { Err("test transport lost acknowledgment".into()) },
-        ));
-        assert!(failed.is_err());
-        assert!(control.control_uncertain);
-        assert!(control.paused);
-
-        let untouched = Arc::new(AtomicUsize::new(0));
-        let callback_count = untouched.clone();
-        assert!(runtime
-            .block_on(execute_remote_playback_transition(
-                &mut control,
-                &task,
-                "speech-a".into(),
-                false,
-                move || async move {
-                    callback_count.fetch_add(1, Ordering::AcqRel);
-                    Ok(())
-                },
-            ))
-            .is_err());
-        assert_eq!(untouched.load(Ordering::Acquire), 0);
-    }
-
-    #[cfg(feature = "ssh-device")]
-    #[test]
-    fn remote_stop_task_stops_only_the_current_matching_playback_key() {
-        use super::{
-            execute_remote_playback_stop, PlaybackSnapshotBaseline, PlaybackSnapshotView,
-            RemotePlaybackControlState,
-        };
-        use voice_desktop_common::ssh_device::RemoteDeviceTask;
-        let task = RemoteDeviceTask {
-            request_id: "request-1".into(),
-            device_id: "device-a".into(),
-            core_session_id: "core-a".into(),
-            task_id: "task-1".into(),
-            connection_generation: 2,
-            executor_generation: 3,
-            sequence: 1,
-            operation: "playback.stop_and_snapshot".into(),
-            arguments: serde_json::json!({"playback_key":"speech-key"}),
-        };
-        let mut control = RemotePlaybackControlState {
-            device_id: Some("device-a".into()),
-            core_session_id: Some("core-a".into()),
-            connection_generation: 2,
-            executor_generation: 3,
-            active_key: Some("speech-key".into()),
-            ..RemotePlaybackControlState::default()
-        };
-        control.baselines.insert(
-            "speech-key".into(),
-            PlaybackSnapshotBaseline {
-                enqueued_ms: 0,
-                played_ms: 0,
-                output_estimated_ms: 0,
-                isolated: true,
-            },
-        );
-        control.samples.insert("speech-key".into(), (16_000, 320));
-        let stop_called = std::sync::Arc::new(AtomicBool::new(false));
-        let stop_observed = stop_called.clone();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let result = runtime
-            .block_on(execute_remote_playback_stop(
-                &mut control,
-                &task,
-                Some("speech-key".into()),
-                || async {
-                    Ok(PlaybackSnapshotView {
-                        enqueued_ms: 20,
-                        played_ms: 8,
-                        buffered_ms: 12,
-                        output_estimated_ms: 7,
-                        started: true,
-                        device_time_us: 9_000_000,
-                    })
-                },
-                move || async move {
-                    stop_observed.store(true, Ordering::Release);
-                    Ok(())
-                },
-            ))
-            .unwrap();
-
-        assert!(result.succeeded);
-        assert_eq!(result.result["playback_key"], "speech-key");
-        assert_eq!(result.result["enqueued_ms"], 20);
-        assert!(stop_called.load(Ordering::Acquire));
-        assert!(control.stopped_keys.contains("speech-key"));
-        assert_eq!(control.active_key, None);
-    }
-
-    #[cfg(feature = "ssh-device")]
-    #[test]
-    fn remote_stop_of_direct_tts_reuses_the_device_receipt_after_the_next_playback_starts() {
-        use super::{
-            execute_remote_playback_stop, stop_remote_playback, ClientTtsPlaybackLedger,
-            PlaybackSnapshotBaseline, PlaybackSnapshotView, RemotePlaybackControlState,
-        };
-        use voice_desktop_common::ssh_device::RemoteDeviceTask;
-
-        let task = RemoteDeviceTask {
-            request_id: "request-1".into(),
-            device_id: "device-a".into(),
-            core_session_id: "core-a".into(),
-            task_id: "task-1".into(),
-            connection_generation: 2,
-            executor_generation: 3,
-            sequence: 1,
-            operation: "playback.stop_and_snapshot".into(),
-            arguments: serde_json::json!({"playback_key":"direct-key"}),
-        };
-        let mut control = RemotePlaybackControlState {
-            device_id: Some(task.device_id.clone()),
-            core_session_id: Some(task.core_session_id.clone()),
-            connection_generation: task.connection_generation,
-            executor_generation: task.executor_generation,
-            active_key: Some("direct-key".into()),
-            ..RemotePlaybackControlState::default()
-        };
-        control.client_tts.insert(
-            "direct-key".into(),
-            ClientTtsPlaybackLedger {
-                sample_rate: 16_000,
-                accepted_samples: 16_000,
-                played_samples: 8_000,
-                baseline: PlaybackSnapshotBaseline {
-                    enqueued_ms: 200,
-                    played_ms: 200,
-                    output_estimated_ms: 200,
-                    isolated: true,
-                },
-            },
-        );
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let result = execute_remote_playback_stop(
-                &mut control,
-                &task,
-                Some("direct-key".into()),
-                || async {
-                    Ok(PlaybackSnapshotView {
-                        enqueued_ms: 1_200,
-                        played_ms: 840,
-                        buffered_ms: 400,
-                        output_estimated_ms: 800,
-                        started: true,
-                        device_time_us: 9_000_000,
-                    })
-                },
-                || async { Ok(()) },
-            )
-            .await
-            .unwrap();
-            assert!(result.succeeded);
-            assert_eq!(result.result["output_estimated_ms"], 600);
-            assert!(control.stopped_keys.contains("direct-key"));
-            assert!(control.active_key.is_none());
-
-            // 旧直放分段已撤销并开启下一段，迟到的媒体取消只读取原停播回执。
-            control.forget_client_tts("direct-key");
-            control.active_key = Some("next-key".into());
-            let cached = stop_remote_playback(
-                &mut control,
-                "direct-key",
-                || async { panic!("重复取消不应读取新一次播放的快照") },
-                || async { panic!("重复取消不应停止下一次播放") },
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            let progress = cached.client_tts.unwrap();
-            assert_eq!(progress.accepted_samples, 16_000);
-            assert_eq!(progress.played_samples, 9_600);
-            assert_eq!(progress.buffered_samples, 0);
-            assert!(!progress.output_complete);
-            assert_eq!(cached.snapshot, result.result);
-            assert_eq!(control.active_key.as_deref(), Some("next-key"));
-        });
-    }
-
-    #[cfg(feature = "ssh-device")]
-    #[test]
-    fn remote_stop_task_rejects_a_different_key_without_stopping_output() {
-        use super::{
-            execute_remote_playback_stop, PlaybackSnapshotBaseline, PlaybackSnapshotView,
-            RemotePlaybackControlState,
-        };
-        use voice_desktop_common::ssh_device::RemoteDeviceTask;
-        let task = RemoteDeviceTask {
-            request_id: "request-2".into(),
-            device_id: "device-a".into(),
-            core_session_id: "core-a".into(),
-            task_id: "task-2".into(),
-            connection_generation: 2,
-            executor_generation: 3,
-            sequence: 2,
-            operation: "playback.stop_and_snapshot".into(),
-            arguments: serde_json::json!({"playback_key":"old-key"}),
-        };
-        let mut control = RemotePlaybackControlState {
-            device_id: Some("device-a".into()),
-            core_session_id: Some("core-a".into()),
-            connection_generation: 2,
-            executor_generation: 3,
-            active_key: Some("current-key".into()),
-            ..RemotePlaybackControlState::default()
-        };
-        control.baselines.insert(
-            "old-key".into(),
-            PlaybackSnapshotBaseline {
-                enqueued_ms: 0,
-                played_ms: 0,
-                output_estimated_ms: 0,
-                isolated: true,
-            },
-        );
-        control.samples.insert("old-key".into(), (16_000, 320));
-        let stop_called = std::sync::Arc::new(AtomicBool::new(false));
-        let stop_observed = stop_called.clone();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let result = runtime
-            .block_on(execute_remote_playback_stop(
-                &mut control,
-                &task,
-                Some("old-key".into()),
-                || async {
-                    Ok(PlaybackSnapshotView {
-                        enqueued_ms: 20,
-                        played_ms: 8,
-                        buffered_ms: 12,
-                        output_estimated_ms: 7,
-                        started: true,
-                        device_time_us: 9_000_000,
-                    })
-                },
-                move || async move {
-                    stop_observed.store(true, Ordering::Release);
-                    Ok(())
-                },
-            ))
-            .unwrap();
-
-        assert!(!result.succeeded);
-        assert!(!stop_called.load(Ordering::Acquire));
-        assert_eq!(control.active_key.as_deref(), Some("current-key"));
-    }
-
-    #[cfg(feature = "ssh-device")]
-    #[test]
-    fn remote_stop_uncertain_result_quarantines_late_audio_frames() {
-        use super::{
-            execute_remote_playback_stop, PlaybackSnapshotBaseline, PlaybackSnapshotView,
-            RemotePlaybackControlState,
-        };
-        use voice_desktop_common::ssh_device::RemoteDeviceTask;
-        let task = RemoteDeviceTask {
-            request_id: "request-3".into(),
-            device_id: "device-a".into(),
-            core_session_id: "core-a".into(),
-            task_id: "task-3".into(),
-            connection_generation: 2,
-            executor_generation: 3,
-            sequence: 3,
-            operation: "playback.stop_and_snapshot".into(),
-            arguments: serde_json::json!({"playback_key":"speech-key"}),
-        };
-        let mut control = RemotePlaybackControlState {
-            device_id: Some("device-a".into()),
-            core_session_id: Some("core-a".into()),
-            connection_generation: 2,
-            executor_generation: 3,
-            active_key: Some("speech-key".into()),
-            ..RemotePlaybackControlState::default()
-        };
-        control.baselines.insert(
-            "speech-key".into(),
-            PlaybackSnapshotBaseline {
-                enqueued_ms: 0,
-                played_ms: 0,
-                output_estimated_ms: 0,
-                isolated: true,
-            },
-        );
-        control.samples.insert("speech-key".into(), (16_000, 320));
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let result = runtime.block_on(execute_remote_playback_stop(
-            &mut control,
-            &task,
-            Some("speech-key".into()),
-            || async {
-                Ok(PlaybackSnapshotView {
-                    enqueued_ms: 20,
-                    played_ms: 8,
-                    buffered_ms: 12,
-                    output_estimated_ms: 7,
-                    started: true,
-                    device_time_us: 9_000_000,
-                })
-            },
-            || async { Err("stop acknowledgement timed out".into()) },
-        ));
-
-        assert!(result.is_err());
-        assert!(control.stopped_keys.contains("speech-key"));
-        assert_eq!(control.active_key, None);
-    }
 }
 
 #[cfg(test)]
@@ -14822,5 +11744,25 @@ mod broadcast_lifecycle_tests {
             &local,
             true
         ));
+        #[cfg(feature = "ssh-device")]
+        {
+            let mut direct = remote.clone();
+            direct.client_online_tts_local = false;
+            assert!(!super::device_core_restart_required(Some(&remote), &direct, false));
+            assert_eq!(super::remote_audio_preference_changes(Some(&remote), &direct), (true, true));
+            let mut compressed = remote.clone();
+            compressed.audio_compression = true;
+            compressed.audio_mode = AudioMode::OpusExperimental;
+            assert!(!super::device_core_restart_required(Some(&remote), &compressed, false));
+            assert_eq!(super::remote_audio_preference_changes(Some(&remote), &compressed), (false, true));
+            let mut named = remote.clone();
+            named.server_name = "new display name".into();
+            assert_eq!(super::remote_audio_preference_changes(Some(&remote), &named), (false, false));
+            let mut local_preference = local.clone();
+            local_preference.client_online_tts_local = false;
+            local_preference.audio_compression = true;
+            assert_eq!(super::remote_audio_preference_changes(Some(&local), &local_preference), (false, false));
+            assert_eq!(super::remote_audio_preference_changes(None, &remote), (false, false));
+        }
     }
 }

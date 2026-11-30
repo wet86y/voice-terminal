@@ -16,7 +16,7 @@ async def apply_decision_v06(self, identity, turn_id, envelope: DecisionEnvelope
         raise ProtocolError("kws_wake requires nonempty speak and actions=[]")
     raw_snapshot = getattr(self.output, "speak_snapshot", None)
     snapshot = dict(raw_snapshot) if isinstance(raw_snapshot, dict) else {}
-    snapshot["_output_busy"] = bool(getattr(self.output, "busy", False))
+    snapshot["_output_busy"] = bool(getattr(self.output, "speech_busy", getattr(self.output, "busy", False)))
     queue_status = snapshot.get("queue_status", "empty") if isinstance(snapshot, dict) else "empty"
     if decision.state != "cancel":
         await self.log("SPEAK_STATE_CHANGED", identity=identity, turn_id=turn_id,
@@ -32,7 +32,7 @@ async def apply_decision_v06(self, identity, turn_id, envelope: DecisionEnvelope
         # the only shape that can tell the listener why it changed.
         replacement = decision.text.strip()
         if not replacement:
-            await self._cancel_output_confirmed("cancelled")
+            await self._request_output_cancel("cancelled")
             await self.log("SPEAK_CANCELLED", identity=identity, turn_id=turn_id,
                            queue_status=queue_status)
             self.current_action = "wait"
@@ -41,7 +41,7 @@ async def apply_decision_v06(self, identity, turn_id, envelope: DecisionEnvelope
             if not callable(replace):
                 # Test/legacy outputs without the replacement primitive keep
                 # the pre-existing stop-only behaviour.
-                await self._cancel_output_confirmed("cancelled")
+                await self._request_output_cancel("cancelled")
                 await self.log("SPEAK_CANCELLED", identity=identity, turn_id=turn_id,
                                queue_status=queue_status)
                 self.current_action = "wait"

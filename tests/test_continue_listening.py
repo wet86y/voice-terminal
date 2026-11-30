@@ -197,11 +197,35 @@ async def test_context_failure_does_not_consume_or_refill():
     runtime = runtime_for()
     await request(runtime, 3)
     before = runtime._secondary_snapshot()
-    with patch("voice_terminal.agent.episode.capture_context_snapshot", side_effect=RuntimeError("audit failed")):
-        with pytest.raises(RuntimeError, match="audit failed"):
+    with patch.object(runtime, "messages", side_effect=RuntimeError("context failed")):
+        with pytest.raises(RuntimeError, match="context failed"):
             await runtime._step((runtime.episode_id, "audit"), {"USER_INPUT_FINALIZED"})
     assert runtime._secondary_snapshot() == before
     assert runtime.listening.snapshot() == {"remaining": 2, "pending": True}
+
+
+@pytest.mark.asyncio
+async def test_audit_failure_never_reconsumes_or_refills_the_next_listening_marker(audit_writer):
+    import asyncio
+    from voice_terminal.logging_setup import flush_audit_logs
+    provider = CapturingProvider()
+    runtime = runtime_for(provider)
+    await request(runtime, 3)
+    with patch("voice_terminal.agent.context_audit.capture_context_snapshot", side_effect=RuntimeError("audit failed")):
+        task = asyncio.create_task(runtime._step((runtime.episode_id, "audit"), {"USER_INPUT_FINALIZED"}))
+        try:
+            await wait_for_calls(provider, 1)
+            newer = runtime._secondary_snapshot()
+            assert runtime.listening.snapshot() == {"remaining": 1, "pending": True}
+            await asyncio.to_thread(flush_audit_logs)
+            assert runtime._secondary_snapshot() == newer
+            assert runtime.listening.snapshot() == {"remaining": 1, "pending": True}
+            assert runtime.listening.injected == 2
+        finally:
+            provider.release.set()
+            await task
+            await runtime.end("test_completed")
+            await asyncio.to_thread(flush_audit_logs)
 
 
 @pytest.mark.asyncio

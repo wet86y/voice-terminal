@@ -21,10 +21,6 @@ KWS_ARCHIVE_URL = (
 )
 PARAFORMER_MODEL_ID = "iic/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-online"
 VAD_MODEL_ID = "iic/speech_fsmn_vad_zh-cn-16k-common-pytorch"
-WESPEAKER_MODEL_URL = (
-    "https://huggingface.co/Wespeaker/wespeaker-cnceleb-resnet34/"
-    "resolve/main/cnceleb_resnet34.onnx?download=true"
-)
 
 
 def _sha256(path: Path) -> str:
@@ -154,26 +150,8 @@ def _install_campplus(model_dir: Path) -> dict[str, Any]:
             "source": "ModelScope（模型仓库）官方 v1.0.0", "path": str(target), "files": _file_manifest(target)}
 
 
-def _is_wespeaker_model_complete(path: Path) -> bool:
-    model = path / "cnceleb_resnet34.onnx"
-    return model.is_file() and model.stat().st_size > 1_000_000
 
 
-def _install_wespeaker(model_dir: Path) -> dict[str, Any]:
-    target = model_dir / "speaker" / "wespeaker-cnceleb-resnet34"
-    model = target / "cnceleb_resnet34.onnx"
-    if not _is_wespeaker_model_complete(target):
-        if target.exists() and any(target.iterdir()):
-            raise RuntimeError(f"WeSpeaker 模型目录不完整，请人工移走后重试：{target}")
-        target.mkdir(parents=True, exist_ok=True)
-        _download_atomic(WESPEAKER_MODEL_URL, model)
-    return {
-        "name": "wespeaker-cnceleb-resnet34",
-        "kind": "speaker_embedding",
-        "source": WESPEAKER_MODEL_URL,
-        "path": str(target),
-        "files": _file_manifest(target),
-    }
 
 
 def _is_funasr_model_complete(path: Path) -> bool:

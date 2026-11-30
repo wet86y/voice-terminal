@@ -467,10 +467,14 @@ class ProductSidecarTests(unittest.TestCase):
             "context_usage_percent": 34,
             "provider_input_tokens": 86000,
             "provider_cached_tokens": 81700,
+            "provider_output_tokens": 600,
+            "provider_usage_scope": "session",
             "provider_cache_hit_ratio": 0.95,
         })
         self.assertEqual(with_telemetry["context"]["used_tokens"], 86000)
         self.assertEqual(with_telemetry["provider"]["cache_hit_ratio"], 0.95)
+        self.assertEqual(with_telemetry["provider"]["output_tokens"], 600)
+        self.assertEqual(with_telemetry["provider"]["usage_scope"], "session")
         projection.reset(available=False)
         self.assertEqual(projection.snapshot()["phase"], "unavailable")
         self.assertFalse(projection.snapshot()["active"])

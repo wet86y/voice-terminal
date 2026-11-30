@@ -5,6 +5,8 @@ import type { Json } from '../shared/protocol.js'
 import type { CallbackScope } from '../shared/callback.js'
 import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { LeadingSignatureFilter } from '../shared/signature-filter.js'
+import type { ActivityOutbox } from './activity-outbox.js'
+import type { ApprovalJobs, ApprovalOutcome } from './approval-jobs.js'
 export interface Config {
   /** HTTP route prefix（HTTP 路由前缀）. */
   readonly routePrefix: string
@@ -54,9 +56,11 @@ export type RuntimeActivity =
   | { stream: 'thinking'; phase: 'delta'; /** item_id（思考块标识）。 */ item_id: string; /** delta（思考文本增量）：保留空白，最多 2000 字符。 */ delta: string }
   | { stream: 'thinking'; phase: 'completed'; /** item_id（已结束思考块标识）。 */ item_id: string }
   | { stream: 'tool' | 'output'; phase: 'started' | 'delta' | 'completed' | 'failed'; /** item_id（调用或作业标识）。 */ item_id: string; /** tool_name（工具或作业名称）。 */ tool_name: string; /** tool_status（执行状态）。 */ tool_status: 'running' | 'completed' | 'failed'; /** text（参数、结果或作业详情）。 */ text?: string; /** delta（输出增量）。 */ delta?: string }
-  | { stream: 'approval'; phase: 'started' | 'completed' | 'failed'; /** item_id（权限卡片标识）。 */ item_id: string; /** approval_id（待决权限标识）。 */ approval_id: string; /** tool_name（待授权工具）。 */ tool_name: string; /** text（请求内容）。 */ text: string }
+  | { stream: 'approval'; phase: 'started' | 'completed' | 'failed'; /** item_id（权限卡片标识）。 */ item_id: string; /** approval_id（待决权限标识）。 */ approval_id: string; /** tool_name（待授权工具）。 */ tool_name: string; /** text（请求内容）。 */ text: string; voice_eligible?: boolean }
 
 export interface Binding {
+  /** contextPort（公开生命周期端口）：独立组件在根执行作用域释放前完成结算。 */
+  contextPort?: { opened(): Promise<void>; closing(reason: import('../shared/voice-session-context.js').VoiceContextReason): Promise<void> }
   /** attachments（官方附件服务）：沿用默认持久存储。 */
   attachments?: AttachmentStore | undefined
   /** imageAttachments（已收纳图片）：语音附件标识到原生引用的映射。 */
@@ -70,21 +74,31 @@ export interface Binding {
   /** toolArguments（参数缓存）：仅用于权限卡片显示，不改变工具行为。 */
   toolArguments?: Map<string, string>
   /** pendingApprovals（待决权限）：取消或切换运行时必须结算。 */
-  pendingApprovals?: Map<string, { activationId: string; settle: (outcome: 'allowed-once' | 'rejected' | 'cancelled') => void }>
+  pendingApprovals?: Map<string, { activationId: string; settle: (outcome: ApprovalOutcome) => boolean }>
+  approvalReceipts?: Map<string, { activationId: string; outcome: ApprovalOutcome }>
+  approvalJobs?: ApprovalJobs
+  voiceApprovalBatches?: boolean
   voiceSessionId: string
   dshSessionId: string
   epoch: number
+  controlGeneration?: number // 本控制作用域的撤销水位；旧任务不能在取消后重新入队。
   revision: number
-  state: 'active' | 'retired'
+  state: 'active' | 'resetting' | 'retired'
+  /** archiveStart（本轮起始水位）：同一 DSH 会话按上下文边界分段导出。 */
+  archiveStart?: number | undefined
   activationId?: string | undefined
   /** activationOrigin（激活来源）：区分语音请求与已领取的定时任务。 */
   activationOrigin?: 'voice' | 'schedule' | undefined
-  /** activationReady（定时激活确认）：控制工具必须先取得可靠的启动回执。 */
-  activationReady?: Promise<Record<string, Json>> | undefined
   protocolRecoveryAttempted: boolean
   protocolRecoveryPending: boolean
   contextDigest?: string | undefined
   handle: AgentHandle | undefined
+  /** reopenHandle（恢复同一持久会话）：上下文重置时释放旧执行作用域及其子任务、作业。 */
+  reopenHandle?: (() => Promise<AgentHandle>) | undefined
+  /** runtimePrepared（旧执行作用域已结算）：归档前释放子任务和作业，后续重置复用已准备的实例。 */
+  runtimePrepared?: boolean | undefined
+  /** runtimeReopening（执行作用域恢复未完成）：失败重试不对已经释放的句柄要求落盘。 */
+  runtimeReopening?: boolean | undefined
   /** Callback scope（回调生命周期）：组件卸载时取消后台网络任务。 */
   callbacks?: CallbackScope | undefined
   requests: Map<string, StoredRequest>
@@ -95,8 +109,9 @@ export interface Binding {
   pendingTools: Map<string, string>
   /** action_seq（动作序号）：当前根 Agent 激活内实时动作的递增序号。 */
   actionSeq: number
-  /** actionQueue（动作回调队列）：按发生顺序发送实时动作回调。 */
+  /** actionQueue（旁路诊断收件观察）：正式业务不等待。 */
   actionQueue: Promise<void>
+  activityOutbox?: ActivityOutbox | undefined
   /** assistantStreamRevision（实时流修订水位）：在根 Agent 生命周期内递增，拒收旧帧。 */
   assistantStreamRevision: number
   /** currentThinkingItemId（当前思考项）：将同一思考块的增量合并。 */

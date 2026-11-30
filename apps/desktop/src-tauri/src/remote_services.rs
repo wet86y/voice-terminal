@@ -3,7 +3,6 @@ use crate::{
     remote_import::RemoteImportCoordinator, remote_management::RemoteManagementService,
     resource_commands::ResourceManager,
 };
-use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     io::{Read, Write},
@@ -65,7 +64,7 @@ struct ValidatingFileReceiver {
     workspace_id: String,                // workspace_id（本机正式工作区身份）。
     owner_sid: String,                   // owner_sid（本次正式程序当前 Windows 账户 SID）。
     build: String,                       // build（当前正式程序构建编号）。
-    file_gateways: Mutex<HashMap<String, TcpStream>>, // file_gateways（每条 FILE 会话复用的固定 loopback HTTP keep-alive 连接）。
+    file_gateways: Mutex<HashMap<String, Arc<Mutex<TcpStream>>>>, // file_gateways（每条 FILE 会话复用的固定 loopback HTTP keep-alive 连接）。
     endpoints: Arc<EndpointDirectory>,                // endpoints（文件代理只连接当前受管网关）。
 }
 
@@ -108,6 +107,14 @@ impl RemoteServices {
         }
         self.stop()?;
 
+        // Source mode changes the business directory, not the native package
+        // identity. Resolve that identity before opening listeners or the pipe.
+        let release = voice_desktop_common::resources::load(&context.installed_program().join("release.json"))?;
+        let build = release["build"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .ok_or("正式程序缺少有效构建编号。")?
+            .to_owned();
         let trust = Arc::new(DeviceTrustStore::open(data_root)?);
         if trust.snapshot().state == "invalid" {
             return Err("设备信任登记无效且原件已保留；远程管理保持关闭。".into());
@@ -149,12 +156,6 @@ impl RemoteServices {
         let endpoint_server = EndpointServer::start(&context.install, self.endpoints.clone())?;
 
         let current_sid = voice_desktop_common::system_feature::current_user_sid()?;
-        let release = voice_desktop_common::resources::load(&context.program.join("release.json"))?;
-        let build = release["build"]
-            .as_str()
-            .filter(|value| !value.is_empty())
-            .ok_or("正式程序缺少有效构建编号。")?
-            .to_owned();
         let receiver: Arc<dyn FileReceiver> = Arc::new(ValidatingFileReceiver {
             app: self.manager.application_handle(),
             diagnostic_root: context.install.clone(),
@@ -300,6 +301,13 @@ impl FileReceiver for ValidatingFileReceiver {
         self.coordinator
             .append_chunk(peer, source_id, file_index, offset, chunk_sha256, bytes)
     }
+    fn append_validated_chunk(&self, peer: &FileChannelPeer, source_id: &str, file_index: usize,
+        offset: u64, chunk: &device_file_channel::ValidatedFileChunk<'_>) -> Result<u64, String> {
+        self.validate_peer_identity(peer)?;
+        self.validate_active_broadcast()?;
+        self.coordinator.append_validated_chunk(peer, source_id, file_index, offset, chunk)
+    }
+
     fn finish(&self, peer: &FileChannelPeer, source_id: &str) -> Result<serde_json::Value, String> {
         self.validate_peer_identity(peer)?;
         self.validate_active_broadcast()?;
@@ -398,6 +406,7 @@ impl FileReceiver for ValidatingFileReceiver {
             .lock()
             .map_err(|_| "固定文件网关连接状态不可用。")?;
         if gateways.len() >= 32 || gateways.contains_key(&session.channel_token) {
+            drop(gateways);
             let _ = send_file_gateway_action(
                 &mut stream,
                 peer,
@@ -412,7 +421,7 @@ impl FileReceiver for ValidatingFileReceiver {
             );
             return Err("固定文件网关并行会话达到本机上限。".into());
         }
-        gateways.insert(session.channel_token.clone(), stream);
+        gateways.insert(session.channel_token.clone(), Arc::new(Mutex::new(stream)));
         Ok(session)
     }
 
@@ -427,12 +436,7 @@ impl FileReceiver for ValidatingFileReceiver {
         self.validate_peer_identity(peer)?;
         self.validate_active_broadcast()?;
         validate_file_session_peer(peer, session, "file.sftp.upload")?;
-        if bytes.is_empty()
-            || bytes.len() > device_file_channel::MAX_FILE_CHUNK_BYTES
-            || sha256_hex(bytes) != chunk_sha256
-        {
-            return Err("固定文件网关上传分块为空、超限或摘要不匹配。".into());
-        }
+        // The FILE receive boundary verified this exact chunk before dispatch.
         let payload = file_gateway_payload(
             peer,
             session,
@@ -449,13 +453,9 @@ impl FileReceiver for ValidatingFileReceiver {
                 }
             }),
         );
-        let mut gateways = self
-            .file_gateways
-            .lock()
-            .map_err(|_| "固定文件网关连接状态不可用。")?;
-        let stream = gateways
-            .get_mut(&session.channel_token)
-            .ok_or("固定文件网关会话已经关闭。")?;
+        let owned = file_gateway_session(&self.file_gateways, &session.channel_token)?;
+        let mut guard = owned.lock().map_err(|_| "固定文件网关会话状态不可用。")?;
+        let stream = &mut *guard;
         let (status, response) = file_gateway_exchange(stream, &payload, None, Some(bytes))?;
         if status != 200 {
             return Err(file_gateway_error(status, &response));
@@ -496,13 +496,9 @@ impl FileReceiver for ValidatingFileReceiver {
                 }
             }),
         );
-        let mut gateways = self
-            .file_gateways
-            .lock()
-            .map_err(|_| "固定文件网关连接状态不可用。")?;
-        let stream = gateways
-            .get_mut(&session.channel_token)
-            .ok_or("固定文件网关会话已经关闭。")?;
+        let owned = file_gateway_session(&self.file_gateways, &session.channel_token)?;
+        let mut guard = owned.lock().map_err(|_| "固定文件网关会话状态不可用。")?;
+        let stream = &mut *guard;
         let (status, response) = file_gateway_exchange(stream, &payload, None, None)?;
         if status != 200 {
             return Err(file_gateway_error(status, &response));
@@ -549,7 +545,6 @@ impl FileReceiver for ValidatingFileReceiver {
             || Some(sha256.as_str()) != session.sha256.as_deref()
             || bytes.len() != byte_length
             || bytes.len() > limit
-            || sha256_hex(&bytes) != chunk_sha256
         {
             return Err("固定文件网关下载回执与原 DFT 票据不匹配。".into());
         }
@@ -601,13 +596,9 @@ impl FileReceiver for ValidatingFileReceiver {
                 }
             }),
         );
-        let mut gateways = self
-            .file_gateways
-            .lock()
-            .map_err(|_| "固定文件网关连接状态不可用。")?;
-        let stream = gateways
-            .get_mut(&session.channel_token)
-            .ok_or("固定文件网关会话已经关闭。")?;
+        let owned = file_gateway_session(&self.file_gateways, &session.channel_token)?;
+        let mut guard = owned.lock().map_err(|_| "固定文件网关会话状态不可用。")?;
+        let stream = &mut *guard;
         let (status, response) = file_gateway_exchange(stream, &payload, None, None)?;
         if status != 200 {
             return Err(file_gateway_error(status, &response));
@@ -626,7 +617,8 @@ impl FileReceiver for ValidatingFileReceiver {
         {
             return Err("固定文件网关完成回执与原 DSH 票据长度或摘要不匹配。".into());
         }
-        gateways.remove(&session.channel_token);
+        self.file_gateways.lock().map_err(|_| "固定文件网关连接状态不可用。")?
+            .remove(&session.channel_token);
         Ok(result)
     }
 
@@ -656,10 +648,11 @@ impl FileReceiver for ValidatingFileReceiver {
             .map_err(|_| "固定文件网关连接状态不可用。")?
             .remove(&session.channel_token);
         if stream.is_none() {
-            stream = Some(connect_file_gateway(&self.endpoints)?);
+            stream = Some(Arc::new(Mutex::new(connect_file_gateway(&self.endpoints)?)));
         }
-        let mut stream = stream.ok_or("固定文件网关取消连接不可用。")?;
-        let (status, response) = file_gateway_exchange(&mut stream, &payload, None, None)?;
+        let owned = stream.ok_or("固定文件网关取消连接不可用。")?;
+        let mut guard = owned.lock().map_err(|_| "固定文件网关会话状态不可用。")?;
+        let (status, response) = file_gateway_exchange(&mut guard, &payload, None, None)?;
         if status != 200 {
             return Err(file_gateway_error(status, &response));
         }
@@ -674,6 +667,14 @@ impl FileReceiver for ValidatingFileReceiver {
             Err("固定文件网关没有确认取消。".into())
         }
     }
+}
+
+fn file_gateway_session(
+    gateways: &Mutex<HashMap<String, Arc<Mutex<TcpStream>>>>, token: &str,
+) -> Result<Arc<Mutex<TcpStream>>, String> {
+    // The shared index is never retained across a per-session exchange.
+    gateways.lock().map_err(|_| "固定文件网关连接状态不可用。")?
+        .get(token).cloned().ok_or_else(|| "固定文件网关会话已经关闭。".into())
 }
 
 fn validate_file_session_peer(
@@ -882,15 +883,36 @@ fn valid_sha256(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn busy_file_gateway_does_not_hold_the_shared_session_index() {
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::collections::HashMap;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let first = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_first_peer, _) = listener.accept().unwrap();
+        let second = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_second_peer, _) = listener.accept().unwrap();
+        let index = Arc::new(Mutex::new(HashMap::from([
+            ("first".into(), Arc::new(Mutex::new(first))),
+            ("second".into(), Arc::new(Mutex::new(second))),
+        ])));
+        let first = super::file_gateway_session(&index, "first").unwrap();
+        let held = first.lock().unwrap(); // The first transfer is stalled in its exchange.
+        let (done, result) = mpsc::channel();
+        let worker_index = index.clone();
+        let worker = std::thread::spawn(move || {
+            let second = super::file_gateway_session(&worker_index, "second").unwrap();
+            let _active = second.lock().unwrap();
+            done.send(()).unwrap();
+        });
+        assert!(result.recv_timeout(std::time::Duration::from_secs(2)).is_ok());
+        drop(held);
+        worker.join().unwrap();
+    }
+
     #[test]
     fn dynamic_listeners_are_distinct_and_loopback_only() {
         let management_listener = std::net::TcpListener::bind(super::DYNAMIC_LOOPBACK).unwrap();

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import test from 'node:test'
 import { AttachmentBody } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/shared/attachment-transport.js'
-import { installScreenCaptureTool } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/bridge/tools.js'
+import { installScreenCaptureTool } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/device-control/screenshot.js'
 
 test('截图工具固定指定设备并拒绝空根代理身份', async () => {
   const tools = new Map(), calls = []
@@ -11,7 +11,7 @@ test('截图工具固定指定设备并拒绝空根代理身份', async () => {
     epoch: 1, revision: 2, activationReady: Promise.resolve(), callbacks: { async receiveAttachment(path, value) {
       calls.push({ path, value }); throw new Error('测试回调结束')
     } } }
-  installScreenCaptureTool({ tools: { register(tool) { tools.set(tool.name, tool) } } }, binding)
+  installScreenCaptureTool({ tools: { register(tool) { tools.set(tool.name, tool) } } }, binding, () => { throw Error('全局截图无需解析窗口') }, (...args) => binding.callbacks.receiveAttachment(...args))
   const tool = tools.get('capture_screen'), signal = new AbortController().signal
   await assert.rejects(tool.execute({ device_id: 'local' }, { agent, signal }), /测试回调结束/)
   assert.equal(calls[0].value.device_id, 'local')
@@ -55,7 +55,7 @@ test('截图工具按清单读取分段到达的原始双图，入库后返回�
       return items.map(item => ({ attachmentId: `sha256:${createHash('sha256').update(item.data).digest('hex')}`,
         mediaType: item.mediaType, name: item.name, bytes: item.data.length, width: 1024, height: 768 }))
     } } }
-  installScreenCaptureTool({ tools: { register(tool) { tools.set(tool.name, tool) } } }, binding)
+  installScreenCaptureTool({ tools: { register(tool) { tools.set(tool.name, tool) } } }, binding, () => { throw Error('全局截图无需解析窗口') }, (...args) => binding.callbacks.receiveAttachment(...args))
   const tool = tools.get('capture_screen')
   const signal = new AbortController().signal
   const result = await tool.execute({ device_id: 'remote' }, { agent, signal })

@@ -78,8 +78,8 @@ console.log(JSON.stringify({sessions,records,original_records:before.length,appe
         metadata = json.loads((local / 'runtimes/dsh/runtime.json').read_text('utf-8-sig'))
         environment = os.environ.copy()
         if metadata.get('source_kind') == 'npm_package':
-            from voice_terminal.dsh.distribution import discover_node, target_spec
-            node, _ = discover_node(target_spec(local / 'app'))
+            from voice_terminal.dsh.distribution import resolve_node, target_spec
+            node, _ = resolve_node(local / 'app', local, target_spec(local / 'app'))
         elif metadata.get('source_kind') == 'official_desktop':
             node = local / 'runtimes/dsh' / metadata['executable']
             environment['ELECTRON_RUN_AS_NODE'] = '1'

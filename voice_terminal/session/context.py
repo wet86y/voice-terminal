@@ -88,10 +88,10 @@ def consolidate_request_tail(messages: list[dict[str, Any]]) -> list[dict[str, A
         tail_started = True
         role = str(frame.get("role") or "")
         kind = ContextFrame.kind_of(frame)
-        content = str(frame.get("content") or "")
-        if role == "user" and kind == "screen_capture":
+        if role == "user" and kind in {"screen_capture", "observation"}:
             image_frames.append(frame)
             continue
+        content = str(frame.get("content") or "")
         if role == "user":
             if system_frames or snapshot is not None:
                 raise RuntimeError("current user input must precede request system context")
@@ -238,6 +238,10 @@ class LLMContextProjector:
         voice_emotion: str | None = None, secondary_items: list[dict] | None = None,
         listening_request: dict | None = None,
         speech_controls: dict[str, str | float] | None = None,
+        reference_materials: dict[str, Any] | None = None,
+        approvals: dict[str, Any] | None = None,
+        screen_companion: dict[str, Any] | None = None,
+        pending_context: list[str] | None = None,
     ) -> str:
         """Create the only volatile model context block for one request."""
 
@@ -257,11 +261,21 @@ class LLMContextProjector:
             },
             "speech": speech,
         }
+        if pending_context:
+            payload["runtime"]["pending_context"] = list(pending_context)
+        if approvals is not None:
+            payload["approvals"] = approvals
+        if reference_materials is not None:
+            payload["reference_materials"] = reference_materials  # 被动摘要资料，只在请求尾部携带。
         if speech_controls:
             # speech_controls（当前会话有效语音参数）：仅含非默认值，播放空闲时也保留。
             payload["runtime"]["speech_controls"] = dict(speech_controls)
         if tool_availability is not None:
             payload["tool_availability"] = dict(tool_availability)
+        if screen_companion is not None:
+            # screen_companion（本轮陪伴状态）只在请求尾部更新，不累计进模型历史。
+            payload['runtime']['screen_companion'] = {key: screen_companion[key] for key in
+                ('enabled', 'requested', 'state', 'cycle_id', 'device_id', 'pause_reason', 'error', 'attention_points', 'window', 'region', 'monitor_id') if key in screen_companion}
         if calendar_epoch:
             payload["runtime"]["calendar_epoch"] = calendar_epoch
         if voice_emotion:
@@ -317,7 +331,7 @@ class LLMContextProjector:
 
     def project(self, ledger: SessionLedger, current: CurrentInput) -> list[dict[str, Any]]:
         primary = (current.primary_transcript or current.text or "").strip()
-        messages = ledger.context_messages("")
+        messages = ledger.model_context_messages()
         committed = bool(current.turn_id) and ledger.has_input(current.turn_id)
         # Finalization commits the durable user entry before the asynchronous
         # Agent runner renders its context.  Do not append the same turn a

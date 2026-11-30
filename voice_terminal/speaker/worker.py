@@ -18,7 +18,7 @@ from typing import Any
 if __package__ in (None, ""):
     sys.path.insert(0, str(next(p for p in Path(__file__).resolve().parents if (p / 'pyproject.toml').is_file())))
 
-from .engine import InsufficientAudioError
+from .features import InsufficientAudioError
 from .factory import create_speaker_engine
 from .quality import base_window_quality
 from .protocol import decode_pcm
@@ -221,8 +221,6 @@ class SpeakerWorkerEngine:
         if key in self.finished:
             return []
         pcm = decode_pcm(payload.get("pcm_base64"))
-        if len(pcm) % 2:
-            raise ValueError("speaker audio.frame PCM is not int16 aligned")
         if (end_sample - start_sample) != len(pcm) // 2:
             raise ValueError("speaker audio.frame sample range does not match PCM length")
         speech = payload.get("speech")
@@ -388,7 +386,7 @@ async def run(config_path: Path | None = None) -> None:
                         "frontend_version": engine.model.frontend_version,
                         "device": engine.model.device,
                         "requested_device": engine.model.requested_device,
-                        "runtime": getattr(engine.model, "runtime", "ONNX Runtime（推理运行时）"),  # runtime（实际加载引擎）。
+                        "runtime": getattr(engine.model, "runtime", "FunASR / PyTorch（原生语音模型运行时）"),  # runtime（实际加载引擎）。
                         "load_error": engine.model.load_error,
                         "process_memory_rss_bytes": process_memory_bytes(),
                         "resource_status": process_resource_status(),  # resource_status（资源状态）。
@@ -397,7 +395,7 @@ async def run(config_path: Path | None = None) -> None:
                 elif kind == "fingerprint":
                     # Lets Voice Server prove that the enrolled templates were
                     # produced by this exact feature frontend and these exact
-                    # model weights, without loading a second ONNX session.
+                    # model weights, without loading a second native model.
                     try:
                         probe = list(engine.model.probe_embedding())
                         payload = {

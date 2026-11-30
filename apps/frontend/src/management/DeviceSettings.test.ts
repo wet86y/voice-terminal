@@ -5,6 +5,7 @@ import { nativeDeviceApi, type DeviceConfigStatus, type DiscoveredDevice, type D
 import DeviceSettings from './DeviceSettings.vue'
 import { recordDeviceSettingsError } from '../product/device-settings-operation'
 import { productApi } from '../product/api'
+import { refreshRemoteConnection } from '../product/remote-client-runtime'
 
 const foundHost: DiscoveredDevice = {
   host_id: 'server-a', display_name: '服务端 A', hostname: 'voice-terminal-server-a.local.',
@@ -466,14 +467,21 @@ describe('DeviceSettings（设备设置）', () => {
     expect(nativeDeviceApi.openSshServerStatus).not.toHaveBeenCalled()
   })
 
-  it('连接中断后自动更新可连接状态，不触发系统检查或前台进度', async () => {
+  it('连接中断由监督快照更新可连接状态，页面定时器不重复查询连接', async () => {
     vi.useFakeTimers()
     prepareRemoteHost()
     wrapper = mount(DeviceSettings)
     await flushPromises()
     expect(wrapper.get('.server-connection-row .connection-state').text()).toBe('已连接')
     sshConnected = false
+    const sshReads = vi.mocked(nativeDeviceApi.sshHostStatus).mock.calls.length
+    const managementReads = vi.mocked(nativeDeviceApi.remoteManagementRequest).mock.calls.length
+    const taskReads = vi.mocked(nativeDeviceApi.remoteTaskChannel).mock.calls.length
     await vi.advanceTimersByTimeAsync(10000)
+    expect(nativeDeviceApi.sshHostStatus).toHaveBeenCalledTimes(sshReads)
+    expect(nativeDeviceApi.remoteManagementRequest).toHaveBeenCalledTimes(managementReads)
+    expect(nativeDeviceApi.remoteTaskChannel).toHaveBeenCalledTimes(taskReads)
+    await refreshRemoteConnection()
     await flushPromises()
     expect(wrapper.get('.server-connection-row .connection-state').text()).toBe('可连接')
     expect(wrapper.find('.remove-host-button').exists()).toBe(true)
@@ -742,7 +750,7 @@ describe('DeviceSettings（设备设置）', () => {
     expect(nativeDeviceApi.remoteTaskChannel).not.toHaveBeenCalledWith('start')
   })
 
-  it('远程连接开关即时保存并按需重建通道，不暴露手工通道控制', async () => {
+  it('远程偏好由原生保存入口交接通道，页面只读取实际状态', async () => {
     currentStatus = makeConfig('remote', false)
     currentStatus.device_config!.paired_host = {
       host_id: 'server-a', display_name: '服务端 A', addresses: foundHost.addresses,
@@ -766,9 +774,8 @@ describe('DeviceSettings（设备设置）', () => {
     expect(nativeDeviceApi.saveDeviceConfig).toHaveBeenCalledWith(expect.objectContaining({
       mode: 'remote', audio_compression: true, audio_mode: 'opus_experimental',
     }))
-    expect(nativeDeviceApi.remoteMediaChannel).toHaveBeenNthCalledWith(1, 'stop')
-    expect(nativeDeviceApi.remoteMediaChannel).toHaveBeenNthCalledWith(2, 'start')
-    expect(nativeDeviceApi.remoteTaskChannel).not.toHaveBeenCalledWith('stop')
+    expect(vi.mocked(nativeDeviceApi.remoteMediaChannel).mock.calls.map(([action]) => action)).toEqual(['status'])
+    expect(vi.mocked(nativeDeviceApi.remoteTaskChannel).mock.calls.map(([action]) => action)).toEqual(['status'])
 
     vi.mocked(nativeDeviceApi.saveDeviceConfig).mockClear()
     vi.mocked(nativeDeviceApi.remoteTaskChannel).mockClear()
@@ -780,10 +787,28 @@ describe('DeviceSettings（设备设置）', () => {
     expect(nativeDeviceApi.saveDeviceConfig).toHaveBeenCalledWith(expect.objectContaining({
       mode: 'remote', client_online_tts_local: false, audio_compression: true, audio_mode: 'opus_experimental',
     }))
-    expect(vi.mocked(nativeDeviceApi.remoteMediaChannel).mock.calls.map(([action]) => action)).toEqual(['stop', 'start'])
-    expect(vi.mocked(nativeDeviceApi.remoteTaskChannel).mock.calls.map(([action]) => action)).toEqual(['stop', 'start'])
+    expect(vi.mocked(nativeDeviceApi.remoteMediaChannel).mock.calls.map(([action]) => action)).toEqual(['status'])
+    expect(vi.mocked(nativeDeviceApi.remoteTaskChannel).mock.calls.map(([action]) => action)).toEqual(['status'])
     expect(wrapper.findAll('button').map(button => button.text())).not.toContain('启动远端桌面通道')
     expect(wrapper.findAll('button').map(button => button.text())).not.toContain('停止远端语音设备')
+  })
+
+  it('原生通道交接失败后保留已经保存的偏好，不以页面旧值覆盖', async () => {
+    currentStatus = makeConfig('remote', false)
+    wrapper = mount(DeviceSettings)
+    await flushPromises()
+    vi.mocked(nativeDeviceApi.saveDeviceConfig).mockImplementationOnce(async config => {
+      currentStatus.device_config = { ...config }
+      throw new Error('设置已保存，但远程语音通道交接失败：测试故障')
+    })
+    await wrapper.get('input[aria-label="在线语音在本机合成并播放"]').setValue(false)
+    await flushPromises()
+    expect(currentStatus.device_config!.client_online_tts_local).toBe(false)
+    expect((wrapper.get('input[aria-label="在线语音在本机合成并播放"]').element as HTMLInputElement).checked).toBe(false)
+    expect(wrapper.get('[role="alert"]').text()).toContain('设置已保存，但远程语音通道交接失败')
+    expect(vi.mocked(nativeDeviceApi.saveDeviceConfig).mock.calls).toHaveLength(1)
+    expect(nativeDeviceApi.remoteTaskChannel).not.toHaveBeenCalledWith('start')
+    expect(nativeDeviceApi.remoteMediaChannel).not.toHaveBeenCalledWith('start')
   })
 
   it('本机广播开关保存本地运行意图，获取配对码后自动复制', async () => {

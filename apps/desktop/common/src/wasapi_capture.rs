@@ -3,6 +3,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     sync::mpsc,
     sync::Arc,
+    sync::Condvar,
     sync::Mutex,
     thread::JoinHandle,
     time::Duration,
@@ -10,7 +11,166 @@ use std::{
 
 pub const TARGET_RATE: u32 = 16_000; // TARGET_RATE（核心上传采样率，每秒采样数）。
 pub const FRAME_SAMPLES: usize = 320; // FRAME_SAMPLES（20 毫秒帧的单声道采样数）。
-pub const CAPTURE_QUEUE_FRAMES: usize = 6; // CAPTURE_QUEUE_FRAMES（设备侧有界采集队列容量）。
+pub const CAPTURE_QUEUE_FRAMES: usize = 64; // 约 1.28 秒调度余量；满时仍显式标记采样缺口。
+
+#[derive(Default)]
+struct CaptureQueueState {
+    frames: std::collections::VecDeque<CaptureFrame>,
+    closed: bool,
+    error: Option<String>,
+}
+
+#[derive(Default)]
+struct CaptureQueue {
+    state: Mutex<CaptureQueueState>,
+    ready: Condvar,
+}
+
+impl CaptureQueue {
+    fn push(
+        &self,
+        mut frame: CaptureFrame,
+        gap: &mut bool,
+        stop: &AtomicBool,
+    ) -> Result<(), String> {
+        let mut state = self.state.lock().map_err(|_| "采集帧队列不可用")?;
+        if state.closed {
+            if let Some(error) = &state.error {
+                return Err(error.clone());
+            }
+            // stop_signal closes and wakes this queue before an in-flight
+            // WASAPI packet has necessarily finished conversion. Its late
+            // frame is cancelled, not a capture failure.
+            if stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            return Err("采集帧接收端已关闭".into());
+        }
+        if state.frames.len() == CAPTURE_QUEUE_FRAMES {
+            *gap = true;
+            return Ok(());
+        }
+        frame.discontinuity_before |= std::mem::take(gap);
+        state.frames.push_back(frame);
+        self.ready.notify_one();
+        Ok(())
+    }
+
+    fn receive(&self, timeout: Option<Duration>) -> Result<Option<CaptureFrame>, String> {
+        let mut state = self.state.lock().map_err(|_| "采集帧队列不可用")?;
+        if let Some(timeout) = timeout {
+            let result = self
+                .ready
+                .wait_timeout_while(state, timeout, |state| {
+                    state.frames.is_empty() && !state.closed
+                })
+                .map_err(|_| "采集帧等待失败")?;
+            state = result.0;
+        } else {
+            state = self
+                .ready
+                .wait_while(state, |state| state.frames.is_empty() && !state.closed)
+                .map_err(|_| "采集帧等待失败")?;
+        }
+        if let Some(frame) = state.frames.pop_front() {
+            return Ok(Some(frame));
+        }
+        match state.error.as_ref() {
+            Some(error) => Err(error.clone()),
+            None => Ok(None),
+        }
+    }
+
+    fn clear(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.frames.clear();
+        }
+    }
+
+    fn close(&self, error: Option<String>) {
+        if let Ok(mut state) = self.state.lock() {
+            state.closed = true;
+            state.error = error;
+            state.frames.clear();
+        }
+        self.ready.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod event_queue_tests {
+    use super::*;
+
+    fn frame() -> CaptureFrame {
+        CaptureFrame {
+            sequence: 0,
+            start_sample: 0,
+            device_time_us: 1,
+            discontinuity_before: false,
+            pcm: vec![0; FRAME_SAMPLES],
+        }
+    }
+
+    #[test]
+    fn blocking_capture_wait_releases_queue_for_endpoint_rebuild_and_stop() {
+        let queue = Arc::new(CaptureQueue::default());
+        let waiting = queue.clone();
+        let (ready, started) = mpsc::sync_channel(1);
+        let reader = std::thread::spawn(move || {
+            ready.send(()).unwrap();
+            waiting.receive(None)
+        });
+        started.recv().unwrap();
+        queue.clear();
+        queue.close(None);
+        assert!(reader.join().unwrap().unwrap().is_none());
+    }
+
+    #[test]
+    fn requested_stop_cancels_an_in_flight_frame_after_queue_wakeup() {
+        let queue = Arc::new(CaptureQueue::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer_queue = queue.clone();
+        let writer_stop = stop.clone();
+        let (prepared, ready) = mpsc::sync_channel(1);
+        let (resume, resumed) = mpsc::sync_channel(1);
+        let writer = std::thread::spawn(move || {
+            let converted = frame();
+            prepared.send(()).unwrap();
+            resumed.recv().unwrap();
+            writer_queue.push(converted, &mut false, &writer_stop)
+        });
+        ready.recv().unwrap();
+        stop.store(true, Ordering::Release);
+        queue.close(None);
+        resume.send(()).unwrap();
+        assert!(writer.join().unwrap().is_ok());
+        assert!(queue.receive(None).unwrap().is_none());
+    }
+
+    #[test]
+    fn active_capture_still_reports_an_unexpected_closed_receiver() {
+        let queue = CaptureQueue::default();
+        queue.close(None);
+        assert_eq!(
+            queue.push(frame(), &mut false, &AtomicBool::new(false)),
+            Err("采集帧接收端已关闭".into())
+        );
+    }
+
+    #[test]
+    fn a_real_capture_error_is_not_hidden_by_a_later_stop_request() {
+        for stopped in [false, true] {
+            let queue = CaptureQueue::default();
+            queue.close(Some("真实端点故障".into()));
+            assert_eq!(
+                queue.push(frame(), &mut false, &AtomicBool::new(stopped)),
+                Err("真实端点故障".into())
+            );
+            assert_eq!(queue.receive(None), Err("真实端点故障".into()));
+        }
+    }
+}
 
 /// monotonic_device_time_us（设备单调时钟）：与 WASAPI 音频包 QPC 时间戳同源。
 #[cfg(windows)]
@@ -80,6 +240,57 @@ pub struct CaptureFormat {
 }
 
 impl CaptureFormat {
+    pub(crate) fn decode_mono(&self, packet: &[u8]) -> f32 {
+        let channels = self.channels as usize;
+        let bytes = match self.encoding {
+            SampleEncoding::PcmUnsigned8 => 1,
+            SampleEncoding::PcmSigned16 => 2,
+            SampleEncoding::PcmSigned24 => 3,
+            SampleEncoding::PcmSigned32 | SampleEncoding::Float32 => 4,
+        };
+        let mut mixed = 0.0_f32;
+        for channel in 0..channels {
+            let start = channel * bytes;
+            let sample = match self.encoding {
+                SampleEncoding::PcmUnsigned8 => (packet[start] as f32 - 128.0) / 128.0,
+                SampleEncoding::PcmSigned16 => {
+                    i16::from_le_bytes([packet[start], packet[start + 1]]) as f32 / 32768.0
+                }
+                SampleEncoding::PcmSigned24 => {
+                    let raw = (packet[start] as i32)
+                        | ((packet[start + 1] as i32) << 8)
+                        | ((packet[start + 2] as i32) << 16);
+                    let signed = (raw << 8) >> 8;
+                    signed as f32 / 8_388_608.0
+                }
+                SampleEncoding::PcmSigned32 => {
+                    i32::from_le_bytes([
+                        packet[start],
+                        packet[start + 1],
+                        packet[start + 2],
+                        packet[start + 3],
+                    ]) as f32
+                        / 2_147_483_648.0
+                }
+                SampleEncoding::Float32 => {
+                    let value = f32::from_le_bytes([
+                        packet[start],
+                        packet[start + 1],
+                        packet[start + 2],
+                        packet[start + 3],
+                    ]);
+                    if value.is_finite() {
+                        value.clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                }
+            };
+            mixed += sample;
+        }
+        (mixed / channels as f32).clamp(-1.0, 1.0)
+    }
+
     pub fn validate(self) -> Result<Self, String> {
         let bytes_per_sample = match self.encoding {
             SampleEncoding::PcmUnsigned8 => 1,
@@ -178,7 +389,8 @@ impl Pcm16CaptureConverter {
         let block_align = self.format.block_align as usize;
         for frame_index in 0..frames {
             let sample = if let Some(payload) = bytes {
-                self.decode_mono(payload, frame_index, block_align)?
+                self.format
+                    .decode_mono(&payload[frame_index * block_align..][..block_align])
             } else {
                 0.0
             };
@@ -208,63 +420,6 @@ impl Pcm16CaptureConverter {
             self.previous = Some(sample);
         }
         Ok(complete)
-    }
-
-    fn decode_mono(
-        &self,
-        packet: &[u8],
-        frame_index: usize,
-        block_align: usize,
-    ) -> Result<f32, String> {
-        let channels = self.format.channels as usize;
-        let bytes = match self.format.encoding {
-            SampleEncoding::PcmUnsigned8 => 1,
-            SampleEncoding::PcmSigned16 => 2,
-            SampleEncoding::PcmSigned24 => 3,
-            SampleEncoding::PcmSigned32 | SampleEncoding::Float32 => 4,
-        };
-        let frame_start = frame_index * block_align;
-        let mut mixed = 0.0_f32;
-        for channel in 0..channels {
-            let start = frame_start + channel * bytes;
-            let sample = match self.format.encoding {
-                SampleEncoding::PcmUnsigned8 => (packet[start] as f32 - 128.0) / 128.0,
-                SampleEncoding::PcmSigned16 => {
-                    i16::from_le_bytes([packet[start], packet[start + 1]]) as f32 / 32768.0
-                }
-                SampleEncoding::PcmSigned24 => {
-                    let raw = (packet[start] as i32)
-                        | ((packet[start + 1] as i32) << 8)
-                        | ((packet[start + 2] as i32) << 16);
-                    let signed = (raw << 8) >> 8;
-                    signed as f32 / 8_388_608.0
-                }
-                SampleEncoding::PcmSigned32 => {
-                    i32::from_le_bytes([
-                        packet[start],
-                        packet[start + 1],
-                        packet[start + 2],
-                        packet[start + 3],
-                    ]) as f32
-                        / 2_147_483_648.0
-                }
-                SampleEncoding::Float32 => {
-                    let value = f32::from_le_bytes([
-                        packet[start],
-                        packet[start + 1],
-                        packet[start + 2],
-                        packet[start + 3],
-                    ]);
-                    if value.is_finite() {
-                        value.clamp(-1.0, 1.0)
-                    } else {
-                        0.0
-                    }
-                }
-            };
-            mixed += sample;
-        }
-        Ok((mixed / channels as f32).clamp(-1.0, 1.0))
     }
 
     fn append_output(
@@ -461,7 +616,7 @@ mod windows_capture {
 
     pub struct WasapiCaptureStream {
         stop: Arc<AtomicBool>,
-        frames: Arc<Mutex<mpsc::Receiver<Result<CaptureFrame, String>>>>, // frames（有界采集帧队列，重建时清除旧端点帧）。
+        frames: Arc<CaptureQueue>, // Blocking waits release the queue lock, including during endpoint rebuild.
         reconnecting: Arc<AtomicBool>, // reconnecting（默认采集端点正在重建）。
         terminal_error: Arc<Mutex<Option<String>>>,
         thread: Option<JoinHandle<()>>,
@@ -474,8 +629,7 @@ mod windows_capture {
             let thread_stop = stop.clone();
             let terminal_error = Arc::new(Mutex::new(None));
             let thread_error = terminal_error.clone();
-            let (frame_tx, frame_receiver) = mpsc::sync_channel(CAPTURE_QUEUE_FRAMES);
-            let frames = Arc::new(Mutex::new(frame_receiver));
+            let frames = Arc::new(CaptureQueue::default());
             let thread_frames = frames.clone();
             let reconnecting = Arc::new(AtomicBool::new(false));
             let thread_reconnecting = reconnecting.clone();
@@ -485,8 +639,7 @@ mod windows_capture {
                 .spawn(move || {
                     let result = run_capture(
                         thread_stop,
-                        frame_tx.clone(),
-                        thread_frames,
+                        thread_frames.clone(),
                         thread_reconnecting,
                         &ready_tx,
                     );
@@ -494,7 +647,9 @@ mod windows_capture {
                         if let Ok(mut terminal) = thread_error.lock() {
                             *terminal = Some(error.clone());
                         }
-                        let _ = frame_tx.try_send(Err(error));
+                        thread_frames.close(Some(error));
+                    } else {
+                        thread_frames.close(None);
                     }
                 })
                 .map_err(|error| format!("无法启动 WASAPI 采集线程：{error}"))?;
@@ -520,35 +675,25 @@ mod windows_capture {
 
         /// recv_frame（读取采集帧）：超时返回 None，不会阻塞控制线程超过指定时长。
         pub fn recv_frame(&self, timeout: Duration) -> Result<Option<CaptureFrame>, String> {
-            let receiver = self
-                .frames
-                .lock()
-                .map_err(|_| "WASAPI 采集帧接收队列不可用".to_owned())?;
-            match receiver.recv_timeout(timeout) {
-                Ok(Ok(frame)) => Ok(Some(frame)),
-                Ok(Err(error)) => Err(error),
-                Err(mpsc::RecvTimeoutError::Timeout) => self.terminal_error(),
-                Err(mpsc::RecvTimeoutError::Disconnected) => self.terminal_error(),
-            }
+            self.frames.receive(Some(timeout))
+        }
+
+        pub fn recv_frame_blocking(&self) -> Result<Option<CaptureFrame>, String> {
+            self.frames.receive(None)
+        }
+
+        pub fn stop_signal(&self) {
+            self.stop.store(true, Ordering::Release);
+            self.frames.close(None);
         }
 
         pub fn is_reconnecting(&self) -> bool {
             self.reconnecting.load(Ordering::Acquire)
         }
 
-        fn terminal_error(&self) -> Result<Option<CaptureFrame>, String> {
-            match self.terminal_error.lock() {
-                Ok(error) => match error.as_ref() {
-                    Some(error) => Err(error.clone()),
-                    None => Ok(None),
-                },
-                Err(_) => Err("WASAPI 采集错误状态不可用".into()),
-            }
-        }
-
         /// stop（停止采集）：事件等待最多 50 毫秒后释放 WASAPI 流。
         pub fn stop(&mut self) -> Result<(), String> {
-            self.stop.store(true, Ordering::Release);
+            self.stop_signal();
             if let Some(thread) = self.thread.take() {
                 if thread.join().is_err() {
                     return Err("WASAPI 采集线程异常退出".into());
@@ -581,8 +726,7 @@ mod windows_capture {
 
     fn run_capture(
         stop: Arc<AtomicBool>,
-        frames: SyncSender<Result<CaptureFrame, String>>,
-        frame_receiver: Arc<Mutex<mpsc::Receiver<Result<CaptureFrame, String>>>>,
+        frames: Arc<CaptureQueue>,
         reconnecting: Arc<AtomicBool>,
         ready: &SyncSender<Result<(), String>>,
     ) -> Result<(), String> {
@@ -608,7 +752,9 @@ mod windows_capture {
             let mut rebuild_reason = None;
             let wait = unsafe { WaitForSingleObject(session.event.0, 50) };
             if wait == WAIT_OBJECT_0 {
-                if let Err(error) = drain_capture(&mut session, &frames, &mut queue_discontinuity) {
+                if let Err(error) =
+                    drain_capture(&mut session, &frames, &mut queue_discontinuity, &stop)
+                {
                     if crate::device_audio::is_wasapi_device_invalidated(&error) {
                         rebuild_reason = Some(error);
                     } else {
@@ -632,7 +778,7 @@ mod windows_capture {
                 let (next_sequence, next_start_sample) = session.converter.continuation_position();
                 let _ = unsafe { session.client.Stop() };
                 drop(session);
-                flush_capture_queue(&frame_receiver);
+                frames.clear();
                 queue_discontinuity = true;
                 reconnecting.store(true, Ordering::Release);
                 let mut retry_delay = Duration::from_millis(100);
@@ -661,7 +807,7 @@ mod windows_capture {
                     reconnecting.store(false, Ordering::Release);
                     return Err(format!("默认麦克风重建失败：{reason}"));
                 };
-                flush_capture_queue(&frame_receiver);
+                frames.clear();
                 session = next_session;
                 reconnecting.store(false, Ordering::Release);
                 next_endpoint_check = std::time::Instant::now() + Duration::from_millis(500);
@@ -744,6 +890,7 @@ mod windows_capture {
         }
     }
 
+    #[cfg(test)]
     fn flush_capture_queue(receiver: &Mutex<mpsc::Receiver<Result<CaptureFrame, String>>>) {
         if let Ok(receiver) = receiver.lock() {
             while receiver.try_recv().is_ok() {}
@@ -790,11 +937,32 @@ mod windows_capture {
 
     fn drain_capture(
         session: &mut Session,
-        frames: &SyncSender<Result<CaptureFrame, String>>,
+        frames: &CaptureQueue,
         queue_discontinuity: &mut bool,
+        stop: &AtomicBool,
+    ) -> Result<(), String> {
+        drain_capture_packets(
+            &session.capture,
+            &mut session.converter,
+            |timing, _| timing,
+            |frame| frames.push(frame, queue_discontinuity, stop),
+        )
+    }
+
+    pub(crate) struct CapturePacketTiming {
+        pub position: u64,
+        pub device_time_us: u64,
+        pub discontinuity: bool,
+    }
+
+    pub(crate) fn drain_capture_packets(
+        capture: &IAudioCaptureClient,
+        converter: &mut Pcm16CaptureConverter,
+        mut normalize_timing: impl FnMut(CapturePacketTiming, u32) -> CapturePacketTiming,
+        mut emit: impl FnMut(CaptureFrame) -> Result<(), String>,
     ) -> Result<(), String> {
         loop {
-            let available = unsafe { session.capture.GetNextPacketSize() }.map_err(|error| {
+            let available = unsafe { capture.GetNextPacketSize() }.map_err(|error| {
                 crate::device_audio::format_wasapi_error("读取 WASAPI 采集包大小失败", error)
             })?;
             if available == 0 {
@@ -806,7 +974,7 @@ mod windows_capture {
             let mut device_position = 0_u64;
             let mut qpc_position = 0_u64;
             unsafe {
-                session.capture.GetBuffer(
+                capture.GetBuffer(
                     &mut data,
                     &mut count,
                     &mut flags,
@@ -818,7 +986,7 @@ mod windows_capture {
                 crate::device_audio::format_wasapi_error("读取 WASAPI 采集缓冲失败", error)
             })?;
             if count == 0 {
-                unsafe { session.capture.ReleaseBuffer(0) }.map_err(|error| {
+                unsafe { capture.ReleaseBuffer(0) }.map_err(|error| {
                     crate::device_audio::format_wasapi_error("释放空 WASAPI 采集缓冲失败", error)
                 })?;
                 continue;
@@ -826,8 +994,7 @@ mod windows_capture {
             let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
             let discontinuity = flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0;
             let timestamp_valid = flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0;
-            let length =
-                (count as usize).checked_mul(session.converter.format.block_align as usize);
+            let length = (count as usize).checked_mul(converter.format.block_align as usize);
             let payload_result = if length.is_none() {
                 Err("WASAPI 采集包长度溢出".to_owned())
             } else if silent {
@@ -839,28 +1006,36 @@ mod windows_capture {
                     unsafe { std::slice::from_raw_parts(data, length.unwrap()) }.to_vec(),
                 ))
             };
-            unsafe { session.capture.ReleaseBuffer(count) }.map_err(|error| {
+            unsafe { capture.ReleaseBuffer(count) }.map_err(|error| {
                 crate::device_audio::format_wasapi_error("释放 WASAPI 采集缓冲失败", error)
             })?;
             let payload = payload_result?;
-            let timestamp = if timestamp_valid {
-                qpc_position / 10
-            } else {
-                0
-            };
-            let converted = session.converter.push_packet(
+            let timing = normalize_timing(
+                CapturePacketTiming {
+                    position: device_position,
+                    device_time_us: if timestamp_valid {
+                        qpc_position / 10
+                    } else {
+                        0
+                    },
+                    discontinuity,
+                },
+                count,
+            );
+            let converted = converter.push_packet(
                 payload.as_deref(),
                 count,
-                device_position,
-                timestamp,
-                discontinuity,
+                timing.position,
+                timing.device_time_us,
+                timing.discontinuity,
             )?;
             for frame in converted {
-                enqueue_frame(frames, frame, queue_discontinuity)?;
+                emit(frame)?;
             }
         }
     }
 
+    #[cfg(test)]
     pub(super) fn enqueue_frame(
         frames: &SyncSender<Result<CaptureFrame, String>>,
         mut frame: CaptureFrame,
@@ -913,6 +1088,8 @@ mod windows_capture {
 pub(crate) use windows_capture::parse_mix_format;
 #[cfg(windows)]
 pub use windows_capture::WasapiCaptureStream;
+#[cfg(all(windows, feature = "ssh-device"))]
+pub(crate) use windows_capture::{drain_capture_packets, CapturePacketTiming};
 
 #[cfg(test)]
 mod tests {

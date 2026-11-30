@@ -25,7 +25,7 @@ class SubmittedClause:
 class AdmissionState:
     """Retractable text frontier shared by one live speech transaction.
 
-    ``sent_chars`` is the only irreversible boundary of an accepted response.
+    ``sent_chars`` locks all text handed to the sender, including in-flight text.
     Everything after it is still held locally -- in the handle queue, the merge
     buffer or this staging deque -- so a later LLM decision may replace that
     tail without interrupting audible playback or opening a new TTS session.
@@ -47,7 +47,7 @@ class AdmissionState:
         self.epoch = 0
         self.closed = False
         self.producer_done = False  # producer_done（本地原始文本已全部分段入队）。
-        self.sending = False  # sending（正在向服务端提交，确认完成前禁止修订）。
+        self.sending = False  # sending（发送中，对应文本已经锁定）。
         self.overrun_reported = False
         self._restage = restage or (lambda value: [value] if value else [])
         self.signal = asyncio.Event()
@@ -56,7 +56,7 @@ class AdmissionState:
     def rewritable(self) -> bool:
         """Whether an unsent tail still exists that a replacement can reach."""
 
-        return not self.closed and not self.sending
+        return not self.closed
 
     @property
     def overrun(self) -> bool:
@@ -104,7 +104,7 @@ class AdmissionState:
         self.signal.set()
 
     def commit_segment(self, text: str, *, receipt_index: int | None = None) -> None:
-        """Atomically advance the irreversible frontier after provider acceptance."""
+        """Lock the text at local handoff, before awaiting provider acceptance."""
 
         self.sent_chars += len(text)
         if self.sentence_window:

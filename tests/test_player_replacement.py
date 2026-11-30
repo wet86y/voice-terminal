@@ -9,7 +9,7 @@ from voice_terminal.audio.player import PcmPlayer
 from voice_terminal.devices.contracts import PlaybackOutcomeUnknown
 from voice_terminal.agent.options import AgentOptions
 from voice_terminal.tts.alignment import DeliveryResolver
-from voice_terminal.controller.episode_output import EpisodeSpeechOutput
+from voice_terminal.controller.episode_output import EpisodeSpeechOutput, SpeechHandle
 from voice_terminal.agent.decision_application import apply_decision_v06
 from voice_terminal.agent.decision_envelope import DecisionEnvelope, SpeechDecision
 
@@ -225,6 +225,77 @@ def test_delayed_old_settlement_cannot_replace_new_delivery_frontier():
     assert output.delivered["turn_id"] == "turn"
 
 
+def test_stop_receipt_does_not_block_new_speech_or_change_its_fixed_prefix(monkeypatch):
+    async def scenario():
+        from tests.test_speech_continuation import ContinuationHarness, FIRST_TEXT
+        from voice_terminal.agent.episode import AgentEpisodeRuntime
+        harness = ContinuationHarness()
+        release = asyncio.Event()
+        calls = []
+        try:
+            old = await harness.first()
+            resolver = harness.output._delivery_resolvers[old.speech_id]
+            resolver.add_provider_alignment([
+                {"word": FIRST_TEXT[:2], "start_ms": 0, "end_ms": 10},
+                {"word": FIRST_TEXT[2:], "start_ms": 70, "end_ms": 80},
+            ])
+            harness.render(20)
+
+            def request_stop(key, *, fade_ms=0):
+                calls.append((key, fade_ms))
+                snapshot = harness.player.stop_and_snapshot(key)
+                async def settle():
+                    if key == old.workspace.playback_key:
+                        await release.wait()
+                    return snapshot
+                return asyncio.create_task(settle())
+            monkeypatch.setattr(harness.player, "request_stop_and_snapshot", request_stop, raising=False)
+            terminal = harness.output.request_cancel_all("interrupted")
+            assert calls == [(old.workspace.playback_key, 120)]
+            assert not terminal.done()
+            assert harness.output.busy and not harness.output.speech_busy
+            state = AgentEpisodeRuntime._model_speak_state(harness.output.speak_snapshot)
+            assert state["continuation_mode"] == "none"
+            assert "pending_deliveries" not in state
+            await terminal  # Only local business settlement, not the delayed fade receipt.
+            assert state["continuation_mode"] == "none"
+            assert harness.output.last_delivery["heard_text"] == FIRST_TEXT[:2]
+            assert "speech_id" not in str(state)
+
+            successor = await harness.output.begin(harness.identity, harness.turn_id)
+            await successor.feed("新回答。")
+            await successor.finish()
+            await harness.wait_for_drain(successor)
+            assert terminal.done()
+            assert harness.output.speak_snapshot["text"] == FIRST_TEXT[:2] + "新回答。"
+            release.set()
+            await terminal
+            await asyncio.wait_for(asyncio.shield(old.task), .5)
+            assert harness.output.speak_snapshot["text"] == FIRST_TEXT[:2] + "新回答。"
+            assert harness.output.last_delivery["heard_text"] == FIRST_TEXT[:2]
+            harness.render()
+            await asyncio.wait_for(asyncio.shield(successor.task), .5)
+        finally:
+            release.set()
+            await harness.close()
+    asyncio.run(scenario())
+
+
+def test_model_dispatch_runs_while_captured_stop_receipt_is_pending():
+    async def scenario():
+        from voice_terminal.agent.episode import AgentEpisodeRuntime
+        receipt = asyncio.get_running_loop().create_future()
+        async def dispatch(*_args, **_kwargs):
+            assert runtime._dispatch_starting
+            assert not receipt.done()
+            return True
+        runtime = SimpleNamespace(_pending_output_cancellations={receipt}, _start_dispatch_inner=dispatch)
+        assert await asyncio.wait_for(AgentEpisodeRuntime._start_dispatch(runtime, {"USER_INPUT_FINALIZED"}), .1)
+        assert not runtime._dispatch_starting
+        receipt.set_result(None)
+    asyncio.run(scenario())
+
+
 def test_stale_cancel_reassesses_without_replacing_another_generation():
     async def scenario():
         seen = []
@@ -298,4 +369,246 @@ def test_active_delivery_uses_own_alignment_and_stale_target_is_not_cancelled():
             assert harness.player.buffered_ms == 60
         finally:
             await harness.close()
+    asyncio.run(scenario())
+
+
+def interruption_harness(monkeypatch):
+    player, clock = transaction_harness(monkeypatch)
+    player.stop_and_snapshot("old")
+    tracked = []
+    output = EpisodeSpeechOutput(SimpleNamespace(
+        tts=None, player=player, options=None, bridge_options=None, _track=tracked.append))
+    h = SpeechHandle(output, ("conversation", "request"), "input", 0, "calm")
+    h.task = asyncio.get_running_loop().create_future()
+    h.workspace.playback_started = True
+    output.handle = h
+    output._handles_by_token[h.workspace.token] = h
+    player.allow(h.workspace.playback_key)
+    player.enqueue(h.workspace.playback_key, np.full(1020, 10000, dtype="<i2").tobytes())
+    render(player, clock)
+    return output, h, player, clock, tracked
+
+
+def test_interruption_uses_one_bounded_device_fade_and_keeps_direct_cleanup_behind_receipt(monkeypatch):
+    async def scenario():
+        output, h, player, clock, tracked = interruption_harness(monkeypatch)
+        entered, release = asyncio.Event(), asyncio.Event()
+        request_stop = player.request_stop_and_snapshot
+        prepares, hard_stops = [], []
+
+        def request_later(key, *, fade_ms=0):
+            prepares.append((key, fade_ms))
+            entered.set()
+            async def settle():
+                await release.wait()
+                return await request_stop(key, fade_ms=fade_ms)
+            return asyncio.create_task(settle())
+
+        async def unexpected_stop(key):
+            hard_stops.append(key)
+            raise AssertionError("a confirmed interruption must join its fade receipt")
+
+        player.request_stop_and_snapshot = request_later
+        player.stop_and_snapshot_confirmed = unexpected_stop
+        assert output.request_cancel_all("interrupted") is None  # This fixture has no business runner.
+        receipt = next(iter(output._cancel_receipts))
+        shared = h.playback_settlement_task
+        assert h.reason == "interrupted" and h.task.cancelled()
+        assert not output._valid(h.workspace.token)
+        assert shared is not None
+        await asyncio.wait_for(entered.wait(), .5)
+        cleanup = asyncio.create_task(output._before_tts_session_close(
+            h.workspace, SimpleNamespace(direct_playback=True)))
+        receipts_before_duplicate = set(output._cancel_receipts)
+        assert output.request_cancel_all("interrupted") is None
+        assert output._cancel_receipts == receipts_before_duplicate
+        duplicate = receipt
+        await asyncio.sleep(0)
+        assert not receipt.done() and not cleanup.done()
+        assert h.playback_settlement_task is shared
+        release.set()
+        for _ in range(10):
+            await asyncio.sleep(0)
+            if player.replacement_active:
+                break
+        assert player.replacement_active
+        assert h.playback_ticket is None  # The stop is one command with one terminal, not a prepare/wait ticket.
+        # A late supplier block cannot refill the bounded old-key tail.
+        player.enqueue(h.workspace.playback_key, np.full(100, 30000, dtype="<i2").tobytes())
+        samples = np.concatenate([render(player, clock) for _ in range(8)])[:, 0]
+        await asyncio.wait_for(asyncio.gather(receipt, duplicate, cleanup), .5)
+        assert prepares == [(h.workspace.playback_key, 120)]
+        assert hard_stops == []
+        assert samples[0] == 10000 and samples[71] == pytest.approx(3097, abs=3)
+        assert np.all(np.diff(samples[:120].astype(int)) <= 1)
+        assert not samples[120:].any()
+        assert h.interruption_fade_start_ms == 20
+        assert h.snapshot.output_estimated_ms == 140
+        assert h.snapshot.key == h.workspace.playback_key
+        assert not h.playback_outcome_unknown
+        stopped_at = h.workspace.timings["local_playback_stopped"]
+        clock.now += 1
+        await output._confirm_playback_stop(h)
+        assert h.workspace.timings["local_playback_stopped"] == stopped_at
+        await asyncio.gather(*tracked)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("prepare_pending,by_id", [(True, False), (False, False), (True, True)])
+def test_lifecycle_stop_revokes_interruption_tail_without_waiting_for_delayed_prepare(monkeypatch, prepare_pending, by_id):
+    async def scenario():
+        output, h, player, clock, tracked = interruption_harness(monkeypatch)
+        entered, release = asyncio.Event(), asyncio.Event()
+        request_stop = player.request_stop_and_snapshot
+        hard_stops = []
+
+        def delayed_stop(key, *, fade_ms=0):
+            if not fade_ms:
+                hard_stops.append(key)
+                return request_stop(key)
+            async def settle():
+                if prepare_pending:
+                    entered.set()
+                    await release.wait()
+                result = request_stop(key, fade_ms=fade_ms)
+                if not prepare_pending:
+                    entered.set()
+                return await result
+            return asyncio.create_task(settle())
+
+        player.request_stop_and_snapshot = delayed_stop
+        assert output.request_cancel_all("interrupted") is None
+        interrupted = next(iter(output._cancel_receipts))
+        await asyncio.wait_for(entered.wait(), .5)
+        # The interrupted owner may have left the active slot while its device
+        # receipt remains pending. Reset still has to stop that captured key.
+        output.handle = None
+        reset = (output.request_cancel(h.speech_id, "reset") if by_id
+                 else output.request_cancel_all("reset"))
+        await asyncio.wait_for(asyncio.gather(interrupted, reset), .5)
+        assert hard_stops == [h.workspace.playback_key]
+        assert h.playback_hard_stop_reason == "reset"
+        assert h.snapshot is not None
+        assert not render(player, clock).any()
+        release.set()
+        await asyncio.wait_for(h.playback_settlement_task, .5)
+        assert not render(player, clock).any()  # Late prepare cannot revive a tail.
+        await asyncio.gather(*tracked)
+
+    asyncio.run(scenario())
+
+
+def test_direct_replacement_provider_cleanup_waits_for_existing_device_tail(monkeypatch):
+    async def scenario():
+        output, h, player, clock, tracked = interruption_harness(monkeypatch)
+        h.playback_ticket = await player.prepare_replacement_transaction(h.workspace.playback_key)
+        h.reason = "replaced"
+        cleanup = asyncio.create_task(output._before_tts_session_close(
+            h.workspace, SimpleNamespace(direct_playback=True)))
+        await asyncio.sleep(0)
+        assert not cleanup.done()
+        assert h.playback_result is None
+        # This is the already prepared main-speech replacement, so retain its
+        # existing envelope and actual receipt rather than requesting a new one.
+        samples = np.concatenate([render(player, clock) for _ in range(26)])[:, 0]
+        await asyncio.wait_for(cleanup, .5)
+        assert h.playback_result.reason == "envelope_complete"
+        assert h.playback_result.replacement_id == h.playback_ticket.replacement_id
+        assert samples[0] == 10000 and samples[300] == pytest.approx(3000, abs=3)
+        assert not samples[500:].any()
+        h.task.cancel()
+        await asyncio.gather(*tracked)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("by_id,successor_started,bind_successor", [
+    (False, False, False), (True, False, False), (False, True, False), (True, True, False),
+    (False, True, True), (True, True, True),
+])
+def test_retained_normal_replacement_hard_stop_releases_direct_cleanup_and_preserves_successor(
+        monkeypatch, by_id, successor_started, bind_successor):
+    async def scenario():
+        output, h, player, clock, tracked = interruption_harness(monkeypatch)
+        h.playback_ticket = await player.prepare_replacement_transaction(h.workspace.playback_key)
+        h.reason = "replaced"
+        output.handle = None
+        entered, release = asyncio.Event(), asyncio.Event()
+        wait = player.wait_replacement_transaction
+        request_stop = player.request_stop_and_snapshot
+        stopped = []
+
+        async def delayed_wait(ticket):
+            entered.set()
+            await release.wait()
+            return await wait(ticket)
+
+        def hard_stop(key, *, fade_ms=0):
+            stopped.append(key)
+            return request_stop(key, fade_ms=fade_ms)
+
+        player.wait_replacement_transaction = delayed_wait
+        player.request_stop_and_snapshot = hard_stop
+        cleanup = asyncio.create_task(output._before_tts_session_close(
+            h.workspace, SimpleNamespace(direct_playback=True)))
+        await asyncio.wait_for(entered.wait(), .5)
+        assert render(player, clock).any()
+        if successor_started:
+            if bind_successor:
+                assert await player.bind_replacement_transaction(h.playback_ticket, "successor")
+            player.allow("successor")
+            player.enqueue("successor", np.full(100, -8000, dtype="<i2").tobytes())
+        reset = (output.request_cancel(h.speech_id, "cancelled") if by_id
+                 else output.request_cancel_all("reset"))
+        await asyncio.wait_for(asyncio.gather(reset, cleanup), .5)
+        assert not release.is_set() and not h.playback_ticket_settlement_task.done()
+        assert stopped == [h.workspace.playback_key]
+        assert h.reason == "replaced"
+        assert h.playback_outcome_unknown
+        snapshot = h.snapshot
+        assert snapshot.key == h.workspace.playback_key
+        samples = render(player, clock, milliseconds=60 if bind_successor else 20)
+        if bind_successor:
+            # 真正绑定的后继继续原30毫秒淡入，但不得混入任何正值旧音。
+            assert (samples >= -8000).all() and (samples <= 0).all()
+            assert (samples[-30:] == -8000).all()
+        elif successor_started:
+            assert (samples == -8000).all()
+        else:
+            assert not samples.any()
+        release.set()
+        await asyncio.wait_for(h.playback_ticket_settlement_task, .5)
+        assert h.snapshot is snapshot  # Late fade receipt cannot replace the hard-stop snapshot.
+        h.task.cancel()
+        await asyncio.gather(*tracked)
+
+    asyncio.run(scenario())
+
+
+def test_unknown_interruption_observation_does_not_issue_another_physical_stop(monkeypatch):
+    async def scenario():
+        output, h, player, clock, tracked = interruption_harness(monkeypatch)
+        request_stop = player.request_stop_and_snapshot
+        stopped = []
+
+        def failed_stop(key, *, fade_ms=0):
+            if not fade_ms:
+                stopped.append(key)
+                return request_stop(key)
+            async def failed():
+                raise PlaybackOutcomeUnknown("设备停止终态回执未知")
+            return asyncio.create_task(failed())
+
+        player.request_stop_and_snapshot = failed_stop
+        assert output.request_cancel_all("interrupted") is None
+        await asyncio.wait_for(next(iter(output._cancel_receipts)), .5)
+        assert stopped == []
+        assert h.snapshot is None
+        assert h.playback_outcome_unknown
+        assert "设备停止终态回执未知" in h.playback_error
+        assert "local_playback_stopped" not in h.workspace.timings
+        observed = await asyncio.gather(*tracked, return_exceptions=True)
+        assert any(isinstance(value, PlaybackOutcomeUnknown) for value in observed)
+
     asyncio.run(scenario())

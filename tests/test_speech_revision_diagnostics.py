@@ -264,6 +264,7 @@ async def _settle_output_case(case):
         f"turn-{case['name']}", 0, "calm",
     )
     handle.text = text
+    handle.admission = SimpleNamespace(sent_chars=len(text))  # 模拟下方已返回音频的真实文本提交。
     handle.tts_backend = "diagnostic-test"
     handle.task = asyncio.current_task()
     output.handle = handle

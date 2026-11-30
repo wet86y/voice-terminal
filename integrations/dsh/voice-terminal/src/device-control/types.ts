@@ -1,5 +1,5 @@
 import type { Json } from '../shared/protocol.js'
-import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
+import type { ScreenImages } from '../shared/screen-images.js'
 import type { AttachmentConsumer } from '../shared/callback.js'
 
 /** DeviceTarget（设备目标）：由已认证设备管理器提供，不含连接凭据。 */
@@ -36,16 +36,14 @@ export interface ObservationConfig {
 }
 
 /** DeviceToolBinding（设备工具绑定）：只含桥接激活和根代理身份。 */
-export interface DeviceToolBinding {
-  state: 'active' | 'retired' // state（绑定是否仍活跃）。
+export interface DeviceToolBinding extends ScreenImages {
+  state: 'active' | 'resetting' | 'retired' // state（绑定准入状态：活跃、上下文重置中或退役）。
   activationId?: string | undefined // activationId（当前语音任务激活标识）。
   voiceSessionId: string // voiceSessionId（语音会话编号）。
   dshSessionId: string // dshSessionId（DSH 会话编号）。
   epoch: number // epoch（会话世代）。
   revision: number // revision（权威上下文修订号）。
-  activationReady?: Promise<unknown> | undefined // activationReady（激活受理屏障）。
   handle?: { agent?: { id?: string } } | undefined // handle（绑定的 DSH 根代理句柄）。
-  attachments?: AttachmentStore | undefined // attachments（DSH 原生内容附件存储）。
 }
 
 /** DeviceToolCallback（设备回调）：沿用桥接拥有的认证、取消和清理路径。 */

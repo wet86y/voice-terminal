@@ -56,6 +56,39 @@ class PcmPlayerTests(unittest.TestCase):
 
 
 class PcmPlayerRemoteOutputTests(unittest.IsolatedAsyncioTestCase):
+    async def test_prebinding_hold_releases_once_after_remote_owner_is_fixed(self) -> None:
+        player = PcmPlayer(sample_rate=16_000, channels=1, output_device=None)
+        bound = set()
+        transactions = SimpleNamespace(resume_confirmed=AsyncMock(return_value=True))
+        player.configure_remote_output(
+            enqueue=AsyncMock(return_value=True), is_bound=bound.__contains__,
+            progress=lambda _key: None, buffered_ms=lambda _key: 0,
+            wait_until_complete=AsyncMock(), finish_stream=AsyncMock(),
+            transactions=lambda _key: transactions,
+        )
+        player.allow("remote-speech")
+        self.assertTrue(player.hold("remote-speech"))
+        bound.add("remote-speech")
+        self.assertTrue(player.resume("remote-speech"))
+        self.assertFalse(player.resume("remote-speech"))
+        self.assertIsNone(player._held_key)
+        self.assertEqual(player._allowed_key, "remote-speech")
+        transactions.resume_confirmed.assert_not_awaited()
+
+    async def test_retired_prebinding_hold_cannot_release_a_successor(self) -> None:
+        player = PcmPlayer(sample_rate=16_000, channels=1, output_device=None)
+        player.allow("old")
+        self.assertTrue(player.hold("old"))
+        player.allow("successor")
+        player.configure_remote_output(
+            enqueue=AsyncMock(), is_bound=lambda key: key == "old",
+            progress=lambda _key: None, buffered_ms=lambda _key: 0,
+            wait_until_complete=AsyncMock(), finish_stream=AsyncMock(),
+            transactions=lambda _key: None,
+        )
+        self.assertFalse(player.resume("old"))
+        self.assertEqual(player._allowed_key, "successor")
+
     async def test_stopping_a_local_queue_does_not_complete_its_output(self) -> None:
         player = PcmPlayer(sample_rate=16_000, channels=1, output_device=None)
         player.enqueue("speech", bytes(32_000))
@@ -83,6 +116,7 @@ class PcmPlayerRemoteOutputTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertTrue(await player.pause_confirmed("remote-speech"))
+        self.assertFalse(player.resume("remote-speech"))
         self.assertTrue(await player.resume_confirmed("remote-speech"))
         transactions.pause_confirmed.assert_awaited_once_with("remote-speech")
         transactions.resume_confirmed.assert_awaited_once_with("remote-speech")

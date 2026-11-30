@@ -1,9 +1,11 @@
 //! Client MiniMax TTS（客户端 MiniMax 语音合成）：凭据只在本机进程内使用。
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{
     fmt,
+    future::Future,
+    panic::AssertUnwindSafe,
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, watch};
@@ -224,6 +226,12 @@ pub struct MiniMaxTtsCancellation {
 }
 
 impl MiniMaxTtsCancellation {
+    #[cfg(any(test, feature = "ssh-device-test-support"))]
+    #[doc(hidden)]
+    pub fn pending_for_test() -> Self {
+        let (cancel, _) = watch::channel(false);
+        Self { cancel }
+    }
     /// request_cancel（请求取消）：真正结果仍由事件流中的 Cancelled/Failed 回执决定。
     pub fn request_cancel(&self) {
         self.cancel.send_replace(true);
@@ -267,37 +275,14 @@ impl MiniMaxTtsHandle {
         let task_id = request.task_id.clone();
         let endpoint = endpoint.to_owned();
         let task = runtime.spawn(async move {
-            match run_synthesis(
+            let synthesis = run_synthesis(
                 request,
                 api_key,
                 &endpoint,
                 cancel_receiver,
                 event_sender.clone(),
-            )
-            .await
-            {
-                Ok(RunResult::Completed {
-                    task_id,
-                    total_samples,
-                }) => {
-                    let _ = event_sender
-                        .send(ClientTtsEvent::Completed {
-                            task_id,
-                            total_samples,
-                        })
-                        .await;
-                }
-                Ok(RunResult::Cancelled { task_id }) => {
-                    let _ = event_sender
-                        .send(ClientTtsEvent::Cancelled { task_id })
-                        .await;
-                }
-                Err(error) => {
-                    let _ = event_sender
-                        .send(ClientTtsEvent::Failed { task_id, error })
-                        .await;
-                }
-            }
+            );
+            supervise_synthesis(task_id, event_sender, synthesis).await;
         });
         Ok(Self {
             events,
@@ -443,6 +428,32 @@ enum Incoming {
     Cancelled,
 }
 
+async fn supervise_synthesis(
+    task_id: String,
+    sender: mpsc::Sender<ClientTtsEvent>,
+    synthesis: impl Future<Output = Result<RunResult, String>>,
+) {
+    // A failed producer must emit a terminal event, including a dependency panic.
+    // Its owned session is discarded; panic payloads never enter media receipts.
+    let outcome = AssertUnwindSafe(synthesis).catch_unwind().await;
+    let event = match outcome {
+        Ok(Ok(RunResult::Completed {
+            task_id,
+            total_samples,
+        })) => ClientTtsEvent::Completed {
+            task_id,
+            total_samples,
+        },
+        Ok(Ok(RunResult::Cancelled { task_id })) => ClientTtsEvent::Cancelled { task_id },
+        Ok(Err(error)) => ClientTtsEvent::Failed { task_id, error },
+        Err(_) => ClientTtsEvent::Failed {
+            task_id,
+            error: "客户端语音合成任务异常退出。".into(),
+        },
+    };
+    let _ = sender.send(event).await;
+}
+
 async fn run_synthesis(
     request: MiniMaxTtsRequest,
     api_key: Zeroizing<String>,
@@ -565,7 +576,6 @@ async fn run_synthesis(
     let mut sentence_index = 0_u32;
     let mut sentence_start_sample = 0_u64;
     let mut alignment_events = 0_usize;
-    let mut segment_finished = false;
     loop {
         let response = match next_json_or_cancel(&mut socket, &mut cancel).await? {
             Incoming::Json(response) => response,
@@ -638,8 +648,10 @@ async fn run_synthesis(
             sequence = sequence.saturating_add(1);
         }
 
-        if response["is_final"] == true && !segment_finished {
-            segment_finished = true;
+        if event == "task_flushed" {
+            // Bidi may return several is_final responses for one submitted text.
+            // The flush acknowledgement follows all of this request's audio,
+            // including any PCM carried by the acknowledgement itself.
             let finished = ClientTtsEvent::SegmentFinished {
                 task_id: request.task_id.clone(),
                 text_chars: request.text.chars().count(),
@@ -650,11 +662,6 @@ async fn run_synthesis(
                 return Ok(RunResult::Cancelled {
                     task_id: request.task_id,
                 });
-            }
-        }
-        if event == "task_flushed" {
-            if !segment_finished {
-                return Err("MiniMax 未确认当前文本分段完成。".into());
             }
             break;
         }
@@ -861,6 +868,7 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
     use tokio_tungstenite::{
         accept_hdr_async,
@@ -929,6 +937,60 @@ mod tests {
         assert!(ClientTtsPcmFramer::new(44_100).is_err());
         let mut framer = ClientTtsPcmFramer::new(48_000).unwrap();
         assert!(framer.push(&[1, 2, 3]).is_err());
+    }
+
+    #[tokio::test]
+    async fn native_wss_enters_tls_and_reports_handshake_failure_as_a_terminal_event() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut hello = vec![0_u8; 4096];
+            let size = stream.read(&mut hello).await.unwrap();
+            hello.truncate(size);
+            hello // Closing without TLS makes the client report a normal handshake error.
+        });
+        let mut handle = MiniMaxTtsHandle::start_at_endpoint(
+            request("本地加密连接回归"),
+            Zeroizing::new("local-tls-test-not-a-provider-credential".to_owned()),
+            &format!("wss://{address}/ws/v1/t2a_v2_bidi"),
+        )
+        .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(3), handle.recv())
+            .await
+            .unwrap()
+            .expect("TLS failure must retain its producer terminal event");
+        let hello = server.await.unwrap();
+        assert_eq!(hello.first(), Some(&0x16), "Expected a TLS ClientHello");
+        assert!(
+            !String::from_utf8_lossy(&hello).contains("local-tls-test-not-a-provider-credential")
+        );
+        assert_eq!(
+            event,
+            ClientTtsEvent::Failed {
+                task_id: "speech-test-1".into(),
+                error: "MiniMax WebSocket 连接失败；未记录密钥或请求内容。".into(),
+            }
+        );
+        assert!(handle.recv().await.is_none());
+        handle.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn producer_panic_emits_one_redacted_failure_instead_of_losing_the_event_stream() {
+        let (sender, mut events) = mpsc::channel(EVENT_QUEUE_DEPTH);
+        let task = tokio::spawn(supervise_synthesis("panic-test".into(), sender, async {
+            panic!("Bearer fake-panic-credential; private request text");
+        }));
+        assert_eq!(
+            events.recv().await,
+            Some(ClientTtsEvent::Failed {
+                task_id: "panic-test".into(),
+                error: "客户端语音合成任务异常退出。".into(),
+            })
+        );
+        assert!(events.recv().await.is_none());
+        task.await.unwrap();
     }
 
     #[tokio::test]
@@ -1078,6 +1140,125 @@ mod tests {
         let cancellation = handle.cancellation_handle();
         cancellation.request_cancel();
         assert!(cancellation.is_cancelled());
+    }
+
+    async fn events_from_audio_fixture(responses: Vec<Value>) -> Vec<ClientTtsEvent> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = accept_hdr_async(
+                stream,
+                |_request: &ServerRequest, response: ServerResponse| Ok(response),
+            )
+            .await
+            .unwrap();
+            socket
+                .send(Message::Text(json!({"event":"connected_success"}).to_string().into()))
+                .await
+                .unwrap();
+            let start = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&start).unwrap()["event"], "task_start");
+            socket
+                .send(Message::Text(json!({"event":"task_started"}).to_string().into()))
+                .await
+                .unwrap();
+            for expected in ["task_continue", "task_flush"] {
+                let message = socket.next().await.unwrap().unwrap().into_text().unwrap();
+                assert_eq!(serde_json::from_str::<Value>(&message).unwrap()["event"], expected);
+            }
+            for response in responses {
+                socket.send(Message::Text(response.to_string().into())).await.unwrap();
+            }
+            let finish = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&finish).unwrap()["event"], "task_finish");
+            socket
+                .send(Message::Text(json!({"event":"task_finished"}).to_string().into()))
+                .await
+                .unwrap();
+        });
+        let mut handle = MiniMaxTtsHandle::start_at_endpoint(
+            request("连续分句测试"),
+            Zeroizing::new("local-test-secret".to_owned()),
+            &format!("ws://{address}/ws/v1/t2a_v2_bidi"),
+        )
+        .unwrap();
+        let mut events = Vec::new();
+        while let Some(event) = tokio::time::timeout(Duration::from_secs(5), handle.recv())
+            .await
+            .expect("本地供应商夹具应及时完成")
+        {
+            events.push(event);
+        }
+        handle.join().await.unwrap();
+        server.await.unwrap();
+        events
+    }
+
+    fn assert_complete_audio(events: &[ClientTtsEvent], expected_pcm: &[u8]) {
+        let mut received = Vec::new();
+        let mut framed = Vec::new();
+        let mut framer = ClientTtsPcmFramer::new(32_000).unwrap();
+        let mut boundaries = Vec::new();
+        let mut completions = Vec::new();
+        let expected_samples = (expected_pcm.len() / 2) as u64;
+        for event in events {
+            match event {
+                ClientTtsEvent::Audio { pcm, start_sample, sample_count, .. } => {
+                    assert!(boundaries.is_empty(), "生成边界后不能再有此段音频");
+                    assert_eq!(*start_sample, (received.len() / 2) as u64);
+                    assert_eq!(*sample_count, (pcm.len() / 2) as u64);
+                    received.extend_from_slice(pcm);
+                    for frame in framer.push(pcm).unwrap() {
+                        framed.extend(frame.pcm);
+                    }
+                }
+                ClientTtsEvent::SegmentFinished { end_sample, .. } => {
+                    boundaries.push(*end_sample);
+                    if let Some(tail) = framer.finish() {
+                        framed.extend(tail.pcm);
+                    }
+                }
+                ClientTtsEvent::Completed { total_samples, .. } => completions.push(*total_samples),
+                ClientTtsEvent::Failed { error, .. } => panic!("本地合成夹具失败：{error}"),
+                ClientTtsEvent::Cancelled { .. } => panic!("本地合成夹具不应取消"),
+                _ => {}
+            }
+        }
+        assert_eq!(received, expected_pcm);
+        assert_eq!(framed, expected_pcm, "最后不足20ms的音频必须一并交付");
+        assert_eq!(boundaries, [expected_samples]);
+        assert_eq!(completions, [expected_samples]);
+        assert!(framer.finish().is_none());
+    }
+
+    #[tokio::test]
+    async fn flush_boundary_keeps_all_audio_after_multiple_final_responses() {
+        let first = "0100".repeat(3_201);
+        let second = "0200".repeat(650);
+        let events = events_from_audio_fixture(vec![
+            json!({"event":"sentence_start"}),
+            json!({"event":"task_continued","is_final":true,"data":{"audio":first}}),
+            json!({"event":"sentence_end"}),
+            json!({"event":"sentence_start"}),
+            json!({"event":"task_continued","is_final":true,"data":{"audio":second}}),
+            json!({"event":"sentence_end"}),
+            json!({"event":"task_flushed","data":{"audio":"0300"}}),
+        ])
+        .await;
+        let expected = decode_pcm_hex(&format!("{first}{second}0300")).unwrap();
+        assert_complete_audio(&events, &expected);
+    }
+
+    #[tokio::test]
+    async fn flush_acknowledges_complete_audio_without_an_is_final_marker() {
+        let audio = "0400".repeat(647);
+        let events = events_from_audio_fixture(vec![
+            json!({"event":"task_continued","is_final":false,"data":{"audio":audio}}),
+            json!({"event":"task_flushed"}),
+        ])
+        .await;
+        assert_complete_audio(&events, &decode_pcm_hex(&audio).unwrap());
     }
 
     #[tokio::test]

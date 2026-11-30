@@ -70,6 +70,14 @@ pub fn candidates(url: &str) -> Vec<String> {
         return result;
     }
     let mut result = vec![];
+    // Node.js（脚本环境）完整包沿用既有头文件镜像策略，内容仍按官方锁定摘要核验。
+    for prefix in ["https://nodejs.org/download/release/", "https://nodejs.org/dist/"] {
+        if let Some(path) = url.strip_prefix(prefix) {
+            if let Some(mirror) = policy()["node_dist"].as_str() {
+                result.push(format!("{}/{path}", mirror.trim_end_matches('/')));
+            }
+        }
+    }
     for row in policy()["models"].as_array().unwrap() {
         if let Some(path) = url.strip_prefix(row["origin_prefix"].as_str().unwrap()) {
             result.push(format!(
@@ -157,6 +165,11 @@ pub fn plan_sources(item: &Value) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn node_archives_use_shared_mirror_then_fixed_official_source() {
+        let origin = "https://nodejs.org/download/release/v24.22.3/node-v24.22.3-win-x64.zip";
+        assert_eq!(candidates(origin), vec!["https://npmmirror.com/mirrors/node/v24.22.3/node-v24.22.3-win-x64.zip", origin]);
+    }
     use super::*;
     #[test]
     fn public_mirrors_preserve_origin_and_private_sources() {
@@ -180,15 +193,15 @@ mod tests {
     }
     #[test]
     fn model_mirror_keeps_original_revision_and_encodes_path() {
-        let origin="https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/1b5981b2b89a1af578ebba5c8cf34226810e1f55/VoxCPM2-GGUF/a%20b.gguf";
+        let origin="https://huggingface.co/emotion2vec/emotion2vec_plus_base/resolve/b318240bfe67db81a8c572ecb37ce9c3759b81c9/probe/a%20b.bin";
         let rows = candidates(origin);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1], origin);
         assert!(rows[0].contains(
-            "Revision=710b2d85fa66ecd0e9cc4eee6413b9595171f502&FilePath=VoxCPM2-GGUF%2Fa%20b.gguf"
+            "Revision=a4a780d91424116a2d46330c045336a6f62a66a1&FilePath=probe%2Fa%20b.bin"
         ));
         assert_eq!(
-            candidates(&origin.replace("1b5981b2b89a1af578ebba5c8cf34226810e1f55", "different"))
+            candidates(&origin.replace("b318240bfe67db81a8c572ecb37ce9c3759b81c9", "different"))
                 .len(),
             1
         );

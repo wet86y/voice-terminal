@@ -9,7 +9,6 @@ import inspect
 import logging
 import time
 import unicodedata
-from threading import Lock
 from uuid import uuid4
 
 from .scheduler import AgentDecisionScheduler
@@ -25,7 +24,7 @@ from .prompts import (
 )
 from .options import AgentOptions
 from .listening import ListeningRequests
-from .context_audit import capture_context_snapshot, capture_request_outcome
+from .context_audit import projection_metrics, queue_context_snapshot
 from .display_decision import DISPLAY_INACTIVE, DISPLAY_RULES
 from .decision_envelope import (
     Action, ActionContractError, DecisionEnvelope, EnvelopeError, SpeechDecisionEnvelopeStream,
@@ -40,48 +39,12 @@ from ..session.context import (
     consolidate_request_tail,
 )
 from ..session.context_frames import ContextFrame, ContextLane
+from .. import request_audit
 from ..session.runtime import ConversationRuntime
 from ..shadow_agent.contracts import DurableVoiceEvent, ShadowEvent, parse_shadow_wake
 
 
 logger = logging.getLogger(__name__)
-
-
-# ``tiktoken.get_encoding`` may populate an encoding cache on its first call.
-# That can synchronously read/download data and therefore must never execute
-# on the realtime event-loop path.  Until the background warm-up finishes the
-# context guard uses the conservative character-based estimate below.
-_O200K_ENCODING = None
-_O200K_STATE = "uninitialized"
-_O200K_LOCK = Lock()
-
-
-def _fallback_token_estimate(serialized: str) -> int:
-    ascii_chars = sum(char.isascii() for char in serialized)
-    return max(0, round(ascii_chars / 4 + (len(serialized) - ascii_chars) * 1.1))
-
-
-def _load_o200k_encoding() -> None:
-    """Load the optional exact tokenizer off the realtime event loop."""
-
-    global _O200K_ENCODING, _O200K_STATE
-    try:
-        import tiktoken  # type: ignore
-        from ..download_sources import seed_tokenizer_cache
-        seed_tokenizer_cache()
-        encoding = tiktoken.get_encoding("o200k_base")
-    except Exception as exc:
-        logger.warning("agent.tokenizer_prewarm_failed error=%s", str(exc)[:200])
-        with _O200K_LOCK:
-            _O200K_STATE = "failed"
-        return
-    with _O200K_LOCK:
-        _O200K_ENCODING = encoding
-        _O200K_STATE = "ready"
-    logger.info("agent.tokenizer_prewarm_ready encoding=o200k_base")
-
-
-
 
 
 
@@ -98,12 +61,16 @@ def _heard_delivery(value) -> dict | None:
     if not isinstance(value, dict):
         return None
     heard = str(value.get("heard_text") or "").strip()
-    if not heard:
+    status = str(value.get("status") or "").strip()
+    if not heard and status != "unknown":
         return None
     fact = {"heard_text": heard}
-    status = str(value.get("status") or "").strip()
     if status:
         fact["status"] = status
+    if status == "unknown":
+        uncertain = str(value.get("uncertain_text") or "").strip()
+        if uncertain:
+            fact["uncertain_text"] = uncertain
     termination = str(value.get("termination") or "").strip()
     if termination:
         fact["termination"] = termination
@@ -176,6 +143,7 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
         self._screen_requests = {}  # 原请求及重试引用。
         self._screen_error = ""
         self._screen_task = None
+        self._research_read_pages = set()  # 当前会话已受理的逻辑阅读请求；重放不重复执行。
         if reasoning_mode not in {"fast", "deep"}:
             raise ValueError("reasoning_mode（运行模式）必须是 fast（快速）或 deep（深度）")
         self.reasoning_mode = reasoning_mode  # reasoning_mode（运行模式）：后续请求使用的快速或深度选择。
@@ -253,10 +221,12 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
         self.active_recovery: RecoverySignal | None = None
         self.last_llm_completed_at: float | None = None
         self.scheduler_last_dispatch_at: float | None = None
+        self._last_heartbeat_timing = None
         self.backoff_until = 0.0
         self.backoff_step = 0
         self.voice_activation_task = None
         self.active_request = None
+        self._dispatch_task = None
         self.active_request_kinds: set[str] = set()
         self.active_request_identity = None
         self.active_request_source_turn_id = None
@@ -285,6 +255,7 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
         # turn.  Keep the source turn alongside the step identity so late
         # traces cannot inherit ``last_turn_id`` from that newer input.
         self._identity_turns: dict[tuple, str | None] = {}
+        self._request_audits: OrderedDict[tuple, request_audit.RequestAudit] = OrderedDict()  # 有界请求计时索引。
         self.input_finished_at: dict[str, float] = {}
         self._trace_seq = 0
         self.context_limited = False
@@ -294,6 +265,8 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
         self.context_chars = 0
         self.context_token_estimate = 0
         self.context_usage_percent = 0.0
+        self._context_budget_epoch = None
+        self._context_budget_owner = None
         self.provider_prompt_tokens = None
         self.provider_input_tokens = None
         self.provider_cached_tokens = None
@@ -303,8 +276,9 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
         self.history_context_digest = None
         self.schema_digest = None
         self._history_prefix: list[dict] = []
+        self._closed_model_turns: set[str] = set()
+        self._retry_model_context: dict | None = None  # 仅持有当前逻辑请求的完整重试快照。
         self._background_tools: set[asyncio.Task] = set()
-        self._tokenizer_prewarm_task: asyncio.Task | None = None
         self._recovery_attempts_by_turn: dict[str, int] = {}
         self._transport_retry_attempts_by_turn: dict[str, int] = {}
         self._retry_shadow_information_by_turn: dict[str, dict] = {}
@@ -312,6 +286,10 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
         self._retry_system_check: dict | None = None  # 二等评估传输重试的原始场景和所有权。
         self._frozen_action_definitions: tuple[dict, ...] | None = None
         self._frozen_tool_catalog: tuple[dict, ...] | None = None
+        self._frozen_decision_schema: dict | None = None
+        self._static_frame_cache = None
+        self._stable_digest_cache = {}
+        self._history_digest_state = None
         self._pending_output_cancellations: set[asyncio.Task] = set()
 
     def _ensure_runner(self) -> None:
@@ -375,9 +353,10 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
         self._heartbeat_episode_generation += 1
         generation = self._heartbeat_episode_generation
         loop = asyncio.get_running_loop()
-        self.scheduler.start_heartbeat(time.monotonic())
+        first_deadline = self.scheduler.start_heartbeat(time.monotonic())
         clock = EpisodeHeartbeatClock(
             interval=self.scheduler.interval,
+            first_deadline=first_deadline,
             episode_generation=generation,
             loop=loop,
             callback=self._receive_heartbeat_pulse,
@@ -498,11 +477,15 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
                 "trace_id": source[1], "request_id": source[1],
                 "turn_id": source_turn_id if turn_id is None else turn_id,
                 "at": time.time(), **payload}
+        audit = self._request_audits.get(source)
+        if audit is not None:
+            item.update({key: value for key, value in audit.metadata().items()
+                         if key in {"request_attempt_id", "response_scope", "user_response"}})
         self.trace.append(item)
         if kind in {"SCHEDULER_TICK", "TTS_PLAYBACK_COMPLETED", "USER_INPUT_FINALIZED",
                     "USER_INPUT_REFINED", "USER_INPUT_RELEASED_BATCH"}:
-            from ..speaker.audit import audit
-            audit(kind+"（对话调度时间线）", turn_id=item["turn_id"], request_id=source[1],
+            from ..speaker.audit import audit as speaker_audit
+            speaker_audit(kind+"（对话调度时间线）", turn_id=item["turn_id"], request_id=source[1],
                   **{key: value for key, value in payload.items() if key in {
                       "source", "source_revision", "input_finished_at", "speech_id", "count", "activation_id"}})
         # WebSocket debug logging deliberately avoids payloads, which made a
@@ -569,7 +552,7 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
             "SPEECH_IDENTICAL_IGNORED",
             "SENTENCE_CREATED", "SENTENCE_REVISED", "SPEAK_STATE_CHANGED",
             "ACTION_STARTED", "ACTION_COMPLETED", "SPEAK_ENVELOPE_INVALID", "EMOTION_NORMALIZED",
-            "LLM_EMPTY_OUTPUT", "LLM_OUTPUT_COMPAT_RECOVERED", "LLM_CONTEXT_CAPTURED",
+            "LLM_EMPTY_OUTPUT", "LLM_OUTPUT_COMPAT_RECOVERED",
             "LLM_REQUEST_COMPLETED", "SSE_STREAM_INTEGRITY",
             "RESPONSES_INCOMPLETE", "LLM_OUTPUT_FILTERED", "LLM_PROVIDER_UNAVAILABLE",
             "OUTPUT_CANCELLED", "OUTPUT_REPLACED",
@@ -584,7 +567,7 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
                 "json_error_pos=%s json_error_at_end=%s json_brace_balance=%s "
                 "json_bracket_balance=%s json_string_open=%s json_top_type=%s "
                 "json_has_speak=%s json_has_actions=%s json_top_key_count=%s repairs=%s "
-                "context_digest=%s validation=%s action_count=%s audit_capture_ms=%s "
+                "context_digest=%s validation=%s action_count=%s "
                 "error_layer=%s error_code=%s provider_schema_valid=%s local_contract_valid=%s "
                 "sse_events=%s sse_malformed=%s sequence_missing=%s sequence_duplicate=%s "
                 "sequence_non_increasing=%s sequence_jump=%s dispatch_kind=%s prompt_kind=%s "
@@ -607,7 +590,6 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
                 payload.get("json_has_actions"), payload.get("json_top_key_count"),
                 payload.get("repairs"),
                 payload.get("context_digest"), payload.get("validation"), payload.get("action_count"),
-                payload.get("audit_capture_ms"),
                 payload.get("error_layer"), payload.get("error_code"),
                 payload.get("provider_schema_valid"), payload.get("local_contract_valid"),
                 payload.get("sse_event_count"), payload.get("sse_malformed_count"),
@@ -619,11 +601,11 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
                  payload.get("anchor_source"), payload.get("user_silence_monotonic"),
                  payload.get("tts_playback_completed_monotonic"), payload.get("anchor_monotonic"),
             )
-        await self.emit("agent.trace", item)
-        # A late output transaction may still need a trace after its Episode
-        # has ended.  It must not rewrite the live Episode snapshot.
-        if source == self.identity():
-            await self.emit("agent.episode", self.snapshot(include_history=False))
+        with audit.phase("assembly_trace_publish") if audit is not None and "context_ready" not in audit.milestones else nullcontext():
+            await self.emit("agent.trace", item)
+            # A late output transaction must not rewrite the live snapshot.
+            if source == self.identity():
+                await self.emit("agent.episode", self.snapshot(include_history=False))
 
     def identity(self):
         return self.episode_id, self.agent_step_id
@@ -643,47 +625,36 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
     def valid(self, identity):
         return self.scope_active(identity)
 
-    def _start_tokenizer_prewarm(self) -> None:
-        """Warm optional exact token counting without delaying voice input."""
-
-        global _O200K_STATE
-        with _O200K_LOCK:
-            if _O200K_STATE != "uninitialized":
-                return
-            _O200K_STATE = "loading"
-        self._tokenizer_prewarm_task = asyncio.create_task(
-            asyncio.to_thread(_load_o200k_encoding), name="agent-tokenizer-prewarm"
-        )
-
-    @staticmethod
-    def _estimate_tokens(serialized: str) -> int:
-        """Return exact tokens only after the background cache is ready.
-
-        Calling a cold ``tiktoken.get_encoding`` here previously froze the
-        sole realtime loop, delaying both LLM invocation and session.stop.
-        """
-
-        encoding = _O200K_ENCODING
-        if encoding is not None:
-            try:
-                return len(encoding.encode(serialized))
-            except Exception as exc:
-                logger.warning("agent.tokenizer_estimate_failed error=%s", str(exc)[:200])
-        return _fallback_token_estimate(serialized)
-
-    def _update_context_metrics(self, messages, schemas=None) -> str:
-        from ..screen_capture import image_summary
-        image_tokens = sum(1024 for m in messages if isinstance(m.get("content"), list) for p in m["content"] if p.get("type") in {"input_image", "image"})
-        request_shape = {"messages": image_summary(messages), "tools": schemas or [], "thinking": {"type": "enabled"},
-                         "reasoning_effort": "low"}
-        serialized = json.dumps(request_shape, ensure_ascii=False)
-        self.context_chars = len(serialized)
-        self.context_token_estimate = self._estimate_tokens(serialized) + image_tokens
+    def _record_context_budget(self, tokens, owner, source_turn_id) -> None:
+        manager = getattr(self.ledger, "_model_generation", None)
+        if (self.closed or self.episode_id != owner[0] or self._context_budget_owner != owner
+                or (manager is not None and manager.epoch != owner[2])):
+            return
+        self._context_budget_epoch = owner[2]
+        self.context_token_estimate = tokens
         self.context_usage_percent = (
-            self.context_token_estimate * 100 / self.options.max_context_tokens
+            tokens * 100 / self.options.max_context_tokens
             if self.options.max_context_tokens else 0.0
         )
-        return serialized
+        from .context_compaction import start_compaction
+        start_compaction(self, source_turn_id)
+
+    def _start_context_budget_fallback(self, provider, messages, schema, owner, source_turn_id) -> None:
+        """请求已结束且无有效官方用量；后台估算不能延误下一次派发。"""
+        if self.closed or self.episode_id != owner[0] or self._context_budget_owner != owner:
+            return
+
+        async def estimate():
+            from .context_budget import estimate_context
+            try:
+                tokens = await asyncio.to_thread(estimate_context, provider, messages, schema)
+                self._record_context_budget(tokens, owner, source_turn_id)
+            except Exception as exc:
+                logger.warning("agent.context_budget_failed error=%s", str(exc)[:200])
+
+        task = asyncio.create_task(estimate(), name="context-budget-fallback")
+        self._background_tools.add(task)
+        task.add_done_callback(self._background_tools.discard)
 
     @staticmethod
     def _compact_audio_cues(value):
@@ -758,9 +729,49 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
         if self.custom_instructions == instructions:
             return
         self.custom_instructions = [dict(item) for item in instructions]
+        self._static_frame_cache = None
+        self._stable_digest_cache.pop("static", None)
         # 后续请求重新计算前缀摘要；已经派发的请求保留其独立消息副本。
         # 历史前缀与动作目录的稳定性校验继续保留。
         self.static_context_digest = None
+
+    async def prepare_context(self) -> None:
+        """开始监听或切换输入时准备稳定历史、人格与动作合同，不启动心跳。"""
+        def load_diagnostics():
+            # 调度诊断依赖在监听激活节点加载，不留到首次 SCHEDULER_TICK。
+            from ..speaker import audit
+
+        async def prepare_history():
+            await self.ledger.prepare_model_context()
+            prepare = getattr(self.provider, "prepare_history_encoding", None)
+            if callable(prepare):
+                prepare(self.ledger._model_generation.project())
+
+        async def prepare_static():
+            if self._frozen_action_definitions is not None:
+                return
+            documents = (await asyncio.to_thread(self.persona_loader.load)
+                         if self.persona_loader is not None else PersonaDocuments())
+            if self._frozen_action_definitions is not None:
+                return
+            self.persona_documents = documents
+            self.custom_instructions = (list(self.custom_instructions_provider())
+                                        if callable(self.custom_instructions_provider) else [])
+            definitions = (self.registry.action_definitions()
+                           if self.tools_enabled and hasattr(self.registry, "action_definitions") else [])
+            self._frozen_action_definitions = tuple(json.loads(json.dumps(item))
+                                                    for item in definitions if isinstance(item, dict))
+            self._frozen_tool_catalog = tuple(self._tool_catalog(self._frozen_action_definitions))
+            self._frozen_decision_schema = self._decision_schema()
+            prepare = getattr(self.provider, "prepare_request_encoding", None)
+            if callable(prepare):
+                prepare(self._static_context_frames(), self._frozen_decision_schema)
+
+        preparation = [prepare_static(), prepare_history()]
+        if not getattr(self, "_diagnostics_prepared", False):
+            preparation.append(asyncio.to_thread(load_diagnostics))
+        await asyncio.gather(*preparation)
+        self._diagnostics_prepared = True
 
     async def ensure_episode(self, *, turn_id=None, text=None, **payload):
         """Create the Episode/input association without scheduling a request.
@@ -779,16 +790,14 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
         # the scheduler's only activation authority.
         if text is not None and not isinstance(text, str):
             return None
-        # 首次激活加载文档；保存修订只写磁盘，由新会话读取，当前快照保持不变。
-        self.persona_documents = (
-            self.persona_loader.load()
-            if self.persona_loader is not None
-            else PersonaDocuments()
-        )
-        self.custom_instructions = (
-            list(self.custom_instructions_provider())
-            if callable(self.custom_instructions_provider) else []
-        )
+        # 正常输入已在激活节点准备；系统事件首次开启会话也复用同一准备入口。
+        await self.prepare_context()
+        if self.closed or self.episode_id is not None:
+            if turn_id and text and self.episode_id:
+                self.last_turn_id = turn_id
+                previous = self.inputs.get(turn_id, {})
+                self.inputs[turn_id] = {**previous, **payload, "text": text}
+            return self.episode_id
         self.episode_id = self.conversation.conversation_id
         self.state = "WAITING_EVENT"
         self.inputs.clear()
@@ -817,6 +826,15 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
         self.history_context_digest = None
         self.schema_digest = None
         self._history_prefix = []
+        self._history_epoch = None
+        self._summary_digest = None
+        self._static_frame_cache = None
+        self._stable_digest_cache = {}
+        self._history_digest_state = None
+        self._context_budget_epoch = None
+        self._context_budget_owner = None
+        self._closed_model_turns.clear()
+        self._retry_model_context = None
         self.minor_protocol_feedback.clear()
         self.deferred_recovery_feedback.clear()
         self._recovery_attempts_by_turn.clear()
@@ -826,15 +844,14 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
         self._retry_listening_by_turn.clear()
         self._retry_system_check = None
         self._heartbeat_generated = 0
+        self._last_heartbeat_timing = None
+        self._research_read_pages.clear()
         self._heartbeat_delivered = 0
         self._heartbeat_coalesced = 0
-        definitions = self.registry.action_definitions() if self.tools_enabled and hasattr(self.registry, "action_definitions") else []
-        # A session-stable catalog keeps the strict output schema and the
-        # request prefix cacheable. Live backend availability is a tail fact.
-        self._frozen_action_definitions = tuple(json.loads(json.dumps(item)) for item in definitions if isinstance(item, dict))
-        self._frozen_tool_catalog = tuple(self._tool_catalog(self._frozen_action_definitions))
-        self._start_tokenizer_prewarm()
         self.registry.begin_turn(self.episode_id)
+        prepare_capabilities = getattr(self.output, "schedule_speech_capabilities", None)
+        if callable(prepare_capabilities):
+            prepare_capabilities()
         if turn_id and text and text.strip():
             self.last_turn_id = turn_id
             self.inputs[turn_id] = {**payload, "text": text, "final": False}
@@ -918,8 +935,22 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
         if candidate is not None and candidate.get("source_id") == source_id:
             self._immediate_system_check = None
 
+    def prepare_manual_silence_window(self) -> int | None:
+        """Retire a previous listening scope before asynchronous ASR startup.
+
+        Only an actual stopped→listening transition calls this.  The existing
+        deferred generation invalidates old FINAL results while keeping live
+        requests/output intact; its anchor is supplied after startup succeeds.
+        ``defer`` does not use ``now`` as an anchor, so no clock read is needed.
+        """
+        if self.closed or self.episode_id is None:
+            return None
+        self._pending_silence_anchor = None
+        return self.scheduler.defer(now=0)
+
     async def arm_silence_window(self, turn_id: str | None = None, *,
-                                 anchor_source: str = "model_speech") -> int | None:
+                                 anchor_source: str = "model_speech",
+                                 manual_generation: int | None = None) -> int | None:
         """Arm the KWS final-silence ladder without dispatching a check.
 
         ``kws_wake`` and a finalized user input already enter ASR ownership
@@ -934,13 +965,22 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
 
         if self.closed or self.episode_id is None:
             return None
-        if self.scheduler.armed or self.scheduler.is_deferred():
-            return None
         anchor_turn_id = turn_id or self.last_turn_id
-        generation = self.scheduler.arm(
-            time.monotonic(), wall_time=time.time(),
-            turn_id=anchor_turn_id, anchor_source=anchor_source,
-        )
+        if manual_generation is not None:
+            if not self.scheduler.activate_deferred(
+                time.monotonic(), wall_time=time.time(),
+                turn_id=anchor_turn_id, generation=manual_generation,
+                anchor_source=anchor_source,
+            ):
+                return None
+            generation = manual_generation
+        else:
+            if self.scheduler.armed or self.scheduler.is_deferred():
+                return None
+            generation = self.scheduler.arm(
+                time.monotonic(), wall_time=time.time(),
+                turn_id=anchor_turn_id, anchor_source=anchor_source,
+            )
         self._ensure_runner()
         await self.log("SCHEDULER_ARMED", turn_id=anchor_turn_id,
                        generation=generation, anchor_source=anchor_source)
@@ -1108,7 +1148,7 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
         except RuntimeError:
             pass
 
-    def _schedule_output_cancel_confirmed(self, reason: str) -> None:
+    def _schedule_output_cancel_confirmed(self, reason: str) -> asyncio.Task | None:
         """Schedule the stop receipt from synchronous event entry points."""
         try:
             loop = asyncio.get_running_loop()
@@ -1117,7 +1157,9 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
             if callable(cancel):
                 cancel(reason)
             return
-        cancel = getattr(self.output, "cancel_all_confirmed", None)
+        cancel = getattr(self.output, "request_cancel_all", None)
+        if not callable(cancel):
+            cancel = getattr(self.output, "cancel_all_confirmed", None)
         if not callable(cancel):
             cancel = getattr(self.output, "cancel_all", None)
         if not callable(cancel):
@@ -1125,12 +1167,13 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
         result = cancel(reason)
         if not inspect.isawaitable(result):
             return
-        task = loop.create_task(result, name=f"output-stop-receipt-{reason[:20]}")
+        task = asyncio.ensure_future(result)
         self._pending_output_cancellations.add(task)
         task.add_done_callback(self._pending_output_cancellations.discard)
+        return task
 
     async def _await_pending_output_cancellations(self) -> None:
-        """Do not dispatch new speech while an earlier stop receipt is pending."""
+        """Drain captured stop receipts for lifecycle cleanup, not model dispatch."""
         while self._pending_output_cancellations:
             pending = tuple(self._pending_output_cancellations)
             results = await asyncio.gather(*pending, return_exceptions=True)
@@ -1140,7 +1183,14 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
                                    type(result).__name__, str(result)[:200])
 
     async def _cancel_speech_output_confirmed(self, speech_id: str | None, reason: str):
-        """Cancel one output while preserving a remote device receipt when available."""
+        """Revoke one output now; its owner collects the device receipt independently."""
+        request = getattr(self.output, "request_cancel", None)
+        if callable(request):
+            task = request(speech_id, reason)
+            if task is not None:
+                self._pending_output_cancellations.add(task)
+                task.add_done_callback(self._pending_output_cancellations.discard)
+            return True
         cancel = getattr(self.output, "cancel_confirmed", None)
         if not callable(cancel):
             cancel = getattr(self.output, "cancel", None)
@@ -1168,7 +1218,13 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
             if bool(getattr(workspace, "playback_started", False)):
                 continue
             if speech_id:
-                await self._cancel_speech_output_confirmed(speech_id, "superseded_system_check")
+                request = getattr(self.output, "request_cancel", None)
+                if callable(request):
+                    task = request(speech_id, "superseded_system_check")
+                    self._pending_output_cancellations.add(task)
+                    task.add_done_callback(self._pending_output_cancellations.discard)
+                else:
+                    await self._cancel_speech_output_confirmed(speech_id, "superseded_system_check")
                 cancelled_output += 1
 
         if running or cancelled_output:
@@ -1221,10 +1277,14 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
             if system_check_id and isinstance(active_context, dict)
             else None
         )
+        source_audit = self._request_audits.get(identity or self.identity())
         signal = RecoverySignal(
             code=str(code), message=str(message)[:500],
             contract_feedback=contract_feedback,
             source_request_id=identity[1] if identity else self.agent_step_id,
+            response_scope=source_audit.response_scope if source_audit is not None else
+                request_audit.response_scope(self.active_request_kinds,
+                    self._request_prompt_kind(active_context)),
             source_turn_id=source_turn,
             delivery_feedback=delivery_feedback if isinstance(delivery_feedback, dict) else None,
             system_check_id=system_check_id,
@@ -1368,7 +1428,7 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
 
     def cancel_active_request(self, reason: str = "cancelled") -> None:
         """Cancel only an explicit lifecycle scope (stop/barge-in/close)."""
-        request = self.active_request
+        request = self.active_request or self._dispatch_task
         if request is not None and request is not asyncio.current_task() and not request.done():
             request.cancel(reason)
         self.recovery_queue.clear()
@@ -1387,6 +1447,9 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
         scheduled revisit must not produce speech after the user stopped.
         """
 
+        observation = getattr(self.ledger, "screen_observation", None)
+        if observation is not None:
+            observation.invalidate()
         self.invalidate_screen_capture()
         self.input_scope_closed = True
         self.listening.close()
@@ -1415,7 +1478,10 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
         """
         if not turn_id:
             return
+        audit = self._request_audits.get(identity)
         await self.emit("agent.turn_settled", {
+            **({key: value for key, value in audit.metadata().items()
+                if key in {"request_attempt_id", "response_scope", "user_response"}} if audit is not None else {}),
             "conversation_id": identity[0],
             "request_id": identity[1],
             "turn_id": turn_id,
@@ -1999,6 +2065,13 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
                     ))
             except RuntimeError:
                 pass
+        if text is not None and turn_id and self.instruction_matcher is not None:
+            current = self.inputs.get(turn_id, {})
+            texts = tuple(dict.fromkeys(str(value).strip() for value in (
+                current.get("text"), current.get("refined_text"),
+                *(item.get("text") for item in current.get("transcript_updates", [])),
+            ) if value and str(value).strip()))
+            self.instruction_matcher.update(turn_id, texts)
         await self.log(kind, turn_id=turn_id, **({"text": text} if text is not None else {}), **payload)
         if transcript_update is not None:
             scheduler_action = "coalesced" if self.pending else "enqueued"
@@ -2091,9 +2164,15 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
             self.cancel_active_request(interrupt_reason)
             # The controller owns USER_INTERRUPTED.  This callback is invoked
             # after that boundary and only invalidates Agent-side work.
-            await self._cancel_output_confirmed(
+            completion = self._schedule_output_cancel_confirmed(
                 "interrupted" if interrupt_reason == "user_interrupted" else interrupt_reason
             )
+            if interrupt_reason == "user_interrupted" and completion is not None:
+                await asyncio.shield(completion)  # Local business settlement, never the fade/provider receipt.
+            if speaking is True:
+                hold = getattr(self.output, "hold_unplayed", None)
+                if callable(hold):
+                    hold()
             if speaking is True and self.voice_activation_task:
                 self.voice_activation_task.cancel()
         if self.episode_id and speaking is not None and speaking != previous:
@@ -2140,7 +2219,6 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
 
     async def _start_dispatch(self, kinds, *, recovery_signal=None, candidate=None):
         # 派发准备包含异步日志，需在首次让出前预留，避免切换误判为空闲。
-        await self._await_pending_output_cancellations()
         self._dispatch_starting = True
         try:
             return await self._start_dispatch_inner(kinds, recovery_signal=recovery_signal, candidate=candidate)
@@ -2292,12 +2370,23 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
         self.scheduler_last_dispatch_at = time.monotonic()
         controller = getattr(self.output, "controller", None)
         source_timings = getattr(controller, "_turn_timings", {}).get(source_turn_id)
-        if isinstance(source_timings, dict):
-            source_timings.setdefault("llm_request", self.scheduler_last_dispatch_at)
+        origin = request_audit.response_scope(kinds, prompt_kind)
+        if isinstance(source_timings, dict) and origin == "user":
+            source_timings["llm_request"] = self.scheduler_last_dispatch_at
         pending_wait_ms = (
             round(max(0.0, self.scheduler_last_dispatch_at - self._pending_since) * 1000, 3)
             if self._pending_since is not None and candidate is None and not recovery else None
         )
+        audit = self._new_request_audit(identity, kinds, dispatch_context, recovery=recovery, recovery_signal=recovery_signal)
+        audit.assembly_started_perf = time.perf_counter()
+        audit.milestones["dispatch"] = self.scheduler_last_dispatch_at
+        if not recovery and self._last_heartbeat_timing is not None:
+            scheduled, delivered, sequence = self._last_heartbeat_timing
+            audit.milestones.update(heartbeat_scheduled=scheduled, heartbeat_delivered=delivered)
+            audit.counters.update(heartbeat_delay_ms=round(max(0., delivered - scheduled) * 1000, 3),
+                                  heartbeat_sequence=sequence)
+        if pending_wait_ms is not None:
+            audit.counters["scheduler_wait_ms"] = pending_wait_ms
         if not recovery:
             await self.log(
                 "SCHEDULER_TICK", identity=identity, turn_id=source_turn_id,
@@ -2407,7 +2496,7 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
             return False
         if prompt_kind == "final_silence":
             self.listening.suspend()
-        self.active_request = asyncio.create_task(
+        self._dispatch_task = asyncio.create_task(
             self._step(identity, kinds, recovery=recovery,
                        recovery_signal=recovery_signal,
                        reasoning_effort=reasoning_effort,
@@ -2419,13 +2508,13 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
         if scheduled_wakes:
             count = min(len(scheduled_wakes), len(self._scheduled_wakes))
             del self._scheduled_wakes[:count]
-        self.active_request_count += 1
         if not recovery and candidate is None:
             self._pending_since = None
         if (not recovery and candidate is None
                 and self._pending_transcript_turn_id == source_turn_id):
             self._pending_transcript_turn_id = None
-        self.max_request_concurrency = max(self.max_request_concurrency, self.active_request_count)
+        # 执行本次本地装配直到供应商调用；不等待模型结果。
+        await asyncio.sleep(0)
         return True
 
     async def _start_recovery(self):
@@ -2475,6 +2564,12 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
 
     async def _on_heartbeat(self, heartbeat_at, *, pulse: HeartbeatPulse | None = None,
                             delivered_at: float | None = None):
+        if pulse is not None:
+            delivered_at = time.monotonic() if delivered_at is None else delivered_at
+            self._last_heartbeat_timing = (pulse.scheduled_at, delivered_at, pulse.sequence)
+        observation = getattr(getattr(self, "ledger", None), "screen_observation", None)
+        if observation is not None:
+            observation.tick(self)
         if pulse is not None:
             delivered_at = time.monotonic() if delivered_at is None else delivered_at
             # 使用回调实际到达时间；暂停后直接跨到当前检查点，不能重放旧二等请求。
@@ -2656,7 +2751,7 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
     async def _finish_active_request(self, request):
         """Consume a completed request task without blocking the heartbeat."""
 
-        if request is None or request is not self.active_request:
+        if request is None or request not in (self.active_request, self._dispatch_task):
             return
         identity = self.active_request_identity or self.identity()
         source_turn_id = self.active_request_source_turn_id
@@ -2690,6 +2785,17 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
                     outcome=step_outcome or "cancelled",
                 )
             if step_outcome == "completed":
+                context = dispatch_context if isinstance(dispatch_context, dict) else {}
+                prompt = context.get("origin_prompt_kind") or context.get("prompt_kind")
+                reason = ("final_silence" if prompt == "final_silence" else "secondary_mailbox"
+                          if prompt == "secondary_mailbox" else "dsh_information"
+                          if context.get("shadow_information") or "SHADOW_INFORMATION" in self.active_request_kinds else None)
+                if reason:
+                    self._track_background_tool(asyncio.create_task(self._notify_research(
+                        f"evaluated:{identity[1]}", reason, silent=reason == "final_silence"), name="research-opportunity"))
+                if source_turn_id:
+                    self._closed_model_turns.add(source_turn_id)
+                self._retry_model_context = None
                 self._transport_retry_attempts_by_turn.pop(source_turn_id or "", None)
                 self._retry_shadow_information_by_turn.pop(source_turn_id or "", None)
                 self._retry_secondary_by_turn.pop(source_turn_id or "", None)
@@ -2709,6 +2815,8 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
                 self._retry_shadow_information_by_turn.pop(source_turn_id or "", None)
             )
         except Exception as exc:
+            if getattr(exc, "error_code", None) == "IMAGE_REFERENCE_INVALID" and self._retry_model_context:
+                self._retry_model_context.pop("prepared_messages", None)
             # 最终静默及关键词唤醒检查的传输失败直接结算；二等检查可限次重试，
             # 但必须保留原系统评估作用域，不能退化为普通用户请求。
             failed_prompt_kind = (
@@ -2786,6 +2894,7 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
                 self._retry_listening_by_turn.pop(source_turn_id or "", None)
                 if self._retry_system_check and self._retry_system_check.get("system_check_id") == system_check_id:
                     self._retry_system_check = None
+                self._retry_model_context = None
             if settle_pending_silence:
                 await self._settle_pending_silence_after_request(
                     identity, source_turn_id,
@@ -2806,6 +2915,7 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
             self.request_started_at = None
             self.active_request_count = max(0, self.active_request_count - 1)
             self.active_request = None
+            self._dispatch_task = None
             self.active_request_identity = None
             self.active_request_source_turn_id = None
             self.active_request_kinds = set()
@@ -2842,7 +2952,7 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
         )
         try:
             while not self.closed and self.episode_id is not None:
-                active = self.active_request
+                active = self.active_request or self._dispatch_task
                 waiters = {wake_task, heartbeat_task}
                 if active is not None:
                     waiters.add(active)
@@ -2863,7 +2973,7 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
                     heartbeat_task = asyncio.create_task(
                         self.heartbeat_queue.get(), name="agent-heartbeat-wakeup",
                     )
-                if active is not None and active in done and active is self.active_request:
+                if active is not None and active in done and active in (self.active_request, self._dispatch_task):
                     await self._finish_active_request(active)
 
                 # Recovery is the existing bounded exception path.  It shares
@@ -2992,6 +3102,10 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
                 value["delivery"] = {"heard_text": heard}
         return value
 
+    async def _request_output_cancel(self, reason: str) -> None:
+        """Apply the cancellation now without putting its receipt on the decision path."""
+        self._schedule_output_cancel_confirmed(reason)
+
     async def _apply_revision_tail(self, identity, turn_id, snapshot, tail, *, emotion, controls=None,
                                    dispatch_context=None):
         """revision（尾巴修订）只修改请求快照仍匹配的活动事务，拒绝过期边界。"""
@@ -3117,6 +3231,10 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
 
 
     def _provider_stream(self, messages, *, reasoning_effort=None):
+        if self._dispatch_task is not None and self._dispatch_task is asyncio.current_task() and self.active_request is None:
+            self.active_request = self._dispatch_task
+            self.active_request_count += 1
+            self.max_request_concurrency = max(self.max_request_concurrency, self.active_request_count)
         if getattr(self.provider, "supports_decision_schema", False):
             return self.provider.stream_events(
                 messages,
@@ -3184,9 +3302,12 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
             )
             return
         shadow_actions = tuple(action for action in actions if action.name == "request_shadow")
+        research_actions = tuple(action for action in actions if action.name == "read_research_card")
+        approval_actions = tuple(action for action in actions if action.name == "resolve_approvals")
         screen_actions = tuple(a for a in actions if a.name == "capture_screen")
         listening_actions = tuple(a for a in actions if a.name == "continue_listening")
-        invalid = tuple(action for action in actions if action.name not in {"request_shadow", "capture_screen", "continue_listening"})
+        observation_actions = tuple(a for a in actions if a.name in {"screen_companion", "record_observation_point", "recall_observation", "read_interaction_originals", "read_research_card", "resolve_approvals"})
+        invalid = tuple(action for action in actions if action.name not in {"request_shadow", "capture_screen", "continue_listening", "screen_companion", "record_observation_point", "recall_observation", "read_interaction_originals", "read_research_card", "resolve_approvals"})
         if invalid:
             raise ActionContractError("unsupported action: " + ", ".join(action.name for action in invalid))
         from .decision_envelope import _validate_schema_subset
@@ -3209,6 +3330,12 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
                     or arguments["count"] not in (1, 2, 3)):
                 raise ActionContractError("continue_listening count（注入次数）必须为整数1、2或3")
         # 所有动作参数先校验，再施加本地或后台副作用。
+        if len(approval_actions) > 1:
+            raise ActionContractError("resolve_approvals（审批答复）每份决策最多一次")
+        if len(research_actions) > 1:
+            raise ActionContractError("read_research_card（读取卡片）每次决策最多一页")
+        if sum(action.name == "screen_companion" for action in actions) > 1:
+            raise ActionContractError("screen_companion（持续观察）每份决策最多一次，不能并发开启和退出")
         if len(shadow_actions) > 1:
             raise ActionContractError("request_shadow（后台请求）每份决策最多一次", code="TOO_MANY_BACKGROUND_REQUESTS")
         if shadow_actions:
@@ -3217,7 +3344,7 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
                     parse_shadow_wake(action.arguments)
                 except ValueError as exc:
                     raise ActionContractError(str(exc), path="$.actions.arguments.request") from exc
-        if screen_actions and any(a.arguments != {"request": True} or type(a.arguments.get("request")) is not bool for a in screen_actions):
+        if screen_actions and any(a.arguments.get("request") is not True for a in screen_actions):
             raise ActionContractError("capture_screen（截屏）request（请求信号）必须为 true（真值）", path="$.actions.arguments.request")
         if listening_actions:
             context = self._listening_by_identity.get(identity, {
@@ -3229,13 +3356,85 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
                            requested_count=listening_actions[0].arguments["count"], **result)
         if screen_actions:
             if self._screen_task is None or self._screen_task.done():
-                self._screen_task = asyncio.create_task(self._capture_screen_action(identity, turn_id), name="screen-capture")
+                target = screen_actions[0].arguments.get("target", "desktop")
+                self._screen_task = asyncio.create_task(self._capture_screen_action(identity, turn_id, target), name="screen-capture")
                 self._track_background_tool(self._screen_task)
+        if observation_actions:
+            self._track_background_tool(asyncio.create_task(
+                self._execute_observation_actions(identity, observation_actions), name="observation-query"))
         if shadow_actions:
             self._track_background_tool(asyncio.create_task(
                 self._submit_shadow_actions(identity, turn_id, shadow_actions),
                 name=f"shadow-wake-{turn_id}",
             ))
+        if approval_actions and not system_check and not self.input_scope_closed:
+            source_turn = self._identity_turns.get(identity, turn_id)
+            if source_turn:
+                self._track_background_tool(asyncio.create_task(
+                    self._resolve_approvals(identity, source_turn, approval_actions[0].arguments),
+                    name=f"approval-decisions-{source_turn}",
+                ))
+        if research_actions:
+            self._track_background_tool(asyncio.create_task(
+                self._read_research_card(identity, self._identity_turns.get(identity, turn_id), research_actions[0].arguments,
+                                         input_scope=self._listening_by_identity.get(identity, {}).get("scope", self.listening.scope)),
+                name=f"research-card-{turn_id}",
+            ))
+
+    async def _resolve_approvals(self, identity, turn_id: str, arguments: dict) -> None:
+        resolver = getattr(self.registry, "approval_resolver", None)
+        if not callable(resolver) or self.closed or self.input_scope_closed or identity[0] != self.episode_id:
+            return
+        reply = await resolver(arguments, turn_id)
+        if (self.closed or self.input_scope_closed or identity[0] != self.episode_id
+                or (not reply.get("decisions") and reply.get("result") != "unconfirmed")):
+            return
+        from ..session.contracts import ToolExchange
+        from ..core.events import utc_now_iso
+        self.ledger.commit_tool(ToolExchange(
+            name="resolve_approvals", arguments=dict(arguments), result=reply,
+            executed_at=utc_now_iso(), conversation_id=identity[0], request_id=identity[1],
+        ))
+        if reply.get("result") == "unconfirmed" or any(row.get("result") in {"accepted", "unknown"} for row in reply["decisions"]):
+            self._wake("APPROVAL_RESULT")
+
+    async def _read_research_card(self, identity, turn_id, arguments, *, input_scope=None):
+        """读取结果沿正式账本进入历史，只唤醒仍属于原用户轮次的一次评估。"""
+        from ..session.contracts import ToolExchange
+        from ..core.events import utc_now_iso
+        seen = getattr(self, "_research_read_pages", None)
+        if seen is None:
+            seen = self._research_read_pages = set()  # _research_read_pages（已处理页的去重集合）。
+        token = (identity, arguments["id"], arguments["revision"], arguments["offset"], arguments["limit"])
+        listening = getattr(self, "listening", None)
+        if input_scope is None:
+            input_scope = getattr(listening, "scope", None)
+        if (token in seen or self.closed or self.input_scope_closed or identity[0] != self.episode_id
+                or input_scope != getattr(listening, "scope", None)):
+            return
+        seen.add(token)
+        # 二等评估也能按需阅读，后续机会归属其发起时的用户轮次。
+        owner_turn = self.last_turn_id if turn_id in getattr(self, "_system_check_turn_ids", ()) else turn_id
+        try:
+            result = await self.registry.read_research(arguments, f"read-card:{identity[1]}")
+        except Exception as exc:
+            result = {"error": str(exc)[:500]}  # error（读取失败）：仍为原请求提供一次可审查结果。
+        if (self.closed or self.input_scope_closed or identity[0] != self.episode_id
+                or input_scope != getattr(listening, "scope", None)):
+            return
+        self.ledger.commit_tool(ToolExchange(name="read_research_card", arguments=dict(arguments), result=result,
+            executed_at=utc_now_iso(), conversation_id=identity[0], request_id=identity[1]))
+        if self.last_turn_id == owner_turn:
+            self._wake("RESEARCH_CARD_READY", turn_id=owner_turn)
+
+    async def _notify_research(self, request_id, reason, *, silent=False):
+        notify = getattr(self.registry, "research_opportunity", None)
+        if not callable(notify) or self.closed:
+            return
+        try:
+            await notify(str(request_id), reason, silent=silent)
+        except Exception as exc:
+            await self.log("RESEARCH_OPPORTUNITY_UNAVAILABLE", reason=reason, error_type=type(exc).__name__)
 
     async def accept_shadow_event(self, event: ShadowEvent) -> None:
         """Project a Bridge event into the Voice ledger and scheduler.
@@ -3358,12 +3557,56 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
             return self._valid_secondary(self._retry_secondary_by_turn[retry_key])
         return self._secondary_snapshot()
 
+    def _new_request_audit(self, identity, kinds, dispatch_context=None, *, recovery=False, recovery_signal=None):
+        """只用于诊断归属；不参与调度、上下文构建或输出准入。"""
+        prompt = self._request_prompt_kind(dispatch_context, recovery=recovery)
+        origin = request_audit.response_scope(kinds, prompt)
+        previous = self._request_audits.get(identity)
+        source_request_id = recovery_signal.source_request_id if recovery_signal is not None else None
+        if source_request_id:
+            previous = self._request_audits.get((identity[0], source_request_id), previous)
+        cached = self._retry_model_context
+        if recovery_signal is not None and recovery_signal.response_scope is not None:
+            origin = recovery_signal.response_scope
+        elif recovery and previous is not None:
+            origin = previous.response_scope
+        elif (origin != "user" and "LLM_RETRY" in kinds and cached
+                and cached.get("turn_id") == (self._identity_turns.get(identity, self.last_turn_id) or "")):
+            origin = cached.get("response_scope", origin)
+        audit = request_audit.RequestAudit(identity[0], identity[1],
+            self._identity_turns.get(identity, self.last_turn_id), origin,
+            events=tuple(sorted(kinds)), prompt_kind=prompt, source_request_id=source_request_id)
+        self._request_audits[identity] = audit
+        self._request_audits.move_to_end(identity)
+        while len(self._request_audits) > 256:
+            self._request_audits.popitem(last=False)
+        return audit
+
+    def request_timing_snapshot(self, identity):
+        """冻结给具体播报事务；后续请求不能改写其模型起点。"""
+        active = request_audit.current()
+        audit = active if active is not None and (active.conversation_id, active.request_id) == identity else self._request_audits.get(identity)
+        return audit.timing_snapshot() if audit is not None else None
+
     async def _step(self, identity, kinds, *, recovery=False, recovery_signal=None,
                     reasoning_effort=None, dispatch_context=None):
         scope = getattr(self.provider, "credential_scope", nullcontext)
-        with scope():
-            return await self._step_scoped(identity, kinds, recovery=recovery, recovery_signal=recovery_signal,
-                reasoning_effort=reasoning_effort, dispatch_context=dispatch_context)
+        audit = self._request_audits.get(identity)
+        if audit is None or audit.finished:
+            audit = self._new_request_audit(identity, kinds, dispatch_context, recovery=recovery, recovery_signal=recovery_signal)
+        status, error = "completed", None
+        try:
+            with request_audit.bind(audit), scope():
+                result = await self._step_scoped(identity, kinds, recovery=recovery, recovery_signal=recovery_signal,
+                    reasoning_effort=reasoning_effort, dispatch_context=dispatch_context)
+                status = result or "completed"
+                return result
+        except BaseException as exc:
+            error = type(exc).__name__
+            status = "cancelled" if error in {"CancelledError", "GeneratorExit"} else "failed"
+            raise
+        finally:
+            audit.finish(status, error)
 
     async def _step_scoped(self, identity, kinds, *, recovery=False, recovery_signal=None,
                            reasoning_effort=None, dispatch_context=None):
@@ -3389,7 +3632,7 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
                 reasoning_effort=reasoning_effort, dispatch_context=dispatch_context,
             )
 
-    async def _request_instruction_candidates(self, turn_id, kinds, *, prompt_kind="normal", recovery=False):
+    def _request_instruction_candidates(self, turn_id, kinds, *, prompt_kind="normal", recovery=False):
         """冻结本次候选投影：重试复用，系统调度不重放历史触发。"""
         if prompt_kind != "normal":
             return ""
@@ -3416,7 +3659,7 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
                 *(item.get("text") for item in current.get("transcript_updates", []) if isinstance(item, dict)),
             ) if text and str(text).strip()
         ))
-        identifiers = await self.instruction_matcher.match(key, texts)
+        identifiers = self.instruction_matcher.snapshot(key, texts)
         if (self.closed or self.inputs.get(key, {}) is not current
                 or entries != self.custom_instructions):
             return ""
@@ -3477,12 +3720,25 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
             shadow_information = self.ledger.shadow_information_snapshot()
         self._prepare_screen_context(retry_key, kinds, recovery)
         self._claim_screen_context(retry_key)
-        instruction_candidates = await self._request_instruction_candidates(
+        observation = getattr(self.ledger, "screen_observation", None)
+        cached = self._retry_model_context
+        reuse_context = "LLM_RETRY" in kinds and cached is not None and cached["turn_id"] == retry_key
+        observation_batches = []
+        observation_view = None  # observation_view（本次关注发现所依据的冻结采集来源）。
+        if reuse_context:
+            # 重试只结算原请求实际携带的批次，后来画面继续等待下一次派发。
+            observation_batches = list(cached.get("observation_batches", []))
+            observation_view = deepcopy(cached.get("observation_view"))
+        elif observation is not None and (getattr(observation, "cycle", None) is not None
+                or getattr(observation, "has_materials", False)) and not self.input_scope_closed:
+            with request_audit.phase("observation_freeze"):
+                observation_batches = observation.freeze(identity[1], secondary_context)
+            snapshot_observation = getattr(observation, "request_snapshot", None)
+            if callable(snapshot_observation):
+                observation_view = snapshot_observation()
+        instruction_candidates = self._request_instruction_candidates(
             source_turn_id, kinds, prompt_kind=prompt_kind, recovery=recovery,
         )
-        prepare_voice = getattr(self.output, 'prepare_speech_capabilities', None)
-        if callable(prepare_voice):
-            await prepare_voice()
         display = getattr(self, "floating_display", None)
         display_target = None
         display_context = {}
@@ -3494,75 +3750,69 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
             if feedback:
                 display_prompt += " 上一条展示状态：" + feedback
             display_context["floating_display_prompt"] = display_prompt
-        messages = self.messages(
-            kinds,
-            recovery_signal=recovery_signal,
-            prompt_kind=prompt_kind,
-            force_context=dispatch_context,
-            current_turn_id=source_turn_id,
-            shadow_information=shadow_information,
-            secondary_context=secondary_context,
-            listening_context=listening_context["state"],
-            reasoning_effort=reasoning_effort,
-            instruction_candidates=instruction_candidates,
-            **display_context,
-        )
+        with request_audit.phase("context_build"):
+            messages = self.messages(
+                kinds,
+                recovery_signal=recovery_signal,
+                prompt_kind=prompt_kind,
+                force_context=dispatch_context,
+                current_turn_id=source_turn_id,
+                shadow_information=shadow_information,
+                secondary_context=secondary_context,
+                listening_context=listening_context["state"],
+                reasoning_effort=reasoning_effort,
+                instruction_candidates=instruction_candidates,
+                **display_context,
+            )
         request_speak_snapshot = dict(self._last_model_speak_snapshot)
         request_speak_context = dict(self._last_model_speak_state)
+        if reuse_context:
+            messages = deepcopy(cached.get("prepared_messages") or cached["messages"])
+            request_speak_snapshot = deepcopy(cached["speak_snapshot"])
+            request_speak_context = deepcopy(cached["speak_context"])
+            frozen_context_epoch = cached["epoch"]
+        else:
+            frozen_context_epoch = getattr(self, "_history_epoch", 1)
+            self._retry_model_context = {"turn_id": retry_key, "messages": deepcopy(messages),
+                "speak_snapshot": deepcopy(request_speak_snapshot), "speak_context": deepcopy(request_speak_context),
+                "observation_batches": list(observation_batches),
+                "observation_view": deepcopy(observation_view),
+                "epoch": frozen_context_epoch,
+                "response_scope": request_audit.current().response_scope if request_audit.current() else "background"}
         if self.closed or not self.episode_id:
             return
-        messages, compacted = self._fit_context(messages, [])
         prepare_messages = getattr(self.provider, "prepare_messages", None)
         input_scope_was_closed = self.input_scope_closed
-        if callable(prepare_messages):
-            restore_images = getattr(self.provider, "restore_image_transport", None)
-            if callable(restore_images):
-                restore_images(self.ledger.session_state.get("image_transport"))
-            messages = await prepare_messages(messages)
-            save_images = getattr(self.provider, "image_transport_snapshot", None)
-            if callable(save_images):
-                self.ledger.session_state["image_transport"] = save_images()
-                self.ledger.persist_state()
+        if callable(prepare_messages) and (not reuse_context or not cached.get("prepared_messages")):
+            with request_audit.phase("image_projection"):
+                messages = prepare_messages(messages)
+                self._retry_model_context["prepared_messages"] = deepcopy(messages)
         if self.closed or (self.input_scope_closed and not input_scope_was_closed):
             return "input_scope_closed"
-        # Cache history is intentionally never summarized, dropped or
-        # rewritten.  ``over_budget_base`` is an observation, not a
-        # compaction, so the UI must not claim otherwise.
-        self.context_compacted = any(
-            value for key, value in compacted.items() if key != "over_budget_base"
-        )
+        # 软预算只读取已经完成的用量；新代次等待自己的响应，不在派发前重新计数。
+        if self._context_budget_epoch != frozen_context_epoch:
+            self.context_token_estimate = 0
+            self.context_usage_percent = 0.0
+        audit = request_audit.current()
+        if audit is not None:
+            audit.context["epoch"] = frozen_context_epoch
+        compacted = {}
+        manager = getattr(self.ledger, "_model_generation", None)
+        if manager is not None and manager.through_seq:
+            compacted.update(summary_epoch=frozen_context_epoch, summary_through_seq=manager.through_seq)
+        # 同代次历史前缀固定，后台摘要只在新请求边界发布；软线超量不代表已完成压缩。
+        self.context_compacted = bool(compacted)
         self.context_compaction = compacted if self.context_compacted else {}
         audit_schema = (
             self._decision_schema()
             if getattr(self.provider, "supports_decision_schema", False)
             else {}
         )
-        audit_capture_started = time.perf_counter()
-        request_context_digest = capture_context_snapshot(
-            self.provider,
-            messages,
-            audit_schema,
-            conversation_id=identity[0],
-            request_id=identity[1],
-            turn_id=source_turn_id,
-            events=sorted(kinds),
-            mode=("system_check" if system_check
-                  else "exception_recovery" if recovery else "normal"),
-            dispatch_kind=(dispatch_context.get("dispatch_kind")
-                           if isinstance(dispatch_context, dict)
-                           else "exception_recovery" if recovery else "normal"),
-            prompt_kind=prompt_kind,
-            scheduler_generation=(dispatch_context.get("generation")
-                                  if isinstance(dispatch_context, dict) else self.scheduler.generation),
-            window_index=(dispatch_context.get("window_index")
-                          if isinstance(dispatch_context, dict) else None),
-            system_check_id=(dispatch_context.get("system_check_id")
-                             if isinstance(dispatch_context, dict) else None),
-            owner_scope=("system_check" if system_check else None),
-            reasoning_effort=reasoning_effort or "none",
-            context_compaction=self.context_compaction,
-            context_token_estimate=self.context_token_estimate,
-        )
+        # 字符数与图片数用于现有界面及请求计量，不构造线上正文或图片字符串表示。
+        metrics = projection_metrics(messages)
+        self.context_chars = sum(metrics["lane_text_chars"].values())
+        if audit is not None:
+            audit.context.update(metrics, context_token_estimate=self.context_token_estimate)
         if shadow_information and self.ledger.consume_shadow_information(int(shadow_information["version"])):
             await self.log(
                 "SHADOW_INFORMATION_CONSUMED", identity=identity,
@@ -3570,19 +3820,38 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
                 source=shadow_information["source"],
                 captured_version=shadow_information["version"],
             )
-        # 冻结与审计成功后才保存和确认版本；构建失败或旧版本确认不能丢失新状态。
+        # 本次请求已冻结后确认实际消费；审计只是留档，不决定资料消费或模型派发。
         self._retry_secondary_by_turn[retry_key] = secondary_context
         self._retry_listening_by_turn[retry_key] = deepcopy(listening_context)
         if shadow_information is not None:
             self._retry_shadow_information_by_turn[retry_key] = dict(shadow_information)
         consumed_secondary = self._consume_secondary(secondary_context, prompt_kind=prompt_kind)
+        if observation is not None:
+            observation.consume(observation_batches)
         if consumed_secondary:
             await self.log("SECONDARY_MAILBOX_CONSUMED", identity=identity,
                            turn_id=source_turn_id, prompt_kind=prompt_kind,
                            sources=consumed_secondary,
                            captured_version=max(state["version"] for state in secondary_context.values()),
                            pending_count=len(self._secondary_snapshot()))
-        audit_capture_ms = round((time.perf_counter() - audit_capture_started) * 1000, 2)
+        with request_audit.phase("context_audit_enqueue"):
+            request_context_audit = queue_context_snapshot(
+                self.provider, messages, audit_schema,
+                conversation_id=identity[0], request_id=identity[1], turn_id=source_turn_id,
+                events=sorted(kinds),
+                mode=("system_check" if system_check else "exception_recovery" if recovery else "normal"),
+                dispatch_kind=(dispatch_context.get("dispatch_kind") if isinstance(dispatch_context, dict)
+                               else "exception_recovery" if recovery else "normal"),
+                prompt_kind=prompt_kind,
+                scheduler_generation=(dispatch_context.get("generation") if isinstance(dispatch_context, dict)
+                                      else self.scheduler.generation),
+                window_index=dispatch_context.get("window_index") if isinstance(dispatch_context, dict) else None,
+                system_check_id=dispatch_context.get("system_check_id") if isinstance(dispatch_context, dict) else None,
+                owner_scope="system_check" if system_check else None,
+                reasoning_effort=reasoning_effort or "none", context_compaction=self.context_compaction,
+                context_token_estimate=self.context_token_estimate,
+            )
+        request_context_digest = None  # 正文摘要只在后台留档；实时事件沿已有派发编号关联。
         self.request_count += 1
         self.request_started_at = time.monotonic()
         await self.log("AGENT_INVOKED", events=sorted(kinds),
@@ -3592,17 +3861,6 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
                        prompt_kind=prompt_kind,
                        system_check_id=(dispatch_context.get("system_check_id")
                                         if isinstance(dispatch_context, dict) else None))
-        await self.log(
-            "LLM_CONTEXT_CAPTURED",
-            identity=identity,
-            turn_id=source_turn_id,
-            context_digest=request_context_digest,
-            message_count=len(messages),
-            context_chars=self.context_chars,
-            context_token_estimate=self.context_token_estimate,
-            context_compacted=self.context_compacted,
-            audit_capture_ms=audit_capture_ms,
-        )
         speak_context = request_speak_context
         # One request-scoped view of the accepted transaction.  ``messages``
         # already projected it, so the streaming fallbacks must judge against
@@ -3636,7 +3894,8 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
             active_same_turn=bool(speak_context.get("owner_scope") == "current_turn"),
         )
         from ..screen_capture import image_summary
-        await self.emit("llm.context", {"messages": image_summary(messages), "message_count": len(messages),
+        with request_audit.phase("context_publish"):
+            await self.emit("llm.context", {"messages": image_summary(messages), "message_count": len(messages),
                                          "context_chars": self.context_chars,
                                          "context_limit_tokens": self.options.max_context_tokens,
                                          "context_token_estimate": self.context_token_estimate,
@@ -3645,6 +3904,8 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
                                          "provider_cache_miss_tokens": self.provider_cache_miss_tokens,
                                          "provider_cache_hit_ratio": self.provider_cache_hit_ratio,
                                          "context_digest": request_context_digest,
+                                          "request_attempt_id": audit.request_attempt_id if audit is not None else None,
+                                          "audit_status": "queued" if request_context_audit.queued else "unavailable",
                                          "conversation_id": identity[0], "request_id": identity[1]})
         parser = SpeechDecisionEnvelopeStream(
             allow_empty_control_text=getattr(self.provider, "transport", "chat_completions") == "responses",
@@ -3702,14 +3963,7 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
                 "output_text": parser.raw,
                 "reasoning_text": "".join(reasoning),
             }
-            capture_request_outcome(
-                conversation_id=identity[0],
-                request_id=identity[1],
-                turn_id=source_turn_id,
-                wire_sha256=request_context_digest,
-                outcome=outcome,
-                details=full_details,
-            )
+            request_context_audit.record_outcome(outcome, full_details)
 
         async def finish_streamed_speech() -> None:
             nonlocal speech_handle_finished
@@ -3725,10 +3979,23 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
                 speech_handle_finished = True
 
 
+        audit = request_audit.current()
+        if audit is not None:
+            ready_at = time.monotonic()
+            audit.milestones["context_ready"] = ready_at
+            if audit.assembly_started_perf is not None:
+                audit.counters["assembly_ms"] = round((time.perf_counter() - audit.assembly_started_perf) * 1000, 3)
         from ..agent_debug import point
         await point("llm.provider", "input", {"turn_id": source_turn_id, "message_count": len(messages),
                                               "reasoning_effort": reasoning_effort})
+        budget_owner = (identity[0], object(), frozen_context_epoch)
+        self._context_budget_owner = budget_owner
+        budget_provider = self.provider
+        official_budget_received = False
         try:
+            audit = request_audit.current()
+            if audit is not None:
+                audit.milestones["model_started"] = time.monotonic()
             async with aclosing(self._provider_stream(messages, reasoning_effort=reasoning_effort)) as stream:
                 async for item in stream:
                     if self.closed or not self.episode_id:
@@ -3751,9 +4018,11 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
                         await self.emit("agent.reasoning", dict(self.last_reasoning))
                     elif item["type"] == "usage":
                         usage = item.get("usage") or {}
-                        if isinstance(usage.get("prompt_tokens"), int):
+                        if type(usage.get("prompt_tokens")) is int and usage["prompt_tokens"] > 0:
+                            official_budget_received = True
                             self.provider_prompt_tokens = usage["prompt_tokens"]
                             self.provider_input_tokens = usage["prompt_tokens"]
+                            self._record_context_budget(usage["prompt_tokens"], budget_owner, source_turn_id)
                         if isinstance(usage.get("cached_tokens"), int):
                             self.provider_cached_tokens = usage["cached_tokens"]
                         if isinstance(usage.get("cache_miss_tokens"), int):
@@ -3770,6 +4039,8 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
                             provider_cache_hit_ratio=self.provider_cache_hit_ratio,
                         )
                     elif item["type"] == "content":
+                        if audit is not None:
+                            audit.milestones.setdefault("first_token", time.monotonic())
                         content_chars += len(item["text"])
                         if content_chars > 32768:
                             raise EnvelopeError("decision content too large")
@@ -3891,6 +4162,9 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
                 )
             else:
                 await self._dispatch_actions_v06(identity, source_turn_id, envelope)
+            commit_note = getattr(observation, "commit_note", None)
+            if callable(commit_note):
+                commit_note(identity[1], observation_view, envelope.observation_note)
             if display_target is not None and envelope.display is not None and not self.closed:
                 await display.submit(display_target, identity[0], source_turn_id, envelope.display)
             await self._normalize_deferred_outputs()
@@ -4153,6 +4427,9 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
             )
             return "terminal_failure"
         finally:
+            if not official_budget_received:
+                self._start_context_budget_fallback(budget_provider, messages, audit_schema,
+                                                    budget_owner, source_turn_id)
             if not audit_outcome_recorded:
                 record_audit_outcome(
                     "abandoned",
@@ -4166,7 +4443,8 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
                     pass
             if admission.first_speech_text_at is not None:
                 workspace = getattr(admission.speech_handle, "workspace", None)
-                if workspace is not None and isinstance(getattr(workspace, "timings", None), dict):
+                if (workspace is not None and isinstance(getattr(workspace, "timings", None), dict)
+                        and getattr(admission.speech_handle, "identity", identity) == identity):
                     finish_at = time.monotonic()
                     workspace.timings["first_speech_text_to_json_finish_ms"] = round(
                         (finish_at - admission.first_speech_text_at) * 1000
@@ -4215,6 +4493,8 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
         turn_latency = record.get("turn_latency")
         if isinstance(turn_latency, dict):
             latency_payload = {
+                **{key: record[key] for key in ("request_id", "request_attempt_id", "provider_attempt_id",
+                    "response_scope", "user_response") if key in record},
                 "turn_id": record.get("turn_id"),
                 "input_id": record.get("input_id") or record.get("turn_id"),
                 "speech_id": speech_id,
@@ -4242,6 +4522,9 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
             await self._settle_final_system_check(system_check_id)
 
     async def end(self, reason):
+        observation = getattr(self.ledger, "screen_observation", None)
+        if observation is not None:
+            observation.invalidate()
         self._instruction_candidates_by_turn.clear()
         self.listening.close()
         refresh_controls = getattr(self.output, "refresh_speech_controls", None)
@@ -4265,7 +4548,7 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
         await self._await_pending_output_cancellations()
         await self._cancel_output_confirmed(reason)
         current_task = asyncio.current_task()
-        active_request = self.active_request
+        active_request = self.active_request or self._dispatch_task
         if active_request and active_request is not current_task and not active_request.done():
             active_request.cancel(str(reason) or "episode_ended")
         if self.delay_task is not None and not self.delay_task.done():
@@ -4287,6 +4570,8 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
             await asyncio.gather(active_request, return_exceptions=True)
             if self.active_request is active_request:
                 self.active_request = None
+            if self._dispatch_task is active_request:
+                self._dispatch_task = None
         if active_request is not current_task:
             self.active_request_identity = None
             self.active_request_source_turn_id = None
@@ -4301,6 +4586,7 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
         if background:
             await asyncio.gather(*background, return_exceptions=True)
         self._background_tools.clear()
+        self._research_read_pages.clear()
         self._listening_by_identity.clear()
         self._retry_listening_by_turn.clear()
         if old:
@@ -4338,6 +4624,16 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
         self.schema_digest = None
         self._history_prefix = []
         self._recovery_attempts_by_turn.clear()
+        clear_encoding = getattr(self.provider, "clear_request_encoding", None)
+        if callable(clear_encoding):
+            clear_encoding()
+        self._history_epoch = None
+        self._summary_digest = None
+        self._static_frame_cache = None
+        self._stable_digest_cache = {}
+        self._history_digest_state = None
+        self._closed_model_turns.clear()
+        self._retry_model_context = None
         self._transport_retry_attempts_by_turn.clear()
         self._retry_shadow_information_by_turn.clear()
         self._retry_secondary_by_turn.clear()

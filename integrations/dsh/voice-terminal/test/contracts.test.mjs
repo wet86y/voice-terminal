@@ -14,7 +14,7 @@ test('工具输入范围、调用者身份与取消信号保留同一契约', as
   const agent = { id: 'root' }
   const binding = { handle: { agent }, state: 'active', activationId: 'activation', dshSessionId: 'dsh', voiceSessionId: 'voice', epoch: 1, revision: 0 }
   installRootTools({ tools: { register(tool) { tools.set(tool.name, tool) } } }, binding)
-  assert.deepEqual([...tools.keys()], ['get_latest_context', 'publish_progress', 'publish_voice_information', 'show_floating_display', 'clear_floating_display', 'request_early_silence', 'request_user_input', 'return_shadow_result', 'finish_shadow_no_action'])
+  assert.deepEqual([...tools.keys()], ['recall_observation', 'read_interaction_originals', 'get_latest_context', 'publish_progress', 'publish_voice_information', 'show_floating_display', 'clear_floating_display', 'request_early_silence', 'request_user_input', 'return_shadow_result', 'finish_shadow_no_action'])
   const originalFetch = globalThis.fetch
   let calls = 0
   const controller = new AbortController()
@@ -55,6 +55,23 @@ test('CallbackScope（回调生命周期）释放会取消并等待未完成网�
     assert.equal(cancelled, true)
     assert.equal(scope.signal.aborted, true)
   } finally { globalThis.fetch = originalFetch }
+})
+
+test('CallbackScope 取消展示请求后不等待其发送器收尾，正式业务仍独立受管', { timeout: 2000 }, async () => {
+  const originalFetch = globalThis.fetch
+  let release, observedSignal
+  globalThis.fetch = (_url, options) => {
+    observedSignal = options.signal
+    return new Promise(resolve => { release = () => resolve({ ok: true, json: async () => ({ result: 'accepted' }) }) })
+  }
+  try {
+    const scope = new CallbackScope()
+    const observation = scope.send('/activity', {}, undefined, true)
+    await scope.dispose()
+    assert.equal(observedSignal.aborted, true)
+    release()
+    assert.equal((await observation).result, 'accepted')
+  } finally { release?.(); globalThis.fetch = originalFetch }
 })
 
 test('二进制响应收到响应头后仍受回调生命周期管理', { timeout: 2000 }, async () => {

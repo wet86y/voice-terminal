@@ -30,32 +30,87 @@ def test_remote_session_accepts_client_tts_capability_without_granting_voice_lea
     asyncio.run(scenario())
 
 
-def test_playback_control_can_settle_while_the_screen_task_is_in_flight(tmp_path) -> None:
+def test_independent_task_can_settle_while_the_screen_task_is_in_flight(tmp_path) -> None:
     async def scenario():
         _, _, router, hub = _runtime(tmp_path)
-        connection = await hub.open("client-a", ["audio_stream", "file_transfer", "screen_capture"])
+        connection = await hub.open("client-a", ["desktop_control", "file_transfer", "screen_capture"])
         device = (connection.device_id, connection.connection_generation, connection.executor_generation)
         screenshot = asyncio.create_task(router.execute(
             request_id="shot-1", device_id=device[0], operation="screen.capture_file", arguments={},
         ))
-        stop = None
+        lookup = None
         try:
-            shot_task = await hub.poll(*device, lane="general")
+            shot_task = await hub.poll(*device)
             assert shot_task is not None and shot_task.operation == "screen.capture_file"
-            stop = asyncio.create_task(router.execute(
-                request_id="stop-1", device_id=device[0], operation="playback.stop_and_snapshot", arguments={},
+            lookup = asyncio.create_task(router.execute(
+                request_id="windows-1", device_id=device[0], operation="windows", arguments={},
             ))
-            playback = await hub.poll(*device, lane="playback")
-            assert playback is not None and playback.operation == "playback.stop_and_snapshot"
-            assert await hub.poll(*device, wait_ms=0, lane="general") is None
+            lookup_task = await hub.poll(*device)
+            assert lookup_task is not None and lookup_task.operation == "windows"
+            assert await hub.poll(*device, wait_ms=0) is None
             assert await hub.complete(device_id=device[0], connection_generation=device[1],
-                executor_generation=device[2], task_id=playback.task_id, sequence=playback.sequence,
-                core_session_id=playback.core_session_id, succeeded=True, result={}) == "accepted"
-            assert (await stop).status == "succeeded"
+                executor_generation=device[2], task_id=lookup_task.task_id, sequence=lookup_task.sequence,
+                core_session_id=lookup_task.core_session_id, succeeded=True, result=[]) == "accepted"
+            assert (await lookup).status == "succeeded"
             assert not screenshot.done()
         finally:
             await hub.close(device[0], device[1])
-            await asyncio.gather(*(task for task in (screenshot, stop) if task is not None),
+            await asyncio.gather(*(task for task in (screenshot, lookup) if task is not None),
+                                 return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_tasks_settle_independently_after_fifo_claims(tmp_path) -> None:
+    async def scenario() -> None:
+        _, journal, router, hub = _runtime(tmp_path)
+        connection = await hub.open("client-tasks", ["screen_capture", "desktop_control"])
+        device = (connection.device_id, connection.connection_generation, connection.executor_generation)
+        waiting = asyncio.create_task(router.execute(
+            request_id="pending-capture", device_id=device[0], operation="screen.capture_file",
+            arguments={},
+        ))
+        lookup = None
+
+        async def complete(task, *, succeeded, result):
+            return await hub.complete(
+                device_id=device[0], connection_generation=device[1], executor_generation=device[2],
+                task_id=task.task_id, sequence=task.sequence, core_session_id=task.core_session_id,
+                succeeded=succeeded, result=result,
+            )
+
+        try:
+            wait_task = await hub.poll(*device, wait_ms=500)
+            assert wait_task is not None and wait_task.operation == "screen.capture_file"
+            lookup = asyncio.create_task(router.execute(
+                request_id="windows-following-capture", device_id=device[0], operation="windows",
+                arguments={},
+            ))
+            lookup_task = await hub.poll(*device, wait_ms=500)
+            assert lookup_task is not None and lookup_task.operation == "windows"
+            assert lookup_task.sequence == wait_task.sequence + 1
+            assert not waiting.done()
+
+            lookup_result = [{"windowId": 17, "processId": 29}]
+            assert await complete(lookup_task, succeeded=True, result=lookup_result) == "accepted"
+            assert (await lookup).status == "succeeded"
+            assert journal.get(lookup_task.task_id).result == lookup_result
+            assert not waiting.done()
+            assert journal.get(wait_task.task_id).status == "running"
+
+            # A different task's receipt cannot manufacture the original result.
+            # Each task settles independently, in either order.
+            wait_failure = {"error": "原截图失败；窗口列表由独立回执确认。"}
+            assert await complete(wait_task, succeeded=False, result=wait_failure) == "accepted"
+            wait_record = await waiting
+            assert wait_record.status == "failed" and wait_record.result == wait_failure
+            assert "snapshot" not in wait_record.result
+            assert journal.get(lookup_task.task_id).status == "succeeded"
+            assert hub.is_connected(*device)
+            assert await hub.poll(*device, wait_ms=0) is None
+        finally:
+            await hub.close(device[0], device[1])
+            await asyncio.gather(*(task for task in (waiting, lookup) if task is not None),
                                  return_exceptions=True)
 
     asyncio.run(scenario())
@@ -115,21 +170,20 @@ def test_remote_session_dispatches_fixed_task_and_deduplicates_completion(tmp_pa
 def test_late_receipt_resolves_the_original_unknown_request_without_redispatch(tmp_path) -> None:
     async def scenario() -> None:
         registry, journal, router, hub = _runtime(tmp_path)
-        connection = await hub.open("client-late", ["audio_stream"])
+        connection = await hub.open("client-late", ["desktop_control"])
         execution = asyncio.create_task(router.execute(
-            request_id="playback-prepare-late", device_id="client-late",
-            operation="playback.prepare_replacement",
-            arguments={"playback_key":"speech-old","max_ms":300}, timeout_seconds=0.02,
+            request_id="windows-late", device_id="client-late",
+            operation="windows", arguments={}, timeout_seconds=0.02,
         ))
         task = await hub.poll("client-late", connection.connection_generation,
                               connection.executor_generation, wait_ms=500)
-        assert task is not None and task.task_id == "playback-prepare-late"
+        assert task is not None and task.task_id == "windows-late"
         with pytest.raises(DeviceOutcomeUnknown):
             await execution
         assert journal.get(task.task_id).status == "unknown"
         assert (await router.query(request_id=task.task_id, device_id=task.device_id)).status == "unknown"
 
-        result = {"replacement_id":task.task_id,"prepared_device_time_us":9_000_000}
+        result = [{"windowId": 17, "processId": 29}]
         receipt = await hub.complete(
             device_id=task.device_id, connection_generation=task.connection_generation,
             executor_generation=task.executor_generation, task_id=task.task_id,
@@ -144,8 +198,7 @@ def test_late_receipt_resolves_the_original_unknown_request_without_redispatch(t
         # Repeating the original request reads its settled row and does not enqueue again.
         assert await router.execute(
             request_id=task.task_id, device_id=task.device_id,
-            operation="playback.prepare_replacement",
-            arguments={"playback_key":"speech-old","max_ms":300},
+            operation="windows", arguments={},
         ) == recovered
 
     asyncio.run(scenario())

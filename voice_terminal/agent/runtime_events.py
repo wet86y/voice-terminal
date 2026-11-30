@@ -34,6 +34,7 @@ class RecoverySignal:
     error_id: str = ""
     consumed: bool = False
     queued_at_monotonic: float = 0.0
+    response_scope: str | None = None  # response_scope（原请求诊断归属），不进入模型协议。
 
     def __post_init__(self):
         if not self.occurred_at:
@@ -63,8 +64,9 @@ class EpisodeHeartbeatClock:
     mailbox.  The callback always runs on the owning asyncio event loop.
     """
 
-    def __init__(self, *, interval: float, episode_generation: int, loop, callback):
+    def __init__(self, *, interval: float, first_deadline: float, episode_generation: int, loop, callback):
         self.interval = max(0.001, float(interval))
+        self._first_deadline = first_deadline
         self.episode_generation = int(episode_generation)
         self.loop = loop
         self.callback = callback
@@ -93,7 +95,7 @@ class EpisodeHeartbeatClock:
             self._thread.join(timeout=timeout)
 
     def _run(self) -> None:
-        deadline = time.monotonic() + self.interval
+        deadline = self._first_deadline
         sequence = 0
         while True:
             remaining = max(0.0, deadline - time.monotonic())

@@ -3,7 +3,7 @@
 
 This utility is intentionally separate from application startup. It only runs
 when invoked explicitly and confines generated fixtures, imports, simulated
-transactions, and reports to the D: qualification workspace.
+transactions, and reports to the qualification workspace.
 """
 from __future__ import annotations
 
@@ -27,7 +27,8 @@ import zipfile
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_TEST_ROOT = Path("D:/ExampleWorkspace/测试/资源验收")
+QUALIFICATION_ROOT = REPO_ROOT.parent / "测试"
+DEFAULT_TEST_ROOT = QUALIFICATION_ROOT / "资源验收"
 RESOURCE_IDS = (
     "kws-sherpa-onnx",
     "paraformer-streaming",
@@ -50,7 +51,7 @@ class QualificationError(RuntimeError):
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="离线资源导入与事务验收工具")
     parser.add_argument("--test-root", type=Path, default=DEFAULT_TEST_ROOT,
-                        help="D:/ExampleWorkspace/测试 下的独立测试目录；默认 D:/ExampleWorkspace/测试/资源验收")
+                        help="源码仓库同级测试目录下的独立子目录，默认为 测试/资源验收")
     parser.add_argument("--workspace", type=Path, required=True,
                         help="已链接到测试目录的工作区根路径")
     parser.add_argument("--program", type=Path, required=True,
@@ -109,10 +110,10 @@ def _require_inside(path: Path, parent: Path, label: str) -> Path:
 
 
 def _test_root(path: Path) -> Path:
-    fixed_parent = Path("D:/ExampleWorkspace/测试").resolve(strict=False)
+    fixed_parent = QUALIFICATION_ROOT.resolve(strict=False)
     resolved = _require_inside(path, fixed_parent, "test-root（测试根目录）")
     if resolved == fixed_parent:
-        raise QualificationError("test-root（测试根目录）必须是 D:/ExampleWorkspace/测试 下的独立子目录。")
+        raise QualificationError("test-root（测试根目录）必须是源码仓库同级测试目录下的独立子目录。")
     return resolved
 
 

@@ -1,0 +1,7 @@
+# build（原生构建）：直接在源码树运行 Cargo 也复用唯一受管输出。
+[build]
+target-dir = ".local/build/desktop/product"
+
+# rustflags（编译参数）：与正式脚本保持同一 Windows 静态运行库配置。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -12,6 +12,7 @@ from voice_terminal.controller.realtime_controller import RealtimeController
 from voice_terminal.controller.turn_controller import InputController
 from voice_terminal.controller.episode_controller import EpisodeController
 from voice_terminal.controller.turn_workspace import AudioFrame
+from voice_terminal.vad.barge_in import BargeInGate
 from voice_terminal.core.state import RuntimeState
 from voice_terminal.kws.service import KwsDetection
 from tests.test_scheduler_staircase import _BlockingProvider, _speaking_runtime
@@ -27,6 +28,8 @@ class WakeHarness(InputOwnershipMixin):
         self._turn_timings = {}
         self.workspace = None
         self._background = set()
+        self._tts_prewarm_cleanup = set()
+        self.barge_in_gate = BargeInGate()
         self.events = []
         self.replayed = []
         self.health_release = asyncio.Event()
@@ -289,6 +292,7 @@ def test_real_prewarm_lifecycle_is_bound_to_wake_and_cancellation_is_scoped():
                 await task
             assert context.workspace.tts_prewarm_status == status
             await controller._cancel_wake_preparation()
+            await asyncio.gather(*tuple(controller._tts_prewarm_cleanup))
             assert discarded == [context.source_id]
             assert not controller._tts_prewarm_tasks
 
@@ -331,7 +335,7 @@ def test_capture_failure_cleans_preparation_and_wakes_output_waiters():
 
 def test_original_frame_path_processes_buffered_audio_once_before_vad_replay():
     async def scenario():
-        class FrameHarness(WakeHarness):
+        class FrameHarness(WakeHarness, RealtimeController):
             handle_frame = RealtimeController.handle_frame
             _clear_remote_audio_processing = InputController._clear_remote_audio_processing
 
@@ -341,8 +345,10 @@ def test_original_frame_path_processes_buffered_audio_once_before_vad_replay():
 
         controller = FrameHarness()
         processed = []
-        def process(pcm):
+        adc_times = []
+        def process(pcm, *, adc_at=None):
             processed.append(pcm)
+            adc_times.append(adc_at)
             return b"\1\0" * (len(pcm) // 2)
         controller._process_audio = process
         controller.audio_processor = SimpleNamespace(enabled=True)
@@ -360,12 +366,13 @@ def test_original_frame_path_processes_buffered_audio_once_before_vad_replay():
         await controller._activate_kws_detection()
         context = controller._wake_preparation
         for index in range(2):
-            await controller.handle_frame(AudioFrame(b"\0\0" * 320, index * 320, index * .02))
+            await controller.handle_frame(AudioFrame(b"\0\0" * 320, index * 320, index * .02, adc_at=index * .02))
         assert not controller.replayed
         controller.health_release.set()
         await context.tasks[1]
-        await controller.handle_frame(AudioFrame(b"\0\0" * 320, 640, .04))
+        await controller.handle_frame(AudioFrame(b"\0\0" * 320, 640, .04, adc_at=.04))
         assert len(processed) == 3
+        assert adc_times == [0, .02, .04]
         assert [f.start_sample for f in controller.replayed] == [0, 320, 640]
         assert all(f.pcm == b"\1\0" * 320 for f in controller.replayed)
         await controller._cancel_wake_preparation()

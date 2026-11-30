@@ -23,7 +23,7 @@ class RemoteAudioCaptureError(RuntimeError):
 
 
 class RemoteAudioCapture:
-    """RemoteAudioCapture（远端采集端口）：复用核心控制器的六帧输入队列契约。
+    """RemoteAudioCapture（远端采集端口）：与本机采集保持相同的有界调度余量。
 
     The media handler owns framing, SSH authentication, and stream creation. This
     port only admits frames already bound to the current PcmInputStream lease.
@@ -36,7 +36,7 @@ class RemoteAudioCapture:
     FRAME_SAMPLES = 320  # FRAME_SAMPLES（20 毫秒帧的最大采样数）。
     INITIAL_AUDIO_GRACE = 3.0
     AUDIO_GAP_GRACE = 1.5
-    QUEUE_FRAMES = 6  # QUEUE_FRAMES（远端待处理帧数上限）。
+    QUEUE_FRAMES = 64  # 20 毫秒一帧，保留与本机相同的 1.28 秒瞬时调度余量。
 
     def __init__(
         self,
@@ -174,12 +174,6 @@ class RemoteAudioCapture:
             audio = self._stream.accept(frame)
             if audio is None:
                 return None
-            if (not audio.pcm or len(audio.pcm) % 2
-                    or len(audio.pcm) // 2 > self.FRAME_SAMPLES):
-                raise MediaProtocolError("远端音频采样长度不符合 16 kHz 单声道 PCM 帧。")
-            if (isinstance(audio.captured_at, bool) or not isinstance(audio.captured_at, (int, float))
-                    or not math.isfinite(audio.captured_at)):
-                raise MediaProtocolError("远端音频采集时间无效。")
             if audio.discontinuity_before:
                 self._clear_pending_frames()
                 self.ring_buffer.clear()

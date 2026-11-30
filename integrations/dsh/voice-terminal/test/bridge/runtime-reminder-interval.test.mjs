@@ -37,6 +37,7 @@ function harness() {
   }
   const workspace = { id: 'workspace-1', path: dataDirectory, status: async () => 'ok', attachSession: async () => {} }
   const ctx = {
+    sessionProjections: { stateOf: () => null },
     agentPresets: { resolve: async () => ({ id: 'shadow-agent' }) },
     agentDefaultModel: { currentSelection: () => ({ provider: 'mock', model: 'local-test' }) },
     agents: { create: async () => handle },
@@ -57,7 +58,7 @@ function harness() {
 
 async function open(route, dshSessionId, extra = {}) {
   const body = {
-    protocol_version: '2.0', request_id: randomUUID(),
+    protocol_version: '2.0', control_generation: 0, request_id: randomUUID(),
     voice_session_id: 'voice-session', dsh_session_id: dshSessionId, epoch: 1,
     ...extra,
   }

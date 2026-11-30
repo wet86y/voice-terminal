@@ -16,7 +16,7 @@ import time
 import zipfile
 
 PROJECT = Path(__file__).resolve().parents[1]
-TEST_ROOT = Path(r'D:\ExampleWorkspace\测试').resolve()
+TEST_ROOT = (PROJECT.parent / '测试').resolve()
 
 def write(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)

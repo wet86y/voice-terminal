@@ -65,16 +65,9 @@ def node_version_matches(version: str, ranges: str) -> bool:
     return False
 
 
-def discover_node(spec: dict, *, require_npm: bool = False) -> tuple[Path, Path | None]:
-    candidates = []
-    selected = shutil.which("node")
-    if selected:
-        candidates.append(Path(selected))
-    for directory in os.get_exec_path():
-        candidates.append(Path(directory) / ("node.exe" if os.name == "nt" else "node"))
-    for key in ("ProgramFiles", "LOCALAPPDATA"):
-        if os.environ.get(key):
-            candidates.extend(Path(os.environ[key]) / rel for rel in ("nodejs/node.exe", "Programs/nodejs/node.exe"))
+def discover_node(spec: dict, *, require_npm: bool = False, candidates: list[Path] | None = None) -> tuple[Path, Path | None]:
+    if candidates is None:
+        candidates = _node_candidates()
     env = {key: value for key, value in os.environ.items() if key.upper() not in {"NODE_OPTIONS", "ELECTRON_RUN_AS_NODE"}}
     for node in dict.fromkeys(candidates):
         if not node.is_file():
@@ -97,7 +90,56 @@ def discover_node(spec: dict, *, require_npm: bool = False) -> tuple[Path, Path 
         except (OSError, subprocess.SubprocessError, ValueError, KeyError):
             continue
     raise ValueError(f"需要 Windows x64（64 位系统）的 Node.js（运行环境）{spec['node_version_range']}"
-                     + ("及 npm（包管理器）" if require_npm else "") + "，请安装后重新检测或重启程序。")
+                     + ("及 npm（包管理器）" if require_npm else "") + "，请在 DSH（代理宿主）组件列表配置或修复。")
+
+
+def _node_candidates() -> list[Path]:
+    candidates = []
+    selected = shutil.which("node")
+    if selected:
+        candidates.append(Path(selected))
+    for directory in os.get_exec_path():
+        candidates.append(Path(directory) / ("node.exe" if os.name == "nt" else "node"))
+    for key in ("ProgramFiles", "LOCALAPPDATA"):
+        if os.environ.get(key):
+            candidates.extend(Path(os.environ[key]) / rel for rel in ("nodejs/node.exe", "Programs/nodejs/node.exe"))
+    return candidates
+
+
+def resolve_node(program: Path, workspace: Path, spec: dict, *, require_npm: bool = False) -> tuple[Path, Path | None]:
+    """Resolve node（解释器选择）：新安装遵循绑定，旧安装保留系统发现行为；不下载。"""
+    path = safe_path(workspace, 'runtimes/dsh/runtime.json')
+    selected = read_json(path).get('node_environment') if path.is_file() else None
+    if selected is None:
+        return discover_node(spec, require_npm=require_npm)
+    if not isinstance(selected, dict) or selected.get('schema') != 1:
+        raise ValueError('DSH（代理宿主）脚本环境选择记录无效。')
+    if selected.get('source') == 'workspace' and selected.get('path') == 'runtimes/node/node.exe':
+        root = safe_path(workspace, 'runtimes/node')
+        record = read_json(safe_path(root, 'runtime.json'))
+        lock = read_json(program / 'config/dsh/node.lock.json')
+        if (record.get('schema') != 1 or record.get('kind') != 'node' or record.get('version') != lock['version']
+                or record.get('archive_sha256') != lock['artifact']['sha256']):
+            raise ValueError('私有 Node.js（脚本运行环境）安装记录需要修复或更新。')
+        manifest_path = safe_path(root, 'manifest.json')
+        if selected.get('manifest_sha256') != digest(manifest_path):
+            raise ValueError('DSH（代理宿主）私有脚本环境绑定不一致，请在组件列表修复。')
+        manifest = read_json(manifest_path)
+        if manifest.get('kind') != 'node':
+            raise ValueError('私有 Node.js（脚本运行环境）清单无效。')
+        entries = {row['path']: row for row in manifest.get('files', [])}
+        for relative in ('node.exe', 'node_modules/npm/bin/npm-cli.js', 'runtime.json'):
+            entry = safe_path(root, relative)
+            if relative not in entries or not entry.is_file() or entry.stat().st_size != entries[relative]['size']:
+                raise ValueError('私有 Node.js（脚本运行环境）必要入口缺失或大小不符。')
+        node = safe_path(root, 'node.exe')
+    elif selected.get('source') == 'system':
+        node = Path(selected.get('path', ''))
+        if not node.is_absolute():
+            raise ValueError('系统脚本环境必须登记绝对路径。')
+    else:
+        raise ValueError('DSH（代理宿主）脚本环境选择记录无效。')
+    return discover_node(spec, require_npm=require_npm, candidates=[node])
 
 
 def inspect_runtime(program: Path, root: Path, *, full: bool = False) -> dict:
@@ -157,5 +199,5 @@ def validate_runtime(program: Path, root: Path, *, full: bool = False) -> tuple[
     if not is_current(metadata, spec):
         raise ValueError("DSH（代理宿主）版本或适配要求已更新，请在组件管理页更新。")
     with startup_stage("检测 Node.js（代理运行环境）"):
-        node, _ = discover_node(spec)
+        node, _ = resolve_node(program, root.parents[1], spec)
     return metadata, node

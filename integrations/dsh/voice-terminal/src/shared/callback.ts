@@ -57,14 +57,16 @@ export async function attachmentCallback<T>(path: string, payload: Record<string
   }
 }
 
-/** CallbackScope（回调生命周期）：卸载时取消并等待所有已发出的回调。 */
+/** CallbackScope（回调生命周期）：卸载取消全部回调，只等待正式业务收尾。 */
 export class CallbackScope {
   private readonly controller = new AbortController()
   private readonly pending = new Set<Promise<unknown>>()
   readonly signal = this.controller.signal
 
-  send(path: string, payload: Record<string, Json>, caller?: AbortSignal): Promise<Record<string, Json>> {
-    return this.track(callback(path, payload, caller ? AbortSignal.any([this.signal, caller]) : this.signal))
+  send(path: string, payload: Record<string, Json>, caller?: AbortSignal, observation = false): Promise<Record<string, Json>> {
+    const request = callback(path, payload, caller ? AbortSignal.any([this.signal, caller]) : this.signal)
+    // 展示旁路由自身所有者取消/回收，不进入正式业务的 dispose 等待集合。
+    return observation ? request : this.track(request)
   }
 
   receiveAttachment<T>(path: string, payload: Record<string, Json>, consume: AttachmentConsumer<T>,

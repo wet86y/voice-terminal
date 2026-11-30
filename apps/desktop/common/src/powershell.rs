@@ -9,7 +9,7 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Purpose {
     System,      // System（系统签名和网络管理模块）。
-    Desktop,     // Desktop（单线程桌面自动化组件）。
+    Desktop,     // Desktop（单线程桌面自动化及 WinRT 系统通知）。
     Launch,      // Launch（跨会话启动所需的计划任务模块）。
     Maintenance, // Maintenance（提权维护：只使用受系统目录保护的已验证解释器）。
 }
@@ -210,7 +210,7 @@ pub(crate) fn probe(path: &Path, purpose: Purpose) -> Result<Host, String> {
     };
     let capabilities = match purpose {
         Purpose::System | Purpose::Maintenance => "Get-Command Get-AuthenticodeSignature,Get-NetFirewallRule,Get-NetAdapter,Get-NetIPAddress,Get-NetConnectionProfile,Get-WindowsCapability -ErrorAction Stop | Out-Null",
-        Purpose::Desktop => "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Drawing,System.Windows.Forms -ErrorAction Stop",
+        Purpose::Desktop => "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Drawing,System.Windows.Forms -ErrorAction Stop; [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null",
         Purpose::Launch => "Get-Command Register-ScheduledTask,Unregister-ScheduledTask,Start-ScheduledTask -ErrorAction Stop | Out-Null",
     };
     let script = format!(

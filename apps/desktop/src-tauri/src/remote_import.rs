@@ -106,13 +106,18 @@ struct ImportRecord {
 
 enum ImportStatus {
     Reserved,
-    Uploading(UploadSession),
+    Uploading(Arc<SharedUpload>),
     Committing(RemoteImportManifest),
     Committed {
         manifest: RemoteImportManifest,
         result: Value,
     },
     Aborted,
+}
+
+struct SharedUpload {
+    manifest: RemoteImportManifest,
+    session: Mutex<Option<UploadSession>>, // 同来源准备及文件操作守序，不持协调器索引锁。
 }
 
 /// UploadSession（单来源上传会话）：限制单个 source_id（来源编号）的一条活动 FILE 连接。
@@ -339,6 +344,7 @@ impl RemoteImportCoordinator {
                 .iter()
                 .filter_map(|(id, record)| {
                     (record.expires_at <= now
+                        && !matches!(&record.status, ImportStatus::Uploading(upload) if upload.session.try_lock().is_err())
                         && !matches!(
                             &record.status,
                             ImportStatus::Committed { .. } | ImportStatus::Aborted
@@ -365,7 +371,7 @@ impl RemoteImportCoordinator {
         };
         for (ticket, upload) in expired {
             if let Some(upload) = upload {
-                cleanup_upload(&upload);
+                cleanup_shared_upload(&upload);
             }
             let _ = self.manager.abort(&ticket);
         }
@@ -410,7 +416,7 @@ impl RemoteImportCoordinator {
             return Ok(());
         }
         if let Some(upload) = upload {
-            cleanup_upload(&upload);
+            cleanup_shared_upload(&upload);
         }
         self.manager.abort(&ticket)
     }
@@ -424,6 +430,15 @@ impl FileReceiver for RemoteImportCoordinator {
             total_bytes: request.total_bytes,
             files: request.files,
         };
+        let owned = Arc::new(SharedUpload {
+            manifest: manifest.clone(),
+            session: Mutex::new(None),
+        });
+        // 在公布此来源前持有自己的操作锁，取消可撤销索引，但须等待准备结束再清理。
+        let mut preparing = owned
+            .session
+            .lock()
+            .map_err(|_| "远程导入上传状态不可用。")?;
         let mut state = self.state.lock().map_err(|_| "远程导入来源状态不可用。")?;
         let reserved_bytes = state
             .records
@@ -445,29 +460,55 @@ impl FileReceiver for RemoteImportCoordinator {
         if record.request_id != request.request_id {
             return Err("远程上传请求编号与服务端预留票据不匹配。".into());
         }
-        match &mut record.status {
+        let staging_dir = match &mut record.status {
             ImportStatus::Reserved => {
                 if reserved_bytes.saturating_add(manifest.total_bytes)
                     > MAX_REMOTE_IMPORT_STAGING_BYTES
                 {
                     return Err("远程导入并行暂存容量超过 8 GiB 上限。".into());
                 }
-                let upload = create_upload_session(&record.ticket.staging_dir, manifest)?;
-                record.status = ImportStatus::Uploading(upload);
-                Ok(None)
+                record.status = ImportStatus::Uploading(owned.clone());
+                record.ticket.staging_dir.clone()
             }
             ImportStatus::Uploading(upload) if upload.manifest == manifest => {
-                Err("同一远程导入来源已有 FILE 上传连接在运行。".into())
+                return Err("同一远程导入来源已有 FILE 上传连接在运行。".into())
             }
             ImportStatus::Committed {
                 manifest: previous,
                 result,
-            } if previous == &manifest => Ok(Some(result.clone())),
+            } if previous == &manifest => return Ok(Some(result.clone())),
             ImportStatus::Committing(previous) if previous == &manifest => {
-                Err("同一远程导入请求仍在提交；请查询原任务状态。".into())
+                return Err("同一远程导入请求仍在提交；请查询原任务状态。".into())
             }
-            ImportStatus::Aborted => Err("远程导入来源已经取消或失效，请重新选择来源。".into()),
-            _ => Err("远程导入来源已经绑定其他文件清单。".into()),
+            ImportStatus::Aborted => {
+                return Err("远程导入来源已经取消或失效，请重新选择来源。".into())
+            }
+            _ => return Err("远程导入来源已经绑定其他文件清单。".into()),
+        };
+        drop(state);
+        let prepared = create_upload_session(&staging_dir, manifest);
+        let mut state = self.state.lock().map_err(|_| "远程导入来源状态不可用。")?;
+        let record = state
+            .records
+            .get_mut(&request.source_id)
+            .ok_or("远程导入来源准备期间失效。")?;
+        if !matches!(&record.status, ImportStatus::Uploading(current) if Arc::ptr_eq(current, &owned))
+        {
+            drop(state);
+            if let Ok(upload) = prepared {
+                cleanup_upload(&upload);
+            }
+            return Err("远程导入来源准备期间已取消。".into());
+        }
+        match prepared {
+            Ok(upload) => {
+                *preparing = Some(upload);
+                Ok(None)
+            }
+            Err(error) => {
+                record.status = ImportStatus::Reserved;
+                Err(error)
+            }
         }
     }
 
@@ -480,25 +521,47 @@ impl FileReceiver for RemoteImportCoordinator {
         chunk_sha256: &str,
         bytes: &[u8],
     ) -> Result<u64, String> {
-        if bytes.is_empty()
-            || bytes.len() > device_file_channel::MAX_FILE_CHUNK_BYTES
-            || !valid_sha256(chunk_sha256)
-            || sha256_hex(bytes) != chunk_sha256
-        {
-            return Err("远程文件分块为空、超限或摘要不匹配。".into());
-        }
-        let mut state = self.state.lock().map_err(|_| "远程导入来源状态不可用。")?;
-        let record = state
-            .records
-            .get_mut(source_id)
-            .ok_or("服务端没有签发该远程导入来源。")?;
-        verify_peer(record, peer)?;
-        if record.expires_at <= Instant::now() {
-            return Err("远程导入来源票据已过期。".into());
-        }
-        let ImportStatus::Uploading(upload) = &mut record.status else {
-            return Err("远程导入来源当前不接受文件分块。".into());
+        let chunk = device_file_channel::ValidatedFileChunk::new(bytes, chunk_sha256)?;
+        self.append_validated_chunk(peer, source_id, file_index, offset, &chunk)
+    }
+
+    fn append_validated_chunk(
+        &self,
+        peer: &FileChannelPeer,
+        source_id: &str,
+        file_index: usize,
+        offset: u64,
+        chunk: &device_file_channel::ValidatedFileChunk<'_>,
+    ) -> Result<u64, String> {
+        let bytes = chunk.bytes();
+        let chunk_sha256 = chunk.sha256();
+        let owned = {
+            let state = self.state.lock().map_err(|_| "远程导入来源状态不可用。")?;
+            let record = state
+                .records
+                .get(source_id)
+                .ok_or("服务端没有签发该远程导入来源。")?;
+            verify_peer(record, peer)?;
+            if record.expires_at <= Instant::now() {
+                return Err("远程导入来源票据已过期。".into());
+            }
+            let ImportStatus::Uploading(upload) = &record.status else {
+                return Err("远程导入来源当前不接受文件分块。".into());
+            };
+            upload.clone()
         };
+        let mut upload = owned
+            .session
+            .lock()
+            .map_err(|_| "远程导入上传状态不可用。")?;
+        {
+            let state = self.state.lock().map_err(|_| "远程导入来源状态不可用。")?;
+            if !state.records.get(source_id).is_some_and(|record|
+                matches!(&record.status, ImportStatus::Uploading(current) if Arc::ptr_eq(current, &owned))) {
+                return Err("远程导入来源已取消或进入提交。".into());
+            }
+        }
+        let upload = upload.as_mut().ok_or("远程导入来源尚未完成准备。")?;
         let file = upload
             .files
             .get_mut(file_index)
@@ -580,57 +643,54 @@ impl FileReceiver for RemoteImportCoordinator {
     }
 
     fn finish(&self, peer: &FileChannelPeer, source_id: &str) -> Result<Value, String> {
-        let (ticket, manifest, file_paths, upload) = {
-            let mut state = self.state.lock().map_err(|_| "远程导入来源状态不可用。")?;
+        let owned = {
+            let state = self.state.lock().map_err(|_| "远程导入来源状态不可用。")?;
             let record = state
                 .records
-                .get_mut(source_id)
+                .get(source_id)
                 .ok_or("服务端没有签发该远程导入来源。")?;
             verify_peer(record, peer)?;
             match &record.status {
                 ImportStatus::Committed { result, .. } => return Ok(result.clone()),
-                ImportStatus::Committing(_) => {
-                    return Err("远程导入仍在提交；请查询原任务状态。".into())
-                }
-                _ => {}
+                ImportStatus::Uploading(upload) => upload.clone(),
+                _ => return Err("远程导入来源未完成接收或仍在提交。".into()),
             }
-            let ImportStatus::Uploading(current) = &record.status else {
-                return Err("远程导入来源尚未接收完整文件清单。".into());
-            };
-            if current.current_file != current.files.len()
-                || current.files.iter().any(|file| !file.complete)
-            {
-                return Err("远程导入仍有未接收或未校验的文件。".into());
-            }
-            let manifest = current.manifest.clone();
-            manifest.validate()?;
-            let status = std::mem::replace(&mut record.status, ImportStatus::Aborted);
-            let ImportStatus::Uploading(upload) = status else {
-                unreachable!("状态已在上方检查")
-            };
-            let file_paths = upload
-                .files
-                .iter()
-                .map(|file| (file.final_path.clone(), file.entry.clone()))
-                .collect::<Vec<_>>();
-            let ticket = record.ticket.clone();
-            record.status = ImportStatus::Committing(manifest.clone());
-            (ticket, manifest, file_paths, upload)
         };
-
-        if let Err(error) = fs::remove_dir(&upload.incoming_dir) {
-            cleanup_upload(&upload);
-            let _ = self.manager.abort(&ticket);
-            self.mark_aborted(source_id);
-            return Err(if error.kind() == std::io::ErrorKind::NotFound {
-                "服务端远程分块目录缺失。".into()
-            } else {
-                "服务端远程分块目录无法收尾。".into()
-            });
+        let session = owned
+            .session
+            .lock()
+            .map_err(|_| "远程导入上传状态不可用。")?;
+        let upload = session.as_ref().ok_or("远程导入来源尚未完成准备。")?;
+        if upload.current_file != upload.files.len()
+            || upload.files.iter().any(|file| !file.complete)
+        {
+            return Err("远程导入仍有未接收或未校验的文件。".into());
         }
+        let manifest = upload.manifest.clone();
+        manifest.validate()?;
+        let file_paths = upload
+            .files
+            .iter()
+            .map(|file| (file.final_path.clone(), file.entry.clone()))
+            .collect::<Vec<_>>();
+        let ticket = {
+            let mut state = self.state.lock().map_err(|_| "远程导入来源状态不可用。")?;
+            let record = state
+                .records
+                .get_mut(source_id)
+                .ok_or("远程导入来源已经关闭。")?;
+            if !matches!(&record.status, ImportStatus::Uploading(current) if Arc::ptr_eq(current, &owned))
+            {
+                return Err("远程导入来源已取消或进入提交。".into());
+            }
+            record.status = ImportStatus::Committing(manifest.clone());
+            record.ticket.clone()
+        };
+        drop(session);
+        let upload = owned;
         let verified = verify_staging_manifest(&ticket.staging_dir, &manifest, &file_paths);
         if let Err(error) = verified {
-            cleanup_upload(&upload);
+            cleanup_shared_upload(&upload);
             let _ = self.manager.abort(&ticket);
             self.mark_aborted(source_id);
             return Err(error);
@@ -638,7 +698,7 @@ impl FileReceiver for RemoteImportCoordinator {
         let result = match self.manager.commit(&ticket, manifest.clone()) {
             Ok(result) => result,
             Err(error) => {
-                cleanup_upload(&upload);
+                cleanup_shared_upload(&upload);
                 let _ = self.manager.abort(&ticket);
                 self.mark_aborted(source_id);
                 return Err(error);
@@ -972,6 +1032,14 @@ fn digest_file(path: &Path) -> Result<(u64, String), String> {
     Ok((total, sha256_final(digest)))
 }
 
+fn cleanup_shared_upload(upload: &SharedUpload) {
+    if let Ok(session) = upload.session.lock() {
+        if let Some(upload) = session.as_ref() {
+            cleanup_upload(upload);
+        }
+    }
+}
+
 fn cleanup_upload(upload: &UploadSession) {
     let mut files = Vec::new();
     for file in &upload.files {
@@ -1054,9 +1122,10 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct FakeResourceManager {
-        root: PathBuf,        // root（隔离测试使用的服务端暂存目录）。
-        commits: AtomicUsize, // commits（记录 ResourceManager 提交调用次数）。
-        aborts: AtomicUsize,  // aborts（记录 ResourceManager 回滚调用次数）。
+        root: PathBuf,              // root（隔离测试使用的服务端暂存目录）。
+        commits: AtomicUsize,       // commits（记录 ResourceManager 提交调用次数）。
+        aborts: AtomicUsize,        // aborts（记录 ResourceManager 回滚调用次数）。
+        per_source_directory: bool, // 并发测试按真实资源票据为每个来源分配目录。
     }
 
     impl RemoteImportResourceApi for FakeResourceManager {
@@ -1067,10 +1136,17 @@ mod tests {
         ) -> Result<RemoteImportSourceTicket, String> {
             validate_staging_root(&self.root)?;
             let source_id = request_id.chars().take(32).collect::<String>();
+            let staging_dir = if self.per_source_directory {
+                let staging = self.root.join(&source_id);
+                fs::create_dir_all(&staging).map_err(|error| error.to_string())?;
+                staging
+            } else {
+                self.root.clone()
+            };
             Ok(RemoteImportSourceTicket {
                 source_id,
                 resource_id,
-                staging_dir: self.root.clone(),
+                staging_dir,
             })
         }
 
@@ -1108,6 +1184,7 @@ mod tests {
             root,
             commits: AtomicUsize::new(0),
             aborts: AtomicUsize::new(0),
+            per_source_directory: false,
         });
         (
             RemoteImportCoordinator::with_resource_api(manager.clone()),
@@ -1166,6 +1243,65 @@ mod tests {
             }
         }
         coordinator.finish(peer, &request.source_id)
+    }
+
+    #[test]
+    fn busy_upload_does_not_block_another_source_or_its_admission() {
+        let root = temp_root("concurrent-stage");
+        fs::create_dir_all(&root).unwrap();
+        let manager = Arc::new(FakeResourceManager {
+            root,
+            commits: AtomicUsize::new(0),
+            aborts: AtomicUsize::new(0),
+            per_source_directory: true,
+        });
+        let coordinator = Arc::new(RemoteImportCoordinator::with_resource_api(manager.clone()));
+        let first_request = "0123456789abcdef0123456789abcdef";
+        let first = coordinator
+            .reserve_source(first_request, None, "device-a")
+            .unwrap();
+        coordinator
+            .begin(
+                &peer(),
+                request(first.source_id.clone(), &[("first.bin", b"one")]),
+            )
+            .unwrap();
+        let owned = {
+            let index = coordinator.state.lock().unwrap();
+            match &index.records[&first.source_id].status {
+                ImportStatus::Uploading(upload) => upload.clone(),
+                _ => panic!("source was not opened"),
+            }
+        };
+        let held = owned.session.lock().unwrap();
+        let (done, result) = std::sync::mpsc::channel();
+        let worker_coordinator = coordinator.clone();
+        let worker = std::thread::spawn(move || {
+            let request_id = "1123456789abcdef0123456789abcdef";
+            let second = worker_coordinator
+                .reserve_source(request_id, None, "device-a")
+                .unwrap();
+            let mut begin = request(second.source_id.clone(), &[("second.bin", b"two")]);
+            begin.request_id = request_id.into();
+            worker_coordinator.begin(&peer(), begin).unwrap();
+            worker_coordinator
+                .append_chunk(
+                    &peer(),
+                    &second.source_id,
+                    0,
+                    0,
+                    &sha256_hex(b"two"),
+                    b"two",
+                )
+                .unwrap();
+            done.send(second.source_id).unwrap();
+        });
+        let second = result.recv_timeout(Duration::from_secs(2)).unwrap();
+        drop(held);
+        worker.join().unwrap();
+        coordinator.abort(&peer(), &first.source_id).unwrap();
+        coordinator.abort(&peer(), &second).unwrap();
+        fs::remove_dir_all(&manager.root).unwrap();
     }
 
     #[test]

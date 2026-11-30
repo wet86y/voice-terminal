@@ -98,26 +98,14 @@ test('子代理工具的参数和结果可展开且脱敏，参数缓存随结�
   assert.equal(f.binding.pendingTools.size, 0)
 })
 
-test('授权卡片答复原请求，无关权限交给宿主，取消与运行停止均释放等待', async t => {
+test('受管根代理和子代理的同步审批立即结算，独立会话保留宿主审批', async t => {
   const f = fixture(t)
   assert.equal(await f.approval(f.unrelated), 'fallback')
-  const allowed = f.approval(f.root)
+  assert.equal(await f.approval(f.root), 'unavailable')
+  assert.equal(await f.approval(f.child), 'unavailable')
   await f.binding.actionQueue
-  const id = f.received.at(-1).activity.approval_id
-  f.binding.pendingApprovals.get(id).settle('allowed-once')
-  assert.equal(await allowed, 'allowed-once')
-  const rejected = f.approval(f.child)
-  const next = [...f.binding.pendingApprovals.values()][0]
-  next.settle('rejected')
-  assert.equal(await rejected, 'rejected')
-  const abort = new AbortController()
-  const cancelled = f.approval(f.root, { signal: abort.signal })
-  abort.abort()
-  assert.equal(await cancelled, 'cancelled')
-  const stopped = f.approval(f.root)
-  stopRuntimeActivity(f.binding)
-  assert.equal(await stopped, 'cancelled')
-  assert.equal(f.binding.pendingApprovals.size, 0)
+  assert.equal(f.received.length, 0)
+  assert.equal(f.binding.pendingApprovals, undefined)
 })
 
 test('命令作业映射实时标准和错误输出，使用独立游标并在结束时结算', async t => {

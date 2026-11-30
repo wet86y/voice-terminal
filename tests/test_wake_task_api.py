@@ -9,7 +9,35 @@ from unittest.mock import patch
 
 from voice_terminal.config import AppConfig, PersonaConfig
 from voice_terminal.server.product import ProductSettingsStore
+from voice_terminal.server.snapshot import ProtocolSequencer
 from voice_terminal.server.websocket import SessionRuntime, create_app
+
+
+def test_dsh_task_creation_callback_publishes_only_the_task_id(tmp_path: Path):
+    async def scenario():
+        config = AppConfig(model_dir=tmp_path / "models", persona=PersonaConfig(directory=tmp_path / "persona"))
+        runtime = SessionRuntime(config, runtime_data_dir=tmp_path / ".local")
+        transport = httpx.ASGITransport(app=create_app(runtime), client=("127.0.0.1", 12000))
+        route = "/api/internal/wake-tasks/created"
+        payload = {"task_id": "schedule-82bf2035-4d54-46a2-8189-2191b78f2b31"}
+        auth = {"Authorization": f"Bearer {runtime.dsh._bridge_token}"}
+        try:
+            with patch.object(runtime.bus, "publish", wraps=runtime.bus.publish) as publish:
+                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+                    assert (await client.post(route, json=payload)).status_code == 401
+                    assert (await client.post(route, headers=auth, json={**payload, "text": "任意通知"})).status_code == 422
+                    assert (await client.post(route, headers=auth, json=payload)).json() == {"result": "accepted"}
+                publish.assert_awaited_once()
+                value = publish.await_args.args[0]
+                sequencer = ProtocolSequencer("test")
+                assert sequencer.public(value)
+                message = sequencer.envelope(value)
+                assert message["type"] == "wake_task.created"
+                assert message["payload"] == payload
+        finally:
+            await runtime.close_background_services()
+            await runtime.dsh.close()
+    asyncio.run(scenario())
 
 
 def test_manual_create_requires_host_credential_and_fixes_business_fields(tmp_path: Path):

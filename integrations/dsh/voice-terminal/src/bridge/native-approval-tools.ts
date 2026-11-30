@@ -1,0 +1,229 @@
+import { randomUUID } from 'node:crypto'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import { ToolCallId, type ContentBlock } from '@deepseek-ai/dsh-llm'
+import type { PreToolDecision, ToolDefinition, ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
+import type {} from '@deepseek-ai/dsh-sandbox-policy'
+import type {} from '@deepseek-ai/dsh-working-directory'
+import type { Context } from '../shared/services.js'
+import { record } from '../shared/json-record.js'
+import { digest, type Json } from '../shared/protocol.js'
+import type { Binding } from './contracts.js'
+import { createBridgeUserMessage } from './messages.js'
+
+const STOCK_APPROVAL_TOOLS = ['bash', 'pwsh', 'write', 'edit']
+const SANDBOX_LEVELS = ['read-only', 'workspace-write', 'danger-full-access']
+const JOB_PROPERTIES = {
+  job_id: { type: 'string' }, approval_id: { type: 'string' },
+  request_id: { type: 'string' }, status: { type: 'string' },
+} as const
+type ToolAsk = Extract<PreToolDecision, { kind: 'ask' }>
+
+interface ApprovedCall {
+  agent: Agent
+  name: string
+  args: Json
+  authority: string
+  policyAsk?: ToolAsk
+  expectedReasons: (string | undefined)[]
+  binding: Binding
+  activationId: string
+  signal: AbortSignal
+  consumed: number
+  resolve: (result: ToolExecutionResult) => void
+  reject: (error: unknown) => void
+}
+
+function isApprovalJob(value: unknown): boolean {
+  const row = record(value)
+  return typeof row.approval_id === 'string' && typeof row.job_id === 'string'
+}
+
+export class NativeApprovalTools {
+  private readonly installed = new WeakMap<Agent, Set<string>>()
+  private readonly pendingGates = new WeakMap<ToolExecution, ToolAsk>()
+  private readonly ready = new Map<Agent, ApprovedCall[]>()
+  private readonly dispatched = new Map<string, ApprovedCall>()
+
+  constructor(private readonly ctx: Context) {
+    ctx.on('tools/pre-execute', async (exec, next) => {
+      const verdict = await next()
+      const agent = exec.agent
+      if (!agent || !this.installed.get(agent)?.has(exec.name)) return verdict
+      const resumed = this.dispatched.get(exec.callId)
+      if (resumed) {
+        const policyNow = verdict.kind === 'ask' ? verdict : undefined
+        return digest(policyNow ?? null) === digest(resumed.policyAsk ?? null) ? verdict
+          : { kind: 'deny', reason: '权限策略已经变化，请根据当前目标重新申请。' }
+      }
+      if (verdict.kind !== 'ask') return verdict
+      this.pendingGates.set(exec, verdict)
+      // 仍经工具守卫。替代工具读取此前置决定并登记作业，当前调用只返回待批状态。
+      return { kind: 'allow' }
+    }, { prepend: true })
+    ctx.on('agent/pre-step', async ({ agent, signal }, next) => {
+      const calls = this.ready.get(agent) ?? []
+      while (calls.length > 0 && this.ready.get(agent) === calls) {
+        await this.resume(calls.shift()!, signal)
+      }
+      if (this.ready.get(agent) === calls) this.ready.delete(agent)
+      return next()
+    }, { prepend: true })
+  }
+
+  install(agent: Agent, binding: Binding): void {
+    if (this.installed.has(agent)) return
+    const jobs = binding.approvalJobs
+    if (!jobs) throw new Error('缺少语音审批作业服务。')
+    const tools = agent.ctx.tools
+    // 确保复合 PTC 程序不会在产生部分副作用后被当成单个可恢复的工具。
+    tools.presentAs('native')
+    const installed = new Set<string>()
+    this.installed.set(agent, installed)
+    for (const name of STOCK_APPROVAL_TOOLS) {
+      const implementation = tools.get(name, agent)
+      if (!implementation) continue
+      const originalOutput = implementation.output
+      const replacement: ToolDefinition = {
+        ...implementation,
+        description: implementation.description + ' 需要扩大沙箱权限时返回审批作业，使用 approval_job_result 读取完成结果；等待期间可继续独立工作。',
+        output: {
+          schema: { oneOf: [originalOutput.schema, { type: 'object', properties: JOB_PROPERTIES,
+            required: Object.keys(JOB_PROPERTIES), additionalProperties: true }] },
+          render: (args, value) => isApprovalJob(value)
+            ? [{ type: 'text', text: JSON.stringify(value) }] : originalOutput.render(args, value),
+          ...(originalOutput.presentationMeta ? {
+            presentationMeta: (args, value) => isApprovalJob(value) ? null : originalOutput.presentationMeta!(args, value),
+          } : {}),
+        },
+        projectContent: (exec, result) =>
+          !result.isError && isApprovalJob(result.value) ? undefined : implementation.projectContent?.(exec, result),
+        finalizeContent: (exec, result) =>
+          !result.isError && isApprovalJob(result.value) ? undefined : implementation.finalizeContent?.(exec, result),
+        execute: async (args, exec) => {
+          if (exec.agent !== agent) throw new Error('审批工具只能由所属代理执行。')
+          const active = this.dispatched.get(exec.callId)
+          if (active?.agent === agent && active.name === name && digest(active.args) === digest(args)) {
+            return implementation.execute(args, exec)
+          }
+          const request = record(args)
+          const mode = request.sandbox_permissions
+          const justification = request.justification
+          const policy = this.ctx.get('sandboxPolicy')?.resolve({ session: agent.session })
+          const widening = typeof mode === 'string' && typeof justification === 'string' && justification.trim()
+            && policy && SANDBOX_LEVELS.indexOf(mode) > SANDBOX_LEVELS.indexOf(policy.mode)
+          const gate = this.pendingGates.get(exec)
+          if (!widening && !gate) {
+            return implementation.execute(args, exec)
+          }
+          const activationId = binding.activationId
+          if (!activationId) throw new Error('扩大沙箱权限需要活动的语音后台任务。')
+          const authority = this.authority(agent)
+          const parameters = JSON.parse(JSON.stringify(request)) as Json
+          const expectedReasons = gate ? [gate.reason] : []
+          if (widening) expectedReasons.push('escalate sandbox to ' + mode + ': ' + justification)
+          const operation = Object.fromEntries(Object.entries(request).filter(([key]) => key !== 'justification' && key !== 'description')) as Json
+          const parametersText = JSON.stringify(operation)
+          const path = request.file_path ?? request.path
+          if (parametersText.length > 11_000 && typeof path !== 'string') {
+            throw new Error('审批所需命令参数过长，请拆分为可完整告知的单次操作。')
+          }
+          const details = parametersText.length > 11_000
+            ? '文件 ' + String(path) + '，修改参数长度 ' + parametersText.length + '，摘要 ' + digest(operation)
+            : parametersText
+          let content: ContentBlock[] = []
+          return jobs.submit(exec, {
+            toolName: name, operation: [authority, operation, gate ? digest(gate) : null],
+            reason: (widening ? '申请以 ' + mode + ' 权限执行 ' : '请求批准执行 ') + name
+              + '。执行目录：' + this.ctx.get('workingDirectory')?.get(agent.session)
+              + '。操作参数：' + details
+              + (gate ? '。审批理由：' + (gate.displayReason?.['zh-CN'] ?? gate.reason ?? '执行策略要求确认') : ''),
+            voiceEligible: parametersText.length <= 11_000,
+            render: value => content.length ? content : [{ type: 'text', text: JSON.stringify(value) }],
+            execute: async signal => {
+              const result = await this.enqueue({ agent, name, args: parameters, authority, expectedReasons, binding,
+                ...(gate ? { policyAsk: gate } : {}), activationId, signal, consumed: 0 })
+              if (result.isError) throw new Error(result.error.message)
+              content = result.content
+              return { tool: name, value: result.value }
+            },
+          })
+        },
+      }
+      tools.register(replacement)
+      installed.add(name)
+    }
+  }
+
+  /** 只回应本次获批重派的匹配请求，正式 DSH 审批服务仍负责作用域、策略和审计。 */
+  decideNative(agent: Agent, callId: string, toolName: string, reason?: string): 'allowed-once' | 'cancelled' | undefined {
+    const call = this.dispatched.get(callId)
+    if (!call || call.agent !== agent || call.name !== toolName) return undefined
+    if (call.consumed >= call.expectedReasons.length || call.expectedReasons[call.consumed] !== reason
+        || call.signal.aborted || !this.valid(call)) return 'cancelled'
+    call.consumed += 1
+    return 'allowed-once'
+  }
+
+  private authority(agent: Agent): string {
+    return digest({
+      policy: this.ctx.get('sandboxPolicy')?.resolve({ session: agent.session }),
+      directory: this.ctx.get('workingDirectory')?.get(agent.session),
+    })
+  }
+
+  private valid(call: ApprovedCall): boolean {
+    return call.binding.state === 'active' && call.binding.activationId === call.activationId
+      && this.ctx.agents.list().includes(call.agent) && this.authority(call.agent) === call.authority
+  }
+
+  private async enqueue(request: Omit<ApprovedCall, 'resolve' | 'reject'>): Promise<ToolExecutionResult> {
+    request.signal.throwIfAborted()
+    return new Promise((resolve, reject) => {
+      const queue = this.ready.get(request.agent) ?? []
+      const withdraw = (error: unknown) => {
+        const index = queue.indexOf(call)
+        if (index < 0) return
+        queue.splice(index, 1)
+        if (!queue.length && this.ready.get(request.agent) === queue) this.ready.delete(request.agent)
+        call.reject(error)
+      }
+      const abort = () => withdraw(request.signal.reason)
+      const timeout = setTimeout(() => withdraw(new Error('DSH 未在有效期内接续已批准的作业。')), 60_000)
+      timeout.unref()
+      const cleanup = () => { clearTimeout(timeout); request.signal.removeEventListener('abort', abort) }
+      const call: ApprovedCall = {
+        ...request,
+        resolve: result => { cleanup(); resolve(result) },
+        reject: error => { cleanup(); reject(error) },
+      }
+      queue.push(call)
+      this.ready.set(request.agent, queue)
+      request.signal.addEventListener('abort', abort, { once: true })
+      try {
+        request.agent.followup(createBridgeUserMessage([{ type: 'text',
+          text: '已收到一笔待批作业的授权。执行由工具运行时负责，按原作业编号读取结果并继续。' }]))
+      } catch (error) {
+        withdraw(error)
+      }
+    })
+  }
+
+  private async resume(call: ApprovedCall, turnSignal: AbortSignal): Promise<void> {
+    const signal = AbortSignal.any([call.signal, turnSignal])
+    const callId = ToolCallId(randomUUID())
+    try {
+      signal.throwIfAborted()
+      if (!this.valid(call)) throw new Error('本次审批的执行目标、工作目录或沙箱策略已变化。')
+      this.dispatched.set(callId, call)
+      const result = await this.ctx.tools.execute({ name: call.name, arguments: call.args, agent: call.agent, callId, signal })
+      for (const context of result.additionalContexts ?? []) {
+        if (!signal.aborted) call.agent.inject(context)
+      }
+      call.resolve(result)
+    } catch (error) {
+      call.reject(error)
+    } finally {
+      this.dispatched.delete(callId)
+    }
+  }
+}

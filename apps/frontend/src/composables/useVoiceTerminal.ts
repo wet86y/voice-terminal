@@ -120,6 +120,7 @@ export function useVoiceTerminal(options: UseVoiceTerminalOptions = {}) {
   const currentLatencyComplete = ref(false)
   const services = reactive<ServiceStatuses>(createOfflineStatuses())
   const shadowProduct = ref<ShadowProductSnapshot>(createEmptyShadowProduct())
+  const wakeTaskCreated = ref('')
   const recentTurns = ref<InputRecord[]>([])
   const audioLevels = shallowRef<readonly number[]>([0, 0, 0, 0, 0]) // audioLevels（实际五频段音量）。
   let audioGeneration = -1 // audioGeneration（已确认的音频轮代）。
@@ -1096,7 +1097,7 @@ export function useVoiceTerminal(options: UseVoiceTerminalOptions = {}) {
       if (!isAgentTrace(payload)) return
       applyAgentTrace(payload)
       const traceTurnId = readString(payload, 'turn_id')
-      if (traceTurnId && (
+      if (payload.user_response !== false && traceTurnId && (
         (payload.kind === 'SPEAK_STATE_CHANGED' && payload.state === 'wait')
         || payload.kind === 'SPEAK_CANCELLED'
       )) {
@@ -1116,6 +1117,11 @@ export function useVoiceTerminal(options: UseVoiceTerminalOptions = {}) {
       queueShadowActivity(payload)
       return
     }
+    if (message.type === 'wake_task.created') {
+      const taskId = readString(payload, 'task_id')
+      if (taskId && taskId.length <= 80) wakeTaskCreated.value = taskId
+      return
+    }
     if (message.type === 'speak.preview') { applySpeakPreview(payload); return }
     if (message.type === 'speech.queued') {
       const item = readPlaybackItem(payload, 'waiting')
@@ -1129,7 +1135,10 @@ export function useVoiceTerminal(options: UseVoiceTerminalOptions = {}) {
       const item = readPlaybackItem(payload, 'playing')
       if (item && (!agentEpisode.value?.conversation_id || item.conversation_id === agentEpisode.value.conversation_id)) {
         upsertPlaybackItem(item)
-        stopPerceptualLatency(item.turn_id || message.turn_id || readString(payload, 'turn_id'), message.timestamp)
+        // user_response（用户回复归属）：主动观察复用输入标识时不结算用户首音计时。
+        if (payload.user_response !== false) {
+          stopPerceptualLatency(item.turn_id || message.turn_id || readString(payload, 'turn_id'), message.timestamp)
+        }
       }
       return
     }
@@ -1286,7 +1295,7 @@ export function useVoiceTerminal(options: UseVoiceTerminalOptions = {}) {
         }
         break
       case 'metrics.snapshot':
-        if (acceptsCurrentTurn(message.turn_id ?? null)) {
+        if (payload.user_response !== false && acceptsCurrentTurn(message.turn_id ?? null)) {
           applyLatencySnapshot(payload as unknown as LatencySnapshotPayload)
         }
         break
@@ -1536,6 +1545,7 @@ export function useVoiceTerminal(options: UseVoiceTerminalOptions = {}) {
     latestConversationSeq,
     agentEpisode,
     shadowProduct,
+    wakeTaskCreated,
     agentTrace,
     speechOutputs,
     playbackQueue,

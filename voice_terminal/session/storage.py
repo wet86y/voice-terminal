@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Sequence
+from copy import deepcopy
 from dataclasses import asdict, is_dataclass
 from dataclasses import fields
 import json
@@ -35,6 +36,8 @@ def object_size(value) -> int:
         elif is_dataclass(item):
             total += sys.getsizeof(getattr(item, "__dict__", {}))
             pending.extend(getattr(item, field.name) for field in fields(item))
+        elif isinstance(item, str) and getattr(item, "__dict__", None):
+            pending.append(item.__dict__)  # 预编码图片还拥有 URL 字节，纳入原有缓存预算。
     return total
 
 
@@ -47,7 +50,7 @@ class SessionJournal:
         self.budget = cache_bytes
         self.cache: OrderedDict[tuple, tuple[object, int]] = OrderedDict()
         self.cache_size = 0
-        self.pending: dict[tuple, tuple[str, object, str, str]] = {}
+        self.pending: dict[tuple, tuple[str | None, object, str, str]] = {}
         self._pending_sizes: dict[tuple, int] = {}
         self.pending_bytes = 0
         self.error: str | None = None
@@ -83,11 +86,24 @@ class SessionJournal:
             _, (_, released) = self.cache.popitem(last=False)
             self.cache_size -= released
 
-    def write(self, key: tuple[str, int], value) -> None:
+    @staticmethod
+    def _encode(value):
+        return json.dumps(asdict(value) if is_dataclass(value) else value, ensure_ascii=False, separators=(",", ":"))
+
+    def _encode_image(self, value):
+        from ..providers.request_encoding import prepared_json_bytes
+        return prepared_json_bytes(value, encode_leaf=lambda item: self._encode(item).encode("utf-8")).decode("utf-8")
+
+    def write(self, key: tuple[str, int], value, *, defer_encoding: bool = False) -> None:
         if self._closed:
             raise RuntimeError("会话记录存储已关闭")
-        body = json.dumps(asdict(value) if is_dataclass(value) else value, ensure_ascii=False, separators=(",", ":"))
-        raw = json.loads(body)
+        if defer_encoding:
+            # 固定小型容器；不可变 Base64/预编码 URL 共享原件，不在调用线程复制或编码整图。
+            value = deepcopy(dict(value) if isinstance(value, dict) else value)
+            body, raw = None, value
+        else:
+            body = self._encode(value)
+            raw = json.loads(body)
         kind = str(raw.get("kind", "")) if isinstance(raw, dict) else ""
         metadata = raw.get("metadata", {}) if isinstance(raw, dict) else {}
         identity = str(metadata.get("turn_id") or metadata.get("speech_id") or "")
@@ -143,19 +159,20 @@ class SessionJournal:
                 try:
                     connection.executemany("INSERT INTO records VALUES(?,?,?,?,?) ON CONFLICT(bucket, position) "
                                            "DO UPDATE SET body=excluded.body, kind=excluded.kind, identity=excluded.identity",
-                                           [(*item_key, item[0], item[2], item[3]) for item_key, item in batch.items()])
+                                           [(*item_key, item[0] if item[0] is not None else self._encode_image(item[1]), item[2], item[3])
+                                            for item_key, item in batch.items()])
                     connection.commit()
                     committed = True
                     with self._lock:
                         for item_key, item in batch.items():
                             latest = self.pending.get(item_key)
-                            if latest and latest[0] == item[0]:
+                            if latest is item:
                                 self.pending.pop(item_key)
                                 self.pending_bytes -= self._pending_sizes.pop(item_key)
                                 self._remember(item_key, latest[1], object_size(latest[1]) + object_size(item_key) + 96)
                         if not self.pending:
                             self.error = None
-                except (sqlite3.Error, OSError) as exc:
+                except (sqlite3.Error, OSError, TypeError, ValueError) as exc:
                     connection.rollback()
                     self.error = f"{type(exc).__name__}: {exc}"
                     log.error("会话记录写入失败，未落盘材料保留：%s", self.error)
@@ -163,7 +180,7 @@ class SessionJournal:
                     with self._lock:
                         self._scheduled.discard(key)
                         latest = self.pending.get(key)
-                        if latest and (committed or latest[0] != batch[key][0]):
+                        if latest and (committed or latest is not batch[key]):
                             self._schedule(key)
                     self._queue.task_done()
         finally:
@@ -264,8 +281,10 @@ class SessionJournal:
 
 class StoredSequence(Sequence):
     """StoredSequence（存储序列）：按原顺序读取；清空只切换命名空间，不删除旧资料。"""
-    def __init__(self, journal: SessionJournal, name: str, decode=lambda value: value, *, restored: dict | None = None):
+    def __init__(self, journal: SessionJournal, name: str, decode=lambda value: value, *, restored: dict | None = None,
+                 defer_encoding: bool = False):
         self.journal, self.decode = journal, decode
+        self.defer_encoding = defer_encoding
         self.name = name
         if restored is not None and (not isinstance(restored, dict)
                 or not isinstance(restored.get("bucket"), str) or not restored["bucket"].startswith(f"{name}-")
@@ -302,11 +321,11 @@ class StoredSequence(Sequence):
             index += self.count
         if not 0 <= index < self.count:
             raise IndexError(index)
-        self.journal.write((self.bucket, index), value)
+        self.journal.write((self.bucket, index), value, defer_encoding=self.defer_encoding)
         self._changed()
 
     def append(self, value):
-        self.journal.write((self.bucket, self.count), value)
+        self.journal.write((self.bucket, self.count), value, defer_encoding=self.defer_encoding)
         self.count += 1
         self._changed()
 

@@ -403,7 +403,7 @@ export const nativeDeviceApi = {
     fields: Record<string, string> // fields（字段中文说明）。
   }>('device_inbound_control', { expectedHostId, deviceId, expectedRecordToken, action, confirmed: true }),
   /** openPairingWindow（开启本机配对窗口）：六位码仅在本次回执中返回。 */
-  versionCheck: () => call<DeviceVersionCheck>('device_version_check'),
+  versionCheck: (admission = false) => call<DeviceVersionCheck>('device_version_check', admission ? { admission: true } : undefined),
   versionSync: (expectedHostId: string, expectedRemoteVersion: string) => call<import('../interface/app-update').AppUpdateStatus>(
     'device_version_sync', { expectedHostId, expectedRemoteVersion, confirmed: true }),
   cancelVersionSync: () => call<void>('app_update_cancel'),
@@ -638,7 +638,7 @@ export type RemoteManagementOperation =
   | 'settings.hotwords.read' | 'settings.hotwords.save' | 'settings.wake.save' | 'settings.silence.save'
   | 'settings.quiet_hours.save' | 'settings.shadow.save' | 'settings.approvals.save' | 'settings.persona.save'
   | 'settings.custom_instructions.save' | 'settings.speaker.save' | 'settings.compute.save'
-  | 'settings.audio_enhancements.save' | 'settings.screen_capture.save' | 'settings.tts.save' | 'settings.inference.save'
+  | 'settings.audio_enhancements.save' | 'settings.screen_capture.save' | 'settings.screen_observation.save' | 'screen_observation.control' | 'settings.tts.save' | 'settings.inference.save'
   | 'models.registry.read' | 'models.scan' | 'models.validate' | 'models.providers.add'
   | 'models.assignments.apply' | 'models.credentials.read' | 'models.credentials.save'
   | 'provider.usage' | 'model.update' | 'model.delete' | 'model.hide' | 'model.restore'
@@ -650,7 +650,7 @@ export type RemoteManagementOperation =
   | 'tts.aniflive.import.pending' | 'tts.aniflive.import.read' | 'tts.aniflive.import.reference'
   | 'tts.aniflive.import.scan' | 'tts.aniflive.import.start' | 'tts.aniflive.model.rename'
   | 'tts.voices.capabilities' | 'tts.status' | 'speaker.status' | 'speaker.profile'
-  | 'dsh.approval.decide' // dsh.approval.decide（服务端 DSH 权限答复）。
+  | 'approval.decide' // approval.decide（服务端权限答复）。
   | 'speaker.enrollment.start' | 'speaker.enrollment.segment' | 'speaker.enrollment.capture'
   | 'speaker.enrollment.capture_stop' | 'speaker.enrollment.commit' | 'speaker.enrollment.delete'
   | 'speaker.test.capture' | 'speaker.test.capture_stop' | 'speaker.test.run'

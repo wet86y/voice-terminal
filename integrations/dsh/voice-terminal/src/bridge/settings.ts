@@ -98,11 +98,13 @@ export async function createAttachedVoiceSession(options: {
   readonly sessionId: string
   readonly presetId: string
   readonly globalSelection: ModelSelection
+  readonly mapModelSelection?: (selection: ModelSelection) => ModelSelection
   readonly setup: (agentCtx: Context) => Promise<void>
 }): Promise<{ readonly handle: AgentHandle; readonly workspace: Awaited<ReturnType<typeof resolveVoiceWorkspace>>; readonly modelSelection: ModelSelection }> {
   const workspace = await resolveVoiceWorkspace(options.ctx, options.settings)
-  // globalSelection（DSH 当前全局选择）在正式 open（打开会话）入口逐次读取，不再应用插件覆盖。
-  const modelSelection = { ...options.globalSelection }
+  // globalSelection（宿主全局模型选择）逐次读取；保留观察适配器的能力映射。
+  const selected = { ...options.globalSelection }
+  const modelSelection = options.mapModelSelection?.(selected) ?? selected
   const handle = await options.ctx.agents.create({
     sessionId: SessionId(options.sessionId),
     agentOptions: modelSelection,

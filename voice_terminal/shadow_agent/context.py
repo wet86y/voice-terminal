@@ -176,6 +176,12 @@ class ShadowContextProjector:
             frames=(self._environment, *(frame for frame in snapshot.frames if frame.revision <= visible)),
         )
 
+    def research_context_snapshot(self) -> ShadowContextSnapshot:
+        """research_context_snapshot（研究快照）：环境和完整已提交事实，不采用根代理可见水位。"""
+        snapshot = self.ledger.shadow_context_snapshot()
+        return ShadowContextSnapshot(epoch=snapshot.epoch, revision=snapshot.revision,
+                                     frames=(self._environment, *snapshot.frames))
+
     def shadow_context_update(
         self, since_revision: int, *, epoch: int,
     ) -> ShadowContextUpdate | ShadowContextSnapshot:

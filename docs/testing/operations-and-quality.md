@@ -1,20 +1,60 @@
 # 测试、启动与现场验收入口
 
-本文集中记录自动化测试入口、人工验收步骤和测试边界。架构与协议约束见[架构目录](../architecture/architecture.md)，当前交付状态见[正式程序与分发安装器](../releases/current-release.md)，未关闭风险见[当前已知问题](known-issues.md)。历史测试数字以各专项报告中的日期为准，不作为当前全量结果。
-新验证的现场、报告与保留规则遵循[开发资产治理](../development/asset-governance.md)。后端、更新交接和音色设计验证已接入受管任务；成功回收现场，正常失败有限保留，未知中断不自动删除。提交前运行 `npm run assets:check`（暂存资产检查），维护时运行 `npm run assets:audit`（只读预算审计）。
+本文集中维护自动化测试入口、人工验收步骤和验证边界。架构与协议约束见[架构目录](../architecture/architecture.md)，安装及交付身份见[交付状态查询](../releases/current-release.md)。结果及问题记录按[文档写入与保留](../development/documentation.md#写入与保留)维护。
+新验证的现场、报告与保留规则遵循[开发资产治理](../development/asset-governance.md)。后端、更新交接和音色设计验证已接入受管任务；成功回收现场，正常失败有限保留，未知中断不自动删除。涉及资产收录或提交资产时使用 `npm run assets:check`（暂存资产检查），容量维护时使用 `npm run assets:audit`（只读预算审计）；普通文档或界面修订不以资产审计为前置步骤。
 
-## 自动化门槛
+## 按改动选择验证范围
 
-在仓库根目录执行。后端测试使用项目正式 Python（后端运行环境）及轻量测试工具；成功后自动回收临时夹具。
+先根据差异识别受影响的行为、直接调用方及共享契约，再选择能证明这些边界的最小充分检查。下表给出起点；后续区域与专项列表是候选入口，不要求整行、整节或全仓执行。纯文档及低风险、可逆的文案和样式调整，不为形式完整新增测试或测试夹具。
+
+| 改动范围 | 默认验证 | 扩大范围的条件 |
+| --- | --- | --- |
+| 仅文档、注释与链接 | 文档内链、标题锚点及 `git diff --check`；核对修改的命令与实现 | 改到可执行配置、生成输入或运行时提示词时，按对应行为验证 |
+| 单页文案、局部样式与布局 | 在受影响页面检查实际渲染、长内容及窄窗口；行为有变化时运行对应组件测试 | 改到共享样式、弹窗或设计变量时覆盖其代表性使用处；不因此执行后端全量 |
+| 前端组件、状态与交互 | 对应组件和直接调用方测试；修改 Vue 或 TypeScript 逻辑时做前端类型检查 | 改到入口、导入、静态资源或打包配置时做 `frontend:build`；修改服务契约时补对应服务测试 |
+| 后端业务 | 对应测试文件或用例，必要时覆盖直接调用方和异常边界 | 共享调度、会话或跨模块契约变化时扩大到相关集成测试；依赖与公共基础设施变化再评估全量 |
+| 原生宿主、设备与音频 | 复用本机工具链，以 `desktop:test:native` 的 `-Filter` 选择相关测试 | 特性组合、公共原生依赖或多个入口受影响时扩大到相应原生范围与成品验收 |
+| DSH（代理执行宿主）插件 | 对应插件行为与消费该契约的后端测试 | 安装、预设、加载器、依赖或宿主组合变化时执行插件组合测试及对应隔离安装检查 |
+| 构建、安装、迁移与发行 | 相关流水线测试和本次交付路径；数据保护、事务恢复及包一致性按对应规范核对 | 正式发行、依赖整体升级或广泛共享契约变化时，执行覆盖受影响模块的集成或全量回归 |
+
+相关检查通过且没有新的改动、失败或未解决风险时停止验证。不要为了增加测试数量反复执行同一范围。遇到无关的既有失败，记录证据与影响；只有出现共享原因或受影响边界不明时才继续扩大。报告说明已执行、未执行或受环境阻断的范围，不能把定向通过写成全量通过。
+
+主语音的等待与性能修订还遵循[实时链路开发手册](../development/realtime-voice.md)：按实际影响选择输入启动、KWS切换、慢生产者、快照归属及本机／局域网用例，避免新增验证步骤占住实时业务。测量分别记录检查点等待、装配、实际供应商调用和后台结算；普通模式与代理调试模式的数据分开，停止监听及组件启动区间注明。少量满足目标的样本不作为全负载时限保证，源码回归也不代替相应成品验收。无法绕开的主链阻塞需在实施前确认，不能用事后通过测试代替用户确认。
+
+## 命令范围与定向示例
+
+在仓库根目录执行。后端测试使用项目正式 Python（后端运行环境）及轻量测试工具，参数透传给 pytest（测试执行器）；成功后自动回收临时夹具。以下示例分别对应不同改动，按需选择：
 
 ```powershell
-.\.local\runtimes\python\python.exe -B -X utf8 scripts/test-backend.py -q
-npm test
-npm run typecheck
-npm run build
-npm --prefix integrations/dsh/voice-terminal test
-git diff --check
+# 后端：选择相关文件，还可用 -k 或用例节点进一步筛选。
+.\.local\runtimes\python\python.exe -B -X utf8 scripts/test-backend.py -q tests/test_product_api.py
+# 前端：-- 后的路径相对 apps/frontend，只运行指定 Vitest 测试。
+npm run test --workspace @voice-terminal/frontend -- src/interface/UiDialog.test.ts
+# 原生：筛选执行的测试名称；当前脚本仍编译工作区正式特性组合。
+npm run desktop:test:native -- -Filter device_config
 ```
+
+| 命令 | 实际范围 |
+| --- | --- |
+| `npm test` | 全部前端 Vitest 测试、开发入口和代理调用 Node 测试，以及 Edge（浏览器）真实弹窗布局检查。不是单页 UI 检查入口，也不包含后端全量。 |
+| `npm run typecheck` | 前端类型检查。`frontend:build` 已包含同一检查，无需紧接着重复运行。 |
+| `npm run frontend:build` | 前端类型检查及 Vite（前端打包器）构建，不构建原生宿主。 |
+| `npm run build` / `npm run desktop:build` | 桌面产品构建，包含按输入状态复用或构建前端与原生产物；不作为普通 UI 修订的默认验证。 |
+| `scripts/test-backend.py -q` | 未指定文件或用例时执行后端全量。 |
+| `npm run desktop:test:native` | 工作区原生测试，带正式音频与 SSH（安全远程连接）特性；`-Filter` 筛选测试，`-NoRun` 只编译。 |
+| `npm --prefix integrations/dsh/voice-terminal test` | 插件测试包构建、类型与依赖检查及全部插件组合测试；当前入口不提供文件筛选参数。 |
+
+更新或验收正式程序包时，固定文件校验使用 `.local/Verify-Package.ps1`（正式包逐文件校验）。自动化检查不替代麦克风、真实供应商或干净设备验收；仅在相应行为或交付范围受影响时安排这些现场检查。
+
+屏幕抓取与多模态用例需要 Pillow（Python 图片处理库）。项目运行依赖见 `apps/server/requirements.txt`（服务依赖清单），具体版本以运行锁为准；优先使用项目私有解释器及已有测试工具，避免为验证复制环境或无关安装依赖。
+
+## 手动隔离验收
+
+手动验收脚本使用源码仓库同级的 `测试` 目录作为隔离根目录。DSH 手动测试仍通过 `VOICE_DSH_TEST_ROOT` 选取其中的工作区。直接构造带验收配置的原生工作区定位器时，通过 `VOICE_QUALIFICATION_ROOT` 指定隔离根目录的绝对路径。
+
+产品 SSH 验收辅助程序在编译时读取 `VOICE_ACCEPTANCE_HOST`、`VOICE_ACCEPTANCE_USER`、`VOICE_ACCEPTANCE_FINGERPRINT` 和 `VOICE_ACCEPTANCE_CLEANUP_ROOT`。在本机 Git 忽略的配置（如 `.local/config/device-ssh-acceptance.ps1`）中登记这四项，构建 `device-product-ssh-check` 示例前加载。固定目标相关命令在缺少配置时退出；配置过的验收辅助程序含本机目标信息，仅用于获准的验收环境。
+
+## 文档检查
 
 仅修改 Markdown（文档标记语言）时，执行文档内链与标题锚点检查及差异格式检查：
 
@@ -23,30 +63,28 @@ git diff --check
 git diff --check
 ```
 
-正式程序固定文件校验使用 `.local/Verify-Package.ps1`（正式包逐文件校验）。测试报告记录自己的执行范围和日期；不能把定向测试写成全量通过，也不能把自动化检查当作麦克风、真实供应商或干净设备验收。
-
-屏幕抓取与多模态用例需要 Pillow（Python 图片处理库）。项目运行依赖已在 `apps/server/requirements.txt`（服务依赖清单）声明 `Pillow>=11,<13`，运行锁固定为 12.3.0；优先使用项目私有解释器。若用独立 Python（运行环境）运行这些用例，先在该解释器安装同一范围的 Pillow，避免 `ModuleNotFoundError: No module named 'PIL'`（找不到图片处理模块）。
+检查器读取已跟踪的 Markdown / MDX（文档标记语言）及 `docs` 下未忽略的新文档，不遍历本机资源和依赖目录。它检查行内链接、图片、HTML（网页标记）导航与 Markdown 标题，忽略代码示例和注释；引用式链接、缩进代码块和扩展语法不在当前解析范围。外部网站可用性与产品行为需按实际任务另行核实，不能从本地引用检查通过推断。
 
 ## 区域与测试入口
 
 | 区域及中文说明 | 测试入口及中文说明 |
 | --- | --- |
 | 独立应用宿主、启动预算、进程树、状态接口与退出 | `tests/test_application_host.py`、`tests/test_startup_optimizations.py`、`tests/test_dsh_runtime.py`、`apps/frontend/src/product/application-host.test.ts` |
-| 启动首屏、错误兜底、维护进度及窗口交接 | [启动与维护界面连续性验收](startup-ui-continuity.md)，含模块超时、迟到挂载、渲染异常及入口重试回归 |
+| 启动首屏、错误兜底、维护进度及窗口交接 | `apps/frontend/src/runtime/startup-fallback.test.ts`（超时、迟到挂载及错误重试）。现场按[应用生命周期](../guides/application-lifecycle.md)检查 |
 | 能力就绪分档、探测去抖与能力级恢复 | `tests/test_state.py`、`tests/test_application_host.py`、`tests/test_capability_recovery.py`、`tests/test_listening_capability_gate.py`、`apps/frontend/src/product/application-host.test.ts`、`apps/frontend/src/product/ProductApp.test.ts` |
 | 便携路径、旧数据导入、组件校验与安全归档 | `tests/test_portable_paths.py`、`tests/test_desktop_packaging.py` |
 | 设备设置、名称、入站连接与缺组件本机管理 | `apps/frontend/src/management/DeviceSettings.test.ts`、`apps/frontend/src/product/device-display-name.test.ts`、`apps/frontend/src/product/remote-client-runtime.test.ts`；原生 `device_config`（设备配置）、`device_trust`（设备信任）、`device_management_contract`（管理契约）、`connection_control`（连接通知）测试；后端 `tests/test_product_api.py`（入站控制）及 `tests/test_startup_resource_readiness.py`（广播准入）。操作与状态定义见[设备连接指南](../guides/device-connection.md)。 |
 | 构建内容复用、同包交付、安装失败与进度 | `tests/test_desktop_pipeline.py`、`scripts/test-start-desktop-build-arguments.ps1`；执行规范见[同包交付流程](../development/desktop-pipeline.md) |
-| 桌面原生路径与启用组合 | `cargo test --manifest-path apps/desktop/Cargo.toml -p voice-desktop-common`（原生公共模块测试） |
-| 资源下载、复制、摘要与首次安装启动 | `apps/frontend/src/management/ManagementApp.test.ts`（管理页状态回归）；`cargo test --manifest-path apps/desktop/Cargo.toml -p voice-desktop-common -p voice-terminal-desktop --locked`（原生资源与宿主回归）；公共模块可增加 `--features qualification`（隔离下载验收） |
+| 桌面原生路径与启用组合 | `scripts/test-native.ps1`（原生测试入口），按测试名称使用 `-Filter` 筛选，复用受管工具链、特性与缓存 |
+| 资源下载、复制、摘要与首次安装启动 | `apps/frontend/src/management/ManagementApp.test.ts`（管理页状态回归）；原生资源与宿主测试按实际修改选择。隔离下载验收的 `qualification`（隔离验收特性）及构建组合见[同包交付流程](../development/desktop-pipeline.md) |
 | ASR（自动语音识别）分块与最终刷新 | `tests/test_asr_worker.py`、`tests/test_asr_worker_protocol.py` |
 | 屏幕抓取、图片预处理与多模态上下文 | `tests/test_screen_capture.py`、`tests/test_multimodal_context.py`；需要 Pillow（Python 图片处理库），已列入 `apps/server/requirements.txt`（服务依赖清单）并固定在运行锁中 |
 | Bridge 2.0（第二版桥接协议）、二等信箱与 DSH（代理执行宿主）事件 | `tests/test_dsh_bridge.py`、`tests/test_bridge_v2_information.py`、`tests/test_secondary_mailbox.py`、`tests/test_scheduler_staircase.py`、`tests/test_durable_shadow_mailbox.py`、`tests/test_shadow_agent_harness.py` |
 | Shadow（后台代理）、上下文与台账 | `tests/test_shadow_agent.py`、`tests/test_shadow_agent_harness.py`、`tests/test_session_ledger.py`、`tests/test_conversation_runtime.py` |
 | TTS（语音合成）、语音准入与分段发送 | `tests/test_minimax_tts.py`、`tests/test_speech_admission.py`、`tests/test_sentence_scheduling.py` |
-| 声纹身份识别 | `tests/test_speaker.py`、`tests/test_speaker_features.py` |
+| 声纹身份识别 | `tests/test_speaker.py`、`tests/test_speaker_backend_selection.py`、`tests/test_campplus_engine.py` |
 | KWS（关键词唤醒）、输入所有权与静默窗口 | `tests/test_kws_always_on.py`、`tests/test_scheduler_staircase.py`、`tests/test_kws_wake_window.py` |
-| Product UI（产品界面）与空输入展示 | `apps/frontend/src/product/useProductAdapter.test.ts`、`apps/frontend/src/conversation-log.test.ts`、`npm test`、`npm run typecheck` |
+| Product UI（产品界面）与空输入展示 | `apps/frontend/src/product/useProductAdapter.test.ts`、`apps/frontend/src/conversation-log.test.ts`，按受影响组件选择；界面检查见[UI 验收与维护](../development/ui-standards.md#验收与后续维护) |
 | 组件内存、进程显存与设备环境 | `tests/test_gpu_environment.py`、`tests/test_runtime_resources.py`、`tests/test_application_host.py`、`tests/test_product_api.py`、`apps/frontend/src/product/ProductApp.test.ts` |
 | 唤醒任务归档删除与旧任务迁移 | `tests/test_wake_task_api.py`、`integrations/dsh/voice-terminal/test/wake-tasks/task-service.test.mjs`、`apps/frontend/src/product/ProductApp.test.ts` |
 | DSH 统一插件、组件依赖与加载生命周期 | `npm --prefix integrations/dsh/voice-terminal test`、`tests/test_dsh_profile.py`、`tests/test_dsh_setup_backup.py`；维护要求见[DSH 插件维护手册](../guides/dsh-plugin-maintenance.md) |
@@ -54,26 +92,39 @@ git diff --check
 
 ## DSH 插件专项回归
 
-在仓库根目录运行插件组合测试和相关后端测试：
+修改插件时，按受影响的桥接、预设、调研卡片或唤醒任务选择相关测试。下列命令是各子域的候选入口，不因同属插件而全部执行；涉及宿主加载或插件组合时使用完整插件测试：
 
 ```powershell
 npm --prefix integrations/dsh/voice-terminal test
 .local/runtimes/python/python.exe -B -X utf8 scripts/test-backend.py -q tests/test_dsh_profile.py tests/test_dsh_preset.py tests/test_dsh_runtime.py tests/test_dsh_setup_backup.py
+.local/runtimes/python/python.exe -B -X utf8 scripts/test-backend.py -q tests/test_presearch.py tests/test_dsh_bridge.py tests/test_wake_task_api.py
 ```
 
 插件测试覆盖宿主和浏览器类型检查、组件与依赖检查、官方浏览器构建、桥接及任务回归，以及真实官方加载器的隔离组合测试。组合测试使用独占临时数据目录、随机回环端口和本地模型替身，不访问真实模型供应方，也不读写生产任务；测试产物位于 `.local/build/dsh/bundles/voice-terminal-test`（隔离测试包），正式构建不包含测试专用依赖链接。回归需验证行为边界，不能只用字符串匹配代替执行测试，也不能用手工上下文组合替代真实加载器测试。加载器测试应覆盖唯一安装包、完整预设、浏览器模块唯一注册和组件卸载清理。
 
+修改执行审批时，覆盖[执行审批验收](#执行审批验收)中受改动影响的路径。
+
+修改独立预搜索时，按改动覆盖固定低强度、同卡继续／升级／重试、回收后会话恢复、已有卡片操作权限、合并提交与来源归档或搜索到期后断网收尾。修改后端契约时验证权威快照、语音读取入口和业务拒绝状态码传递。真实官方检索与语音现场按实际影响分别验收，记录使用的供应方及环境。
+
 修改安装、配置迁移或摘要规则时，另运行隔离安装检查：
 
 ```powershell
-python -X utf8 scripts/dsh-diagnose/plugin-install-smoke.py
+.\.local\runtimes\python\python.exe -B -X utf8 scripts/dsh-diagnose/plugin-install-smoke.py
 ```
 
 该检查使用当前解释器加载隔离测试夹具，验证受管补丁保留、生产宿主闭包及覆盖更新恢复；成功后自动回收夹具，不创建项目或环境副本。
 
+## 执行审批验收
+
+按[执行审批与异步挂起](../architecture/approvals.md)核对双渠道共用结算、跨轮与部分审批、相反决定竞争、重复提交、拒绝、取消、到期和容量上限。真实加载器组合覆盖多笔待批、独立步骤继续、获批后恢复原操作，以及沙箱与审计。
+
+按改动覆盖 Windows 与 WSL2 下实际启用的工具路径。验证获批前目标保持原状、获批后恢复对应动作并留下审计、被拒绝时保持原内容。语音路径覆盖被打断的审批播报、提前答复与完整重播后的逐项结算。分别记录语音模拟和实体麦克风、扬声器现场。
+
+用例入口见[后端审批测试](../../tests/test_dsh_approvals.py)、[桥接请求生命周期测试](../../integrations/dsh/voice-terminal/test/bridge/request-lifecycle.test.mjs)和[真实加载器夹具](../../integrations/dsh/voice-terminal/test/fixtures/loader-run.mjs)。
+
 ## Bridge 2.0 协议回归
 
-修改事件顺序、字段、错误码或 session（会话）生命周期时，同步更新 Web（网页端）类型、Product adapter（产品数据适配器）及对应回归。测试范围包括 `tests/test_dsh_bridge.py`、`tests/test_bridge_v2_information.py`、`tests/test_secondary_mailbox.py`、`tests/test_scheduler_staircase.py`、`tests/test_durable_shadow_mailbox.py` 和 `tests/test_shadow_agent_harness.py`；协议契约见[Bridge 2.0 可替换信息协议](../architecture/bridge-2.0-protocol.md)。
+修改事件顺序、字段、错误码或 session（会话）生命周期时，核对受影响的 Web（网页端）类型、Product adapter（产品数据适配器）及对应回归。候选入口包括 `tests/test_dsh_bridge.py`、`tests/test_bridge_v2_information.py`、`tests/test_secondary_mailbox.py`、`tests/test_scheduler_staircase.py`、`tests/test_durable_shadow_mailbox.py` 和 `tests/test_shadow_agent_harness.py`，按实际影响选取；协议契约见[Bridge 2.0 可替换信息协议](../architecture/bridge-2.0-protocol.md)。
 
 ## 专项性能基准
 
@@ -99,22 +150,20 @@ python -X utf8 scripts/dsh-diagnose/plugin-install-smoke.py
 
 ## 重建与核对
 
-通过应用内退出业务实例并关闭演示窗口，再执行：
+仅在需要本机覆盖与分发交付时执行。通过应用内退出目标业务实例并关闭相关演示窗口，再运行：
 
 ```powershell
 npm run desktop:deliver
 ./.local/Verify-Package.ps1
-./.local/runtimes/python/python.exe -B -X utf8 scripts/test-backend.py -q
-npm test
-npm run typecheck
-npm --prefix integrations/dsh/voice-terminal test
-./.local/runtimes/python/python.exe -B -X utf8 scripts/check-doc-links.py
-git diff --check
 ```
+
+行为回归按[影响范围](#按改动选择验证范围)选择，可在交付前完成；已经通过且输入未变化的检查不在覆盖后重复执行。普通源码或文档修订不要求覆盖本机程序。
 
 `npm run desktop:dist`（分发构建）按内容复用或构建正式包和安装器，不更新本机。需要同时更新本机并核对交付资产时使用 `npm run desktop:deliver`（同包交付），避免串行执行两个默认完整入口。安装器的 `delivery.json`（交付记录）与 `build-stamp.json`（构建戳）中的 `program_package_sha256`（内嵌程序包摘要）应与当前统一程序包一致；正常交付的 `qualification`（隔离验收开关）为 `false`（关闭）。完整入口及复用参数见[开发、构建与同包交付流程](../development/desktop-pipeline.md)。
 
 ## 用户测试顺序
+
+以下用于安装、覆盖更新和工作区迁移的完整验收。只改局部界面或业务时，选择对应场景，不执行无关安装、重装或迁移。
 
 1. 在本机正式程序检查现有设置、历史、组件管理、服务状态与正常退出；退出后使用 `npm run dev`（业务源码调试入口）检查相同工作区及组件路径。
 2. 在界面演示入口核对交互。演示使用隔离缓存，不操作正式用户数据。
@@ -124,7 +173,7 @@ git diff --check
 
 ## 完整启动验收
 
-使用：
+用于启动、输入所有权或语音事务发生变化后的完整链路检查。按改动选择下列项目；局部 UI 调整不以完整语音链路验收为前置步骤。入口：
 
 ```powershell
 npm run desktop:start
@@ -205,17 +254,14 @@ KWS 和尚未就绪的 ASR 提交新帧；服务就绪后按采样位置顺序�
 
 ## 独立应用生命周期验收
 
-在仓库根目录执行定向回归：
+修改宿主启动、能力恢复或退出时，按受影响职责从[区域与测试入口](#区域与测试入口)选择后端、前端或原生回归。例如仅改启动状态展示时：
 
 ```powershell
-.\.local\runtimes\python\python.exe -B -X utf8 scripts/test-backend.py -q tests/test_application_host.py tests/test_state.py tests/test_capability_recovery.py tests/test_listening_capability_gate.py tests/test_dsh_runtime.py tests/test_product_api.py tests/test_speaker_production.py tests/test_dsh_bridge.py tests/test_handoff.py tests/test_asr_worker.py tests/test_analysis_cancellation.py
-npm test
+npm run test --workspace @voice-terminal/frontend -- src/product/application-host.test.ts
 npm run typecheck
-npm run build
-git diff --check
 ```
 
-通过 `npm run desktop:publish`（覆盖发布）换入当前正式程序后，直接双击 `.local/VoiceTerminal.exe`（桌面启动程序），脱离 harness（运行支架）进行以下检查；独立交付包使用解压根目录同名入口。构建命令见[桌面应用说明](../guides/desktop-application.md)。使用真实业务运行环境和启用组件，故障注入只针对本次实例拥有的进程。
+需要成品生命周期验收时，通过 `npm run desktop:publish`（覆盖发布）换入当前正式程序，直接双击 `.local/VoiceTerminal.exe`（桌面启动程序），脱离 harness（运行支架）检查受影响场景；独立交付包使用解压根目录同名入口。构建命令见[桌面应用说明](../guides/desktop-application.md)。使用真实业务运行环境和启用组件，故障注入只针对本次实例拥有的进程。
 
 | 场景 | 验收条件 |
 | --- | --- |
@@ -227,11 +273,11 @@ git diff --check
 | 加载中与故障区分 | 切换本地合成模型等加载窗口内，组件显示“启动中”、主页按钮显示“组件启动中”并拦截开始会话，不出现全屏启动失败页；加载中点击开始会话会在加载完成后自动开始，用户主动停止则撤销该意图。单次健康检查抖动不判故障。 |
 | DSH（代理执行宿主）恢复 | 有限自动重启和手动恢复按既有上限工作，桥接与关联会话重新绑定；手动恢复重置自动重启计数。 |
 | 统一退出 | 正常运行、模型加载、恢复操作和自动重启等待期间均可退出；总退出预算 15 秒内回收组件并释放端口，强制结束宿主后也无受管子进程残留。 |
-| 窗口与页面生命周期 | 关闭主窗口隐藏到托盘，托盘恢复和重复启动唤回已有窗口；托盘创建失败时保留窗口。页面重载先读快照再接收实时更新；源码调试沿用产品窗口隐藏规则，样例关闭则回收其开发服务。 |
+| 窗口与页面生命周期 | 关闭主窗口进入悬浮模式，托盘恢复和重复启动唤回已有窗口；托盘创建失败时保留窗口。页面重载先读快照再接收实时更新；源码调试沿用产品窗口规则，样例关闭则回收其开发服务。 |
 | 便携环境与数据 | 最终压缩包在中文、空格目录及不同工作目录启动；停机搬迁后仍使用随包运行环境和独立用户数据，运行和退出后逐文件校验只读发布文件。无预装开发环境的干净设备、无显卡设备与目标系统需另外验收。 |
 | 开发兼容 | `-Dev`（开发模式）的热更新、宿主管理接口代理及 SSE（服务器推送事件）可用，开发服务归属被核对，样例不启动业务子进程。 |
 
-完成一次成品启动、运行页使用、退出和再次启动。该检查验证应用生命周期；麦克风、真实供应商请求、语音播报及长会话质量仍按本文其他现场门槛执行。测量、截图与日志留在本机诊断产物中，提交说明记录验证范围和结果。当前已完成的成品验证、内存测量解释及尚未完成的实机检查见[桌面实施验收记录](desktop-acceptance.md)，不能将开发机精简系统搜索路径验证表述为干净设备验收。
+成品生命周期验收完成一次启动、运行页使用、退出和再次启动。该检查证明应用生命周期边界；麦克风、真实供应商请求、语音播报及长会话质量按本次影响另选场景。测量、截图与日志留在本机诊断产物中，提交说明记录验证范围和结果。完整现场清单见[桌面现场验收](desktop-acceptance.md)，不能将开发机精简系统搜索路径验证表述为干净设备验收。
 
 ## 流式识别与空输入验收
 
@@ -252,13 +298,13 @@ npm run test --workspace @voice-terminal/frontend -- src/product/useProductAdapt
 
 现场检查 `SECONDARY_MAILBOX_ENQUEUED`（二等状态登记）、`SECONDARY_MAILBOX_CONSUMED`（二等版本消费）、`SECONDARY_MAILBOX_DISPATCHED`（二等评估派发）、`SHADOW_INFORMATION`（影子信息事件）、`SHADOW_INFORMATION_CONSUMED`（影子信息认领）与 `LLM_DISPATCHED`（模型请求派发）的数量和版本；确认进度不立即唤醒模型，重复正文不重新登记，普通请求消费后不会随后再触发二等请求。检查讲话和退避跳过后状态保留、暂停不补发、同一内容不从两个入口重复触发、最终检查优先且二等评估不重置静默期限。终态和激活失效应清理进度，每次激活仍只接受一个终态。
 
-声学信箱另外验证无转写场景：激活会话并启动静默窗口后，不提供任何 ASR（语音识别）文本，只输入可识别环境声音，确认每秒入箱，在有效四秒检查点发起一次二等推理；关闭影子代理仍须成立。再验证普通请求提前消费、讲话或忙碌跳过、最终静默优先以及声音入箱不重置期限。声学观察应出现在 `runtime.secondary_items`（通用二等条目）的声学类型数据中，不伪装为影子进度；情绪单标签持续更新不增加请求次数。回归入口为 `tests/test_audio_enhancements.py`（音频增强契约测试），实测见[音频增强验收记录](audio-enhancements-20261020.md)。
+声学信箱另外验证无转写场景：激活会话并启动静默窗口后，不提供任何 ASR（语音识别）文本，只输入可识别环境声音，确认每秒入箱，在有效四秒检查点发起一次二等推理；关闭影子代理仍须成立。再验证普通请求提前消费、讲话或忙碌跳过、最终静默优先以及声音入箱不重置期限。声学观察应出现在 `runtime.secondary_items`（通用二等条目）的声学类型数据中，不伪装为影子进度；情绪单标签持续更新不增加请求次数。回归入口为 `tests/test_audio_enhancements.py`（音频增强契约测试）。
 
-协议结构、会话迁移要求、本次自动化测试结果和隔离 HTTP（超文本传输协议）验收边界见 [Bridge 2.0 可替换信息协议](../architecture/bridge-2.0-protocol.md)。现场端到端验收从 `SessionRuntime.start_listening()`（启动 Voice 输入会话）进入；若要验证真实模型推理，必须在启动服务后观察实际模型请求和语音端决策，不能将请求消息构造测试视为模型实测。
+协议结构与会话迁移要求见 [Bridge 2.0 可替换信息协议](../architecture/bridge-2.0-protocol.md)。现场端到端验收从 `SessionRuntime.start_listening()`（启动 Voice 输入会话）进入；若要验证真实模型推理，必须在启动服务后观察实际模型请求和语音端决策，不能将请求消息构造测试视为模型实测。
 
 ## Shadow 验收
 
-必须确认：
+修改 Shadow（后台代理）的调度、会话或上下文边界时，选择受影响的行为确认：
 
 - 每个 session 只有一个 Shadow runner；相同 revision 幂等，运行中 wake 合并到最新 revision；
 - 当前 dispatch 的原始用户输入进入 Shadow snapshot；后续 delta 无损且按 revision 连续；
@@ -275,11 +321,11 @@ npm run test --workspace @voice-terminal/frontend -- src/product/useProductAdapt
 - 80% 上下文预算处换代失败时保留旧 trace，不终止主语音会话；
 - Observer 不接收原始 reasoning，不调用工具，不控制主语音。
 
-真实 provider 验收应从 `SessionRuntime.start_listening()` 进入，可以替换 ASR/TTS 的边界输入，但不得直接调用私有方法冒充端到端结果。至少覆盖查询中改口、补充筛选、clarification、长期多步工具循环、stop 后事件缓存和 reset 隔离。
+真实 provider（模型供应商）验收应从 `SessionRuntime.start_listening()` 进入，可以替换 ASR/TTS 的边界输入，但不得直接调用私有方法冒充端到端结果。按改动选择查询中改口、补充筛选、clarification（澄清）、长期多步工具循环、stop（停止）后事件缓存和 reset（重置）隔离。
 
 ## Product UI 验收
 
-真实验收使用桌面窗口，不能用外部浏览器加载产品页面替代。`npm run dev:ui`（桌面样例）提供固定场景及语音事件回放。分别在真实桌面和样例桌面往返执行：
+UI 验证范围及状态检查以[UI 验收与维护](../development/ui-standards.md#验收与后续维护)为准。隔离浏览器渲染可验证组件布局；涉及桌面窗口、导航或宿主集成时使用桌面窗口确认。`npm run dev:ui`（桌面样例）提供固定场景及语音事件回放。修改导航、页面保留或滚动边界时，在受影响的正式或样例入口往返执行：
 
 ```text
 工作台 → 设置 → 工作台 → 设置
@@ -304,7 +350,7 @@ Product UI 的会话排序只信任服务端 `conversation.append` / `conversati
 
 ## TTS 与音频生命周期
 
-修改 MiniMax Bidi、播放、flush、cancel、replacement 或 reset 时，至少覆盖：
+修改 MiniMax Bidi（双向语音接口）、播放、flush（刷新）、cancel（取消）、replacement（替换）或 reset（重置）时，从下列入口选取相关用例；仅修改其展示文案或样式不触发音频生命周期测试：
 
 ```powershell
 .\.local\runtimes\python\python.exe -B -X utf8 scripts/test-backend.py -q tests/test_minimax_tts.py tests/test_tts_features.py
@@ -333,16 +379,16 @@ Product UI 的会话排序只信任服务端 `conversation.append` / `conversati
 
 ## 变更质量要求
 
-跨模块删除或替换前必须回答：
+跨模块删除或替换前，核对以下实际受影响的边界，不要求为每次改动新增文档或独立审查清单：
 
 1. 被删除能力的新 owner 是谁？
 2. 哪个行为测试证明新 owner 已覆盖原边界？
 3. 旧配置或旧协议是明确失败，还是有兼容迁移？
-4. 是否同步更新 README、公共协议和当前已知问题？
+4. 哪些现行文档或开放问题因这次改动失实，需要同步更新？
 
 ### 语音控制入口回归
 
-修改 speak（新播报）、revision（尾巴修订）或 cancel（取消）时，回归
+修改 speak（新播报）、revision（尾巴修订）或 cancel（取消）的业务行为时，按受影响职责选取回归：
 tests/test_speak_revision.py（决策职责）、tests/test_speech_admission.py（提交确认）、
 tests/test_speech_continuation.py（真实播放器边界）、tests/test_speech_inference.py（推理冻结组合）、
 tests/test_speech_continuation_window.py（续写窗口、截图与后台回传）、
@@ -350,9 +396,11 @@ tests/test_v06_contracts.py（完整与流式契约）、tests/test_context_cach
 tests/test_json_schema_shadow.py（模型提示与结构契约），
 以及 apps/frontend/src/composables/useVoiceTerminal.test.ts（展示文本同步）。
 
-必须确认：排队、播放、设备输出尾音及结算期间拒绝新 speak（新播报）；忙碌请求在推理期间等到空闲也不能补执行；
+以下是语音控制的行为边界，按修改涉及的准入、修订、替换或推理准备选取用例；共享事务边界变化时再组合验证，单纯 UI 展示修改不执行整组后端回归。有效事务排队、播放期间拒绝新 speak（新播报）；已撤销旧事务的设备尾音及后台结算不阻止后继模型请求或新播报受理；忙碌请求在推理期间等到空闲也不能补执行；
 revision（尾巴修订）只能修改快照仍匹配的未提交尾巴，用户换轮不构成拒绝理由；发送中、会话或输出代次失效、版本过期及窗口关闭全部拒绝且不追加；
 cancel（取消）带文本会立即撤销旧输出代次并拒绝迟到 PCM（脉冲编码调制音频）。已起播的旧音按 300 毫秒从全振幅降至 30%、500 毫秒归零，600 毫秒设软件出口硬上限；后继音提前就绪时，旧音最多再用 30 毫秒淡出并在其后淡入新音 30 毫秒。明确停止或权限撤销立即清除过渡；降音量覆盖的文字记为传达不确定，旧结算不得覆盖后继状态。修订事件以权威全文替换展示，拒绝迟到版本。
+
+异步终态回归由 `tests/test_player_replacement.py`、`tests/test_media_playback_control.py`、`tests/test_device_remote_playback.py`、`tests/test_session_ledger.py` 和 `tests/test_v06_contracts.py` 覆盖：慢设备及慢磁盘不阻止同步停止/替换受理，普通插话保留 120 毫秒设备淡出；pending（待结算）与 unknown（未知）的传达证据只进请求尾部，后继前缀固定，迟到终态按原发生时间只追加一次且不改写同代次历史；输入成功与输出失败分别呈现。媒体终态还覆盖原身份、重复回执、五秒观察超时后迟到结算、重连恢复、单后台写入器及归档失败重试，真实落盘前不确认清理。主机合成下行完成使用精确采样事实，欠一采样或缺少输出 EOF（结束事实）时即使毫秒缓冲为零也不能结算完整。
 
 续写窗口回归还必须覆盖：用户换轮后的截图识别和普通后续发言，以及后台 `information`（影子信息）、`result`（后台结果）、
 `input_required`（需要用户输入）、`failed`（后台失败）、`durable`（持久语音事件）和 `system_check`（系统检查）
@@ -368,26 +416,3 @@ cancel（取消）带文本会立即撤销旧输出代次并拒绝迟到 PCM（�
 
 自动化入口为 `tests/test_continue_listening.py`（通用来源及倾听状态测试）。覆盖来源开放、作用域隔离、版本竞争、普通消费、余额封顶4、单条已投递标记、重复决策与重试、审计失败、输入停止恢复及最终静默结算。
 真实语音还需检查话题停顿、明确等待、明确结束、连续反馈和后台混合更新：模型可选择等待或自然回应，不要求固定调用或固定发问。确认不重复回答、不修改活动播报、不延长静默期限。自动化使用模型替身回放，不代表已完成现场语音验收。
-
-### 受管动态端口验收（2026-11-21）
-
-当前策略见[端口分配与发现](../guides/application-lifecycle.md#端口分配与发现)。本轮完成源码修复和自动化验证，尚未覆盖安装到本机正式程序，也未执行真实双机或安装包升级验收。没有改写用户配置或组件登记；发行日志在实际交付时按完整更新区间统一整理。
-
-受管宿主、界面、识别、分析、声纹和语音服务在监听时请求系统分配端口，保持原监听套接字并发布实际地址。设备网关、原生管理和文件服务通过当前工作区的正式端点目录交接，不依赖固定 18765、18768、18769。配对端口 18766、系统 SSH（安全外壳服务）有效端口及 mDNS（组播域名服务）的 5353/UDP（用户数据报协议）维持既有规则；同一窗口热恢复继续要求原实际地址。
-
-回归范围包括首选端口被占用、Windows（操作系统）访问拒绝后的动态回退、端口零值与实际地址区分、进程创建时间与监听归属、已建立连接的服务端归属、网关单独关闭但核心仍存活、旧启动代次和乱序端点版本、端点先于就绪状态交接、附属入口恢复、网关白名单以及旧客户端请求地址兼容。SSH（安全外壳）测试覆盖本机回环，不代表真实双机现场通过。
-
-验证结果按独立测试组记录，复测之间可能重叠，不累计为不重复用例总数：
-
-| 测试组 | 结果 |
-| --- | --- |
-| 后端相关专项 | 初轮 213 项通过；启动与端点末次复测 89 项通过；端口、诊断、代理宿主和网关复测 51 项通过 |
-| 原生端点目录 | 3 项通过，包含真实命名管道和实际 TCP（传输控制协议）监听、连接归属校验 |
-| 原生设备桥接 | 8 项通过 |
-| 桌面程序全量 | 最终 109 项通过 |
-| 前端入口及代理协议 | 16 项通过 |
-| 其他检查 | 前端类型、诊断脚本语法及版本差异检查通过 |
-
-后端沿用 `scripts/test-backend.py`（受管后端测试入口）。原生验证使用 `ssh-device,native-audio`（SSH 设备与原生音频）特性、`--locked`（锁定依赖）、静态 CRT（C 运行库）及现有本机编译缓存；测试以 `--test-threads=1`（单线程）执行。仅开启 SSH 设备特性的早期测试命令因既有原生编解码测试依赖而编译失败，按正式特性组合重跑后通过，没有删除测试或弱化断言。
-
-本机诊断日志位于 `.local/cache/reports/port-allocation`（受管端口验证报告目录），最终原生日志分别为 `native-endpoints-final.log`（端点目录）、`native-bridge-final.log`（设备桥接）与 `native-desktop-final.log`（桌面全量）。日志和构建产物不纳入源码提交。

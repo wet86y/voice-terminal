@@ -2,10 +2,48 @@ import asyncio
 from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
+import pytest
 
 from voice_terminal.controller.options import InputOptions
 from voice_terminal.controller.realtime_controller import RealtimeController
 from voice_terminal.controller.turn_workspace import AudioFrame, TurnWorkspace
+from voice_terminal.vad.barge_in import BargeInGate
+
+
+@pytest.mark.parametrize("reason, speaking, released", [
+    ("hard_silence", False, True), ("vad_end", False, True),
+    ("max_duration", True, False), ("hard_silence", True, False),
+])
+def test_finalization_releases_hold_only_on_known_silence(reason, speaking, released):
+    async def scenario():
+        controller = object.__new__(RealtimeController)
+        controller.workspace = TurnWorkspace("input")
+        controller._active_input = True
+        controller._speech_start_sample = 160 if speaking else None
+        controller._speech_end_sample = None if speaking else 320
+        controller._vad_speech_active = speaking
+        controller._sub_id = "isolated-asr"
+        controller._refine_task = None
+        controller._tts_hold_fallback_task = None
+        controller._tts_hold_fallback_generation = 0
+        controller._background = set()
+        controller._schedule_segment_refinements = lambda _ws: None
+        controller._queue_asr = lambda _chunk: None
+        controller._ensure_speaker_policy = lambda: None
+        controller.speaker_policy = SimpleNamespace(boundary=lambda *_args, **_kwargs: None)
+        controller._detail = lambda *_args, **_kwargs: asyncio.sleep(0)
+        controller._state_event = lambda *_args, **_kwargs: asyncio.sleep(0)
+        controller._complete = lambda *_args, **_kwargs: asyncio.sleep(0)
+        releases = []
+        controller.output = SimpleNamespace(playback_hold_active=True,
+            release_held=lambda **values: releases.append(values))
+        await controller._freeze(reason, AudioFrame(bytes(640), 320, 1.0))
+        await controller._completion_task
+        assert bool(releases) is released
+        if released:
+            assert releases == [{"reason": reason}]
+
+    asyncio.run(scenario())
 
 
 def test_legacy_candidate_configuration_still_loads_without_delaying_vad_end():
@@ -53,6 +91,7 @@ def test_vad_end_starts_one_check_without_candidate_wait_and_hard_silence_recove
         ]
         controller = object.__new__(RealtimeController)
         controller.options = InputOptions(smart_turn=True, candidate_ms=5000, hard_silence_ms=1400)
+        controller.barge_in_gate = BargeInGate()
         controller.analysis = Analysis()
         controller.workspace = TurnWorkspace("turn-a", started_at=1.0)
         controller.state = SimpleNamespace(listening=True, input_owner="asr")

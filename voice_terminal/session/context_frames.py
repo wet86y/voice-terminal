@@ -10,6 +10,7 @@ class ContextLane(StrEnum):
     """Explicit cache placement for every model-facing frame."""
 
     STATIC_INSTRUCTIONS = "static_instructions"
+    SUMMARY = "summary"  # SUMMARY（独立摘要层）：固定指令之后、干净历史之前。
     HISTORY = "history"
     REQUEST_TAIL = "request_tail"
 

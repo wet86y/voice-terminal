@@ -18,11 +18,11 @@ export const lanVersionSync = reactive({
 })
 function key(check: DeviceVersionCheck) { return `${check.host_id}/${check.local_version}/${check.remote_version}` }
 
-/** ensureLanVersion（业务通道前检查版本）：构建编号不参与判断。 */
+/** ensureLanVersion（业务准入）：复用原生层绑定的本体身份，显式版本检查仍真实读取。 */
 export async function ensureLanVersion(): Promise<boolean> {
   if (lanVersionSync.busy && !lanVersionSync.waitingRestart) return false
   let check: DeviceVersionCheck
-  try { check = await nativeDeviceApi.versionCheck() }
+  try { check = await nativeDeviceApi.versionCheck(true) }
   catch (error) {
     if (lanVersionSync.waitingRestart && Date.now() - lanVersionSync.waitingSince < 180000) return false
     if (lanVersionSync.waitingRestart) {

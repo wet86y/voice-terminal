@@ -119,7 +119,7 @@ def test_dsh_approval_requires_host_auth_and_rejects_stale_requests(runtime, mon
         payload = {"approval_id": "request-demo", "run_seq": 2, "decision": "rejected"}
         transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            endpoint = "/internal/application/dsh-approval"
+            endpoint = "/internal/application/approval"
             response = await client.post(endpoint, json=payload)
             assert response.status_code == 403
             session.decide_approval.assert_not_awaited()
@@ -165,16 +165,32 @@ def test_voice_approval_preferences_apply_without_rotating_the_episode(runtime, 
 
 
 def test_voice_approval_context_must_precede_user_answer_in_actual_conversation(runtime):
+    from types import SimpleNamespace
+    from voice_terminal.dsh.approvals import ApprovalBatch
+
+    runtime.state.listening = True
+    runtime.state.input_owner = "asr"
+    runtime.controller = SimpleNamespace(episode=SimpleNamespace(inputs={
+        "reply": {"text": "可以", "final": True},
+        "late-reply": {"text": "全部同意", "final": True},
+    }))
+    question = "同意创建目录吗？"
+    batch = ApprovalBatch("batch", (), question, runtime._approval_window(), 1, 1000.0)
     entries = runtime.history.conversation.entries
     entries.extend([
         {"seq": 1, "kind": "user_turn", "turn_id": "task", "text": "创建目录"},
-        {"seq": 2, "kind": "assistant_speech", "turn_id": "task", "text": "同意创建目录吗？", "delivery": {"status": "full"}},
+        {"seq": 2, "kind": "assistant_speech", "turn_id": "task", "text": question,
+         "delivery": {"status": "partial", "heard_text": "同意"}},
         {"seq": 3, "kind": "user_turn", "turn_id": "reply", "text": "可以"},
-        {"seq": 4, "kind": "assistant_speech", "turn_id": "reply", "text": "同意提权吗？", "delivery": {"status": "full"}},
+        {"seq": 4, "kind": "assistant_speech", "turn_id": "other", "text": question, "delivery": {"status": "full"}},
+        {"seq": 5, "kind": "user_turn", "turn_id": "late-reply", "text": "全部同意"},
     ])
-    assert runtime._approval_spoken_context("reply") == (2, "同意创建目录吗？")
-    assert runtime._approval_spoken_context("unknown") == (0, "")
-    assert runtime._approval_spoken_context() == (4, "同意提权吗？")
+    assert runtime._approval_evidence(batch, "reply") is None
+    assert runtime._approval_evidence(batch, "unknown") is None
+    evidence = runtime._approval_evidence(batch, "late-reply")
+    assert (evidence.speech_seq, evidence.input_seq, evidence.text) == (4, 5, "全部同意")
+    runtime.state.input_owner = "kws"
+    assert runtime._approval_evidence(batch, "late-reply") is None
 
 
 def test_wake_save_replaces_worker_while_listening_without_a_new_session(runtime):
@@ -331,10 +347,6 @@ def test_persona_save_waits_for_new_session_but_custom_instructions_refresh_same
         await request(runtime, "custom-instructions", {"custom_instructions": []})
         assert episode.custom_instructions == []
         assert "custom_instructions" not in runtime.shadow_context.environment_snapshot()
-        if episode._tokenizer_prewarm_task is not None:
-            await episode._tokenizer_prewarm_task
-            if next_episode._tokenizer_prewarm_task is not None:
-                await next_episode._tokenizer_prewarm_task
     asyncio.run(run())
 
 

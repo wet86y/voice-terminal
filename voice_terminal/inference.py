@@ -52,7 +52,8 @@ class InferenceRuntimeMixin:
             try:
                 await self.bus.publish(self.snapshot())
                 # 已派发请求及恢复继续使用原客户端；新的普通请求暂缓。
-                while episode and (getattr(episode, "_dispatch_starting", False) or getattr(episode, "_recovery_starting", False) or episode.active_request is not None or episode.recovery_queue
+                while episode and (getattr(episode, "_dispatch_starting", False) or getattr(episode, "_recovery_starting", False)
+                                   or getattr(episode, "_dispatch_task", None) is not None or episode.active_request is not None or episode.recovery_queue
                                    or "LLM_RETRY" in episode.pending):
                     if getattr(episode, "closed", False):
                         raise ValueError("会话已结束，请重新选择推理后端。")
@@ -66,9 +67,20 @@ class InferenceRuntimeMixin:
                         timeout_ms=next_config.timeout_ms, protocol_recovery_limit=next_config.protocol_recovery_limit,
                         transport_retry_limit=next_config.transport_retry_limit)
                     candidate.set_session_id(getattr(self.conversation, "conversation_id", None))
+                    configure_files = getattr(candidate, "configure_observation_files", None)
+                    file_root = getattr(self.llm, "_observation_file_root", None)
+                    if file_root is None:
+                        data_root = getattr(self, "_runtime_data_dir", None) or getattr(getattr(self, "paths", None), "data", None)
+                        file_root = data_root / "observations" if data_root is not None else None
+                    if callable(configure_files) and file_root is not None:
+                        configure_files(file_root,
+                            existing=getattr(self.llm, "_observation_files", None))
                     if persist:
                         self.product_settings.save_inference({"backend": backend})
                     old = self.llm
+                    observation = getattr(getattr(self, "history", None), "screen_observation", None)
+                    if observation is not None:
+                        observation.bind_provider(candidate)
                     if self.config.llm.model != "MiniMax-M3.1-Flash":
                         self._deepseek_reasoning_mode = self.reasoning_mode
                     self.reasoning_mode = "deep" if backend == "minimax" else getattr(self, "_deepseek_reasoning_mode", self.reasoning_mode)
@@ -85,6 +97,12 @@ class InferenceRuntimeMixin:
                     self.state.set_service("llm", "READY")
                     self._clear_service_error("llm")
                 if old:
+                    if episode and getattr(episode, "_compaction_provider", None) is old:
+                        from .agent.context_compaction import cancel_compaction
+                        await cancel_compaction(episode)
+                    if (getattr(old, "_observation_files", None) is not None
+                            and old._observation_files is getattr(self.llm, "_observation_files", None)):
+                        old._observation_files = None  # 周期管理器已移交新客户端，旧客户端只关闭自身连接。
                     try:
                         await old.close()
                     except Exception:
@@ -108,6 +126,11 @@ class InferenceRuntimeMixin:
         if self.llm:
             key = self._api_key(self.config.llm.api_key_env) or self.llm.api_key
             if self.llm.api_key != key:
+                observation = getattr(getattr(self, "history", None), "screen_observation", None)
+                if observation is not None:
+                    observation.invalidate()
+                # 旧管理器仍持有旧凭据的回收回调；新凭据建立独立附件作用域。
+                self.llm._observation_files = None
                 self.llm.api_key = key
         elif credentials.get(self.config.llm.api_key_env):
             await self.switch_inference("minimax" if self.config.llm.model == "MiniMax-M3.1-Flash" else "deepseek", persist=False)

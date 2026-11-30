@@ -276,7 +276,7 @@ def test_gate_requires_exact_asset_hash_and_enforces_total_content_budget(reposi
     assert any(row['path'] == '[staged]' for row in result['warnings'])
     assert not cli.check_index(repository, strict=True)['ok']
     git(repository, 'reset', '-q', 'HEAD')
-    asset = repository / 'config/resources/assets/audiocpp/voxcpm-patch.zip'
+    asset = repository / 'config/resources/assets/tokenizers/o200k_base.tiktoken'
     asset.parent.mkdir(parents=True)
     asset.write_bytes(b'wrong asset')
     git(repository, 'add', str(asset))

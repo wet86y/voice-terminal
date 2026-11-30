@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { onBeforeUnmount, ref } from 'vue'
 import UiButton from '../../interface/UiButton.vue'
 import type { FloatingDock } from '../../interface/floating/floating-window'
 import { locateNativeInvoker } from '../../runtime/desktop-preflight'
 import { useFloatingPreview, type PreviewVoice } from './preview-port'
+import type { FloatingNotifications } from '../../interface/floating/floating-display'
+import { NOTICE_DISPLAY_MS, NOTICE_FADE_MS } from '../../interface/notice'
 
 const { snapshot, error, run } = useFloatingPreview('attach')
 const voice = ref<PreviewVoice>('listening') // voice（模拟语音状态）。
@@ -15,6 +17,49 @@ const examples = {
 }
 const content = ref(examples.mixed) // content（固定版式图文正文）。
 const duration = ref<number | ''>(10) // duration（初始展示秒数）。
+let messageId = 0
+let noticeTimer: ReturnType<typeof setTimeout> | undefined
+
+function setNotifications(update: Partial<FloatingNotifications>, generation = snapshot.value?.generation) {
+  const state = snapshot.value
+  if (!state?.active || state.generation !== generation) return
+  return run({ kind: 'set_notifications', generation: state.generation, notifications: { ...state.notifications, ...update } })
+}
+
+async function ensureActive() {
+  return snapshot.value?.active || Boolean((await run({ kind: 'mode', enabled: true }))?.active)
+}
+
+async function previewApprovals() {
+  if (!await ensureActive()) return
+  const runSeq = snapshot.value?.revision ?? 0
+  await setNotifications({ approvals: [
+    { approvalId: 'preview-first', runSeq, text: '允许将会议纪要保存到工作区的「记录」文件夹吗？' },
+    { approvalId: 'preview-second', runSeq, text: '允许在已连接设备上打开项目资料窗口吗？' },
+  ], continuous: voice.value !== 'standby' })
+}
+
+async function previewNotice() {
+  if (!await ensureActive()) return
+  clearTimeout(noticeTimer)
+  const generation = snapshot.value?.generation
+  const message = { id: ++messageId, text: '已创建定时任务。', fading: false }
+  setNotifications({ message }, generation)
+  noticeTimer = setTimeout(() => {
+    setNotifications({ message: { ...message, fading: true } }, generation)
+    noticeTimer = setTimeout(() => setNotifications({ message: null }, generation), NOTICE_FADE_MS)
+  }, NOTICE_DISPLAY_MS)
+}
+
+async function previewCombined() {
+  if (!await ensureActive()) return
+  await run({ kind: 'voice', state: voice.value, caption: caption.value })
+  await run({ kind: 'show', content: examples.mixed, duration_seconds: 60 })
+  await previewApprovals()
+  await previewNotice()
+}
+
+onBeforeUnmount(() => clearTimeout(noticeTimer))
 
 async function enter() {
   if (await run({ kind: 'mode', enabled: true })) await run({ kind: 'voice', state: voice.value, caption: caption.value })
@@ -40,6 +85,17 @@ function chooseDock(event: Event) {
         <UiButton variant="quiet" @click="locateNativeInvoker()?.invoke('exit_application')">退出测试台</UiButton>
       </div>
     </header>
+
+    <section class="panel floating-preview-panel" aria-label="系统通知">
+      <h2>系统通知</h2>
+      <div class="floating-preview-actions">
+        <UiButton :disabled="!snapshot" @click="previewCombined">显示组合样例</UiButton>
+        <UiButton variant="quiet" :disabled="!snapshot" @click="previewApprovals">显示待批权限</UiButton>
+        <UiButton variant="quiet" :disabled="!snapshot" @click="previewNotice">显示定时任务提示</UiButton>
+        <UiButton variant="quiet" :disabled="!snapshot?.notifications.approvals.length" @click="setNotifications({ approvals: [] })">取消待批权限</UiButton>
+      </div>
+      <p class="floating-preview-notice">在卡片内逐项处理审批。定时任务提示停留 5 秒后淡出。</p>
+    </section>
 
     <section class="panel floating-preview-panel" aria-label="悬浮球与字幕">
       <h2>悬浮球与字幕</h2>
@@ -80,6 +136,7 @@ function chooseDock(event: Event) {
       </form>
       <p role="status" class="floating-preview-notice">{{ error || snapshot?.notice || ' ' }}</p>
     </section>
+
   </main>
 </template>
 

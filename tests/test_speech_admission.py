@@ -590,7 +590,7 @@ def test_controller_revision_confirms_boundary_and_emits_authoritative_text():
     asyncio.run(scenario())
 
 
-def test_tts_send_in_flight_closes_revision_window_until_commit():
+def test_tts_send_in_flight_locks_its_text_and_keeps_the_unsent_tail_rewritable():
     async def scenario():
         output, handle, tts, player = _output_harness("direct", 0)
         handle.finished = True
@@ -610,17 +610,18 @@ def test_tts_send_in_flight_closes_revision_window_until_commit():
         try:
             await asyncio.wait_for(entered.wait(), 2)
             assert handle.admission.sending
-            assert not handle.rewritable
+            assert handle.rewritable and handle.sent_chars == len("原句。")
             frozen = output.speak_snapshot
             assert await output.rewrite_unsent(
                 handle.identity, handle.turn_id, speech_id=handle.speech_id,
-                text="不能抢改", expected_generation=0,
-                expected_sent_chars=frozen["sent_chars"], expected_text=frozen["text"]) is None
+                text="新的尾巴。", expected_generation=0,
+                expected_sent_chars=frozen["sent_chars"], expected_text=frozen["text"]) is handle
+            assert handle.text == "原句。新的尾巴。" and not release.is_set()
             release.set()
             session.finish_requested.set()
             await asyncio.wait_for(task, 5)
-            assert session.sent == ["原句。"]
-            assert handle.admission.sent_chars == len("原句。")
+            assert session.sent == ["原句。", "新的尾巴。"]
+            assert handle.admission.sent_chars == len("原句。新的尾巴。")
             assert not handle.admission.sending
         finally:
             release.set()

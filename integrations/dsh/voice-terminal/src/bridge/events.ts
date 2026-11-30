@@ -12,6 +12,7 @@ import { clearActivationIfCurrent, createBridgeUserMessage } from './messages.js
 import { armRuntimeReminder, reassertContextAfterCompaction, stopRuntimeReminder } from './context.js'
 import { observerData, readSessionTelemetry } from './observer.js'
 import type { Binding, RuntimeActivity } from './contracts.js'
+import { ActivityOutbox } from './activity-outbox.js'
 
 const THINKING_FLUSH_MS = 60 // thinking flush interval（思考增量合并间隔）。
 const THINKING_DELTA_LIMIT = 1800 // delta limit（单次增量上限）：低于服务端协议限制并保留编码余量。
@@ -20,39 +21,31 @@ function queueCallback(
   binding: Binding,
   path: string,
   payload: Record<string, Json>,
-  activationId?: string,
-): Promise<Record<string, Json>> {
-  const request = binding.actionQueue.catch(() => undefined)
-    .then(async () => {
-      if (binding.state !== 'active' || binding.callbacks?.signal.aborted) return {} as Record<string, Json>
-      if (activationId && binding.activationId !== activationId
-        && binding.terminalActivationId !== activationId) return {} as Record<string, Json>
-      const attempts = payload.run_origin === 'schedule' ? 3 : 1
-      for (let attempt = 0; attempt < attempts; attempt += 1) {
-        try {
-          const response = await bindingCallback(binding, path, payload, AbortSignal.timeout(10000))
-          if (payload.run_origin === 'schedule' && !isDelivered(response)) throw new Error('scheduled activation rejected（定时激活未获确认）')
-          return response
-        } catch (error) {
-          if (attempt + 1 === attempts || binding.callbacks?.signal.aborted
-            || binding.state !== 'active' || binding.activationId !== activationId) throw error
-          await new Promise(resolve => setTimeout(resolve, 250))
-        }
-      }
-      throw new Error('scheduled activation unavailable（定时激活不可用）')
-    })
-  binding.actionQueue = request.then(() => undefined, () => undefined)
-  return request
+): Promise<void> {
+  if (binding.state !== 'active' || binding.callbacks?.signal.aborted) return Promise.resolve()
+  if (!binding.activityOutbox || binding.activityOutbox.stopped) binding.activityOutbox = new ActivityOutbox(binding)
+  binding.activityOutbox.enqueue(path, payload)
+  return Promise.resolve()
 }
 
-function queueActivityCallback(binding: Binding, activationId: string, payload: Record<string, Json>): Promise<Record<string, Json>> {
+function queueActivityCallback(binding: Binding, activationId: string, payload: Record<string, Json>): Promise<void> {
   const actionSeq = ++binding.actionSeq
   return queueCallback(binding, '/api/internal/dsh-bridge/shadow.activity', {
     request_id: randomUUID(), voice_session_id: binding.voiceSessionId,
     dsh_session_id: binding.dshSessionId, epoch: binding.epoch,
     context_revision: binding.revision, activation_id: activationId,
-    action_seq: actionSeq, ...payload,
-  }, activationId || undefined)
+    action_seq: actionSeq, ...(binding.activationOrigin === 'schedule' ? { run_origin: 'schedule' } : {}), ...payload,
+  })
+}
+
+/** 审批是正式业务，直接发送并保留真实回执，不排在展示活动之后。 */
+export function sendApprovalActivity(binding: Binding, activationId: string,
+  activity: Extract<RuntimeActivity, { stream: 'approval' }>, signal?: AbortSignal): Promise<Record<string, Json>> {
+  return bindingCallback(binding, '/api/internal/dsh-bridge/shadow.activity', {
+    request_id: randomUUID(), voice_session_id: binding.voiceSessionId, dsh_session_id: binding.dshSessionId,
+    epoch: binding.epoch, context_revision: binding.revision, activation_id: activationId,
+    action_seq: ++binding.actionSeq, activity,
+  }, signal)
 }
 
 export function sendRuntimeActivity(binding: Binding, activationId: string, activity: RuntimeActivity): void {
@@ -110,6 +103,7 @@ function finishThinking(binding: Binding, attemptId: string): void {
  * @param binding - Bound root Agent（已绑定根代理）。
  */
 export function stopRuntimeActivity(binding: Binding): void {
+  binding.approvalJobs?.cancel()
   for (const pending of binding.pendingApprovals?.values() ?? []) pending.settle('cancelled')
   binding.pendingApprovals?.clear()
   binding.toolArguments?.clear()
@@ -121,6 +115,8 @@ export function stopRuntimeActivity(binding: Binding): void {
   binding.currentThinkingVisible = undefined
   binding.currentThinkingAttemptId = undefined
   binding.currentThinkingActivationId = undefined
+  binding.activityOutbox?.stop()
+  binding.activityOutbox = undefined
 }
 
 function onAssistantStream(binding: Binding, frame: AssistantStreamFrame): void {
@@ -222,12 +218,14 @@ export function registerSessionEvents(ctx: Context, bindings: Map<string, Bindin
       binding.committedSteps += 1
       void queueActivityCallback(binding, binding.activationId ?? binding.terminalActivationId ?? '', {
         trace_revision: binding.traceRevision, committed_steps: binding.committedSteps,
-        telemetry: readSessionTelemetry(binding, ctx.get('tokenMeter')),
+        telemetry: readSessionTelemetry(binding, ctx.get('sessionProjections')),
         state: binding.agentState,
       }).catch(() => undefined)
     }
-    if (type === 'turn/end' && binding.activationId) {
-      if (!binding.protocolRecoveryAttempted) {
+    if (type === 'turn/end' && binding.activationId && !binding.approvalJobs?.active) {
+      const reason = record(data.reason)
+      const executionError = reason.kind === 'error' ? record(reason.error) : undefined
+      if (executionError === undefined && !binding.protocolRecoveryAttempted) {
         binding.protocolRecoveryAttempted = true
         // turn/end is published while Session.append() still rejects reentrant
         // durable inbox writes.  Arm the recovery here, then enqueue it from the
@@ -244,8 +242,10 @@ export function registerSessionEvents(ctx: Context, bindings: Map<string, Bindin
             activation_id: activationId,
             event: {
               type: 'failed',
-              message: 'DSH Shadow protocol failed to settle after one recovery turn.',
-              code: 'missing_terminal_tool',
+              message: executionError === undefined
+                ? 'DSH 后台在一次协议恢复后仍未调用结束回合工具。'
+                : redactSensitive(`DSH 后台执行失败：${String(executionError.message ?? '未知执行错误')}`).slice(0, 1200),
+              code: executionError === undefined ? 'missing_terminal_tool' : 'agent_execution_error',
               infrastructure: true,
             },
           })
@@ -272,10 +272,9 @@ export function registerSessionEvents(ctx: Context, bindings: Map<string, Bindin
       binding.protocolRecoveryAttempted = false
       binding.protocolRecoveryPending = false
       armRuntimeReminder(binding)
-      binding.activationReady = queueActivityCallback(binding, binding.activationId, {
+      void queueActivityCallback(binding, binding.activationId, {
         run_origin: 'schedule', state: 'running',
       })
-      void binding.activationReady.catch(() => undefined) // 拒绝结果保留给控制工具读取。
     }
     const revision = binding?.queuedMessages?.get(String(message?.id ?? ''))
     if (revision === undefined) return
@@ -313,10 +312,10 @@ export function registerSessionEvents(ctx: Context, bindings: Map<string, Bindin
     const callbackActivationId = binding.activationId ?? binding.terminalActivationId ?? ''
     void queueActivityCallback(binding, callbackActivationId, {
       trace_revision: binding.traceRevision, claimed_revision: binding.claimedRevision ?? 0,
-      telemetry: readSessionTelemetry(binding, ctx.get('tokenMeter')),
-      state: protocolRecovery ? 'running' : String(status ?? ''),
+      telemetry: readSessionTelemetry(binding, ctx.get('sessionProjections')),
+      state: protocolRecovery || binding.approvalJobs?.active ? 'running' : String(status ?? ''),
     }).catch(() => undefined)
-    void bindingCallback(binding, '/api/internal/dsh-bridge/mainline.activity', {
+    void queueCallback(binding, '/api/internal/dsh-bridge/mainline.activity', {
       dsh_session_id: binding.dshSessionId, epoch: binding.epoch,
       state: String(status ?? ''),
     }).catch(() => undefined)

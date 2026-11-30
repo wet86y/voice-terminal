@@ -532,6 +532,7 @@ fn activate(
                     (Some("python"), Some("runtimes/python"))
                         | (Some("models"), Some("models"))
                         | (Some("dsh"), Some("runtimes/dsh"))
+                        | (Some("node"), Some("runtimes/node"))
                         | (Some("webview2"), Some("runtimes/webview2"))
                 ))
                 .collect::<Vec<_>>());
@@ -1137,8 +1138,8 @@ mod tests {
             &mut |_, _, _| {},
         )
     }
-    fn package_with_tts(build: &str, speaker: bool, invalid_patch: bool) -> Vec<u8> {
-        // 微型原生组件覆盖真实安装事务，无网络、无需完整模型或显卡。
+    fn package_with_retired_component_fixture(build: &str, speaker: bool, invalid_patch: bool) -> Vec<u8> {
+        // 退役目录仅作现用数据保护夹具；程序覆盖不得重新安装或执行该组件。
         let bytes = package_options(build, false, if speaker { Some(false) } else { None });
         let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
         let mut entries = std::collections::BTreeMap::<String, Vec<u8>>::new();
@@ -1407,121 +1408,6 @@ mod tests {
         assert!(crate::resources::recover(&context).is_err());
         assert_eq!(fs::read(unknown).unwrap(), b"keep");
         assert!(journal.is_file());
-        fs::remove_dir_all(root).unwrap();
-    }
-    #[test]
-    fn body_tts_upgrade_is_offline_and_can_follow_speaker_migration() {
-        for legacy in [false, true] {
-            for speaker in [false, true] {
-                let root = fixture();
-                run(&package("old", false), &root).unwrap();
-                old_tts(&root, legacy);
-                if speaker {
-                    legacy_speaker(&root);
-                }
-                run(&package_with_tts("new", speaker, false), &root).unwrap();
-                if speaker {
-                    migrate(&root, "campplus-zh-cn-common").unwrap();
-                }
-                for _ in 0..2 {
-                    migrate(&root, "tts-audiocpp-runtime").unwrap();
-                    assert_eq!(
-                        fs::read(root.join("models/audiocpp/runtime/cuda/audiocpp_server.exe"))
-                            .unwrap(),
-                        b"new-native"
-                    );
-                    assert_eq!(
-                        fs::read(root.join("models/audiocpp/runtime/cuda/base.dll")).unwrap(),
-                        b"base"
-                    );
-                    assert_eq!(
-                        crate::resources::read_model_receipt(&root.join("models/audiocpp/runtime"))
-                            .unwrap()
-                            .1
-                            .as_deref(),
-                        Some("fixed")
-                    );
-                    assert_eq!(
-                        fs::read(root.join("models/audiocpp/tts/model.gguf")).unwrap(),
-                        b"preserved-weight"
-                    );
-                    assert_eq!(
-                        fs::read(root.join("data/tts/voices/voice.json")).unwrap(),
-                        b"preserved-voice"
-                    );
-                    workspace::verify_tree(&root.join("models"), "manifest.json").unwrap();
-                }
-                assert!(!root
-                    .join("tmp/resource-downloads/tts-audiocpp-runtime/unpacked/binary")
-                    .exists());
-                fs::remove_dir_all(root).unwrap();
-            }
-        }
-    }
-    #[test]
-    fn body_tts_repairs_bad_receipt_but_never_downloads_for_failed_offline_migration() {
-        for invalid_patch in [false, true] {
-            for invalid_base in [false, true] {
-                let root = fixture();
-                run(&package("old", false), &root).unwrap();
-                old_tts(&root, false);
-                fs::write(
-                    root.join("models/audiocpp/runtime/resource-install.json"),
-                    b"invalid",
-                )
-                .unwrap();
-                if invalid_base {
-                    fs::write(root.join("models/audiocpp/runtime/cuda/base.dll"), b"bad!").unwrap();
-                }
-                let before = fs::read(root.join("models/manifest.json")).unwrap();
-                run(&package_with_tts("new", false, invalid_patch), &root).unwrap();
-                let result = migrate(&root, "tts-audiocpp-runtime");
-                if invalid_patch || invalid_base {
-                    assert!(result.is_err());
-                    assert_eq!(
-                        fs::read(root.join("models/audiocpp/runtime/cuda/audiocpp_server.exe"))
-                            .unwrap(),
-                        b"old-native"
-                    );
-                    assert_eq!(fs::read(root.join("models/manifest.json")).unwrap(), before);
-                } else {
-                    result.unwrap();
-                    assert_eq!(
-                        crate::resources::read_model_receipt(&root.join("models/audiocpp/runtime"))
-                            .unwrap()
-                            .1
-                            .as_deref(),
-                        Some("fixed")
-                    );
-                }
-                assert_eq!(fs::read(root.join("app/business.py")).unwrap(), b"new");
-                fs::remove_dir_all(root).unwrap();
-            }
-        }
-    }
-    #[cfg(windows)]
-    #[test]
-    fn body_tts_manifest_failure_rolls_back_component_and_keeps_updated_program() {
-        use std::os::windows::fs::OpenOptionsExt;
-        let root = fixture();
-        run(&package("old", false), &root).unwrap();
-        old_tts(&root, false);
-        run(&package_with_tts("new", false, false), &root).unwrap();
-        let before = fs::read(root.join("models/manifest.json")).unwrap();
-        let held = fs::OpenOptions::new()
-            .read(true)
-            .share_mode(1)
-            .open(root.join("models/manifest.json"))
-            .unwrap();
-        assert!(migrate(&root, "tts-audiocpp-runtime").is_err());
-        drop(held);
-        assert_eq!(fs::read(root.join("models/manifest.json")).unwrap(), before);
-        assert_eq!(
-            fs::read(root.join("models/audiocpp/runtime/cuda/audiocpp_server.exe")).unwrap(),
-            b"old-native"
-        );
-        assert_eq!(fs::read(root.join("app/business.py")).unwrap(), b"new");
-        assert!(!root.join("tmp/native-install.json").exists());
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
@@ -1899,7 +1785,7 @@ mod tests {
                     .iter()
                     .map(|path| fs::read(path).unwrap())
                     .collect::<Vec<_>>();
-                let payload = package_with_tts("new", true, false);
+                let payload = package_with_retired_component_fixture("new", true, false);
                 for _ in 0..2 {
                     run(&payload, &root).unwrap();
                     for (path, bytes) in paths.iter().zip(&before) {
@@ -1925,7 +1811,7 @@ mod tests {
         let root = fixture();
         run(&package("old", false), &root).unwrap();
         old_tts(&root, false);
-        run(&package_with_tts("new", false, true), &root).unwrap();
+        run(&package_with_retired_component_fixture("new", false, true), &root).unwrap();
         assert_eq!(fs::read(root.join("app/business.py")).unwrap(), b"new");
         assert_eq!(
             fs::read(root.join("models/audiocpp/runtime/cuda/audiocpp_server.exe")).unwrap(),
@@ -1946,7 +1832,7 @@ mod tests {
             .share_mode(0)
             .open(root.join("data/speaker/probe.npy"))
             .unwrap();
-        run(&package_with_tts("new", true, false), &root).unwrap();
+        run(&package_with_retired_component_fixture("new", true, false), &root).unwrap();
         drop(held);
         assert_eq!(fs::read(root.join("app/business.py")).unwrap(), b"new");
         assert_eq!(

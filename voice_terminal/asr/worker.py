@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .protocol import asr_result, decode_audio_chunk
+from .protocol import OBSERVATION_SEGMENT_MAX_BYTES, asr_result, decode_audio_chunk
 from ..compute import process_memory_bytes, hardware_status
 from ..resources import registry, model_load_footprint
 from ..tensor_runtime import cuda_tensor_loaded
@@ -27,6 +27,16 @@ class AsrInferenceResult:
     emitted: bool
     latency: dict[str, float | int] | None = None  # latency（本次识别分段耗时，毫秒）。
     segments: list[dict] | None = None # 新增识别正文及来源采样范围。
+
+
+@dataclass(frozen=True)
+class ObservationInference:
+    """单个后台转写任务及其连接所有权。"""
+
+    connection: Any
+    request_id: str
+    route: str
+    task: asyncio.Task
 
 
 class AsrWorkerEngine:
@@ -50,6 +60,8 @@ class AsrWorkerEngine:
         self.offline = DualPassLane(offline_model_dir) if offline_model_dir is not None else None
         self.dual_pass_enabled = dual_pass_enabled
         self._configuration_lock = asyncio.Lock()  # configuration_lock（离线及设备切换互斥）。
+        self.observation_inference: ObservationInference | None = None
+        self.pending_user_refinements = 0  # pending_user_refinements（已派发或排队的用户离线精修数）。
         # device（请求设备）：auto/cpu/cuda；self.device（实际设备）由加载结果决定。
         self.requested_device = device
         self.device = "cpu"
@@ -472,6 +484,34 @@ class AsrWorkerEngine:
         return {**result, "complete": True, "route": route, "fallback_reason": fallback}
 
 
+    def observation_route(self, *, allow_streaming: bool) -> str | None:
+        """用户工作无积压时派发一个程序音段；切换中保留原始音频。"""
+        if (self.observation_inference is not None or self.pending_user_refinements
+                or self._configuration_lock.locked() or self._inference_lock.locked()
+                or not self.model_loaded):
+            return None
+        if self.dual_pass_enabled:
+            return "offline" if self.offline is not None and self.offline.status()["status"] == "READY" else None
+        return "streaming" if allow_streaming and not self._pending_audio_by_turn else None
+
+    async def transcribe_observation(self, turn_id: str, pcm: bytes, route: str) -> dict:
+        """同一模型完成程序音闭段，保持程序音身份并跳过用户热词。"""
+        if route == "offline":
+            result = await self.offline.infer(pcm, purpose="observation")
+            if result is None:
+                return {"status": "deferred"}
+            return {"status": "complete", "text": result["text"], "route": route}
+        try:
+            for start in range(0, len(pcm), self.chunk_stride_bytes):
+                await self.infer(turn_id, pcm[start:start + self.chunk_stride_bytes], False)
+                await asyncio.sleep(0)
+            result = await self.infer(turn_id, b"", True)
+            return {"status": "complete", "text": result.text, "route": route}
+        finally:
+            if turn_id in self._pending_audio_by_turn:
+                await self.clear_turn(turn_id)
+
+
 async def handle_asr_connection(websocket: Any, engine: AsrWorkerEngine) -> None:
     owned_turns: set[str] = set()
     send_lock = asyncio.Lock()
@@ -513,10 +553,38 @@ async def handle_asr_connection(websocket: Any, engine: AsrWorkerEngine) -> None
         except Exception as exc:
             await send({"type": "error", "request_id": message.get("request_id"), "message": str(exc)})
 
+    async def respond_observation(job: ObservationInference):
+        try:
+            try:
+                result = await job.task
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling():
+                    raise
+                result = {"status": "deferred"}
+            await send({"type": "health", "request_id": job.request_id, "result": result})
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await send({"type": "error", "request_id": job.request_id, "message": str(exc)})
+        finally:
+            if engine.observation_inference is job:
+                engine.observation_inference = None
+
+    def cancel_observation(*, streaming_only=False, owned_request=None):
+        job = getattr(engine, "observation_inference", None)
+        if (job is not None and (not streaming_only or job.route == "streaming")
+                and (owned_request is None or (job.connection is websocket and job.request_id == owned_request))
+                and not job.task.done() and not job.task.cancelling()):
+            job.task.cancel()
+
     def background(coroutine):
         task = asyncio.create_task(coroutine)
         refinements.add(task)
         task.add_done_callback(refinements.discard)
+        return task
+
+    def user_refinement_done(_task):
+        engine.pending_user_refinements -= 1
 
     async def configure_dual(message):
         async with engine._configuration_lock:
@@ -524,6 +592,7 @@ async def handle_asr_connection(websocket: Any, engine: AsrWorkerEngine) -> None
                 raise ValueError("双路设置无效或离线模型目录未配置")
             if message["dual_pass"] and not engine.model_loaded:
                 raise ValueError("主识别模型尚未就绪，无法确定双路实际设备")
+            cancel_observation()
             await engine.offline.configure(message["dual_pass"], engine.device, strict=True)
             engine.dual_pass_enabled = message["dual_pass"]
             return {"status": "READY", "model_loaded": engine.model_loaded,
@@ -558,6 +627,30 @@ async def handle_asr_connection(websocket: Any, engine: AsrWorkerEngine) -> None
                             return {"result": await engine.transcribe_reference(chunk.turn_id, chunk.pcm)}
                     background(respond(message, transcribe))
                     continue
+                if message_type == "observation.transcribe":
+                    request_id = message.get("request_id")
+                    allowed = message.get("allow_streaming")
+                    if (not isinstance(request_id, str) or len(request_id) != 32
+                            or any(char not in "0123456789abcdef" for char in request_id)
+                            or type(allowed) is not bool or message.get("turn_id") != f"observation/{request_id}"):
+                        raise ValueError("程序音识别请求身份或空闲许可无效")
+                    chunk = decode_audio_chunk(message)
+                    if not 0 < len(chunk.pcm) <= OBSERVATION_SEGMENT_MAX_BYTES or len(chunk.pcm) % 2:
+                        raise ValueError("程序音片段必须为不超过三秒的单声道采样")
+                    route = engine.observation_route(allow_streaming=allowed)
+                    if route is None:
+                        await send({"type": "health", "request_id": request_id, "result": {"status": "deferred"}})
+                    else:
+                        task = asyncio.create_task(engine.transcribe_observation(chunk.turn_id, chunk.pcm, route))
+                        job = ObservationInference(websocket, request_id, route, task)
+                        engine.observation_inference = job
+                        background(respond_observation(job))
+                    continue
+                if message_type == "observation.cancel":
+                    request_id = message.get("request_id")
+                    if isinstance(request_id, str):
+                        cancel_observation(owned_request=request_id)
+                    continue
                 if message_type == "enhancements.configure":
                     background(respond(message, lambda message=message: configure_dual(message)))
                     continue
@@ -568,6 +661,7 @@ async def handle_asr_connection(websocket: Any, engine: AsrWorkerEngine) -> None
                         allow_cuda_fallback = message.get("allow_cuda_fallback", False)  # allow_cuda_fallback（回滚 GPU 偏好标记）。
                         if device not in {"auto", "cpu", "cuda"} or type(allow_cuda_fallback) is not bool:
                             raise ValueError("device（目标设备模式）或 allow_cuda_fallback（GPU 回滚标记）无效")
+                        cancel_observation()
                         status = await engine.configure_device(device, allow_cuda_fallback=allow_cuda_fallback)
                         await send({"type": "health", "request_id": request_id, "status": "READY",
                                     "model_loaded": engine.model_loaded,  # model_loaded（模型是否已加载）。
@@ -594,7 +688,8 @@ async def handle_asr_connection(websocket: Any, engine: AsrWorkerEngine) -> None
                         continue
                     completed_segments.add(key)
                     if engine.offline is not None and engine.offline.enabled:
-                        background(refine_segment(message, chunk.pcm))
+                        engine.pending_user_refinements += 1
+                        background(refine_segment(message, chunk.pcm)).add_done_callback(user_refinement_done)
                     continue
                 if message_type == "health":
                     request_id = message.get("request_id")
@@ -645,7 +740,7 @@ async def handle_asr_connection(websocket: Any, engine: AsrWorkerEngine) -> None
                     continue
                 if message_type == "turn.finish":
                     turn_id = message.get("turn_id")
-                    if isinstance(turn_id, str):
+                    if isinstance(turn_id, str) and not turn_id.startswith("observation/"):
                         await engine.clear_turn(turn_id)
                         completed_segments.difference_update(tuple(key for key in completed_segments if key[0] == turn_id))
                         owned_turns.discard(turn_id)
@@ -654,6 +749,9 @@ async def handle_asr_connection(websocket: Any, engine: AsrWorkerEngine) -> None
                 if message_type != "audio.chunk":
                     raise ValueError(f"不支持的 ASR 消息类型：{message_type}")
                 chunk = decode_audio_chunk(message)
+                if chunk.turn_id.startswith("observation/"):
+                    raise ValueError("用户语音不能复用程序音识别身份")
+                cancel_observation(streaming_only=True)
                 received_at = time.monotonic_ns()
                 queue_wait_ms = None  # queue_wait_ms（本机传输及此前音频积压耗时，毫秒）。
                 if chunk.sent_at_monotonic_ns is not None:
@@ -712,10 +810,17 @@ async def handle_asr_connection(websocket: Any, engine: AsrWorkerEngine) -> None
                     error_payload["request_id"] = message["request_id"]
                 await send(error_payload)
     finally:
+        job = getattr(engine, "observation_inference", None)
+        if job is not None and job.connection is websocket:
+            cancel_observation(owned_request=job.request_id)
         remaining = tuple(refinements)
         for task in remaining:
             task.cancel()
         await asyncio.gather(*remaining, return_exceptions=True)
+        if job is not None and job.connection is websocket:
+            await asyncio.gather(job.task, return_exceptions=True)
+            if engine.observation_inference is job:
+                engine.observation_inference = None
         for turn_id in owned_turns:
             await engine.clear_turn(turn_id)
         logger.debug("asr.worker.connection_closed peer=%s", peer)

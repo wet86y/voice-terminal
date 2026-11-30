@@ -379,7 +379,7 @@ def onnx_model_cuda_probe(name: str, path: Path) -> dict:
             inputs = session.get_inputs()
             if len(inputs) != 1 or inputs[0].type != "tensor(float)" or len(inputs[0].shape) != 3:
                 raise ValueError("模型输入格式未通过检查")
-            # SmartTurn（结束判断）使用八秒特征；WeSpeaker（声纹识别）使用完整特征帧。
+            # SmartTurn（结束判断）使用八秒特征，保留通用动态轴的默认视图。
             defaults = (1, 80, 800) if name == "smart_turn" else (1, 160, 80)
             shape = [axis if isinstance(axis, int) and axis > 0 else defaults[index] for index, axis in enumerate(inputs[0].shape)]
             result = session.run(None, {inputs[0].name: np.zeros(shape, dtype=np.float32)})

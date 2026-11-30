@@ -11,6 +11,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import pytest
+
 from voice_terminal.agent.episode import AgentEpisodeRuntime
 from voice_terminal.controller.episode_controller import EpisodeController
 from voice_terminal.controller.realtime_controller import RealtimeController
@@ -21,7 +23,8 @@ from voice_terminal.config import AppConfig, PersonaConfig
 from voice_terminal.core.state import RuntimeState
 from voice_terminal.speaker.client import SpeakerWorkerError
 from voice_terminal.server.websocket import SessionRuntime
-from voice_terminal.vad.barge_in import BargeInGate
+from voice_terminal.vad.barge_in import BargeInDecision, BargeInGate
+from voice_terminal.vad.detector import VadActivity, VadBoundary
 
 
 def _snapshot(identity, *, start=0, end=32_000, completed_at=None):
@@ -128,6 +131,40 @@ def test_disabling_speaker_clears_its_previous_startup_error_only(tmp_path):
         assert runtime.state.services["speaker"] == "DISABLED"
         assert runtime.startup_errors == ["asr: 识别组件故障"]
         assert "工作进程已退出" not in str(runtime.speaker_status()["last_error"])
+    asyncio.run(scenario())
+
+
+def test_enabling_observe_without_owner_profile_initializes_the_existing_worker(tmp_path):
+    async def scenario():
+        runtime = SessionRuntime(AppConfig(model_dir=tmp_path / "models",
+            persona=PersonaConfig(directory=tmp_path / "persona")), runtime_data_dir=tmp_path / ".local")
+        assert not runtime.speaker_profile.available
+        client = SimpleNamespace(connected=True, degraded=False, last_error=None)
+        async def initialize_worker():
+            runtime.speaker = client
+            runtime._speaker_warmed = True
+            runtime.state.set_service("speaker", "READY")
+            return True
+        with patch.object(runtime, "ensure_speaker_worker", new=AsyncMock(side_effect=initialize_worker)) as start:
+            applied = await runtime.set_speaker_settings({"mode":"observe", "owner_only_barge_in":False})
+        start.assert_awaited_once()
+        assert applied["mode"] == "observe"
+        assert runtime.speaker is client and runtime.state.services["speaker"] == "READY"
+        assert not runtime.speaker_profile.available
+        assert runtime.speaker_status()["filter_allowed"] is False
+        assert applied["owner_only_barge_in_effective"] is False
+    asyncio.run(scenario())
+
+
+def test_filter_still_rejects_a_missing_owner_profile_before_worker_admission(tmp_path):
+    async def scenario():
+        runtime = SessionRuntime(AppConfig(model_dir=tmp_path / "models",
+            persona=PersonaConfig(directory=tmp_path / "persona")), runtime_data_dir=tmp_path / ".local")
+        with patch.object(runtime, "ensure_speaker_worker", new=AsyncMock()) as start:
+            with pytest.raises(ValueError, match="未注册声纹"):
+                await runtime.set_speaker_settings({"mode":"filter", "owner_only_barge_in":False})
+        start.assert_not_awaited()
+        assert runtime.config.speaker.mode == "off" and not runtime.speaker_profile.available
     asyncio.run(scenario())
 
 
@@ -407,7 +444,6 @@ def test_owner_barge_requires_current_candidate_owner_before_stop():
         controller.turns = SimpleNamespace(invalidate=lambda: calls.append("invalidate"))
         controller.player = object()
         controller._barge_in_protected_available = lambda: True
-        controller._stop_playback_snapshot = lambda _key: (calls.append("stop"), object())[1]
         async def state_event(*_args, **_kwargs):
             calls.append("state")
         async def speech_activity(*_args, **_kwargs):
@@ -432,14 +468,14 @@ def test_owner_barge_requires_current_candidate_owner_before_stop():
             activity, SimpleNamespace(start_sample=0, end_sample=16_000, captured_at=1.0),
             handle, progress, decision,
         )
-        assert "stop" not in calls
+        assert "speech" not in calls
         controller._speaker_snapshot = _snapshot(RollingSpeakerIdentity.NON_OWNER)
         controller._speaker_snapshot_barge_id = controller._owner_barge_candidate_id
         await controller._observe_owner_barge(
             activity, SimpleNamespace(start_sample=16_000, end_sample=32_000, captured_at=2.0),
             handle, progress, decision,
         )
-        assert "stop" not in calls
+        assert "speech" not in calls
         assert controller._owner_barge_expired
         # A new candidate can begin after silence; only fresh owner evidence
         # from that candidate may authorize the next interruption.
@@ -460,7 +496,7 @@ def test_owner_barge_requires_current_candidate_owner_before_stop():
             activity, SimpleNamespace(start_sample=16_000, end_sample=32_000, captured_at=1.25),
             handle, progress, decision,
         )
-        assert "stop" not in calls  # 主人已确认，但未达到 500 毫秒不能打断。
+        assert "speech" not in calls  # 主人已确认，但未达到 500 毫秒不能打断。
         owner_snapshot = controller._speaker_snapshot
         controller._speaker_snapshot = None
         decision = controller.barge_in_gate.feed(activity, now=1.5, near_voice=True)
@@ -469,15 +505,133 @@ def test_owner_barge_requires_current_candidate_owner_before_stop():
             handle, progress, decision,
         )
         assert decision.confirmed
-        assert "stop" not in calls  # 满 500 毫秒后仍须等待当前候选的主人确认。
+        assert "speech" not in calls  # 满 500 毫秒后仍须等待当前候选的主人确认。
         controller._speaker_snapshot = owner_snapshot
         decision = controller.barge_in_gate.feed(activity, now=1.75, near_voice=True)
         await controller._observe_owner_barge(
             activity, SimpleNamespace(start_sample=16_000, end_sample=32_000, captured_at=1.75),
             handle, progress, decision,
         )
-        assert calls.index("stop") < calls.index("speech")
+        assert calls.index("speech") < calls.index("cancel") < calls.index("new_turn")
         assert calls[-1] == "new_turn"
+    asyncio.run(scenario())
+
+
+def _owner_boundary_harness(*, grace=False):
+    calls = []
+    controller = object.__new__(EpisodeController)
+    controller._owner_barge_candidate_id = "old-candidate"
+    controller._owner_barge_start_sample = 0
+    controller._owner_barge_started_at = 0.0
+    controller._owner_barge_output_key = "output"
+    controller._owner_barge_expired = False
+    controller._speaker_snapshot = _snapshot(RollingSpeakerIdentity.OWNER, start=0, end=6400)
+    controller._speaker_snapshot_barge_id = "old-candidate"
+    controller._speech_start_sample = 6400
+    controller._vad_origin = 0
+    controller._recent = deque([AudioFrame(bytes(32000), 0, 1.0)])
+    controller.barge_in_gate = SimpleNamespace(candidate_started_at=.4, reset=lambda: calls.append("reset"))
+    controller.turns = SimpleNamespace(invalidate=lambda: calls.append("invalidate"))
+    controller._barge_in_protected_available = lambda: True
+    controller._ensure_speaker_policy = lambda: None
+    controller.speaker_config = SimpleNamespace(confirm_threshold=.6)
+    controller.speaker_policy = SimpleNamespace(
+        grace=lambda: grace, state=lambda *_args: None,
+        begin_candidate=lambda candidate, **values: calls.append((candidate, values)),
+    )
+    async def state_event(*_args, **_kwargs):
+        calls.append("state")
+    async def speech_activity(*_args, **_kwargs):
+        calls.append("speech")
+    async def cancel_turn(*_args, **_kwargs):
+        calls.append("cancel")
+    async def new_turn(*_args, **_kwargs):
+        calls.append("new_turn")
+    controller._state_event = state_event
+    controller._cancel_turn = cancel_turn
+    controller._new_turn = new_turn
+    controller.episode = SimpleNamespace(speech_activity=speech_activity, log=AsyncMock())
+    handle = SimpleNamespace(workspace=SimpleNamespace(playback_key="output"), speech_id="speech", turn_id="turn")
+    return controller, calls, handle
+
+
+def test_owner_mixed_boundary_retires_old_proof_and_waits_for_new_candidate_owner():
+    async def scenario():
+        controller, calls, handle = _owner_boundary_harness()
+        mixed = VadActivity(True, True, True, 6400, 6400,
+            (VadBoundary("end", 6400), VadBoundary("start", 6400)))
+        decision = BargeInDecision(True, True, 500, "confirmed", .4)
+        await controller._observe_owner_barge(mixed,
+            AudioFrame(bytes(640), 15680, 1.0), handle, {}, decision)
+
+        candidate = controller._owner_barge_candidate_id
+        assert candidate != "old-candidate"
+        assert controller._owner_barge_start_sample == 6400
+        assert "speech" not in calls  # The old, still-fresh OWNER snapshot cannot transfer.
+
+        controller._speaker_snapshot = _snapshot(RollingSpeakerIdentity.OWNER, start=6400, end=16000)
+        controller._speaker_snapshot_barge_id = candidate
+        # The mapping may move slightly between frames; confirmation belongs
+        # to the stored onset time, rather than a newly inverted sample time.
+        await controller._observe_owner_barge(VadActivity(True, False, False),
+            AudioFrame(bytes(640), 17280, 1.101), handle, {}, decision)
+        assert calls.index("speech") < calls.index("cancel") < calls.index("new_turn")
+
+    asyncio.run(scenario())
+
+
+def test_owner_mixed_boundary_unlocks_expired_candidate_for_new_interval():
+    async def scenario():
+        controller, calls, handle = _owner_boundary_harness()
+        controller._owner_barge_expired = True
+        activity = VadActivity(True, True, True, 6400, 6400,
+            (VadBoundary("end", 6400), VadBoundary("start", 6400)))
+        await controller._observe_owner_barge(activity, AudioFrame(bytes(640), 15680, 1.0),
+            handle, {}, BargeInDecision(True, False, 200, "candidate", .4))
+        assert not controller._owner_barge_expired
+        assert controller._owner_barge_candidate_id not in {None, "old-candidate"}
+        assert controller._owner_barge_start_sample == 6400
+        assert "speech" not in calls
+
+    asyncio.run(scenario())
+
+
+def test_closed_segment_confirmation_cannot_authorize_reopened_owner_candidate():
+    async def scenario():
+        controller, calls, handle = _owner_boundary_harness(grace=True)
+        mixed = VadActivity(True, True, True, 6400, 6400,
+            (VadBoundary("end", 6400), VadBoundary("start", 6400)))
+        # Even activation grace cannot lend the closed interval's 500 ms to
+        # the different interval that remains open at the end of this batch.
+        await controller._observe_owner_barge(mixed, AudioFrame(bytes(640), 15680, 1.0),
+            handle, {}, BargeInDecision(True, True, 500, "confirmed", 0., .4))
+        assert controller._owner_barge_start_sample == 6400
+        assert "speech" not in calls
+        await controller._observe_owner_barge(VadActivity(True, False, False),
+            AudioFrame(bytes(640), 17280, 1.1), handle, {},
+            BargeInDecision(True, True, 500, "confirmed", .4))
+        assert "speech" in calls
+
+    asyncio.run(scenario())
+
+
+def test_closed_batch_owner_candidate_uses_qualified_segment_sample_start():
+    async def scenario():
+        controller, calls, handle = _owner_boundary_harness()
+        controller._clear_owner_barge_candidate()
+        controller._speaker_snapshot = None
+        controller._speech_start_sample = None
+        activity = VadActivity(False, True, True, 14400, 0, (
+            VadBoundary("start", 0), VadBoundary("end", 2400),
+            VadBoundary("start", 3200), VadBoundary("end", 14400),
+        ))
+        await controller._observe_owner_barge(activity, AudioFrame(bytes(640), 15680, 1.0),
+            handle, {}, BargeInDecision(True, True, 650, "confirmed", .2, .9))
+        assert controller._owner_barge_start_sample == 3200
+        assert controller._owner_barge_started_at == .2
+        assert calls[0][1]["start_sample"] == 3200
+        assert "speech" not in calls
+
     asyncio.run(scenario())
 
 

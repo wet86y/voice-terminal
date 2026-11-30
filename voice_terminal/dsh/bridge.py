@@ -32,7 +32,7 @@ from ..shadow_agent.manager import ShadowContextSource
 from ..shadow_agent.manager import ShadowStatusObserver
 from ..shadow_agent.provider import ShadowProvider, ShadowProviderError, ShadowProviderResponse
 from ..shadow_agent.projection import _text_from_output
-from .approvals import DshApprovalPolicy, PendingApproval
+from .approvals import ApprovalBatch, DshApprovalPolicy, PendingApproval, VoiceApprovalAttempt, VoiceApprovalEvidence
 
 
 BRIDGE_PROTOCOL_VERSION = "2.0"
@@ -70,6 +70,14 @@ class DshBridgeError(RuntimeError):
         self.operation = operation
         self.request_id = request_id
         self.transport = bool(transport)
+
+
+class DshSessionUnavailable(DshBridgeError):
+    """原 DSH 会话明确消失或原生归档，允许当前请求重新解析绑定。"""
+
+    def __init__(self, message: str, *, replay_safe: bool = True) -> None:
+        super().__init__(message)
+        self.replay_safe = replay_safe  # replay_safe（当前请求可安全重发）：回执丢失后原会话失效时为假。
 
 
 def new_bridge_token() -> str:
@@ -223,6 +231,8 @@ class DshSessionMapping:
     gate_queued_revision: int = 0  # 已排队引导版本：与已同步版本分离。
     gate_claimed_revision: int = 0  # 已领取引导版本：供恢复与诊断使用。
     gate_deferred_revision: int = 0  # 暂缓版本：重启后从权威正文重建下一激活。
+    control_generation: int = 0  # 控制撤销水位，独立于上下文修订与会话 epoch。
+    session_created: bool = True  # session_created（后台身份已创建）：旧映射默认已创建；新候选失败后复用原编号重试。
 
 
 class DshMappingStore:
@@ -307,6 +317,15 @@ class DshBridgeClient:
         result = await self._request("POST", "host.minimax.sync", {"api_key": api_key, "initialize": initialize})
         if result.get("result") != "accepted" or result.get("bootstrap_version") != 1:
             raise DshBridgeError("MiniMax 配置同步未确认，稍后重试")
+        return result
+
+    async def retire_observation_cycle(self, cycle_id: str) -> dict[str, Any]:
+        """宿主级观察回收：只传cycle_id（周期标识），不附加普通会话请求外层。"""
+        result = await self._request("POST", "host.observation.retire", {"cycle_id": cycle_id})
+        log.info("dsh.bridge operation=host.observation.retire cycle_id=%s result=%s",
+                 cycle_id, result.get("result"))
+        if result.get("protocol_version") != BRIDGE_PROTOCOL_VERSION or result.get("result") != "accepted":
+            raise DshBridgeError("DSH（后台代理宿主）观察周期回收未确认", operation="host.observation.retire")
         return result
 
     @agent_debug.observe_operation
@@ -394,8 +413,11 @@ class DshBridgeClient:
         self, method: str, operation: str, payload: dict[str, Any] | None,
     ) -> dict[str, Any]:
         data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        research = operation in {"presearch.health", "presearch.catalog", "presearch.operation", "presearch.opportunity"}
+        route = (f"/api/voice-terminal-presearch/v1/{operation.split('.', 1)[1]}" if research
+                 else f"/api/voice-terminal-shadow/v1/{operation}")
         request = urllib.request.Request(
-            f"{self.origin}/api/voice-terminal-shadow/v1/{operation}",
+            f"{self.origin}{route}",
             data=data, method=method,
             headers={
                 "Authorization": f"Bearer {self._token}",
@@ -417,6 +439,11 @@ class DshBridgeClient:
                 if (isinstance(rejected, dict)
                         and rejected.get("protocol_version") == BRIDGE_PROTOCOL_VERSION
                         and isinstance(rejected.get("result"), str)):
+                    if research:
+                        error = DshBridgeError(str(rejected.get("message") or "研究操作未受理。")[:1000],
+                            operation=operation, request_id=str((payload or {}).get("request_id") or ""))
+                        error.status_code = exc.code  # status_code（保留研究业务拒绝的原始状态）。
+                        raise error from None
                     return rejected
             request_id = str((payload or {}).get("request_id") or "")
             raise DshBridgeError(
@@ -466,6 +493,9 @@ class DshShadowAgentSession:
         self.client = client
         self.mapping_store = mapping_store
         self.context_source = context_source
+        from ..session.reference_materials import ReferenceMaterials
+        self.reference_materials = ReferenceMaterials()
+        self.research_catalog = {"enabled": False, "cards": []}
         self.voice_session_id = _safe_identifier(voice_session_id, field="voice_session_id")
         self.workspace = workspace.resolve()
         self.production_sink = production_sink
@@ -488,12 +518,18 @@ class DshShadowAgentSession:
         self._gate_requested_revision = 0
         self._gate_enabled = False
         self._gate_generation = 0
+        self._control_generation = 0
         self._handoff_task: asyncio.Task[None] | None = None
         self.activation_id: str | None = None
         self._opened = False
         self._retired = False
         self._wake_lock = asyncio.Lock()
         self._event_lock = asyncio.Lock()
+        self._mapping_lock = asyncio.Lock()
+        self._saved_mapping: DshSessionMapping | None = None
+        self._pending_mapping: DshSessionMapping | None = None
+        self._context_inflight: tuple[str, int, int] | None = None
+        self._wake_inflight: tuple[str, int] | None = None
         self._accepted_events: dict[str, str] = {}
         self._accepted_requests: dict[str, str] = {}
         self._accepted_early_silence: dict[str, tuple[str, str]] = {}  # 提前静默受理记录：请求标识对应激活身份与受理状态。
@@ -507,6 +543,9 @@ class DshShadowAgentSession:
         self._mapping_checked = False
         self._binding_restore_checked = False  # 绑定恢复检查：独立于终态回执的加载。
         self._resume_existing = False  # 已有会话恢复：重连使用持久身份而非再次创建。
+        self._session_created = False  # _session_created（后台会话已经确认创建）。
+        self._candidate_saved = False  # _candidate_saved（新绑定候选已持久化）：创建回执丢失后先检查原候选。
+        self._replacement_pending = False  # _replacement_pending（重置替代会话待创建）：提交重试继续原候选。
         self._observer_trace_revision = 0
         self._observer_task: asyncio.Task[None] | None = None
         self._observer_target_revision = 0
@@ -515,13 +554,12 @@ class DshShadowAgentSession:
         self._run_seq = 0
         self.approvals = DshApprovalPolicy()  # approvals（临时审批策略）：授权仅保存在本进程内。
         self._approval_auto_task: asyncio.Task[None] | None = None
-        self._notified_approval_id = ""  # _notified_approval_id（已通知语音模型的当前请求）。
-        self._notified_approval_window: Any | None = None  # _notified_approval_window（通知时的录音窗口）。
+        self.approval_sink: Callable[[], bool] | None = None
         self._last_action_seq = 0  # action_seq（动作序号）：当前激活内已接收的实时动作水位。
         self._pending_terminal_state: str | None = None  # terminal state（终态状态）：等待 DSH 根 Agent 真正空闲后清槽。
         self._observer_committed_steps = 0
         self._context_resync_task: asyncio.Task[None] | None = None
-        self._telemetry: dict[str, int | float] = {}  # telemetry（桥接插件会话用量）：不包含正文或凭据。
+        self._telemetry: dict[str, int | float | str] = {}  # telemetry（桥接插件会话用量与统计口径）：不包含正文或凭据。
         self._telemetry_trace_revision = -1  # telemetry_trace_revision（用量水位）：防止迟到快照覆盖新用量。
 
     @property
@@ -582,7 +620,7 @@ class DshShadowAgentSession:
             self.epoch = int(source.shadow_context_epoch)
 
     def rotate_voice_session_id(self, voice_session_id: str) -> None:
-        if self._opened:
+        if self._opened and voice_session_id != self.voice_session_id:
             raise DshBridgeError("cannot rotate Voice Session while DSH binding is open")
         self.voice_session_id = _safe_identifier(voice_session_id, field="voice_session_id")
         self._created_at = time.time()
@@ -595,27 +633,24 @@ class DshShadowAgentSession:
         return None
 
     async def prepare_callback_binding(self, payload: dict[str, Any]) -> None:
-        """Restore only a version-2 binding/terminal receipt before callback routing."""
+        """恢复原绑定；定时运行归属随已认证的正式回调交接，不等待展示通知。"""
 
-        if self._mapping_checked:
+        if self._mapping_checked and payload.get("run_origin") != "schedule":
             return
         async with self._event_lock:
-            if self._mapping_checked:
-                return
-            mapping = await self.mapping_store.load(self.voice_session_id)
-            self._mapping_checked = True
-            if (
-                mapping is None or mapping.backend != "dsh" or mapping.epoch != self.epoch
-                or not (
-                    payload.get("dsh_session_id") == mapping.dsh_session_id
-                    or payload.get("dsh_session_id") == mapping.last_terminal_dsh_session_id
-                )
-            ):
-                return
-            self._last_terminal_activation_id = mapping.last_terminal_activation_id
-            self._last_terminal_dsh_session_id = mapping.last_terminal_dsh_session_id
-            self._last_terminal_event_id = mapping.last_terminal_event_id
-            self._last_terminal_event_digest = mapping.last_terminal_event_digest
+            if not self._mapping_checked:
+                mapping = await self.mapping_store.load(self.voice_session_id)
+                self._mapping_checked = True
+                if (mapping is not None and mapping.backend == "dsh" and mapping.epoch == self.epoch
+                        and payload.get("dsh_session_id") in {
+                            mapping.dsh_session_id, mapping.last_terminal_dsh_session_id}):
+                    self._control_generation = max(self._control_generation, mapping.control_generation)
+                    self._last_terminal_activation_id = mapping.last_terminal_activation_id
+                    self._last_terminal_dsh_session_id = mapping.last_terminal_dsh_session_id
+                    self._last_terminal_event_id = mapping.last_terminal_event_id
+                    self._last_terminal_event_digest = mapping.last_terminal_event_digest
+            if payload.get("run_origin") == "schedule":
+                await self._adopt_scheduled_activation(payload)
 
     def wake(self) -> WakeResult:
         if not self.available:
@@ -624,12 +659,32 @@ class DshShadowAgentSession:
         return "started"
 
     async def request_wake(self) -> WakeResult:
+        for attempt in range(2):
+            try:
+                return await self._request_wake()
+            except DshSessionUnavailable as exc:
+                if attempt:
+                    raise
+                self._opened = False
+                if not exc.replay_safe:
+                    async with self._wake_lock:
+                        await self._ensure_open()
+                        await self._sync_context(force_snapshot=True, hold=True)
+                    raise DshBridgeError("DSH（后台代理）原请求结果无法确认，已恢复绑定；为避免重复执行，未自动重发该请求。") from exc
+        return "unavailable"
+
+    async def _request_wake(self) -> WakeResult:
         if not self.available:
             return "unavailable"
+        requested_generation = self._gate_generation
         async with self._wake_lock:
             if self.availability_waiter is not None and not await self.availability_waiter():
                 return "unavailable"
+            if requested_generation != self._gate_generation:
+                return "coalesced"
             await self._ensure_open()
+            if requested_generation != self._gate_generation:
+                return "coalesced"
             was_active = self.activation_id is not None
             deferred_handoff = not was_active and self._deferred_revision > 0
             if was_active and self._gate_enabled:
@@ -651,6 +706,8 @@ class DshShadowAgentSession:
                 )
                 self._schedule_context_resync()
                 return "coalesced"
+            if requested_generation != self._gate_generation:
+                return "coalesced"
             deferred_handoff = self.activation_id is None and self._deferred_revision > 0
             if was_active and self.activation_id is None and self.last_applied_revision > self.last_guided_revision:
                 self._deferred_revision = max(self._deferred_revision, self.last_applied_revision)
@@ -661,37 +718,64 @@ class DshShadowAgentSession:
                 return "coalesced"
             if deferred_handoff and not await self._wait_handoff_idle():
                 return "coalesced"
+            if requested_generation != self._gate_generation:
+                return "coalesced"
             revision = self.last_applied_revision
             activation = str(uuid.uuid4())
             async with self._event_lock:
-                response = await self._call_reconciled("wake", self._envelope(
-                    request_id=str(uuid.uuid4()),
-                    context_revision=revision,
-                    activation_id=activation,
-                    **({"guidance_delivery": "deferred_next_turn"} if deferred_handoff else {}),
-                ), expected_activation_id=activation)
-                code = str(response.get("result"))
-                if code not in {"accepted", "duplicate"}:
-                    if code == "stale":
-                        return "already_current"
-                    raise DshBridgeError(f"DSH wake rejected: {code}")
+                generation = self._gate_generation
+                binding = (self.dsh_session_id, self.epoch)
+                # Reserve before sending: the authenticated plugin can callback
+                # before its HTTP wake response arrives.
                 self.activation_id = activation
-                self.approvals.pending.clear()
-                self._notified_approval_id = ""
+                self._wake_inflight = (activation, revision)
+                self.approvals.clear_requests()
                 self._last_action_seq = 0
                 self._pending_terminal_state = None
+                self._run_seq += 1
+                self._waiting_user = False
+                self._visible_status = ""
+                payload = self._envelope(
+                    request_id=str(uuid.uuid4()), context_revision=revision,
+                    activation_id=activation,
+                    **({"guidance_delivery": "deferred_next_turn"} if deferred_handoff else {}),
+                )
+            try:
+                response = await self._call_reconciled("wake", payload, expected_activation_id=activation)
+                code = str(response.get("result"))
+                self._check_unavailable(response)
+                if code not in {"accepted", "duplicate"}:
+                    if code == "stale":
+                        code = "stale"
+                    else:
+                        raise DshBridgeError(f"DSH wake rejected: {code}")
+            except BaseException:
+                async with self._event_lock:
+                    if self._wake_inflight == (activation, revision):
+                        self._wake_inflight = None
+                    if (binding == (self.dsh_session_id, self.epoch)
+                            and generation == self._gate_generation and self.activation_id == activation):
+                        self.activation_id = None
+                        self._notify_runtime_state()
+                raise
+            async with self._event_lock:
+                if self._wake_inflight == (activation, revision):
+                    self._wake_inflight = None
+                if (binding != (self.dsh_session_id, self.epoch)
+                        or generation != self._gate_generation or self.activation_id != activation):
+                    return "coalesced"  # Cancellation or an early terminal callback already owns the result.
+                if code == "stale":
+                    self.activation_id = None
+                    self._notify_runtime_state()
+                    return "already_current"
                 if deferred_handoff:
                     log.info("dsh.context_gate handoff voice_session_id=%s old_activation_id=%s new_activation_id=%s queued_revision=%s",
-                             self.voice_session_id, self._last_terminal_activation_id,
-                             activation, revision)
-                    self.last_guided_revision = revision
+                             self.voice_session_id, self._last_terminal_activation_id, activation, revision)
+                    self.last_guided_revision = max(self.last_guided_revision, revision)
                     self._deferred_revision = 0
                     self._gate_requested_revision = 0
                 else:
                     self.last_guided_revision = max(self.last_guided_revision, revision)
-                self._run_seq += 1
-                self._waiting_user = False
-                self._visible_status = ""
                 await self._save_mapping(state="active")
             await self._activity("running", activation_id=activation, context_revision=revision)
             self._schedule_observer(force=True)
@@ -869,8 +953,6 @@ class DshShadowAgentSession:
             await self._sync_context(force_snapshot=True, hold=True)
 
     async def _ensure_open(self) -> None:
-        if self._opened:
-            return
         operation = "session.open"
         if not self._binding_restore_checked:
             mapping = await self.mapping_store.load(self.voice_session_id)
@@ -878,8 +960,11 @@ class DshShadowAgentSession:
                 if mapping.state != "retired":
                     self.dsh_session_id = mapping.dsh_session_id
                     self._created_at = mapping.created_at
-                    self._resume_existing = True
+                    self._resume_existing = mapping.session_created
+                    self._session_created = mapping.session_created
+                    self._candidate_saved = True
                     self._waiting_user = mapping.state == "waiting_user"
+                self._control_generation = max(self._control_generation, mapping.control_generation)
                 self._last_terminal_activation_id = mapping.last_terminal_activation_id
                 self._last_terminal_dsh_session_id = mapping.last_terminal_dsh_session_id
                 self._last_terminal_event_id = mapping.last_terminal_event_id
@@ -892,39 +977,112 @@ class DshShadowAgentSession:
                 raise DshBridgeError("DSH（后台代理）会话代次与语音恢复状态不一致，保留旧绑定")
             self._binding_restore_checked = True
             self._mapping_checked = True
-        if self._resume_existing:
-            state = await self.client.call("session.state", self._envelope())
+        if self._resume_existing or self._opened or self._candidate_saved:
+            try:
+                state = await self.client.call("session.state", self._envelope())
+            except DshBridgeError as exc:
+                if self._opened and self.activation_id is not None and exc.transport:
+                    # 运行中的临时断连继续交给既有上下文对账与暂缓机制，不改绑或丢弃新输入。
+                    return
+                raise
             if state.get("result") in {"accepted", "duplicate"}:
                 if state.get("state") == "retired":
                     raise DshBridgeError("DSH（后台代理）旧绑定已经退役，不能恢复为活动会话")
-                self.last_applied_revision = int(state.get("context_revision", 0))
-                self.activation_id = state.get("activation_id") or None
-                self._last_action_seq = 0
-                self._pending_terminal_state = None
+                if not self._opened:
+                    self.last_applied_revision = int(state.get("context_revision", 0))
+                    self.activation_id = state.get("activation_id") or None
+                    self._last_action_seq = 0
+                    self._pending_terminal_state = None
                 self._opened = True
+                self._session_created = self._resume_existing = True
                 self._notify_runtime_state()
                 await self._save_mapping(state="active" if self.activation_id else "waiting_user" if self._waiting_user else "idle")
                 return
             if state.get("result") != "not_found":
                 raise DshBridgeError(f"DSH（后台代理）绑定恢复状态异常：{state.get('result')}")
-            operation = "session.resume"
+            if self._is_unavailable(state) and (self._session_created or self._resume_existing):
+                await self._replace_unavailable_binding()
+            elif self._session_created or self._resume_existing:
+                operation = "session.resume"
+            self._opened = False
+        # 先保存候选身份；创建失败或回执丢失时不连续生成空会话。
+        if not self._candidate_saved:
+            await self._save_mapping(state="idle")
+            self._candidate_saved = True
         response = await self._call_reconciled(
             operation,
             self._envelope(
                 request_id=str(uuid.uuid4()), cwd=str(self.workspace),
                 runtime_reminder_interval_ms=self.runtime_reminder_interval_ms,
+                voice_approval_batches=True,
             ),
             expected_context_revision=0,
         )
+        if self._is_unavailable(response):
+            await self._replace_unavailable_binding()
+            return await self._ensure_open()
         if response.get("result") not in {"accepted", "duplicate"}:
             raise DshBridgeError(f"DSH session open rejected: {response.get('result')}")
         self._opened = True
+        self._session_created = True
+        self._replacement_pending = False
         self._resume_existing = True
         # 新宿主只恢复持久历史；旧进程的激活和上下文水位不能沿用。
         self.activation_id = None
         self.last_applied_revision = -1
         self._notify_runtime_state()
         await self._save_mapping(state="waiting_user" if self._waiting_user else "idle")
+
+    @staticmethod
+    def _is_unavailable(response: Mapping[str, Any]) -> bool:
+        return (response.get("result") == "not_found"
+                and response.get("reason") in {"session_missing", "session_archived"})
+
+    @staticmethod
+    def _check_unavailable(response: Mapping[str, Any]) -> None:
+        if DshShadowAgentSession._is_unavailable(response):
+            raise DshSessionUnavailable("DSH（后台代理）原会话已消失或归档，需要重新绑定。",
+                                        replay_safe=response.get("ambiguous") is not True)
+
+    def _clear_context_state(self) -> None:
+        """清除本代次的临时状态；持久 DSH 身份由调用方单独处理。"""
+        self._telemetry.clear()
+        self._telemetry_trace_revision = -1
+        self.last_applied_revision = -1
+        self.last_guided_revision = self.last_claimed_revision = 0
+        self._deferred_revision = self._gate_requested_revision = 0
+        self._gate_generation += 1
+        self.activation_id = None
+        self._waiting_user = False
+        self._accepted_events.clear()
+        self._accepted_requests.clear()
+        self._accepted_display.clear()
+        self._accepted_early_silence.clear()
+        self._last_terminal_activation_id = self._last_terminal_dsh_session_id = None
+        self._last_terminal_event_id = self._last_terminal_event_digest = None
+        self._observer_trace_revision = self._observer_target_revision = 0
+        self._observer_committed_steps = 0
+        self._observer_force = False
+        self._last_action_seq = 0
+        self._pending_terminal_state = None
+        self._visible_status = ""
+        self.approvals.revoke()
+        self.approvals.clear_requests()
+
+    async def _replace_unavailable_binding(self) -> None:
+        """明确失效时保存旧映射，再持久化唯一的新身份；不重放旧激活。"""
+        await self._stop_handoff()
+        await self._stop_context_resync()
+        await self._stop_observer()
+        async with self._event_lock:
+            await self._save_mapping(state="retired", retired=True)
+            self.dsh_session_id = f"voice-shadow-{uuid.uuid4()}"
+            self._created_at = time.time()
+            self._clear_context_state()
+            self._opened = self._resume_existing = self._session_created = False
+            self._candidate_saved = True
+            await self._save_mapping(state="idle")
+        self._notify_runtime_state()
 
     async def _sync_context(self, *, force_snapshot: bool = False, hold: bool = False) -> None:
         current_epoch = int(self.context_source.shadow_context_epoch)
@@ -957,25 +1115,30 @@ class DshShadowAgentSession:
         if hold:
             payload["guidance_delivery"] = "hold"
         async with self._event_lock:
+            binding = (self.dsh_session_id, self.epoch, self._gate_generation)
+            inflight = (self.dsh_session_id, self.epoch, int(payload["context_revision"]))
+            self._context_inflight = inflight
+        try:
             response = await self._call_reconciled(
                 operation, payload, expected_context_revision=int(payload["context_revision"]),
             )
             result = response.get("result")
+            self._check_unavailable(response)
             if result not in {"accepted", "duplicate", "resync_required"}:
                 raise DshBridgeError(f"DSH context rejected: {result}")
-            if result != "resync_required":
-                self.last_applied_revision = int(payload["context_revision"])
-                if not hold:
-                    self.last_guided_revision = max(self.last_guided_revision, self.last_applied_revision)
-                elif self._gate_enabled:
-                    log.info("dsh.context_gate synced voice_session_id=%s activation_id=%s from_revision=%s synced_revision=%s queued_revision=%s delivery=hold",
-                             self.voice_session_id, self.activation_id,
-                             payload.get("from_revision", 0), self.last_applied_revision,
-                             self.last_guided_revision)
-                mapping_state = "active" if self.activation_id is not None else (
-                    "waiting_user" if self._waiting_user else "idle"
-                )
-                await self._save_mapping(state=mapping_state)
+            async with self._event_lock:
+                if binding != (self.dsh_session_id, self.epoch, self._gate_generation):
+                    return
+                if result != "resync_required":
+                    self.last_applied_revision = max(self.last_applied_revision, int(payload["context_revision"]))
+                    if not hold:
+                        self.last_guided_revision = max(self.last_guided_revision, self.last_applied_revision)
+                    mapping_state = "active" if self.activation_id is not None else (
+                        "waiting_user" if self._waiting_user else "idle")
+                    await self._save_mapping(state=mapping_state)
+        finally:
+            if self._context_inflight == inflight:
+                self._context_inflight = None
         if result == "resync_required" and operation != "context.snapshot":
             await self._sync_context(force_snapshot=True, hold=hold)
             return
@@ -991,6 +1154,9 @@ class DshShadowAgentSession:
                 f"DSH state rejected: {response.get('result')}",
                 operation="session.state",
             )
+        remote_generation = response.get("control_generation")
+        if type(remote_generation) is int and remote_generation >= self._control_generation:
+            self._control_generation = remote_generation
         return response
 
     @staticmethod
@@ -1015,12 +1181,18 @@ class DshShadowAgentSession:
     ) -> dict[str, Any]:
         """Retry one ambiguous transport loss with a stable request identity."""
 
+        generation = self._gate_generation
         try:
             return await self.client.call(operation, payload)
         except DshBridgeError as first:
             if not first.transport:
                 raise
         for attempt in ("state_before_retry", "state_after_retry"):
+            if (self._retired or generation != self._gate_generation or payload.get("dsh_session_id") != self.dsh_session_id
+                    or payload.get("epoch") != self.epoch):
+                raise DshBridgeError("DSH request was superseded before transport reconciliation")
+            if expected_activation_id and self._last_terminal_activation_id == expected_activation_id:
+                return {"protocol_version": BRIDGE_PROTOCOL_VERSION, "result": "accepted"}
             try:
                 state = await self._session_state()
             except DshBridgeError:
@@ -1040,6 +1212,9 @@ class DshShadowAgentSession:
             if attempt == "state_before_retry":
                 try:
                     retried = await self.client.call(operation, payload)
+                    if self._is_unavailable(retried):
+                        # 先前传输失败不能证明未执行；失去原会话后只允许重建绑定，禁止重放业务激活。
+                        return {**retried, "ambiguous": True}
                     if retried.get("result") == "duplicate":
                         original = retried.get("original")
                         if isinstance(original, dict):
@@ -1101,14 +1276,81 @@ class DshShadowAgentSession:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-    async def reset(self, *, strict: bool = False) -> None:
+    async def reset(self, *, strict: bool = False, target_voice_session_id: str | None = None,
+                    target_epoch: int | None = None, retire: bool = False) -> None:
+        """同一后台会话持久替换上下文；retire（旧交接退役）只用于恢复已写入的旧事务。"""
+        if retire:
+            return await self._retire_for_legacy_handoff(strict=strict)
+        await self._stop_handoff()
+        await self._stop_context_resync()
+        await self._stop_observer()
         self.approvals.revoke()
-        self.approvals.pending.clear()
+        self.approvals.clear_requests()
+        target_voice = _safe_identifier(target_voice_session_id or self.voice_session_id, field="target_voice_session_id")
+        next_epoch = target_epoch if target_epoch is not None else max(self.epoch + 1, int(self.context_source.shadow_context_epoch))
+        if target_epoch is not None and next_epoch == self.epoch and target_voice == self.voice_session_id:
+            await self._save_mapping(state="idle")
+            if self._replacement_pending:
+                await self._ensure_open()
+            return
+        if type(next_epoch) is not int or next_epoch <= self.epoch:
+            raise DshBridgeError("DSH（后台代理）上下文重置目标代次无效。")
+        async with self._event_lock:
+            self.activation_id = None
+            self._notify_runtime_state()
+        bound = self._opened or self._resume_existing or self._session_created
+        if not bound and not self._binding_restore_checked:
+            mapping = await self.mapping_store.load(self.voice_session_id)
+            if mapping and mapping.state != "retired" and mapping.session_created:
+                self.dsh_session_id, self.epoch = mapping.dsh_session_id, mapping.epoch
+                bound = True
+        replacement = False
+        if bound:
+            # 请求编号由目标身份派生；远端已完成而本地进程退出时仍能确认同一个持久边界。
+            envelope = self._envelope(
+                request_id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"voice-context-reset:{self.dsh_session_id}:{target_voice}:{next_epoch}")),
+                target_voice_session_id=target_voice, target_epoch=next_epoch,
+            )
+            response = await self._call_reconciled("session.reset", envelope)
+            if response.get("result") == "not_found" and not self._is_unavailable(response):
+                resumed = await self.client.call("session.resume", {
+                    **self._envelope(), "cwd": str(self.workspace), "archive_only": True,
+                    "voice_approval_batches": True,
+                })
+                if self._is_unavailable(resumed):
+                    response = resumed
+                elif resumed.get("result") in {"accepted", "duplicate"}:
+                    response = await self._call_reconciled("session.reset", envelope)
+                else:
+                    raise DshBridgeError("DSH（后台代理）重置前恢复原会话失败，保留交接事务。")
+            replacement = self._is_unavailable(response)
+            if not replacement and response.get("result") not in {"accepted", "duplicate"}:
+                raise DshBridgeError("DSH（后台代理）上下文重置未获确认，保留交接事务。")
+            await self._save_mapping(state="retired", retired=True)
+        self._clear_context_state()
+        self.voice_session_id, self.epoch = target_voice, next_epoch
+        self._mapping_checked = self._binding_restore_checked = True
+        self._retired = False
+        self._opened = self._resume_existing = self._session_created = bound and not replacement
+        if replacement:
+            self.dsh_session_id = f"voice-shadow-{uuid.uuid4()}"
+            self._created_at = time.time()
+            self._replacement_pending = True
+        self._candidate_saved = True
+        await self._save_mapping(state="idle")
+        if replacement:
+            await self._ensure_open()
+        self._notify_runtime_state()
+
+    async def _retire_for_legacy_handoff(self, *, strict: bool = False) -> None:
+        self.approvals.revoke()
+        self.approvals.clear_requests()
         await self._stop_handoff()
         await self._stop_context_resync()
         await self._stop_observer()
         async with self._event_lock:
             retire = self._opened and not self._retired
+            self._control_generation += 1
             envelope = self._envelope()
             self.activation_id = None
             self._notify_runtime_state()
@@ -1138,6 +1380,7 @@ class DshShadowAgentSession:
             self._mapping_checked = True
             self._binding_restore_checked = True
             self._resume_existing = False
+            self._session_created = self._candidate_saved = False
             self._retired = False
             self._waiting_user = False
             self._accepted_events.clear()
@@ -1150,14 +1393,17 @@ class DshShadowAgentSession:
             self._observer_trace_revision = 0
             self._visible_status = ""
 
-    async def cancel(self, *, strict: bool = False) -> None:
+    async def cancel(self, *, strict: bool = False, release_runtime: bool = False) -> None:
         self.approvals.revoke()
-        self.approvals.pending.clear()
+        self.approvals.clear_requests()
         await self._stop_handoff()
         await self._stop_context_resync()
         async with self._event_lock:
             cancel = self._opened and not self._retired
+            self._control_generation += 1
             envelope = self._envelope()
+            if release_runtime:
+                envelope["release_runtime"] = True  # release_runtime（归档前结算旧执行作用域及后台工作）。
             self.activation_id = None
             self._waiting_user = False
             self._deferred_revision = 0
@@ -1167,16 +1413,19 @@ class DshShadowAgentSession:
         if cancel:
             try:
                 response = await self.client.call("session.cancel", envelope)
-                if strict and response.get("result") not in {"accepted", "duplicate"}:
+                if strict and response.get("result") not in {"accepted", "duplicate"} and not (
+                    release_runtime and self._is_unavailable(response)
+                ):
                     raise DshBridgeError("DSH（后台代理）取消未获确认，保留原会话。")
             except DshBridgeError:
                 if strict:
                     raise
+        await self._save_mapping(state="idle")
         await self._activity("cancelled")
 
     async def close(self) -> None:
         self.approvals.revoke()
-        self.approvals.pending.clear()
+        self.approvals.clear_requests()
         if self._approval_auto_task is not None:
             self._approval_auto_task.cancel()
             await asyncio.gather(self._approval_auto_task, return_exceptions=True)
@@ -1185,6 +1434,8 @@ class DshShadowAgentSession:
         await self._stop_observer()
         async with self._event_lock:
             suspend = self._opened and not self._retired
+            self._gate_generation += 1
+            self._control_generation += 1
             envelope = self._envelope()
             self._retired = True
             self.activation_id = None
@@ -1223,9 +1474,15 @@ class DshShadowAgentSession:
             if self._last_terminal_event_id == event_id:
                 if self._last_terminal_event_digest != digest:
                     return "conflict"
-                return "duplicate" if self.is_terminal_replay(
-                    payload, normalized_event=event_body,
-                ) else "stale"
+                if not self.is_terminal_replay(payload, normalized_event=event_body):
+                    return "stale"
+                if self._pending_mapping is not None:
+                    state = self._pending_terminal_state or self._pending_mapping.state
+                    await self._save_mapping(state=state)
+                    await self._activity(state)
+                    if self._deferred_revision > 0:
+                        self._schedule_handoff()
+                return "duplicate"
             if not await self._callback_matches_or_reconcile(payload):
                 return "stale"
             self._notify_runtime_state()
@@ -1276,8 +1533,7 @@ class DshShadowAgentSession:
                 self._last_terminal_event_id = event_id
                 self._last_terminal_event_digest = digest
                 self._waiting_user = event_type == "input_required"
-                self.approvals.pending.clear()
-                self._notified_approval_id = ""
+                self.approvals.clear_requests()
                 self.activation_id = None
                 state = "waiting_user" if self._waiting_user else (
                     "failed" if event_type == "failed" else "idle"
@@ -1368,6 +1624,9 @@ class DshShadowAgentSession:
                 and payload["activity"].get("stream") == "output")
             if not matched and not terminal_match and not detail_terminal_match:
                 return "stale"
+            if (not matched and terminal_match and "activity" not in payload
+                    and payload.get("state", "running") not in {"idle", "cancelled", "waiting_user", "failed"}):
+                return "stale"  # 正式终态可先到达，迟到的 running 展示不能重新打开该运行。
             raw_activity = payload.get("activity")
             normalized = None
             if "activity" in payload:
@@ -1386,22 +1645,40 @@ class DshShadowAgentSession:
                 if (not isinstance(action_seq, int) or isinstance(action_seq, bool)
                         or not 1 <= action_seq <= 2**53 - 1):
                     return "conflict"
-                if action_seq <= self._last_action_seq:
+                is_approval = normalized is not None and normalized["stream"] == "approval"
+                if not is_approval and action_seq <= self._last_action_seq:
                     if payload.get("run_origin") == "schedule" and action_seq == 1:
                         return "duplicate"  # 首个确认回执丢失时，重放不能创建第二次运行。
                     return "stale"
-                self._last_action_seq = action_seq
+                if not is_approval:
+                    self._last_action_seq = action_seq
             if normalized is not None:
                 if normalized["stream"] == "approval":
                     approval_id = normalized["approval_id"]
                     if normalized["phase"] == "started":
-                        self.approvals.pending[approval_id] = PendingApproval(
-                            approval_id, str(self.activation_id), self._run_seq,
-                            normalized["text"], self.approvals.input_provider()[0],
+                        row = PendingApproval(
+                            approval_id, str(self.activation_id), self._run_seq, normalized["text"],
                             item_id=normalized["item_id"], tool_name=normalized["tool_name"],
+                            voice_eligible=normalized["voice_eligible"],
                         )
+                        if approval_id in self.approvals.receipts:
+                            return "stale"
+                        existing = self.approvals.pending.get(approval_id)
+                        if existing is not None:
+                            return "duplicate" if existing == row else "conflict"
+                        if len(self.approvals.pending) >= 8:
+                            return "conflict"
+                        self.approvals.pending[approval_id] = row
                     else:
-                        self.approvals.pending.pop(approval_id, None)
+                        original = self.approvals.pending.pop(approval_id, None)
+                        if approval_id not in self.approvals.receipts:
+                            # 独立审批请求可能先收到取消/完成；沿已有回执登记终态，阻止迟到 started 复活。
+                            original = original or PendingApproval(
+                                approval_id, str(self.activation_id), self._run_seq, normalized["text"],
+                                item_id=normalized["item_id"], tool_name=normalized["tool_name"],
+                                voice_eligible=normalized["voice_eligible"],
+                            )
+                            self.approvals.remember_receipt(original, "settled")
                     if self.approvals.continuous_active:
                         self._schedule_auto_approvals()
                     else:
@@ -1441,7 +1718,7 @@ class DshShadowAgentSession:
             return "accepted"
 
     async def _adopt_scheduled_activation(self, payload: dict[str, Any]) -> bool:
-        """领取定时任务的根代理可建立新运行；通过宿主权威状态核对，拒绝旧激活复活。"""
+        """认证插件映射原生 schedule 领取事实；原归属/终态防重边界本地核对。"""
         activation = payload.get("activation_id")
         if (self._retired or (self.activation_id is not None and self.activation_id != activation)
                 or payload.get("protocol_version") != BRIDGE_PROTOCOL_VERSION
@@ -1454,16 +1731,7 @@ class DshShadowAgentSession:
                 or payload.get("context_revision") != self.last_applied_revision
                 or not isinstance(activation, str) or not activation.strip() or len(activation) > 160
                 or activation == self._last_terminal_activation_id
-                or type(payload.get("action_seq")) is not int or payload["action_seq"] != 1
-                or payload.get("state") != "running" or "activity" in payload):
-            return False
-        try:
-            state = await self._session_state()
-        except DshBridgeError:
-            return False
-        if (state.get("activation_id") != activation or state.get("activation_origin") != "schedule"
-                or state.get("state") != "active"
-                or state.get("context_revision") != self.last_applied_revision):
+                or payload.get("run_origin") != "schedule"):
             return False
         if self.activation_id == activation:
             return True
@@ -1473,8 +1741,7 @@ class DshShadowAgentSession:
         self._pending_terminal_state = None
         self._waiting_user = False
         self._visible_status = ""
-        self.approvals.pending.clear()
-        self._notified_approval_id = ""
+        self.approvals.clear_requests()
         await self._save_mapping(state="active")
         return True
 
@@ -1518,11 +1785,18 @@ class DshShadowAgentSession:
                 return {"item_id": item_id.strip(), "stream": stream, "phase": phase}
             return None
         if stream == "approval" and phase in {"started", "completed", "failed"}:
-            if set(raw) != {"stream", "phase", "item_id", "approval_id", "tool_name", "text"}:
+            required = {"stream", "phase", "item_id", "approval_id", "tool_name", "text"}
+            if not required <= raw.keys() or raw.keys() - required - {"voice_eligible"}:
                 return None
-            if any(not isinstance(raw.get(key), str) or not raw[key].strip() or len(raw[key]) > limit for key, limit in (("approval_id", 160), ("tool_name", 160), ("text", 12000))):
+            if type(raw.get("voice_eligible", True)) is not bool:
                 return None
-            return {"stream": stream, "phase": phase, "item_id": item_id, "approval_id": raw["approval_id"], "tool_name": _safe_activity_text(raw["tool_name"], limit=160), "text": _safe_activity_text(raw["text"], limit=12000)}
+            if any(not isinstance(raw.get(key), str) or not raw[key].strip() or len(raw[key]) > limit
+                   for key, limit in (("approval_id", 160), ("tool_name", 160), ("text", 12000))):
+                return None
+            text = _safe_activity_text(raw["text"], limit=12000)
+            return {"stream": stream, "phase": phase, "item_id": item_id, "approval_id": raw["approval_id"],
+                    "tool_name": _safe_activity_text(raw["tool_name"], limit=160), "text": text,
+                    "voice_eligible": bool(raw.get("voice_eligible", True) and text == raw["text"])}
         if stream in {"tool", "output"} and phase in {"started", "delta", "completed", "failed"}:
             if set(raw) - {"stream", "phase", "item_id", "tool_name", "tool_status", "text", "delta"}:
                 return None
@@ -1549,7 +1823,8 @@ class DshShadowAgentSession:
         return None
 
     async def decide_approval(self, approval_id: str, decision: str, run_seq: int,
-                              *, voice_guard: tuple | None = None, require_continuous: bool = False) -> dict[str, Any]:
+                              *, voice_guard: tuple[ApprovalBatch, str, VoiceApprovalEvidence] | None = None,
+                              require_continuous: bool = False, voice_continuous: bool = False) -> dict[str, Any]:
         """decide_approval（权限决定）：连续授权仍逐条映射到原运行的单次同意。"""
         async with self._event_lock:
             if self._retired or not self.activation_id or run_seq != self._run_seq:
@@ -1557,14 +1832,18 @@ class DshShadowAgentSession:
             if require_continuous and not self.approvals.continuous_active:
                 return {"result": "stale"}
             if voice_guard is not None:
-                pending, captured_window, captured_input = voice_guard
-                if (not self.approvals.voice_confirmation
-                        or captured_window != self.approvals.window_provider()
-                        or self.approvals.pending.get(approval_id) != pending
-                        or self.approvals.input_provider() != captured_input):
+                batch, turn_id, evidence = voice_guard
+                if (self.approvals.current_batch() is not batch
+                        or self.approvals.evidence_provider(batch, turn_id) != evidence):
                     return {"result": "stale"}
             if decision not in {"allowed-once", "allowed-until-silence", "rejected"}:
                 raise DshBridgeError("审批决定无效")
+            previous = self.approvals.receipts.get(approval_id)
+            if previous is not None:
+                return {"result": "duplicate" if previous == (run_seq, self.activation_id, decision) else "stale"}
+            pending = self.approvals.pending.get(approval_id)
+            if pending is None or pending.activation_id != self.activation_id or pending.run_seq != run_seq:
+                return {"result": "stale"}
             continuous = decision == "allowed-until-silence"
             window = self.approvals.window_provider()
             if continuous and window is None:
@@ -1574,6 +1853,7 @@ class DshShadowAgentSession:
                 decision="allowed-once" if continuous else decision))
             if reply.get("result") in {"accepted", "duplicate"}:
                 settled = self.approvals.pending.pop(approval_id, None)
+                self.approvals.remember_receipt(pending, decision)
                 # 宿主已确认决定；立即结算原卡片，不依赖随后可能延迟的插件回调。
                 if settled is not None and self.activity_sink is not None:
                     await self.activity_sink([{
@@ -1588,7 +1868,7 @@ class DshShadowAgentSession:
                     self.approvals.revoke()
                 elif continuous and window == self.approvals.window_provider():
                     self.approvals.grant_continuous()
-                elif (voice_guard is not None and self.approvals.voice_confirmation
+                elif (voice_continuous and self.approvals.voice_confirmation
                       and self.approvals.continuous_voice and window == self.approvals.window_provider()):
                     self.approvals.grant_continuous(from_voice=True)
                 if continuous:
@@ -1606,33 +1886,10 @@ class DshShadowAgentSession:
             return reply
 
     async def notify_voice_approval(self) -> None:
-        """待决审批进入普通信息槽，立即提供给语音模型；不把它当成执行终态。"""
-        pending = next((item for item in self.approvals.pending.values()
-                        if item.activation_id == self.activation_id and item.run_seq == self._run_seq), None)
-        window = self.approvals.window_provider()
-        if pending is None:
-            self._notified_approval_id = ""
-            return
-        if (not self.approvals.voice_confirmation or self.approvals.continuous_active
-                or window is None or self.production_sink is None
-                or (self._notified_approval_id == pending.approval_id and self._notified_approval_window == window)):
-            return
-        pending = replace(pending, input_at_request=self.approvals.input_provider()[0],
-                          dialogue_revision=self.approvals.dialogue_provider()[0])
-        self.approvals.pending[pending.approval_id] = pending
-        self._notified_approval_id = pending.approval_id
-        self._notified_approval_window = window
-        try:
-            await self.production_sink([ShadowEvent(
-                event_id=uuid.uuid4().hex, kind="information", source="agent",
-                text=("当前后台操作暂停等待授权，尚未获准执行。已开启语音确认，等待用户明确同意或拒绝。"
-                      "待决操作数据：\n" + pending.text[:1700]),
-                based_on_context_revision=self.last_applied_revision,
-                activation_id=pending.activation_id,
-            )])
-        except Exception:
-            self._notified_approval_id = ""
-            raise
+        """合并提醒信号，批次在主模型读取心跳上下文时冻结。"""
+        if self.approval_sink is not None and self.approvals.schedule_voice_prompt():
+            if not self.approval_sink():
+                self.approvals.prompt_scheduled = False
 
     def _schedule_auto_approvals(self) -> None:
         if not self.approvals.continuous_active or not self.approvals.pending:
@@ -1653,30 +1910,65 @@ class DshShadowAgentSession:
         except DshBridgeError:
             log.warning("dsh.auto_approval_failed", exc_info=True)
 
-    async def respond_to_voice_approval(self, turn_id: str, user_text: str) -> bool:
-        """主模型再次请求后台后，独立验证新用户答复；任意新任务不能映射成授权。"""
-        pending = next((item for item in self.approvals.pending.values()
-                        if item.activation_id == self.activation_id and item.run_seq == self._run_seq), None)
-        window = self.approvals.window_provider()
-        if (not self.approvals.voice_confirmation or pending is None or window is None
-                or self._notified_approval_id != pending.approval_id or not turn_id or not user_text.strip()
-                or self._notified_approval_window != window
-                or turn_id == pending.input_at_request):
-            return False
-        decision = await self.approvals.classify(self.gate_provider, pending, user_text)
+    async def submit_voice_approvals(self, arguments: dict[str, Any], turn_id: str) -> dict[str, Any]:
+        batch = self.approvals.current_batch()
+        if batch is None or batch.batch_id != arguments.get("batch_id"):
+            return {"result": "stale", "decisions": []}
+        evidence = self.approvals.evidence_provider(batch, turn_id)
+        choices = arguments.get("decisions", [])
+        if not isinstance(choices, list) or not 1 <= len(choices) <= len(batch.requests):
+            return {"result": "conflict", "decisions": []}
+        if any(not isinstance(row, dict) or set(row) != {"approval_id", "decision"}
+               or not isinstance(row["approval_id"], str) or not isinstance(row["decision"], str)
+               or row["decision"] not in {"allowed-once", "rejected"} for row in choices):
+            return {"result": "conflict", "decisions": []}
+        decisions = tuple(sorted((row["approval_id"], row["decision"]) for row in choices))
+        ids = {ident for ident, _ in decisions}
+        requests = {row.approval_id: row for row in batch.requests}
+        if evidence is None or len(ids) != len(decisions) or not ids <= requests.keys():
+            return {"result": "conflict", "decisions": []}
+
+        attempt = self.approvals.attempts.get(evidence.input_seq)
+        if attempt is not None:
+            if not attempt.confirmed or (attempt.batch_id, attempt.decisions, attempt.evidence) != (batch.batch_id, decisions, evidence):
+                return {"result": "conflict", "decisions": []}
+        else:
+            attempt = VoiceApprovalAttempt(batch.batch_id, decisions, evidence)
+            self.approvals.attempts[evidence.input_seq] = attempt
+            if len(self.approvals.attempts) > 128:
+                self.approvals.attempts.pop(next(iter(self.approvals.attempts)))
+            if not await self.approvals.verify(self.gate_provider, batch, evidence, decisions):
+                return {"result": "unconfirmed", "decisions": []}
+
         async with self._event_lock:
-            # 判定期间停止、静默、新原话或审批变更，一律不把旧结果映射为通过。
-            if (not self.approvals.voice_confirmation or window != self.approvals.window_provider()
-                    or self.approvals.pending.get(pending.approval_id) != pending
-                    or (turn_id, user_text) != self.approvals.input_provider()
-                    or pending.activation_id != self.activation_id or pending.run_seq != self._run_seq):
-                return False
-        if decision not in {"approve", "reject"}:
-            return False
-        reply = await self.decide_approval(pending.approval_id,
-                                          "allowed-once" if decision == "approve" else "rejected", pending.run_seq,
-                                          voice_guard=(pending, window, (turn_id, user_text)))
-        return reply.get("result") in {"accepted", "duplicate"}
+            if (self.approvals.current_batch() is not batch
+                    or self.approvals.evidence_provider(batch, turn_id) != evidence):
+                return {"result": "stale", "decisions": []}
+            if self.approvals.attempts.get(evidence.input_seq) is not attempt:
+                return {"result": "conflict", "decisions": []}
+            attempt.confirmed = True
+
+        receipts = []
+        selected = dict(decisions)
+        for request in batch.requests:
+            approval_id = request.approval_id
+            decision = selected.get(approval_id)
+            if decision is None:
+                continue
+            status = "stale"
+            if self.approvals.pending.get(approval_id) == request:
+                try:
+                    reply = await self.decide_approval(
+                        approval_id, decision, request.run_seq, voice_guard=(batch, turn_id, evidence),
+                        voice_continuous=len(batch.requests) == 1 and decision == "allowed-once",
+                    )
+                    status = reply.get("result", "unknown")
+                except DshBridgeError:
+                    status = "unknown"
+            elif self.approvals.receipts.get(approval_id) == (request.run_seq, request.activation_id, decision):
+                status = "duplicate"
+            receipts.append({"approval_id": approval_id, "decision": decision, "result": status})
+        return {"result": "accepted", "decisions": receipts}
 
     def _update_telemetry(self, payload: dict[str, Any]) -> None:
         """telemetry（插件用量）只允许有限的非负计数及缓存比例。"""
@@ -1686,8 +1978,8 @@ class DshShadowAgentSession:
                 or revision < 0 or revision < self._telemetry_trace_revision):
             return
         counts = ("context_token_estimate", "context_limit_tokens",
-                  "provider_input_tokens", "provider_cached_tokens")
-        safe: dict[str, int | float] = {}
+                  "provider_input_tokens", "provider_cached_tokens", "provider_output_tokens")
+        safe: dict[str, Any] = {}
         for key in counts:
             count = value.get(key)
             if type(count) is int and 0 <= count <= 2**53 - 1:
@@ -1697,6 +1989,8 @@ class DshShadowAgentSession:
             if (type(count) in (int, float) and math.isfinite(count) and count >= 0
                     and (key != "provider_cache_hit_ratio" or count <= 1)):
                 safe[key] = count
+        if value.get("provider_usage_scope") == "session":
+            safe["provider_usage_scope"] = "session"
         self._telemetry = safe
         self._telemetry_trace_revision = revision
 
@@ -1881,6 +2175,43 @@ class DshShadowAgentSession:
         return {"mode": "update", "epoch": value.epoch, "from_revision": value.from_revision,
                 "revision": value.to_revision, "frames": [_frame(item) for item in value.frames]}
 
+    def research_context(self) -> dict[str, Any]:
+        """research_context（研究权威快照）：绕过根代理侧载可见门禁，读取已提交完整事实。"""
+        source = getattr(self.context_source, "research_context_snapshot", None)
+        value = source() if callable(source) else self.context_source.shadow_context_snapshot()
+        return {"mode": "snapshot", "epoch": value.epoch, "revision": value.revision,
+                "frames": [_frame(item) for item in value.frames]}
+
+    async def start_reference_materials(self):
+        # 建立一次既有绑定，资料随后由研究生产者推送，无健康或目录轮询。
+        try:
+            async with self._wake_lock:
+                if not self._retired and not self._opened:
+                    await self._ensure_open()
+        except Exception as exc:
+            log.warning("research.initial_binding_unavailable error_type=%s", type(exc).__name__)
+
+    async def research(self, operation: str, **values: Any) -> dict[str, Any]:
+        """research（独立模块端口）：业务仍由 DSH 插件处理，Python 只转发和只读投影。"""
+        if operation not in {"catalog", "operation", "opportunity"}:
+            raise ValueError("无效研究操作")
+        async with self._wake_lock:
+            if self._retired:
+                return {"enabled": False, "cards": []}
+            if not self._opened:
+                await self._ensure_open()
+            envelope = self._envelope(**values)
+        response = await self.client.call(f"presearch.{operation}", envelope)
+        if response.get("result") != "accepted":
+            raise DshBridgeError(str(response.get("message") or "研究操作未受理"))
+        return response.get("value") if isinstance(response.get("value"), dict) else {}
+
+    def accept_research_catalog(self, catalog):
+        if type(catalog["enabled"]) is not bool:
+            raise ValueError("研究目录 enabled 必须为布尔值")
+        self.reference_materials.replace("research_card", catalog["cards"], read_action="read_research_card")
+        self.research_catalog = catalog
+
     def snapshot(self) -> dict[str, Any]:
         return {
             **self._telemetry,
@@ -1922,6 +2253,16 @@ class DshShadowAgentSession:
 
     async def _callback_matches_or_reconcile(self, payload: dict[str, Any]) -> bool:
         if self._callback_matches(payload):
+            inflight = self._wake_inflight
+            if inflight is not None and inflight[0] == self.activation_id:
+                # An authenticated callback is already evidence of wake admission.
+                # A fast terminal must not schedule the same deferred guidance again.
+                self.last_guided_revision = max(self.last_guided_revision, inflight[1])
+                if self._deferred_revision <= inflight[1]:
+                    self._deferred_revision = 0
+                if self._gate_requested_revision <= inflight[1]:
+                    self._gate_requested_revision = 0
+                self._wake_inflight = None
             return True
         if (
             payload.get("protocol_version") != BRIDGE_PROTOCOL_VERSION
@@ -1942,6 +2283,9 @@ class DshShadowAgentSession:
             or payload_revision > current_revision
         ):
             return False
+        if self._context_inflight == (self.dsh_session_id, self.epoch, payload_revision):
+            self.last_applied_revision = payload_revision
+            return True
         try:
             state = await self._session_state()
         except DshBridgeError:
@@ -2009,12 +2353,13 @@ class DshShadowAgentSession:
             "voice_session_id": self.voice_session_id,
             "dsh_session_id": self.dsh_session_id,
             "epoch": self.epoch,
+            "control_generation": self._control_generation,
             **extra,
         }
 
     async def _save_mapping(self, *, state: str, retired: bool = False) -> None:
         now = time.time()
-        await self.mapping_store.save(DshSessionMapping(
+        mapping = DshSessionMapping(
             schema_version=2,
             voice_session_id=self.voice_session_id,
             backend="dsh",
@@ -2033,7 +2378,19 @@ class DshShadowAgentSession:
             created_at=self._created_at,
             updated_at=now,
             retired_at=now if retired else None,
-        ))
+            session_created=self._session_created or self._opened,
+            control_generation=self._control_generation,
+        )
+        async with self._mapping_lock:
+            previous = self._saved_mapping
+            if previous is not None and replace(mapping, updated_at=previous.updated_at,
+                    retired_at=previous.retired_at) == previous:
+                self._pending_mapping = None
+                return
+            self._pending_mapping = mapping
+            await self.mapping_store.save(mapping)
+            self._saved_mapping = mapping
+            self._pending_mapping = None
 
     def _notify_runtime_state(self) -> None:
         """同步 activation_id（有效激活标识），即使没有界面活动订阅也清理旧进度。"""

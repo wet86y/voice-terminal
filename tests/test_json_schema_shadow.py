@@ -53,7 +53,7 @@ def test_decision_schema_keeps_wire_shape_without_extra_control_actions():
             "additionalProperties": False,
         },
     }])
-    assert schema["required"] == ["speak", "actions"]
+    assert schema["required"] == ["speak", "actions", "observation_note"]
     assert schema["additionalProperties"] is False
     item = schema["properties"]["actions"]["items"]["anyOf"][0]
     assert item["required"] == ["name", "arguments"]
@@ -65,7 +65,7 @@ def test_prompt_matches_required_responses_wire_contract_and_has_short_examples(
     assert "controls（参数补丁列表）" in PROMPT
     assert 'state=wait时text必须为""' in PROMPT
     assert "state=cancel时text为空表示只停止，非空表示停止并替换" in PROMPT
-    examples = re.findall(r'\{"speak":\{[^{}\n]+\},"actions":\[\]\}', PROMPT)
+    examples = re.findall(r'\{"speak":\{[^{}\n]+\},"actions":\[\],"observation_note":null\}', PROMPT)
     states = set()
     for example in examples:
         parser = SpeechDecisionEnvelopeStream(allow_empty_control_text=True)
@@ -121,7 +121,7 @@ def test_shadow_information_and_terminal_wake_main_scheduler_but_progress_does_n
 
 def test_provider_schema_diagnostics_are_separate_from_local_contract():
     schema = decision_schema([])
-    missing_emotion = '{"speak":{"state":"wait","text":""},"actions":[]}'
+    missing_emotion = '{"speak":{"state":"wait","text":""},"actions":[],"observation_note":null}'
     result = provider_schema_diagnostics(missing_emotion, schema)
     assert result == {
         "transport_valid": True,
@@ -768,7 +768,8 @@ def test_runtime_does_not_ask_model_to_correct_content_filter():
     asyncio.run(scenario())
 
 
-def test_responses_runtime_commits_bounded_json_repair_without_recovery(monkeypatch):
+def test_responses_runtime_commits_bounded_json_repair_without_recovery(monkeypatch, audit_writer):
+    from voice_terminal.logging_setup import flush_audit_logs
     async def scenario():
         raw = (
             '\ufeff```json\n'
@@ -794,11 +795,11 @@ def test_responses_runtime_commits_bounded_json_repair_without_recovery(monkeypa
         outcomes = []
 
         monkeypatch.setattr(
-            "voice_terminal.agent.episode.capture_context_snapshot",
+            "voice_terminal.agent.context_audit.capture_context_snapshot",
             lambda *_args, **_kwargs: "wire-digest-a",
         )
         monkeypatch.setattr(
-            "voice_terminal.agent.episode.capture_request_outcome",
+            "voice_terminal.agent.context_audit.capture_request_outcome",
             lambda **kwargs: outcomes.append(kwargs),
         )
 
@@ -819,6 +820,7 @@ def test_responses_runtime_commits_bounded_json_repair_without_recovery(monkeypa
         runtime._identity_turns[identity] = "turn-a"
 
         assert await runtime._step(identity, {"USER_INPUT_FINALIZED"}) == "completed"
+        await asyncio.to_thread(flush_audit_logs)
         assert applied[0].speak == SpeechDecision("wait", "calm", "")
         assert applied[0].actions == ()
         assert not runtime.recovery_queue
@@ -834,16 +836,21 @@ def test_responses_runtime_commits_bounded_json_repair_without_recovery(monkeypa
         assert "raw" not in traces[0]
         context_traces = [
             payload for kind, payload in emitted
-            if kind == "agent.trace" and payload.get("kind") == "LLM_CONTEXT_CAPTURED"
+            if kind == "llm.context"
         ]
-        assert context_traces[0]["context_digest"] == "wire-digest-a"
+        assert context_traces[0]["context_digest"] is None
+        assert context_traces[0]["audit_status"] == "queued"
+        assert not any(kind == "agent.trace" and payload.get("kind") == "LLM_CONTEXT_CAPTURED"
+                       for kind, payload in emitted)
         completed = [
             payload for kind, payload in emitted
             if kind == "agent.trace" and payload.get("kind") == "LLM_REQUEST_COMPLETED"
         ]
         assert completed[0]["validation"] == "compat_recovered"
-        assert completed[0]["context_digest"] == "wire-digest-a"
+        assert completed[0]["context_digest"] is None
+        assert completed[0]["request_attempt_id"] == context_traces[0]["request_attempt_id"]
         assert outcomes[0]["wire_sha256"] == "wire-digest-a"
+        assert outcomes[0]["request_metadata"]["request_attempt_id"] == completed[0]["request_attempt_id"]
         assert outcomes[0]["outcome"] == "compat_recovered"
         assert outcomes[0]["details"]["output_text"] == raw
         assert outcomes[0]["details"]["reasoning_text"] == ""
@@ -851,7 +858,8 @@ def test_responses_runtime_commits_bounded_json_repair_without_recovery(monkeypa
     asyncio.run(scenario())
 
 
-def test_cancelled_request_audit_retains_reason_and_partial_output(monkeypatch):
+def test_cancelled_request_audit_retains_reason_and_partial_output(monkeypatch, audit_writer):
+    from voice_terminal.logging_setup import flush_audit_logs
     async def scenario():
         started = asyncio.Event()
 
@@ -870,11 +878,11 @@ def test_cancelled_request_audit_retains_reason_and_partial_output(monkeypatch):
 
         outcomes = []
         monkeypatch.setattr(
-            "voice_terminal.agent.episode.capture_context_snapshot",
+            "voice_terminal.agent.context_audit.capture_context_snapshot",
             lambda *_args, **_kwargs: "wire-digest-cancelled",
         )
         monkeypatch.setattr(
-            "voice_terminal.agent.episode.capture_request_outcome",
+            "voice_terminal.agent.context_audit.capture_request_outcome",
             lambda **kwargs: outcomes.append(kwargs),
         )
         runtime = _runtime(Provider())
@@ -886,8 +894,11 @@ def test_cancelled_request_audit_retains_reason_and_partial_output(monkeypatch):
         task.cancel("superseded_recovery:USER_INPUT_REFINED")
         with pytest.raises(asyncio.CancelledError):
             await task
+        await asyncio.to_thread(flush_audit_logs)
 
         assert outcomes[0]["outcome"] == "cancelled"
+        assert outcomes[0]["wire_sha256"] == "wire-digest-cancelled"
+        assert outcomes[0]["request_metadata"]["request_attempt_id"] == runtime._request_audits[identity].request_attempt_id
         assert outcomes[0]["details"] == {
             "cancel_reason": "superseded_recovery:USER_INPUT_REFINED",
             "content_chars": 9,
@@ -986,37 +997,6 @@ def _runtime(provider):
     return runtime
 
 
-@pytest.mark.skip(reason="legacy diagnostic shadow chain was removed; production uses shadow_agent component")
-def test_shadow_chain_validates_without_touching_output_or_ledger():
-    async def scenario():
-        class Provider:
-            supports_decision_schema = True
-            shadow_enabled = True
-            shadow_sample_rate = 1.0
-            shadow_thinking_enabled = False
-            transport = "chat_completions"
-
-            def stream_events(self, _messages, **kwargs):
-                assert kwargs["transport"] == "responses"
-                assert kwargs["reasoning_effort"] == "none"
-
-                async def stream():
-                    yield {"type": "content", "text": '{"speak":{"state":"wait"},"actions":[]}'}
-                    yield {"type": "usage", "usage": {"prompt_tokens": 10, "completion_tokens": 5}}
-                    yield {"type": "finish", "reason": "completed"}
-
-                return stream()
-
-        runtime = _runtime(Provider())
-        before = list(runtime.ledger.records)
-        await runtime._run_shadow_chain((history("user", "hello"),), "turn-a")
-        assert list(runtime.ledger.records) == before
-        assert runtime.output.status == "IDLE"
-        assert runtime.shadow_results[-1]["valid"] is True
-        assert runtime.shadow_results[-1]["state"] == "wait"
-        assert runtime.shadow_results[-1]["prompt_tokens"] == 10
-
-    asyncio.run(scenario())
 
 
 

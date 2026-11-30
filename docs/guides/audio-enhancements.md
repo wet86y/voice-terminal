@@ -123,8 +123,6 @@ flowchart LR
 
 退役脚本为 `scripts/retire_sensevoice.py`（旧组件清理工具）。默认只预览；使用 `--apply`（执行）时，先核验替代模型，再依据旧组件安装收据或根清单逐文件删除并重建模型清单。未登记文件、评测缓存及历史报告保留。
 
-初次替换记录见[音频增强替换验收记录](../testing/audio-enhancements-20261020.md)；最新模型、主路隔离、配对回放及本机换入见[热词增强精修验收](../testing/contextual-dual-pass-20261023.md)。
-
 参考转写返回字段：
 
 | 字段 | 中文说明 |

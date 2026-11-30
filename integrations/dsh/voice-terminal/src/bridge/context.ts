@@ -35,7 +35,7 @@ function contextMessage(binding: Binding, pending: PendingContext): UserMessage 
     `VOICE GATE DEFERRED CONTEXT: revisions through ${pending.deferredThrough ?? pending.revision} were delayed to this next turn.`,
     '',
   ].join('\n') : ''
-  const mixed = pending.frames.some(frame => record(frame).kind === 'observation')
+  const mixed = pending.frames.some(frame => ['observation', 'screen_observation'].includes(String(record(frame).kind)))
   const message = createBridgeUserMessage([{
     type: 'text',
     text: prefix + publicContextMessage({

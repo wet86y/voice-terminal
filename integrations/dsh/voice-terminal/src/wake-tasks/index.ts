@@ -8,6 +8,7 @@ import { authorized } from '../shared/protocol.js'
 import { record } from '../shared/json-record.js'
 import { voiceApi } from './voice-api.js'
 import { TaskService } from './task-service.js'
+import { voiceScope } from '../shared/voice-scope.js'
 
 export const name = 'voice-terminal-wake-tasks'
 export const inject = ['agents', 'webServer']
@@ -238,6 +239,7 @@ function installAgentTools(agentCtx: Context, agent: Agent, service: TaskService
       const result = await voiceApi('/api/internal/dsh-bridge/voice.publish', 'POST', {
         event_id: args.event_id || stableVoiceEventId(sourceSessionId, exec.callId),
         source_session_id: sourceSessionId,
+        ...voiceScope(agent),
         text: args.text, ...(args.payload ? { payload: args.payload } : {}),
       }, exec.signal)
       if (result.result !== 'accepted' && result.result !== 'duplicate') throw new Error('Voice 信箱未接受事件。')
@@ -309,7 +311,7 @@ function installAgentTools(agentCtx: Context, agent: Agent, service: TaskService
 
 export function apply(ctx: Context): void {
   if (process.env.VOICE_DSH_TASKS_ACTIVE !== '1') return
-  const service = new TaskService()
+  const service = new TaskService(taskId => voiceApi('/api/internal/wake-tasks/created', 'POST', { task_id: taskId }))
   ctx.effect(() => async () => { await service.close() })
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix', path: '/api/voice-terminal-wake/v1',

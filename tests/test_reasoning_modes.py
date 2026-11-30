@@ -122,6 +122,7 @@ def test_real_agent_dispatch_uses_the_selected_effort_once(mode, expected_effort
 
                 async def stream():
                     yield {"type": "content", "text": '{"speak":{"state":"wait","emotion":"calm","text":""},"actions":[]}'}
+                    yield {"type": "usage", "usage": {"prompt_tokens": 1000}}
                     yield {"type": "finish", "reason": "completed"}
 
                 return stream()

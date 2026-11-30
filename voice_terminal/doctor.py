@@ -92,7 +92,7 @@ def run_checks(config_path: Path, *, online: bool = False, model_dir: Path | Non
     except Exception as exc:
         checks.append(_check("audio", False, str(exc)))
 
-    # WeSpeaker is an optional sidecar.  Core audio/ASR readiness must not be
+    # CAM++ is an optional sidecar.  Core audio/ASR readiness must not be
     # reported as failed merely because its model has not been installed.
     model_errors = validate_models(config.model_dir, require_speaker=False)
     checks.append(_check("models", not model_errors, "ready" if not model_errors else "; ".join(model_errors)))

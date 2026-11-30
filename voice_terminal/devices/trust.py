@@ -624,7 +624,7 @@ _CHALLENGE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
 def _valid_device_request_target(method: str, path: str) -> bool:
     """_valid_device_request_target（设备签名目标）：业务请求仅 POST，媒体升级仅 GET。"""
     return ((method == "POST" and path in _DEVICE_REQUEST_PATHS)
-            or (method == "GET" and path in {"/v1/media", "/v1/voice", "/v1/dsh-console"}))
+            or (method == "GET" and path in {"/v1/media", "/v1/voice", "/v1/dsh-console", "/v1/observation", "/v2/control", "/v2/files"}))
 
 
 def device_request_proof_message(

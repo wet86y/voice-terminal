@@ -4,25 +4,30 @@ Voice Terminal 选定的 DeepSeek Harness（DSH，代理执行宿主）目标版
 `dsh-v0.2.1-rc.5`，提交号为
 `b830ec950faba0a46dda564be3e2d854afed94f1`。这不是稳定版；升级必须显式更新锁定文件、许可证快照和回归检查，
 不追踪浮动版本。当前源码将 Bridge（桥接）、Wake Tasks（项目唤醒任务）和 Shadow preset（影子代理预设）合并为
-`@voice-terminal/dsh-plugin`（统一功能包）0.2.2，Bridge protocol（桥接协议）仍为 2.0。组件职责、兼容契约和维护门槛见
-[DSH 插件维护手册](../../docs/guides/dsh-plugin-maintenance.md)。2026-10-07 已完成项目内统一包安装迁移，
-构建记录格式为 6，117 个原有数据文件摘要核对一致；完整结果见[本轮安装与验证](../../docs/guides/dsh-plugin-maintenance.md)。
-桌面发行目录仍按独立发布流程管理，本轮没有重新发布便携程序。
+`@voice-terminal/dsh-plugin`（统一功能包）源码版本 0.2.3，Bridge protocol（桥接协议）仍为 2.0。组件职责、兼容契约和维护门槛见
+[DSH 插件维护手册](../../docs/guides/dsh-plugin-maintenance.md)。构建记录格式为 6；实际安装、分发和公开发行状态见[当前交付](../../docs/releases/current-release.md)，不从下方早期部署数字推断当前状态。
 
-该宿主版本于 2026-10-05 完成首次源码及便携桌面部署，并完成共存修复部署；当时三个项目功能包均为 0.1.1。
+## 早期部署记录（2026-10-05 至 2026-10-07）
+
+2026-10-07 已完成项目内统一包安装迁移，117 个原有数据文件摘要核对一致；该次迁移未重新发布便携程序。以下部署目录和测试数字仅保留当期语境，不作为当前路径或验证门槛。
+
+项目宿主于 2026-10-05 完成首次源码及便携桌面部署，并完成共存修复部署；当期宿主版本不代表上方现行锁定目标，当时三个项目功能包均为 0.1.1。
 当次便携应用位于 `apps/20261005-dsh-task-coexist`；首次部署目录为 `apps/20261005-dsh020rc2`。DSH component（DSH 组件）标识为
-`639ed015-e7dd1315c977`；构建编号仅保留在清单；当前运行目录固定，重要用户数据最多保留一份滚动备份。首次部署的验收范围、任务与会话数据核验见[本机部署验收记录](../../docs/guides/local-layout.md)；共存修复已完成部署并通过[本机验收](../../docs/guides/local-layout.md)。
-工具选择和投递目标见[连续性底座](../../docs/architecture/continuity-foundation.md)与[DSH 插件维护手册](../../docs/guides/dsh-plugin-maintenance.md)。
+`639ed015-e7dd1315c977`；构建编号仅保留在当期清单。现行固定目录、资料保护与覆盖事务见[本地目录与覆盖发布](../../docs/guides/local-layout.md)，该现行指南不充当早期部署的原始验收回执。
 
 首次部署、共存修复前的测试结果：backend（后端）666 passed（通过）、17 skipped（跳过）；frontend（前端）64 passed（通过）；
 Bridge（桥接插件）22 passed（通过）；Wake Tasks（唤醒任务插件）3 passed（通过）；official DSH tests
 （DSH 官方测试）102 passed（通过）。本次共存修复另有 backend（后端）671 passed（通过）、17 skipped（跳过），Bridge（桥接插件）22 passed（通过）及 Wake Tasks（唤醒任务插件）4 passed（通过）。frontend（前端）64 passed（通过）、typecheck（类型检查）、build（构建）和 official DSH tests（DSH 官方测试）102 passed（通过）沿用首次部署记录，本次修复未改动这些部分。
 
-使用 PowerShell 7 的 `pwsh -NoProfile -File scripts/setup-dsh.ps1` 安装或修复项目运行时，使用
-`pwsh -NoProfile -File scripts/setup-dsh.ps1 -ValidateOnly` 检查安装状态。官方源码和项目专属 DSH_HOME（DSH 数据目录）
+## 当前维护入口
+
+工具选择和投递目标见[连续性底座](../../docs/architecture/continuity-foundation.md)与[DSH 插件维护手册](../../docs/guides/dsh-plugin-maintenance.md)。
+
+组件安装、更新与修复通过正式程序的 DSH 组件卡片执行。`scripts/setup-dsh.ps1` 是源码准备和内部维护工具，直接操作当前工作区的生产宿主及配置，不是隔离开发环境，也不替代组件卡片。只核对安装状态可使用 PowerShell 7 的
+`pwsh -NoProfile -File scripts/setup-dsh.ps1 -ValidateOnly`。官方源码和项目专属 DSH_HOME（DSH 数据目录）
 分别位于 Git（版本控制）忽略的 `.local/build/dsh/source/`（唯一上游源码缓存）和 `.local/data/dsh/`（唯一代理持久数据）。
 实际业务只使用 `.local/runtimes/dsh/`（生产宿主），不在源码缓存内保留第二套代理状态。
-项目插件随 `.local/app/`（当前程序）更新；运行组件升级先构建候选，经覆盖发布换入固定位置，成功后回收事务旧组件。
+项目插件随 `.local/app/`（当前程序）更新；DSH 运行组件由正式组件任务按锁定目标准备候选、校验并事务启用，成功后回收事务旧组件；程序本体覆盖发布不代替组件升级。
 升级不制作源码、模型或环境备份；重要用户数据只保留一份滚动备份，规则见[本地目录与覆盖发布](../../docs/guides/local-layout.md)。
 
 正式 `shadow-agent`（影子执行代理）由 `integrations/dsh/voice-terminal/preset/shadow-agent/` 维护。

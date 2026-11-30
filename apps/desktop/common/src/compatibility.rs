@@ -180,7 +180,7 @@ fn rules(program: &Path, source_debug: bool) -> Result<Value, String> {
     }
     let mut handlers = std::collections::HashSet::new();
     for handler in value["upgrade_handlers"].as_array().unwrap() {
-        if !matches!(handler.as_str(), Some("speaker" | "tts_audiocpp"))
+        if !matches!(handler.as_str(), Some("speaker"))
             || !handlers.insert(handler.as_str().unwrap())
         {
             return Err("兼容规则包含未知或重复的迁移处理器。".into());

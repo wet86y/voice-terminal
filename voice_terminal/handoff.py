@@ -169,7 +169,7 @@ class PairedArchiveStore:
             if isinstance(first, list):
                 return len(first) == len(second) and all(identical(a, b) for a, b in zip(first, second))
             return first == second
-        prefixes: dict[tuple[str, str, str], list[dict]] = {}  # prefixes（已见完整快照前缀）。
+        prefixes: dict[tuple[str, str, str, int], list[dict]] = {}  # prefixes（已见同一分段的完整快照前缀）。
         merged: dict[str, list[dict]] = {"voice": [], "dsh": []}  # merged（两侧去重投影材料）。
         total = 0
         for archive in archives:
@@ -190,7 +190,8 @@ class PairedArchiveStore:
                 for category, indexed in groups.items():
                     current = [row for _, row in indexed]
                     # 无有效会话身份时不能按相同文本合并不同会话。
-                    scope = (origin, session_id, category) if isinstance(session_id, str) and session_id else None
+                    segment_start = (manifest.get("dsh_record_range", {}).get("start", 0) if origin == "dsh" else 0)
+                    scope = (origin, session_id, category, segment_start) if isinstance(session_id, str) and session_id else None
                     previous = prefixes.get(scope, []) if scope else []
                     shared = min(len(previous), len(current))
                     matches = all(identical(previous[i], current[i]) for i in range(shared))
@@ -232,7 +233,7 @@ class PairedArchiveStore:
             item = deepcopy(item)
             kind = str(item.get("type") or "")
             data = item.get("data") or {}
-            if kind not in {"user/message", "assistant/message", "tool/call", "tool/result", "turn/end", "agent/inbox/spliced"}:
+            if kind not in {"user/message", "assistant/message", "tool/call", "tool/result", "turn/end", "agent/inbox/spliced", "voice-terminal/session-unavailable"}:
                 continue
             message = data.get("message", data) if isinstance(data, dict) else None
             source = message.get("source", {}) if isinstance(message, dict) else {}
@@ -363,7 +364,11 @@ class PairedArchiveStore:
             os.fsync(stream.fileno())
 
     def save(self, *, voice_session_id: str, dsh_session_id: str, cwd: str,
-             voice_records: list[dict], dsh_records: list[dict], captures: list[dict]) -> PairedArchive:
+             voice_records: list[dict], dsh_records: list[dict], captures: list[dict],
+             dsh_record_start: int = 0) -> PairedArchive:
+        # dsh_record_start（后台分段起点）：旧归档默认从零开始，新归档保持原事件的绝对水位。
+        if type(dsh_record_start) is not int or dsh_record_start < 0:
+            raise ValueError("后台归档起始水位无效。")
         if self.streaming:
             voice = [deepcopy(item) for item in voice_records]
             voice.extend({"kind": "unplayed_output", **deepcopy(item)} for item in captures)
@@ -396,7 +401,7 @@ class PairedArchiveStore:
                     "dsh_session_id": dsh_session_id, "dsh_present": bool(dsh_session_id),
                     "cwd": cwd, "voice_record_count": len(voice), "dsh_record_count": len(dsh_records),
                     "voice_record_range": {"start": 0, "end": len(voice)},
-                    "dsh_record_range": {"start": 0, "end": len(dsh_records)},
+                    "dsh_record_range": {"start": dsh_record_start, "end": dsh_record_start + len(dsh_records)},
                     "source_path": str(directory / "source.json"),
                     "voice_path": str(directory / "voice.md"), "dsh_path": str(directory / "dsh.md"),
                 })

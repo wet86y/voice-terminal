@@ -83,8 +83,8 @@ def test_recover_stopped_owner_only_marks_that_owners_unfinished_tasks(tmp_path)
 def test_remote_task_identity_survives_restart_and_rejects_generation_rebinding(tmp_path):
     path = tmp_path / "tasks.sqlite"
     journal = DeviceTaskJournal(path)
-    journal.begin(request_id="remote-r1", device_id="B", operation="playback.stop",
-                  arguments={"playback_key":"speech-a"}, run_id="core-a")
+    journal.begin(request_id="remote-r1", device_id="B", operation="notify",
+                  arguments={"title":"Journal fixture","body":"original task"}, run_id="core-a")
     assert journal.start("remote-r1", "core-a")
     identity = {
         "request_id":"remote-r1", "device_id":"B", "run_id":"core-a",

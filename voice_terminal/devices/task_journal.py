@@ -59,6 +59,9 @@ class DeviceTaskJournal:
                 connection_generation INTEGER NOT NULL, executor_generation INTEGER NOT NULL,
                 sequence INTEGER NOT NULL
             )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS device_media_control_identity (
+                request_id TEXT PRIMARY KEY, command_json TEXT NOT NULL
+            )""")
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -105,6 +108,51 @@ class DeviceTaskJournal:
         with self._connect() as db:
             row = db.execute("SELECT * FROM device_tasks WHERE request_id = ?", (request_id,)).fetchone()
             return self._record(row) if row is not None else None
+
+    def record_media_control(self, command: dict[str, Any], run_id: str, *,
+                             status: str, result: Any = None) -> bool:
+        """Record an already admitted media command, without authorizing execution.
+
+        This is one background transaction. Unknown observations may later gain
+        a real terminal; a known terminal cannot be overwritten by stale work.
+        """
+        request_id = _identifier(command["command_id"], "媒体命令编号")
+        device_id = _identifier(command["device_id"], "设备编号")
+        operation = _identifier(f"media.playback.{command['operation']}", "操作名称")
+        run_id = _identifier(run_id, "运行编号")
+        if status not in {"running", "unknown", "succeeded", "failed"}:
+            raise ValueError("媒体命令记录状态无效。")
+        serialized = _canonical({"device_id": device_id, "operation": operation, "arguments": command})
+        request_digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+        encoded = _canonical(result) if result is not None else None
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute("SELECT * FROM device_tasks WHERE request_id = ?", (request_id,)).fetchone()
+            if existing is not None:
+                if existing["request_digest"] != request_digest or existing["run_id"] != run_id:
+                    raise TaskConflict("媒体命令编号已经绑定不同的原请求。")
+                if existing["status"] in {"succeeded", "failed"}:
+                    return existing["status"] == status and existing["result_json"] == encoded
+                if existing["status"] == "unknown" and status == "running":
+                    return True
+                if existing["result_json"] is not None and result is None:
+                    return True  # A timeout observation cannot erase a real device terminal.
+                db.execute("UPDATE device_tasks SET status = ?, result_json = ?, updated_at = ? WHERE request_id = ?",
+                           (status, encoded, time.time(), request_id))
+            else:
+                db.execute("INSERT INTO device_tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                           (request_id, device_id, operation, request_digest, run_id, status, encoded, time.time()))
+            db.execute("INSERT OR IGNORE INTO device_media_control_identity VALUES (?, ?)",
+                       (request_id, _canonical(command)))
+            return True
+
+    def media_control(self, command_id: str) -> tuple[TaskRecord, dict[str, Any]] | None:
+        """Recover the original media identity, never generate a replacement command."""
+        with self._connect() as db:
+            row = db.execute("SELECT device_tasks.*, command_json FROM device_tasks "
+                             "JOIN device_media_control_identity USING (request_id) WHERE request_id = ?",
+                             (command_id,)).fetchone()
+            return (self._record(row), json.loads(row["command_json"])) if row is not None else None
 
     def bind_remote_identity(self, *, request_id: str, device_id: str, run_id: str,
                              connection_generation: int, executor_generation: int,

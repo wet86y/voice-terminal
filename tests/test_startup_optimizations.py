@@ -55,18 +55,18 @@ def test_onnx_probe_never_attempts_to_import_torch_or_sherpa(monkeypatch):
     assert not result["backends"]["pytorch_cuda"]
 
 
-def test_speaker_auto_uses_separate_onnx_capability_cache(monkeypatch):
-    hardware = {"models": {"wespeaker": {"gpu_available": True}},
+def test_smart_turn_auto_uses_separate_onnx_capability_cache(monkeypatch):
+    hardware = {"models": {"smart_turn": {"gpu_available": True}},
                 "gpu": {"free_bytes": 2 * 1024**3}, "backends": {}, "system_memory": {}}
-    monkeypatch.setenv("VOICE_RESOURCE_ROLE", "speaker")
+    monkeypatch.setenv("VOICE_RESOURCE_ROLE", "analysis")
     monkeypatch.setenv("VOICE_GPU_PROBE", "1")
     monkeypatch.delenv("VOICE_GPU_FALLBACK", raising=False)
     monkeypatch.setattr(compute, "_onnx_capabilities", None)
     monkeypatch.setattr(compute, "_capabilities", {"models": {}})
     probe = Mock(return_value=hardware)
     monkeypatch.setattr(compute, "_backend_hardware_status", probe)
-    assert compute.device_candidates("auto", "wespeaker", onnx_only=True) == ["cuda", "cpu"]
-    assert compute.device_candidates("auto", "wespeaker", onnx_only=True) == ["cuda", "cpu"]
+    assert compute.device_candidates("auto", "smart_turn", onnx_only=True) == ["cuda", "cpu"]
+    assert compute.device_candidates("auto", "smart_turn", onnx_only=True) == ["cuda", "cpu"]
     probe.assert_called_once_with(onnx_only=True)
     assert compute._capabilities == {"models": {}}
 
@@ -74,7 +74,7 @@ def test_speaker_auto_uses_separate_onnx_capability_cache(monkeypatch):
 def test_explicit_cuda_does_not_probe_other_frameworks(monkeypatch):
     monkeypatch.delenv("VOICE_GPU_FALLBACK", raising=False)
     with patch.object(compute, "hardware_status", side_effect=AssertionError("实际加载器验证显式设备")):
-        assert compute.device_candidates("cuda", "wespeaker", onnx_only=True) == ["cuda", "cpu"]
+        assert compute.device_candidates("cuda", "smart_turn", onnx_only=True) == ["cuda", "cpu"]
 
 
 def test_dsh_inventory_is_reused_during_startup_and_rechecked_on_retry(tmp_path):

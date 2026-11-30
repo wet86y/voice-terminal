@@ -5,6 +5,38 @@
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
+#[path = "worker_ipc.rs"]
+mod ipc;
+pub use ipc::{CaptureEvent, PlaybackEvent, ProcessingEvidence, WorkerCaptureFrame};
+pub const IPC_PROTOCOL_VERSION: u32 = ipc::VERSION;
+
+struct OutboxWriter {
+    outbox: ipc::Outbox,
+    bytes: Vec<u8>,
+}
+impl Write for OutboxWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.outbox
+            .control(std::mem::take(&mut self.bytes))
+            .map_err(io::Error::other)
+    }
+}
+
+fn event_packet(value: &impl Serialize) -> Result<Vec<u8>, String> {
+    let payload = serde_json::to_vec(value).map_err(|_| "设备事件编码失败")?;
+    Ok(raw_packet(payload))
+}
+fn raw_packet(payload: Vec<u8>) -> Vec<u8> {
+    let mut packet = Vec::with_capacity(4 + payload.len());
+    packet.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    packet.extend_from_slice(&payload);
+    packet
+}
+
 pub const ARGUMENT: &str = "--device-worker"; // ARGUMENT（设备工作进程参数）。
 const TOKEN_ENV: &str = "VOICE_DEVICE_WORKER_TOKEN"; // TOKEN_ENV（单次启动凭据环境变量）。
 pub const HELPER_PATH_ENV: &str = "VOICE_DEVICE_HELPER_PATH"; // HELPER_PATH_ENV（受管 DSH 辅助脚本路径）。
@@ -33,6 +65,12 @@ struct Request {
     max_ms: Option<u32>, // max_ms（旧音收尾上限，毫秒）。
     #[serde(default)]
     reason: Option<String>, // reason（替换撤销原因）。
+    #[serde(default)]
+    successor_playback_key: Option<String>,
+    #[serde(default)]
+    capture_generation: Option<u64>,
+    #[serde(default)]
+    start_if_needed: Option<bool>,
     #[serde(default)]
     helper_request_id: Option<String>, // helper_request_id（常驻辅助进程任务编号）。
     #[serde(default)]
@@ -97,13 +135,12 @@ impl AudioProcessingSlot {
     fn process_capture(
         &mut self,
         frame: &mut crate::wasapi_capture::CaptureFrame,
-        buffered_ms: Option<u64>, // buffered_ms（当前播放快照的缓冲时长，缺少快照时为空）。
+        reference: Option<&[i16; 320]>,
     ) -> serde_json::Value {
         #[cfg(feature = "native-audio")]
         {
             if let Some(processor) = self.processor.as_mut() {
-                let _ = processor.update_playback_delay(buffered_ms);
-                let result = processor.process_capture(frame);
+                let result = processor.process_aligned_capture(frame, reference);
                 frame.pcm = result.pcm;
                 self.refresh();
                 return serde_json::json!({
@@ -119,37 +156,9 @@ impl AudioProcessingSlot {
         }
         #[cfg(not(feature = "native-audio"))]
         {
-            let _ = (frame, buffered_ms);
+            let _ = (frame, reference);
             self.status.clone()
         }
-    }
-
-    fn push_reference(
-        &mut self,
-        sample_rate: u32,
-        samples: &[i16],
-        buffered_ms: Option<u64>,
-    ) -> serde_json::Value {
-        #[cfg(feature = "native-audio")]
-        {
-            if let Some(processor) = self.processor.as_mut() {
-                let processed_frames = processor.push_playback_reference(sample_rate, samples);
-                let delay_result = processor.update_playback_delay(buffered_ms);
-                if let Err(error) = processed_frames.and(delay_result) {
-                    self.status = serde_json::json!({"state":"degraded","error":error,
-                        "protected_interruption_available":false,
-                        "fields":{"state":"原生 AEC、降噪与近端 VAD 状态","error":"播放参考处理故障","protected_interruption_available":"是否允许受保护打断"}});
-                } else {
-                    self.refresh();
-                }
-                return self.status.clone();
-            }
-        }
-        #[cfg(not(feature = "native-audio"))]
-        {
-            let _ = (sample_rate, samples, buffered_ms);
-        }
-        self.status.clone()
     }
 
     fn reset_alignment(&mut self) {
@@ -179,6 +188,236 @@ impl AudioProcessingSlot {
             self.status = processor.status();
         }
     }
+}
+
+#[cfg(windows)]
+struct ProcessingEpoch {
+    counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    local: Option<u64>,
+    published: u64,
+}
+
+#[cfg(windows)]
+impl ProcessingEpoch {
+    fn new(counter: std::sync::Arc<std::sync::atomic::AtomicU64>) -> Self {
+        Self {
+            counter,
+            local: None,
+            published: 0,
+        }
+    }
+    fn observe(&mut self, local: u64) -> u64 {
+        if self.local != Some(local) {
+            self.published = self
+                .counter
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                + 1;
+            self.local = Some(local);
+        }
+        self.published
+    }
+}
+
+#[cfg(windows)]
+struct CapturePump {
+    generation: u64,
+    stream: Option<std::sync::Arc<crate::wasapi_capture::WasapiCaptureStream>>,
+    latest: std::sync::Arc<(
+        std::sync::Mutex<Option<WorkerCaptureFrame>>,
+        std::sync::Condvar,
+    )>,
+    status: std::sync::Arc<std::sync::Mutex<serde_json::Value>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    outbox: ipc::Outbox,
+}
+
+#[cfg(windows)]
+impl CapturePump {
+    fn start(
+        outbox: ipc::Outbox,
+        reference: std::sync::Arc<
+            std::sync::Mutex<Option<crate::wasapi_render::RenderReferenceReader>>,
+        >,
+        reset: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        reverse_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) -> Result<Self, String> {
+        use std::sync::{
+            atomic::{AtomicU64, Ordering},
+            Arc, Condvar, Mutex,
+        };
+        static NEXT_CAPTURE_GENERATION: AtomicU64 = AtomicU64::new(1);
+        let generation = NEXT_CAPTURE_GENERATION.fetch_add(1, Ordering::Relaxed);
+        let stream = Arc::new(crate::wasapi_capture::WasapiCaptureStream::start_default()?);
+        let source = stream.clone();
+        let latest = Arc::new((Mutex::new(None), Condvar::new()));
+        let output_latest = latest.clone();
+        let status = Arc::new(Mutex::new(serde_json::Value::Null));
+        let output_status = status.clone();
+        let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let active = running.clone();
+        let pump_outbox = outbox.clone();
+        let (ready, started) = std::sync::mpsc::sync_channel(1);
+        let thread = std::thread::Builder::new().name("device-capture-pump".into()).spawn(move || {
+            let mut processing = AudioProcessingSlot::new();
+            let mut publisher = ProcessingEpoch::new(reverse_generation);
+            let initial = processing.start_capture();
+            if let Ok(mut status) = output_status.lock() { *status = initial; }
+            let _ = ready.send(());
+            let mut reset_seen = reset.load(Ordering::Acquire);
+            let mut reference_epoch = None;
+            let mut gap = false;
+            while active.load(Ordering::Acquire) {
+                let mut frame = match source.recv_frame_blocking() {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => break,
+                    Err(error) => {
+                        if let Ok(packet) = event_packet(&serde_json::json!({"event":"capture.failed", "capture_generation":generation,"error":error})) { let _ = outbox.control(packet); }
+                        break;
+                    }
+                };
+                let current = reset.load(Ordering::Acquire);
+                if current != reset_seen { processing.reset_alignment(); reset_seen = current; }
+                let reader = reference.lock().ok().and_then(|reader| reader.clone());
+                let aligned = reader.as_ref().map(|reader| reader.capture_reference(frame.device_time_us));
+                let epoch = aligned.as_ref().map(|(epoch,_)| *epoch);
+                if epoch != reference_epoch { processing.reset_alignment(); reference_epoch = epoch; }
+                let reference = aligned.and_then(|(_,reference)| reference);
+                let mut status = processing.process_capture(&mut frame, reference.as_ref());
+                let published_generation = publisher.observe(status["reverse_generation"].as_u64().unwrap_or(0));
+                status["reverse_generation"] = serde_json::json!(published_generation);
+                if !active.load(Ordering::Acquire) { break; }
+                let evidence = ProcessingEvidence {
+                    state:status["state"].as_str().unwrap_or("unavailable").to_owned(),
+                    near_end_voice:status["near_end_voice"].as_bool(),
+                    protected_interruption_available:status["protected_interruption_available"].as_bool().unwrap_or(false),
+                    reverse_generation:status["reverse_generation"].as_u64().unwrap_or(0),
+                    error:status["error"].as_str().map(str::to_owned),
+                };
+                if let Ok(mut saved) = output_status.lock() { *saved = status; }
+                let frame = WorkerCaptureFrame {capture_generation:generation,sequence:frame.sequence,
+                    start_sample:frame.start_sample,device_time_us:frame.device_time_us,
+                    discontinuity_before:frame.discontinuity_before || std::mem::take(&mut gap),
+                    pcm:frame.pcm_le_bytes(),budget:None,audio_processing:evidence};
+                if let Ok(mut latest) = output_latest.0.lock() { *latest = Some(frame.clone()); output_latest.1.notify_all(); }
+                match ipc::encode_capture(&frame) {
+                    Ok(payload) => { gap = !outbox.capture(raw_packet(payload), &active); }
+                    Err(_) => break,
+                }
+            }
+            processing.stop_capture();
+            if let Ok(packet) = event_packet(&serde_json::json!({"event":"capture.stopped","capture_generation":generation})) { let _ = outbox.control(packet); }
+        }).map_err(|error| format!("无法启动采集处理：{error}"))?;
+        if started
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .is_err()
+        {
+            running.store(false, Ordering::Release);
+            stream.stop_signal();
+            pump_outbox.wake();
+            return Err("设备前处理未就绪".to_owned());
+        }
+        Ok(Self {
+            generation,
+            stream: Some(stream),
+            latest,
+            status,
+            thread: Some(thread),
+            running,
+            outbox: pump_outbox,
+        })
+    }
+
+    fn is_reconnecting(&self) -> bool {
+        self.stream
+            .as_ref()
+            .is_some_and(|source| source.is_reconnecting())
+    }
+    fn status(&self) -> serde_json::Value {
+        self.status
+            .lock()
+            .map(|status| status.clone())
+            .unwrap_or_default()
+    }
+    fn next(&self, wait: std::time::Duration) -> Result<Option<serde_json::Value>, String> {
+        let latest = self.latest.0.lock().map_err(|_| "采集状态不可用")?;
+        let (mut latest, _) = self
+            .latest
+            .1
+            .wait_timeout_while(latest, wait, |latest| latest.is_none())
+            .map_err(|_| "采集状态等待失败")?;
+        Ok(latest.take().map(|frame| frame.to_debug_value()))
+    }
+    fn stop(&mut self) -> Result<(), String> {
+        self.running
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.outbox.wake();
+        if let Some(stream) = &self.stream {
+            stream.stop_signal();
+        }
+        if let Some(thread) = self.thread.take() {
+            thread.join().map_err(|_| "设备采集处理异常退出")?;
+        }
+        if let Some(stream) = self.stream.take() {
+            if let Ok(mut stream) = std::sync::Arc::try_unwrap(stream) {
+                stream.stop()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for CapturePump {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+#[cfg(windows)]
+fn ensure_render_stream(
+    slot: &mut Option<crate::wasapi_render::WasapiRenderStream>,
+    capture_active: bool,
+    reference: &std::sync::Arc<
+        std::sync::Mutex<Option<crate::wasapi_render::RenderReferenceReader>>,
+    >,
+    reset: &std::sync::Arc<std::sync::atomic::AtomicU64>,
+    outbox: &ipc::Outbox,
+) -> Result<bool, String> {
+    let previous_unknown = slot
+        .as_ref()
+        .is_some_and(|stream| stream.ensure_healthy().is_err());
+    if slot.is_some() && !previous_unknown {
+        return Ok(false);
+    }
+    if let Some(mut old) = slot.take() {
+        let _ = old.stop();
+    }
+    let stream = crate::wasapi_render::WasapiRenderStream::start_default()?;
+    stream.track_capture_reference(capture_active);
+    let (notifications, facts) = stream.watch_playback_facts();
+    let playback_outbox = outbox.clone();
+    std::thread::spawn(move || {
+        while notifications.recv().is_ok() {
+            let events = facts
+                .lock()
+                .map(|mut queue| queue.drain_playback_facts())
+                .unwrap_or_default();
+            for fact in events {
+                if let Ok(packet) =
+                    event_packet(&serde_json::json!({"event":"playback.terminal","fact":fact}))
+                {
+                    if !playback_outbox.playback(packet) {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    *reference.lock().map_err(|_| "播放参考状态不可用")? = Some(stream.reference_reader());
+    *slot = Some(stream);
+    reset.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    Ok(previous_unknown)
 }
 
 fn read_frame(input: &mut impl Read) -> Result<Option<Vec<u8>>, String> {
@@ -215,13 +454,30 @@ fn write_frame(output: &mut impl Write, response: &Response<'_>) -> Result<(), S
                 "error":"设备控制回执超过大小限制，操作结果未知。",
                 "fields":{"error":"设备控制回执无法通过控制管道的原因"}
             })),
-        }).map_err(|_| "设备控制回执错误信息编码失败")?;
+        })
+        .map_err(|_| "设备控制回执错误信息编码失败")?;
     }
     output
         .write_all(&(bytes.len() as u32).to_be_bytes())
         .and_then(|_| output.write_all(&bytes))
         .and_then(|_| output.flush())
         .map_err(|_| "设备控制回执写入失败".into())
+}
+
+#[cfg(any(windows, test))]
+fn write_admitted_request(
+    output: &mut impl Write,
+    data: &[u8],
+    admission: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), String> {
+    if admission.is_some_and(|live| !live.load(std::sync::atomic::Ordering::Acquire)) {
+        return Err("原播放键已经撤销，迟到音频未提交".into());
+    }
+    output
+        .write_all(&(data.len() as u32).to_be_bytes())
+        .and_then(|_| output.write_all(data))
+        .and_then(|_| output.flush())
+        .map_err(|_| "设备请求写入失败".into())
 }
 
 fn valid_token(token: &str) -> bool {
@@ -232,17 +488,227 @@ fn valid_identifier(value: &str) -> bool {
     !value.is_empty() && value.len() <= 128 && value.trim() == value
 }
 
+pub fn serve_with_helper_path(
+    input: &mut impl Read,
+    output: &mut (impl Write + Send),
+    token: &str,
+    helper_path: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let outbox = ipc::Outbox::default();
+    std::thread::scope(|scope| {
+        let writer_outbox = outbox.clone();
+        let writer = scope.spawn(move || -> Result<(), String> {
+            while let Some(packet) = writer_outbox.receive() {
+                if let Err(error) = output.write_all(&packet).and_then(|_| output.flush()) {
+                    writer_outbox.close();
+                    return Err(format!("设备输出管道写入失败：{error}"));
+                }
+            }
+            Ok(())
+        });
+        let mut control = OutboxWriter {
+            outbox: outbox.clone(),
+            bytes: Vec::new(),
+        };
+        let result = serve_loop(input, &mut control, token, helper_path, outbox.clone());
+        outbox.close();
+        let written = writer
+            .join()
+            .map_err(|_| "设备输出线程异常退出".to_owned())?;
+        result.and(written)
+    })
+}
+
+#[cfg(windows)]
+fn helper_operation(
+    request: &Request,
+    helper_path: Option<&std::path::Path>,
+    desktop_helper: &mut Option<crate::device_helper::DeviceHelper>,
+) -> (bool, &'static str, bool, Option<serde_json::Value>) {
+    match request.operation.as_str() {
+        "desktop_helper_health" => {
+            #[cfg(windows)]
+            {
+                let start_error = if desktop_helper.is_none() {
+                    match helper_path
+                        .as_deref()
+                        .ok_or_else(|| "当前工作区没有已登记桌面辅助脚本".to_owned())
+                        .and_then(crate::device_helper::DeviceHelper::start)
+                    {
+                        Ok(helper) => {
+                            *desktop_helper = Some(helper);
+                            None
+                        }
+                        Err(error) => Some(error),
+                    }
+                } else {
+                    None
+                };
+                if let Some(error) = start_error {
+                    (
+                        false,
+                        "unavailable",
+                        false,
+                        Some(serde_json::json!({
+                            "error":error,
+                            "fields":{"error":"桌面辅助进程启动失败或能力缺失原因"}
+                        })),
+                    )
+                } else {
+                    match desktop_helper.as_mut().expect("辅助进程已创建").call(
+                        &request.request_id,
+                        "health",
+                        &serde_json::json!({}),
+                        std::time::Duration::from_secs(10),
+                    ) {
+                        Ok(health)
+                            if health.get("ok").and_then(serde_json::Value::as_bool)
+                                == Some(true) =>
+                        {
+                            (
+                                true,
+                                "ready",
+                                false,
+                                Some(serde_json::json!({
+                                    "health":health,
+                                    "fields":{"health":"桌面辅助进程自身就绪回执"}
+                                })),
+                            )
+                        }
+                        Ok(health) => {
+                            desktop_helper.take();
+                            (
+                                false,
+                                "unavailable",
+                                false,
+                                Some(serde_json::json!({
+                                    "error":"桌面辅助进程没有报告健康",
+                                    "health":health,
+                                    "fields":{"error":"桌面辅助健康检查失败原因","health":"辅助进程回执"}
+                                })),
+                            )
+                        }
+                        Err(error) => {
+                            desktop_helper.take();
+                            (
+                                false,
+                                "unavailable",
+                                false,
+                                Some(serde_json::json!({
+                                    "error":error,
+                                    "fields":{"error":"桌面辅助进程健康请求失败原因"}
+                                })),
+                            )
+                        }
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                (
+                    false,
+                    "unsupported",
+                    false,
+                    Some(serde_json::json!({
+                        "error":"桌面辅助进程仅支持 Windows",
+                        "fields":{"error":"平台能力说明"}
+                    })),
+                )
+            }
+        }
+        "desktop_helper_call" => {
+            #[cfg(windows)]
+            {
+                let start_error = if desktop_helper.is_none() {
+                    match helper_path
+                        .as_deref()
+                        .ok_or_else(|| "当前工作区没有已登记桌面辅助脚本".to_owned())
+                        .and_then(crate::device_helper::DeviceHelper::start)
+                    {
+                        Ok(helper) => {
+                            *desktop_helper = Some(helper);
+                            None
+                        }
+                        Err(error) => Some(error),
+                    }
+                } else {
+                    None
+                };
+                if let Some(error) = start_error {
+                    (
+                        false,
+                        "unavailable",
+                        false,
+                        Some(serde_json::json!({"error":error,
+                            "fields":{"error":"桌面辅助进程启动失败或能力缺失原因"}})),
+                    )
+                } else {
+                    match desktop_helper.as_mut().expect("辅助进程已创建").call(
+                        request.helper_request_id.as_deref().unwrap_or_default(),
+                        request.helper_operation.as_deref().unwrap_or_default(),
+                        request
+                            .helper_arguments
+                            .as_ref()
+                            .expect("桌面辅助参数已验证"),
+                        std::time::Duration::from_millis(
+                            request.helper_timeout_ms.unwrap_or(10_000) as u64,
+                        ),
+                    ) {
+                        Ok(helper_response) => (
+                            true,
+                            "ready",
+                            false,
+                            Some(serde_json::json!({
+                                "helper_response":helper_response,
+                                "fields":{"helper_response":"桌面辅助进程对原任务的结构化回执"}
+                            })),
+                        ),
+                        Err(error) => {
+                            desktop_helper.take();
+                            (
+                                false,
+                                "unknown",
+                                false,
+                                Some(serde_json::json!({"error":error,
+                                    "fields":{"error":"桌面辅助任务执行失败或结果未知"}})),
+                            )
+                        }
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                (
+                    false,
+                    "unsupported",
+                    false,
+                    Some(serde_json::json!({
+                        "error":"桌面辅助进程仅支持 Windows",
+                        "fields":{"error":"平台能力说明"}
+                    })),
+                )
+            }
+        }
+        _ => (false, "unsupported", false, None),
+    }
+}
+
 /// serve（处理控制流）：管道关闭时自然退出；不接收任意命令。
-pub fn serve(input: &mut impl Read, output: &mut impl Write, token: &str) -> Result<(), String> {
+pub fn serve(
+    input: &mut impl Read,
+    output: &mut (impl Write + Send),
+    token: &str,
+) -> Result<(), String> {
     serve_with_helper_path(input, output, token, None)
 }
 
 /// serve_with_helper_path（处理控制流并登记辅助脚本）：脚本只在明确健康请求时启动。
-pub fn serve_with_helper_path(
+fn serve_loop(
     input: &mut impl Read,
     output: &mut impl Write,
     token: &str,
     helper_path: Option<&std::path::Path>,
+    outbox: ipc::Outbox,
 ) -> Result<(), String> {
     if !valid_token(token) {
         return Err("设备工作进程启动凭据无效".into());
@@ -253,13 +719,49 @@ pub fn serve_with_helper_path(
     #[cfg(not(windows))]
     let _ = helper_path;
     #[cfg(windows)]
-    let mut desktop_helper: Option<crate::device_helper::DeviceHelper> = None;
+    let helper_sender = {
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<Request>(64);
+        let helper_outbox = outbox.clone();
+        let helper_path = helper_path.clone();
+        std::thread::spawn(move || {
+            let mut desktop_helper = None;
+            while let Ok(request) = receiver.recv() {
+                let (ok, state, _, data) =
+                    helper_operation(&request, helper_path.as_deref(), &mut desktop_helper);
+                let mut writer = OutboxWriter {
+                    outbox: helper_outbox.clone(),
+                    bytes: Vec::new(),
+                };
+                if write_frame(
+                    &mut writer,
+                    &Response {
+                        protocol_version: IPC_PROTOCOL_VERSION,
+                        request_id: &request.request_id,
+                        ok,
+                        state,
+                        data,
+                    },
+                )
+                .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        sender
+    };
     #[cfg(windows)]
-    let mut capture_stream: Option<crate::wasapi_capture::WasapiCaptureStream> = None;
+    let mut capture_stream: Option<CapturePump> = None;
     #[cfg(windows)]
     let mut render_stream: Option<crate::wasapi_render::WasapiRenderStream> = None;
     #[cfg(windows)]
     let mut audio_processing = AudioProcessingSlot::new();
+    #[cfg(windows)]
+    let render_reference = std::sync::Arc::new(std::sync::Mutex::new(None));
+    #[cfg(windows)]
+    let capture_reset = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    #[cfg(windows)]
+    let reverse_generation = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     loop {
         let Some(frame) = read_frame(input)? else {
             return if authenticated {
@@ -270,15 +772,13 @@ pub fn serve_with_helper_path(
         };
         let request: Request =
             serde_json::from_slice(&frame).map_err(|_| "设备控制消息格式无效")?;
-        if request.protocol_version != 1
+        if request.protocol_version != IPC_PROTOCOL_VERSION
             || request.request_id.is_empty()
             || request.request_id.len() > 128
         {
             return Err("设备控制消息版本或请求编号无效".into());
         }
-        let capture_wait_invalid = request
-            .wait_ms
-            .is_some_and(|value| !(1..=250).contains(&value))
+        let capture_wait_invalid = request.wait_ms.is_some_and(|value| value > 250)
             || (request.operation != "capture_next" && request.wait_ms.is_some());
         let media_present = request.sample_rate.is_some() || request.pcm_le_bytes.is_some();
         let playback_enqueue = request.operation == "playback_enqueue";
@@ -296,7 +796,25 @@ pub fn serve_with_helper_path(
                     || request.max_ms.is_some()
                     || request.reason.is_some()
             }
-            "playback_prepare_replacement" => {
+            "playback_pause" | "playback_resume" | "playback_stop" => {
+                request
+                    .playback_key
+                    .as_deref()
+                    .is_some_and(|key| !valid_identifier(key))
+                    || request.replacement_id.is_some()
+                    || request.max_ms.is_some()
+                    || request.reason.is_some()
+            }
+            "playback_finish" | "playback_fact" => {
+                !request
+                    .playback_key
+                    .as_deref()
+                    .is_some_and(valid_identifier)
+                    || request.replacement_id.is_some()
+                    || request.max_ms.is_some()
+                    || request.reason.is_some()
+            }
+            "playback_prepare_replacement" | "playback_replace" => {
                 !request
                     .playback_key
                     .as_deref()
@@ -377,13 +895,23 @@ pub fn serve_with_helper_path(
         } else {
             media_present
         };
-        if capture_wait_invalid
+        if (request.start_if_needed.is_some() && request.operation != "playback_enqueue")
+            || request
+                .capture_generation
+                .is_some_and(|generation| generation == 0)
+            || (request.capture_generation.is_some() && request.operation != "capture_stop")
+            || (request.successor_playback_key.is_some() && request.operation != "playback_replace")
+            || request
+                .successor_playback_key
+                .as_deref()
+                .is_some_and(|key| !valid_identifier(key))
+            || capture_wait_invalid
             || playback_media_invalid
             || playback_control_invalid
             || helper_payload_invalid
         {
             return Err(if capture_wait_invalid {
-                "采集帧等待时间只允许在 1 至 250 毫秒之间"
+                "采集帧等待时间只允许在 0 至 250 毫秒之间"
             } else {
                 if playback_media_invalid {
                     "播放请求必须包含受限采样率和偶数长度 PCM 字节"
@@ -415,7 +943,7 @@ pub fn serve_with_helper_path(
             write_frame(
                 output,
                 &Response {
-                    protocol_version: 1,
+                    protocol_version: IPC_PROTOCOL_VERSION,
                     request_id: &request.request_id,
                     ok: true,
                     state: "ready",
@@ -427,171 +955,71 @@ pub fn serve_with_helper_path(
         if request.token.is_some() {
             return Err("设备启动凭据不可重复使用".into());
         }
+        #[cfg(windows)]
+        if matches!(
+            request.operation.as_str(),
+            "playback_pause" | "playback_resume" | "playback_stop" | "playback_replace"
+        ) {
+            if let Some(key) = request.playback_key.as_deref() {
+                if !render_stream.as_ref().is_some_and(|stream| {
+                    if request.operation == "playback_stop" {
+                        stream.can_stop_playback_key(key)
+                    } else {
+                        stream.owns_playback_key(key)
+                    }
+                }) {
+                    write_frame(
+                        output,
+                        &Response {
+                            protocol_version: IPC_PROTOCOL_VERSION,
+                            request_id: &request.request_id,
+                            ok: false,
+                            state: "stale",
+                            data: Some(serde_json::json!({"error":"播放控制属于已退休的旧键"})),
+                        },
+                    )?;
+                    continue;
+                }
+            }
+        }
+        #[cfg(windows)]
+        if matches!(
+            request.operation.as_str(),
+            "desktop_helper_health" | "desktop_helper_call"
+        ) {
+            if helper_path.is_none() {
+                write_frame(
+                    output,
+                    &Response {
+                        protocol_version: IPC_PROTOCOL_VERSION,
+                        request_id: &request.request_id,
+                        ok: false,
+                        state: "unavailable",
+                        data: Some(serde_json::json!({"error":"当前工作区没有已登记桌面辅助脚本"})),
+                    },
+                )?;
+                continue;
+            }
+            if let Err(error) = helper_sender.try_send(request) {
+                let request = match error {
+                    std::sync::mpsc::TrySendError::Full(request)
+                    | std::sync::mpsc::TrySendError::Disconnected(request) => request,
+                };
+                write_frame(
+                    output,
+                    &Response {
+                        protocol_version: IPC_PROTOCOL_VERSION,
+                        request_id: &request.request_id,
+                        ok: false,
+                        state: "busy",
+                        data: Some(serde_json::json!({"error":"桌面任务队列不可用"})),
+                    },
+                )?;
+            }
+            continue;
+        }
         let (ok, state, stop, data) = match request.operation.as_str() {
             "status" => (true, "ready", false, None),
-            "desktop_helper_health" => {
-                #[cfg(windows)]
-                {
-                    let start_error = if desktop_helper.is_none() {
-                        match helper_path
-                            .as_deref()
-                            .ok_or_else(|| "当前工作区没有已登记桌面辅助脚本".to_owned())
-                            .and_then(crate::device_helper::DeviceHelper::start)
-                        {
-                            Ok(helper) => {
-                                desktop_helper = Some(helper);
-                                None
-                            }
-                            Err(error) => Some(error),
-                        }
-                    } else {
-                        None
-                    };
-                    if let Some(error) = start_error {
-                        (
-                            false,
-                            "unavailable",
-                            false,
-                            Some(serde_json::json!({
-                                "error":error,
-                                "fields":{"error":"桌面辅助进程启动失败或能力缺失原因"}
-                            })),
-                        )
-                    } else {
-                        match desktop_helper.as_mut().expect("辅助进程已创建").call(
-                            &request.request_id,
-                            "health",
-                            &serde_json::json!({}),
-                            std::time::Duration::from_secs(10),
-                        ) {
-                            Ok(health)
-                                if health.get("ok").and_then(serde_json::Value::as_bool)
-                                    == Some(true) =>
-                            {
-                                (
-                                    true,
-                                    "ready",
-                                    false,
-                                    Some(serde_json::json!({
-                                        "health":health,
-                                        "fields":{"health":"桌面辅助进程自身就绪回执"}
-                                    })),
-                                )
-                            }
-                            Ok(health) => {
-                                desktop_helper.take();
-                                (
-                                    false,
-                                    "unavailable",
-                                    false,
-                                    Some(serde_json::json!({
-                                        "error":"桌面辅助进程没有报告健康",
-                                        "health":health,
-                                        "fields":{"error":"桌面辅助健康检查失败原因","health":"辅助进程回执"}
-                                    })),
-                                )
-                            }
-                            Err(error) => {
-                                desktop_helper.take();
-                                (
-                                    false,
-                                    "unavailable",
-                                    false,
-                                    Some(serde_json::json!({
-                                        "error":error,
-                                        "fields":{"error":"桌面辅助进程健康请求失败原因"}
-                                    })),
-                                )
-                            }
-                        }
-                    }
-                }
-                #[cfg(not(windows))]
-                {
-                    (
-                        false,
-                        "unsupported",
-                        false,
-                        Some(serde_json::json!({
-                            "error":"桌面辅助进程仅支持 Windows",
-                            "fields":{"error":"平台能力说明"}
-                        })),
-                    )
-                }
-            }
-            "desktop_helper_call" => {
-                #[cfg(windows)]
-                {
-                    let start_error = if desktop_helper.is_none() {
-                        match helper_path
-                            .as_deref()
-                            .ok_or_else(|| "当前工作区没有已登记桌面辅助脚本".to_owned())
-                            .and_then(crate::device_helper::DeviceHelper::start)
-                        {
-                            Ok(helper) => {
-                                desktop_helper = Some(helper);
-                                None
-                            }
-                            Err(error) => Some(error),
-                        }
-                    } else {
-                        None
-                    };
-                    if let Some(error) = start_error {
-                        (
-                            false,
-                            "unavailable",
-                            false,
-                            Some(serde_json::json!({"error":error,
-                            "fields":{"error":"桌面辅助进程启动失败或能力缺失原因"}})),
-                        )
-                    } else {
-                        match desktop_helper.as_mut().expect("辅助进程已创建").call(
-                            request.helper_request_id.as_deref().unwrap_or_default(),
-                            request.helper_operation.as_deref().unwrap_or_default(),
-                            request
-                                .helper_arguments
-                                .as_ref()
-                                .expect("桌面辅助参数已验证"),
-                            std::time::Duration::from_millis(
-                                request.helper_timeout_ms.unwrap_or(10_000) as u64,
-                            ),
-                        ) {
-                            Ok(helper_response) => (
-                                true,
-                                "ready",
-                                false,
-                                Some(serde_json::json!({
-                                    "helper_response":helper_response,
-                                    "fields":{"helper_response":"桌面辅助进程对原任务的结构化回执"}
-                                })),
-                            ),
-                            Err(error) => {
-                                desktop_helper.take();
-                                (
-                                    false,
-                                    "unknown",
-                                    false,
-                                    Some(serde_json::json!({"error":error,
-                                    "fields":{"error":"桌面辅助任务执行失败或结果未知"}})),
-                                )
-                            }
-                        }
-                    }
-                }
-                #[cfg(not(windows))]
-                {
-                    (
-                        false,
-                        "unsupported",
-                        false,
-                        Some(serde_json::json!({
-                            "error":"桌面辅助进程仅支持 Windows",
-                            "fields":{"error":"平台能力说明"}
-                        })),
-                    )
-                }
-            }
             "shutdown" => {
                 #[cfg(windows)]
                 {
@@ -667,113 +1095,69 @@ pub fn serve_with_helper_path(
             },
             #[cfg(windows)]
             "capture_start" => {
-                let processing_status = audio_processing.start_capture();
-                if capture_stream.is_some() {
-                    let capture_status = if capture_stream
-                        .as_ref()
-                        .is_some_and(|stream| stream.is_reconnecting())
-                    {
-                        "reconnecting"
-                    } else {
-                        "ready"
-                    };
-                    (
-                        true,
-                        "ready",
-                        false,
-                        Some(
-                            serde_json::json!({"capturing": true,"capture_status":capture_status,"audio_processing":processing_status,
-                                "fields":{"capture_status":"采集流当前状态：ready（就绪）或 reconnecting（正在重建默认设备）"}}),
-                        ),
-                    )
-                } else {
-                    match crate::wasapi_capture::WasapiCaptureStream::start_default() {
+                if capture_stream.is_none() {
+                    match CapturePump::start(
+                        outbox.clone(),
+                        render_reference.clone(),
+                        capture_reset.clone(),
+                        reverse_generation.clone(),
+                    ) {
                         Ok(stream) => {
+                            if let Some(render) = &render_stream {
+                                render.track_capture_reference(true);
+                            }
                             capture_stream = Some(stream);
-                            (
-                                true,
-                                "ready",
-                                false,
-                                Some(
-                                    serde_json::json!({"capturing": true,"capture_status":"ready","audio_processing":processing_status,
-                                        "fields":{"capture_status":"采集流当前状态：ready（就绪）或 reconnecting（正在重建默认设备）"}}),
-                                ),
-                            )
                         }
                         Err(error) => {
-                            audio_processing.stop_capture();
-                            (
-                                false,
-                                "unavailable",
-                                false,
-                                Some(serde_json::json!({"error": error,
-                                    "fields":{"error":"默认麦克风启动失败原因"}})),
-                            )
+                            write_frame(
+                                output,
+                                &Response {
+                                    protocol_version: IPC_PROTOCOL_VERSION,
+                                    request_id: &request.request_id,
+                                    ok: false,
+                                    state: "unavailable",
+                                    data: Some(serde_json::json!({"error":error})),
+                                },
+                            )?;
+                            continue;
                         }
                     }
                 }
+                let stream = capture_stream.as_ref().expect("capture started");
+                (
+                    true,
+                    "ready",
+                    false,
+                    Some(
+                        serde_json::json!({"capturing":true,"capture_generation":stream.generation,
+                    "capture_status":if stream.is_reconnecting(){"reconnecting"}else{"ready"},"audio_processing":stream.status()}),
+                    ),
+                )
             }
             #[cfg(windows)]
-            "capture_next" => match capture_stream.as_mut() {
+            "capture_next" => match capture_stream.as_ref() {
+                Some(stream) => match stream.next(std::time::Duration::from_millis(
+                    request.wait_ms.unwrap_or(20) as u64,
+                )) {
+                    Ok(frame) => (
+                        true,
+                        "ready",
+                        false,
+                        Some(serde_json::json!({"frame":frame,"capture_status":"ready"})),
+                    ),
+                    Err(error) => (
+                        false,
+                        "unavailable",
+                        false,
+                        Some(serde_json::json!({"error":error})),
+                    ),
+                },
                 None => (
                     false,
                     "unavailable",
                     false,
                     Some(serde_json::json!({"error":"默认麦克风尚未启动"})),
                 ),
-                Some(stream) => {
-                    let wait =
-                        std::time::Duration::from_millis(request.wait_ms.unwrap_or(20) as u64);
-                    match stream.recv_frame(wait) {
-                        Ok(Some(mut frame)) => {
-                            let buffered_ms = render_stream
-                                .as_ref()
-                                .and_then(|stream| stream.snapshot().ok())
-                                .map(|snapshot| snapshot.buffered_ms);
-                            let audio_processing_state =
-                                audio_processing.process_capture(&mut frame, buffered_ms);
-                            (
-                                true,
-                                "ready",
-                                false,
-                                Some(serde_json::json!({"frame":{
-                                    "sequence":frame.sequence,
-                                    "start_sample":frame.start_sample,
-                                    "device_time_us":frame.device_time_us,
-                                    "discontinuity_before":frame.discontinuity_before,
-                                    "pcm_le_bytes":frame.pcm_le_bytes(),
-                                    "audio_processing":audio_processing_state,
-                                    "capture_status":"ready",
-                                    "fields":{"sequence":"连续采集帧编号",
-                                        "start_sample":"16 kHz 设备流首个采样位置",
-                                        "device_time_us":"设备单调采集时刻，微秒",
-                                        "discontinuity_before":"帧前是否检测到采样缺口",
-                                        "pcm_le_bytes":"AEC 与降噪后的、小端 16 位单声道 PCM 字节数组",
-                                        "audio_processing":"当前帧的前处理健康、近端语音和打断保护状态",
-                                        "capture_status":"采集流状态；端点重建后的首帧标记 discontinuity_before"}
-                                },"audio_processing_status":audio_processing.status})),
-                            )
-                        }
-                        Ok(None) => (
-                            true,
-                            "ready",
-                            false,
-                            Some(
-                                serde_json::json!({"frame":null,"capture_status":if stream.is_reconnecting(){"reconnecting"}else{"ready"},
-                                "fields":{"capture_status":"采集流当前状态：ready（就绪）或 reconnecting（正在重建默认设备）"}}),
-                            ),
-                        ),
-                        Err(error) => {
-                            capture_stream.take();
-                            (
-                                false,
-                                "unavailable",
-                                false,
-                                Some(serde_json::json!({"error":error})),
-                            )
-                        }
-                    }
-                }
             },
             #[cfg(not(windows))]
             "capture_start" | "capture_next" => (
@@ -783,43 +1167,51 @@ pub fn serve_with_helper_path(
                 Some(serde_json::json!({"error":"WASAPI 仅适用于 Windows"})),
             ),
             #[cfg(windows)]
-            "capture_stop" => match capture_stream.take() {
-                None => {
-                    audio_processing.stop_capture();
-                    (
+            "capture_stop" => {
+                if request.capture_generation.is_some_and(|generation| {
+                    capture_stream
+                        .as_ref()
+                        .is_some_and(|stream| stream.generation != generation)
+                }) {
+                    write_frame(
+                        output,
+                        &Response {
+                            protocol_version: IPC_PROTOCOL_VERSION,
+                            request_id: &request.request_id,
+                            ok: false,
+                            state: "stale",
+                            data: Some(serde_json::json!({"error":"采集停止属于已退休的旧代次"})),
+                        },
+                    )?;
+                    continue;
+                }
+                if let Some(render) = &render_stream {
+                    render.track_capture_reference(false);
+                }
+                let stopped = capture_stream
+                    .take()
+                    .map(|mut stream| stream.stop())
+                    .transpose();
+                audio_processing.stop_capture();
+                match stopped {
+                    Ok(_) => (
                         true,
                         "ready",
                         false,
                         Some(
-                            serde_json::json!({"capturing": false,"audio_processing":audio_processing.status}),
+                            serde_json::json!({"capturing":false,"audio_processing":audio_processing.status}),
                         ),
-                    )
+                    ),
+                    Err(error) => (
+                        false,
+                        "cleanup_failed",
+                        false,
+                        Some(
+                            serde_json::json!({"error":error,"audio_processing":audio_processing.status}),
+                        ),
+                    ),
                 }
-                Some(mut stream) => match stream.stop() {
-                    Ok(()) => {
-                        audio_processing.stop_capture();
-                        (
-                            true,
-                            "ready",
-                            false,
-                            Some(
-                                serde_json::json!({"capturing": false,"audio_processing":audio_processing.status}),
-                            ),
-                        )
-                    }
-                    Err(error) => {
-                        audio_processing.stop_capture();
-                        (
-                            false,
-                            "cleanup_failed",
-                            false,
-                            Some(
-                                serde_json::json!({"error":error,"audio_processing":audio_processing.status}),
-                            ),
-                        )
-                    }
-                },
-            },
+            }
             #[cfg(not(windows))]
             "capture_stop" => (
                 true,
@@ -828,50 +1220,27 @@ pub fn serve_with_helper_path(
                 Some(serde_json::json!({"capturing": false})),
             ),
             #[cfg(windows)]
-            "playback_start" => {
-                let previous_result_unknown = render_stream
-                    .as_ref()
-                    .is_some_and(|stream| stream.ensure_healthy().is_err());
-                if render_stream.is_some() && !previous_result_unknown {
-                    (
-                        true,
-                        "ready",
-                        false,
-                        Some(serde_json::json!({"playing": true})),
-                    )
-                } else {
-                    if previous_result_unknown {
-                        if let Some(mut old_stream) = render_stream.take() {
-                            let _ = old_stream.stop();
-                        }
-                        audio_processing.reset_alignment();
-                    }
-                    match crate::wasapi_render::WasapiRenderStream::start_default() {
-                        Ok(stream) => {
-                            render_stream = Some(stream);
-                            audio_processing.reset_alignment();
-                            (
-                                true,
-                                "ready",
-                                false,
-                                Some(serde_json::json!({"playing": true,
-                                        "previous_playback_result": if previous_result_unknown {"unknown"} else {"none"},
-                                        "audio_processing":audio_processing.status,
-                                        "fields":{"previous_playback_result":"旧默认端点已失效时结果保持未知；新流不重放旧音频"}})),
-                            )
-                        }
-                        Err(error) => (
-                            false,
-                            "unavailable",
-                            false,
-                            Some(serde_json::json!({"error":error,
-                                "previous_playback_result": if previous_result_unknown {"unknown"} else {"none"},
-                                "fields":{"error":"默认扬声器启动失败原因",
-                                    "previous_playback_result":"旧默认端点已失效时结果保持未知；没有重放旧音频"}})),
-                        ),
-                    }
-                }
-            }
+            "playback_start" => match ensure_render_stream(
+                &mut render_stream,
+                capture_stream.is_some(),
+                &render_reference,
+                &capture_reset,
+                &outbox,
+            ) {
+                Ok(previous_unknown) => (
+                    true,
+                    "ready",
+                    false,
+                    Some(serde_json::json!({"playing":true,
+                    "previous_playback_result":if previous_unknown{"unknown"}else{"none"},"audio_processing":audio_processing.status})),
+                ),
+                Err(error) => (
+                    false,
+                    "unavailable",
+                    false,
+                    Some(serde_json::json!({"error":error})),
+                ),
+            },
             #[cfg(windows)]
             "playback_pause" => match render_stream.as_ref() {
                 None => (
@@ -887,6 +1256,7 @@ pub fn serve_with_helper_path(
                         false,
                         Some(
                             serde_json::json!({"playing":true,"paused":stream.is_paused(),
+                            "playback_fact":request.playback_key.as_deref().and_then(|key| stream.playback_fact(key)),
                             "fields":{"playing":"播放端点是否仍被保留","paused":"设备线程已确认的暂停状态"}}),
                         ),
                     ),
@@ -914,6 +1284,7 @@ pub fn serve_with_helper_path(
                         false,
                         Some(
                             serde_json::json!({"playing":true,"paused":stream.is_paused(),
+                            "playback_fact":request.playback_key.as_deref().and_then(|key| stream.playback_fact(key)),
                             "fields":{"playing":"播放端点是否仍被保留","paused":"设备线程已确认的暂停状态"}}),
                         ),
                     ),
@@ -927,47 +1298,94 @@ pub fn serve_with_helper_path(
                 },
             },
             #[cfg(windows)]
-            "playback_enqueue" => match render_stream.as_ref() {
+            "playback_enqueue" => {
+                let ready = if request.start_if_needed == Some(true) {
+                    ensure_render_stream(
+                        &mut render_stream,
+                        capture_stream.is_some(),
+                        &render_reference,
+                        &capture_reset,
+                        &outbox,
+                    )
+                    .map(|_| ())
+                } else {
+                    Ok(())
+                };
+                match ready {
+                    Err(error) => (
+                        false,
+                        "unavailable",
+                        false,
+                        Some(serde_json::json!({"error":error})),
+                    ),
+                    Ok(()) => match render_stream.as_ref() {
+                        None => (
+                            false,
+                            "unavailable",
+                            false,
+                            Some(serde_json::json!({"error":"默认扬声器尚未启动"})),
+                        ),
+                        Some(stream) => {
+                            let bytes = request.pcm_le_bytes.as_deref().unwrap_or_default();
+                            let samples: Vec<i16> = bytes
+                                .chunks_exact(2)
+                                .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
+                                .collect();
+                            let sample_rate = request.sample_rate.unwrap_or_default();
+                            let playback_key =
+                                request.playback_key.as_deref().unwrap_or("local-playback");
+                            match stream.enqueue_pcm16_for_key(playback_key, sample_rate, &samples)
+                            {
+                                Ok(enqueued_ms) => {
+                                    let snapshot = stream.snapshot();
+                                    (
+                                        true,
+                                        "ready",
+                                        false,
+                                        Some(serde_json::json!({"enqueued_ms":enqueued_ms,
+                                    "audio_processing":audio_processing.status,
+                                    "playback_snapshot_error":snapshot.err(),"playback_fact":stream.playback_fact(playback_key),
+                                    "fields":{"enqueued_ms":"已受理播放时长，毫秒","audio_processing":"最近采集帧的前处理健康状态","playback_snapshot_error":"读取本机播放快照失败原因；不作为实际播放完成证据"}})),
+                                    )
+                                }
+                                Err(error) => (
+                                    false,
+                                    "rejected",
+                                    false,
+                                    Some(serde_json::json!({"error":error})),
+                                ),
+                            }
+                        }
+                    },
+                }
+            }
+            #[cfg(windows)]
+            "playback_finish" => match render_stream.as_ref() {
                 None => (
                     false,
                     "unavailable",
                     false,
                     Some(serde_json::json!({"error":"默认扬声器尚未启动"})),
                 ),
-                Some(stream) => {
-                    let bytes = request.pcm_le_bytes.as_deref().unwrap_or_default();
-                    let samples: Vec<i16> = bytes
-                        .chunks_exact(2)
-                        .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
-                        .collect();
-                    let sample_rate = request.sample_rate.unwrap_or_default();
-                    let playback_key = request.playback_key.as_deref().unwrap_or("local-playback");
-                    match stream.enqueue_pcm16_for_key(playback_key, sample_rate, &samples) {
-                        Ok(enqueued_ms) => {
-                            let snapshot = stream.snapshot();
-                            let buffered_ms = snapshot
-                                .as_ref()
-                                .ok()
-                                .map(|value| value.buffered_ms);
-                            audio_processing.push_reference(sample_rate, &samples, buffered_ms);
-                            (
-                                true,
-                                "ready",
-                                false,
-                                Some(serde_json::json!({"enqueued_ms":enqueued_ms,
-                                    "audio_processing":audio_processing.status,
-                                    "playback_snapshot_error":snapshot.err(),
-                                    "fields":{"enqueued_ms":"已受理播放时长，毫秒","audio_processing":"AEC 反向参考和前处理健康状态","playback_snapshot_error":"读取本机播放延迟估计失败原因；不作为实际播放完成证据"}})),
-                            )
-                        }
-                        Err(error) => (
-                            false,
-                            "rejected",
-                            false,
-                            Some(serde_json::json!({"error":error})),
+                Some(stream) => match stream
+                    .finish_pcm16_for_key(request.playback_key.as_deref().unwrap_or(""))
+                {
+                    Ok(enqueued_ms) => (
+                        true,
+                        "ready",
+                        false,
+                        Some(
+                            serde_json::json!({"enqueued_ms":enqueued_ms,"playback_fact":stream.playback_fact(request.playback_key.as_deref().unwrap_or_default()),"input_finished":true,
+                            "fields":{"enqueued_ms":"含自然尾部的累计受理播放时长，毫秒","input_finished":"此播放键已结束输入，设备仍继续排空"}}),
                         ),
-                    }
-                }
+                    ),
+                    Err(error) => (
+                        false,
+                        "rejected",
+                        false,
+                        Some(serde_json::json!({"error":error})),
+                    ),
+                },
             },
             #[cfg(windows)]
             "playback_prepare_replacement" => match render_stream.as_ref() {
@@ -1107,6 +1525,58 @@ pub fn serve_with_helper_path(
                 }
             }
             #[cfg(windows)]
+            "playback_replace" => match render_stream.as_ref() {
+                None => (
+                    false,
+                    "unavailable",
+                    false,
+                    Some(serde_json::json!({"error":"默认扬声器尚未启动"})),
+                ),
+                Some(stream) => {
+                    let replacement_id = request.replacement_id.as_deref().unwrap_or_default();
+                    let old_key = request.playback_key.as_deref().unwrap_or_default();
+                    let result = stream.replace_with_fact(
+                        replacement_id,
+                        old_key,
+                        request.successor_playback_key.as_deref(),
+                        request.max_ms.unwrap_or(120),
+                    );
+                    match result {
+                        Ok((replacement, fact)) => (
+                            true,
+                            "ready",
+                            false,
+                            Some(
+                                serde_json::json!({"replacement":replacement,"playback_fact":fact}),
+                            ),
+                        ),
+                        Err(error) => (
+                            false,
+                            "rejected",
+                            false,
+                            Some(serde_json::json!({"error":error})),
+                        ),
+                    }
+                }
+            },
+            #[cfg(windows)]
+            "playback_fact" => match render_stream.as_ref().and_then(|stream| {
+                stream.playback_fact(request.playback_key.as_deref().unwrap_or_default())
+            }) {
+                Some(fact) => (
+                    true,
+                    "ready",
+                    false,
+                    Some(serde_json::json!({"playback_fact":fact})),
+                ),
+                None => (
+                    false,
+                    "unknown",
+                    false,
+                    Some(serde_json::json!({"error":"播放键没有设备事实"})),
+                ),
+            },
+            #[cfg(windows)]
             "playback_snapshot" => match render_stream.as_ref() {
                 None => (
                     true,
@@ -1119,10 +1589,12 @@ pub fn serve_with_helper_path(
                         true,
                         "ready",
                         false,
-                        Some(serde_json::json!({"playing":true,"snapshot":snapshot,
+                        Some(
+                            serde_json::json!({"playing":true,"snapshot":snapshot,"playback_fact":stream.current_playback_fact(),
                         "fields":{"enqueued_ms":"已受理播放时长，毫秒","played_ms":"已提交给 WASAPI 端点的内容时长，毫秒",
                             "buffered_ms":"端点与本地排队时长，毫秒","output_estimated_ms":"端点时钟输出估计，毫秒",
-                            "started":"设备时钟是否已开始推进","device_time_us":"设备时钟对应 QPC 时刻，微秒"}})),
+                            "started":"设备时钟是否已开始推进","device_time_us":"设备时钟对应 QPC 时刻，微秒"}}),
+                        ),
                     ),
                     Err(error) => {
                         render_stream.take();
@@ -1136,46 +1608,40 @@ pub fn serve_with_helper_path(
                 },
             },
             #[cfg(windows)]
-            "playback_stop" => match render_stream.take() {
-                None => {
-                    audio_processing.reset_alignment();
-                    (
+            "playback_stop" => {
+                *render_reference.lock().map_err(|_| "播放参考状态不可用")? = None;
+                let result = match render_stream.take() {
+                    None => Ok(None),
+                    Some(mut stream) => {
+                        let key = request.playback_key.clone();
+                        stream
+                            .stop()
+                            .map(|_| key.as_deref().and_then(|key| stream.playback_fact(key)))
+                    }
+                };
+                audio_processing.reset_alignment();
+                capture_reset.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                match result {
+                    Ok(fact) => (
                         true,
                         "ready",
                         false,
-                        Some(
-                            serde_json::json!({"playing":false,"audio_processing":audio_processing.status}),
-                        ),
-                    )
+                        Some(serde_json::json!({"playing":false,
+                        "audio_processing":audio_processing.status,"playback_fact":fact})),
+                    ),
+                    Err(error) => (
+                        false,
+                        "cleanup_failed",
+                        false,
+                        Some(serde_json::json!({"error":error,
+                        "audio_processing":audio_processing.status})),
+                    ),
                 }
-                Some(mut stream) => match stream.stop() {
-                    Ok(()) => {
-                        audio_processing.reset_alignment();
-                        (
-                            true,
-                            "ready",
-                            false,
-                            Some(
-                                serde_json::json!({"playing":false,"audio_processing":audio_processing.status}),
-                            ),
-                        )
-                    }
-                    Err(error) => {
-                        audio_processing.reset_alignment();
-                        (
-                            false,
-                            "cleanup_failed",
-                            false,
-                            Some(
-                                serde_json::json!({"error":error,"audio_processing":audio_processing.status}),
-                            ),
-                        )
-                    }
-                },
-            },
+            }
             #[cfg(not(windows))]
             "playback_start"
             | "playback_enqueue"
+            | "playback_finish"
             | "playback_snapshot"
             | "playback_pause"
             | "playback_resume"
@@ -1201,7 +1667,7 @@ pub fn serve_with_helper_path(
         write_frame(
             output,
             &Response {
-                protocol_version: 1,
+                protocol_version: IPC_PROTOCOL_VERSION,
                 request_id: &request.request_id,
                 ok,
                 state,
@@ -1225,7 +1691,7 @@ pub fn dispatch() -> Option<Result<(), String>> {
     std::env::remove_var(HELPER_PATH_ENV);
     Some(serve_with_helper_path(
         &mut io::stdin().lock(),
-        &mut io::stdout().lock(),
+        &mut io::stdout(),
         &token,
         helper_path.as_deref(),
     ))
@@ -1233,18 +1699,140 @@ pub fn dispatch() -> Option<Result<(), String>> {
 
 /// ManagedWorker（受管设备工作进程）：父进程持有匿名管道及作业对象。
 #[cfg(windows)]
+#[derive(Default)]
+struct TerminalCache {
+    records: std::collections::BTreeMap<String, PlaybackEvent>,
+    order: std::collections::VecDeque<String>,
+}
+
+#[cfg(windows)]
+impl TerminalCache {
+    fn insert(&mut self, fact: PlaybackEvent) {
+        self.order.retain(|key| key != &fact.playback_key);
+        if !self.records.contains_key(&fact.playback_key)
+            && self.records.len() >= crate::wasapi_render::PLAYBACK_FACT_LIMIT
+        {
+            if let Some(old) = self.order.pop_front() {
+                self.records.remove(&old);
+            }
+        }
+        self.order.push_back(fact.playback_key.clone());
+        self.records.insert(fact.playback_key.clone(), fact);
+    }
+}
+
+#[cfg(windows)]
+enum PendingReply {
+    Sync(std::sync::mpsc::SyncSender<Result<serde_json::Value, String>>),
+    Async(tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>),
+}
+#[cfg(windows)]
+impl PendingReply {
+    fn complete(self, result: Result<serde_json::Value, String>) {
+        match self {
+            Self::Sync(sender) => {
+                let _ = sender.send(result);
+            }
+            Self::Async(sender) => {
+                let _ = sender.send(result);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub struct PendingPlaybackControl {
+    request_id: String,
+    pending: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, PendingReply>>>,
+    receiver: Option<tokio::sync::oneshot::Receiver<Result<serde_json::Value, String>>>,
+}
+#[cfg(windows)]
+impl PendingPlaybackControl {
+    pub async fn wait_data(
+        mut self,
+        timeout: std::time::Duration,
+    ) -> Result<serde_json::Value, String> {
+        let receiver = self.receiver.take().ok_or("设备控制回执已经领取")?;
+        let response = tokio::time::timeout(timeout, receiver)
+            .await
+            .map_err(|_| "设备工作进程回执超时".to_owned())?
+            .map_err(|_| "设备工作进程已关闭".to_owned())??;
+        if response["ok"] == true {
+            Ok(response["data"].clone())
+        } else {
+            Err(response["data"]["error"]
+                .as_str()
+                .unwrap_or("设备未受理播放控制")
+                .to_owned())
+        }
+    }
+}
+#[cfg(windows)]
+impl Drop for PendingPlaybackControl {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.remove(&self.request_id);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone)]
+pub struct WorkerClient {
+    input: std::sync::Arc<std::sync::Mutex<Option<std::process::ChildStdin>>>,
+    pending: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, PendingReply>>>,
+    next_id: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    terminal_facts: std::sync::Arc<std::sync::Mutex<TerminalCache>>,
+    alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(windows)]
+impl WorkerClient {
+    pub fn is_same_worker(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.input, &other.input)
+    }
+
+    pub fn playback_terminals(&self) -> Vec<PlaybackEvent> {
+        self.terminal_facts
+            .lock()
+            .map(|facts| facts.records.values().cloned().collect())
+            .unwrap_or_default()
+    }
+    pub fn forget_playback_terminal(&self, key: &str) {
+        if let Ok(mut facts) = self.terminal_facts.lock() {
+            facts.records.remove(key);
+            facts.order.retain(|old| old != key);
+        }
+    }
+    pub fn alive(&self) -> bool {
+        self.alive.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+#[cfg(windows)]
 pub struct ManagedWorker {
     job: crate::windows::Job,
     child: std::process::Child,
-    input: Option<std::process::ChildStdin>,
-    replies: Option<std::sync::mpsc::Receiver<Result<Option<Vec<u8>>, String>>>,
+    client: WorkerClient,
+    capture_events: std::sync::Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<CaptureEvent>>>,
+    playback_events: tokio::sync::watch::Receiver<u64>,
     reader: Option<std::thread::JoinHandle<()>>,
-    next_id: u64,
     shutdown_requested: bool, // shutdown_requested（已收到有效的优雅关闭回执）。
 }
 
 #[cfg(windows)]
 impl ManagedWorker {
+    pub fn client(&self) -> WorkerClient {
+        self.client.clone()
+    }
+    pub fn capture_events(
+        &self,
+    ) -> std::sync::Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<CaptureEvent>>> {
+        self.capture_events.clone()
+    }
+    pub fn playback_events(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.playback_events.clone()
+    }
     /// start（启动）：只运行当前产品程序，系统随机数生成单次凭据。
     pub fn start() -> Result<Self, String> {
         let executable =
@@ -1329,21 +1917,115 @@ impl ManagedWorker {
         let mut child = job.spawn(&mut command)?;
         let input = child.stdin.take().ok_or("设备工作进程输入管道不可用")?;
         let mut output = child.stdout.take().ok_or("设备工作进程输出管道不可用")?;
-        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-        let reader = std::thread::spawn(move || loop {
-            let result = read_frame(&mut output);
-            let finished = !matches!(&result, Ok(Some(_)));
-            if sender.send(result).is_err() || finished {
-                break;
+        // One reserved lifecycle slot; audio across IPC and the upload writer shares exactly 64 permits.
+        let (capture_sender, capture_events) =
+            tokio::sync::mpsc::channel(crate::wasapi_capture::CAPTURE_QUEUE_FRAMES + 1);
+        let capture_budget = std::sync::Arc::new(tokio::sync::Semaphore::new(
+            crate::wasapi_capture::CAPTURE_QUEUE_FRAMES,
+        ));
+        let (playback_sender, playback_events) = tokio::sync::watch::channel(0_u64);
+        let client = WorkerClient {
+            input: std::sync::Arc::new(std::sync::Mutex::new(Some(input))),
+            pending: Default::default(),
+            next_id: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            terminal_facts: Default::default(),
+            alive: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        };
+        let receiver_client = client.clone();
+        let reader = std::thread::spawn(move || {
+            let mut gap = false;
+            let mut revision = 0_u64;
+            let result = (|| -> Result<(), String> {
+                while let Some(bytes) = read_frame(&mut output)? {
+                    if let Some(mut frame) = ipc::decode_capture(&bytes)? {
+                        let Ok(permit) = capture_budget.clone().try_acquire_owned() else {
+                            gap = true;
+                            continue;
+                        };
+                        frame.budget = Some(std::sync::Arc::new(permit));
+                        frame.discontinuity_before |= std::mem::take(&mut gap);
+                        match capture_sender.try_send(CaptureEvent::Frame(frame)) {
+                            Ok(()) => {}
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => gap = true,
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+                        }
+                        continue;
+                    }
+                    let response: serde_json::Value =
+                        serde_json::from_slice(&bytes).map_err(|_| "设备回执格式无效")?;
+                    match response["event"].as_str() {
+                        Some("capture.stopped") => {
+                            let _ = capture_sender.try_send(CaptureEvent::Stopped {
+                                capture_generation: response["capture_generation"]
+                                    .as_u64()
+                                    .unwrap_or(0),
+                            });
+                            continue;
+                        }
+                        Some("capture.failed") => {
+                            let _ = capture_sender.try_send(CaptureEvent::Failed {
+                                capture_generation: response["capture_generation"]
+                                    .as_u64()
+                                    .unwrap_or(0),
+                                error: response["error"]
+                                    .as_str()
+                                    .unwrap_or("设备采集失败")
+                                    .to_owned(),
+                            });
+                            continue;
+                        }
+                        Some("playback.terminal") => {
+                            let fact: PlaybackEvent =
+                                serde_json::from_value(response["fact"].clone())
+                                    .map_err(|_| "设备播放终态无效")?;
+                            let mut facts = receiver_client
+                                .terminal_facts
+                                .lock()
+                                .map_err(|_| "设备播放事实不可用")?;
+                            facts.insert(fact);
+                            revision = revision.wrapping_add(1);
+                            playback_sender.send_replace(revision);
+                            continue;
+                        }
+                        Some(_) => return Err("设备工作进程事件类型无效".into()),
+                        None => {}
+                    }
+                    if response["protocol_version"].as_u64()
+                        != Some(u64::from(IPC_PROTOCOL_VERSION))
+                    {
+                        return Err("设备工作进程协议版本不匹配".into());
+                    }
+                    let id = response["request_id"]
+                        .as_str()
+                        .ok_or("设备回执缺少请求编号")?;
+                    let waiter = receiver_client
+                        .pending
+                        .lock()
+                        .map_err(|_| "设备请求登记不可用")?
+                        .remove(id);
+                    if let Some(waiter) = waiter {
+                        waiter.complete(Ok(response));
+                    }
+                }
+                Err("设备工作进程已关闭".into())
+            })();
+            receiver_client
+                .alive
+                .store(false, std::sync::atomic::Ordering::Release);
+            let error = result.err().unwrap_or_else(|| "设备工作进程已关闭".into());
+            if let Ok(mut pending) = receiver_client.pending.lock() {
+                for (_, waiter) in std::mem::take(&mut *pending) {
+                    waiter.complete(Err(error.clone()));
+                }
             }
         });
-        let mut worker = Self {
+        let worker = Self {
             job,
             child,
-            input: Some(input),
-            replies: Some(receiver),
+            client,
+            capture_events: std::sync::Arc::new(tokio::sync::Mutex::new(capture_events)),
+            playback_events,
             reader: Some(reader),
-            next_id: 0,
             shutdown_requested: false,
         };
         let response = worker.exchange(
@@ -1359,8 +2041,82 @@ impl ManagedWorker {
         Ok(worker)
     }
 
+    /// shutdown（优雅关闭）：先请求工作进程释放能力，再等待进程自行退出。
+    pub fn shutdown(&mut self) -> Result<(), String> {
+        if self.shutdown_requested {
+            return self.wait_for_exit(std::time::Duration::from_secs(2));
+        }
+        if self
+            .child
+            .try_wait()
+            .map_err(|error| format!("查询设备工作进程失败：{error}"))?
+            .is_some()
+        {
+            return Ok(());
+        }
+        let response = self.exchange("shutdown", None, std::time::Duration::from_secs(2))?;
+        if response.get("ok").and_then(serde_json::Value::as_bool) != Some(true)
+            || response.get("state").and_then(serde_json::Value::as_str) != Some("stopping")
+        {
+            return Err("设备工作进程未确认关闭请求".into());
+        }
+        self.shutdown_requested = true;
+        if let Ok(mut input) = self.client.input.lock() {
+            input.take();
+        }
+        self.wait_for_exit(std::time::Duration::from_secs(2))
+    }
+
+    fn wait_for_exit(&mut self, timeout: std::time::Duration) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if self
+                .child
+                .try_wait()
+                .map_err(|error| format!("等待设备工作进程失败：{error}"))?
+                .is_some()
+            {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("设备工作进程优雅退出超时".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// stop（停止）：先请求资源释放，超时后由 Job Object（作业对象）强制回收。
+    pub fn stop(&mut self) {
+        let graceful = self.shutdown().is_ok();
+        if let Ok(mut input) = self.client.input.lock() {
+            input.take();
+        }
+        self.client
+            .alive
+            .store(false, std::sync::atomic::Ordering::Release);
+        if !graceful {
+            self.job.terminate();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+#[cfg(windows)]
+impl std::ops::Deref for ManagedWorker {
+    type Target = WorkerClient;
+    fn deref(&self) -> &Self::Target {
+        &self.client
+    }
+}
+
+#[cfg(windows)]
+impl WorkerClient {
     fn exchange(
-        &mut self,
+        &self,
         operation: &str,
         token: Option<&str>,
         timeout: std::time::Duration,
@@ -1369,7 +2125,7 @@ impl ManagedWorker {
     }
 
     fn exchange_with_wait(
-        &mut self,
+        &self,
         operation: &str,
         token: Option<&str>,
         wait_ms: Option<u32>,
@@ -1382,7 +2138,7 @@ impl ManagedWorker {
     }
 
     fn exchange_with_payload(
-        &mut self,
+        &self,
         operation: &str,
         token: Option<&str>,
         wait_ms: Option<u32>,
@@ -1398,10 +2154,7 @@ impl ManagedWorker {
         reason: Option<&str>,
         timeout: std::time::Duration,
     ) -> Result<serde_json::Value, String> {
-        self.next_id = self.next_id.checked_add(1).ok_or("设备请求编号已用尽")?;
-        let id = self.next_id.to_string();
-        let mut request =
-            serde_json::json!({"protocol_version":1,"request_id":id,"operation":operation});
+        let mut request = serde_json::json!({"operation":operation});
         if let Some(token) = token {
             request["token"] = serde_json::Value::String(token.to_owned());
         }
@@ -1439,42 +2192,147 @@ impl ManagedWorker {
         if let Some(reason) = reason {
             request["reason"] = serde_json::Value::String(reason.to_owned());
         }
-        let data = serde_json::to_vec(&request).map_err(|_| "设备请求编码失败")?;
-        let input = self.input.as_mut().ok_or("设备工作进程已停止")?;
-        input
-            .write_all(&(data.len() as u32).to_be_bytes())
-            .and_then(|_| input.write_all(&data))
-            .and_then(|_| input.flush())
-            .map_err(|_| "设备请求写入失败")?;
-        let bytes = self
-            .replies
-            .as_ref()
-            .ok_or("设备回执管道已关闭")?
+        self.send_request(request, timeout)
+    }
+
+    fn send_request(
+        &self,
+        request: serde_json::Value,
+        timeout: std::time::Duration,
+    ) -> Result<serde_json::Value, String> {
+        self.send_request_with_admission(request, timeout, None)
+    }
+
+    fn send_request_with_admission(
+        &self,
+        request: serde_json::Value,
+        timeout: std::time::Duration,
+        admission: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<serde_json::Value, String> {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let id = self.register_request(request, PendingReply::Sync(sender), admission)?;
+        let response = receiver
             .recv_timeout(timeout)
-            .map_err(|_| "设备工作进程回执超时")??
-            .ok_or("设备工作进程已关闭")?;
-        let response: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|_| "设备回执格式无效")?;
-        if response
-            .get("protocol_version")
-            .and_then(serde_json::Value::as_u64)
-            != Some(1)
-            || response
-                .get("request_id")
-                .and_then(serde_json::Value::as_str)
-                != Some(id.as_str())
-            || response
-                .get("ok")
-                .and_then(serde_json::Value::as_bool)
-                .is_none()
-        {
-            return Err("设备回执与原请求不匹配".into());
+            .map_err(|_| "设备工作进程回执超时".to_owned());
+        self.pending
+            .lock()
+            .map_err(|_| "设备请求登记不可用")?
+            .remove(&id);
+        let response = response??;
+        if response["ok"].as_bool().is_none() {
+            return Err("设备回执缺少结果状态".into());
         }
         Ok(response)
     }
 
+    fn register_request(
+        &self,
+        mut request: serde_json::Value,
+        sender: PendingReply,
+        admission: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<String, String> {
+        if !self.alive() {
+            return Err("设备工作进程已停止".into());
+        }
+        let id = self
+            .next_id
+            .try_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |value| value.checked_add(1),
+            )
+            .map_err(|_| "设备请求编号已用尽")?
+            .to_string();
+        request["protocol_version"] = serde_json::json!(IPC_PROTOCOL_VERSION);
+        request["request_id"] = serde_json::json!(id);
+        let data = serde_json::to_vec(&request).map_err(|_| "设备请求编码失败")?;
+        {
+            let mut pending = self.pending.lock().map_err(|_| "设备请求登记不可用")?;
+            if pending.len() >= 128 {
+                return Err("设备请求容量已满".into());
+            }
+            pending.insert(id.clone(), sender);
+        }
+        let written = (|| -> Result<(), String> {
+            let mut input = self.input.lock().map_err(|_| "设备请求管道不可用")?;
+            let input = input.as_mut().ok_or("设备工作进程已停止")?;
+            write_admitted_request(input, &data, admission)
+        })();
+        if let Err(error) = written {
+            self.pending
+                .lock()
+                .map_err(|_| "设备请求登记不可用")?
+                .remove(&id);
+            return Err(error);
+        }
+        Ok(id)
+    }
+
+    pub fn begin_playback_control(
+        &self,
+        operation: &str,
+        key: &str,
+        command_id: &str,
+        successor: Option<&str>,
+        fade_ms: u32,
+    ) -> Result<PendingPlaybackControl, String> {
+        self.begin_playback_control_guarded(operation, key, command_id, successor, fade_ms, None)
+    }
+
+    pub fn begin_playback_control_if_live(
+        &self,
+        operation: &str,
+        key: &str,
+        command_id: &str,
+        successor: Option<&str>,
+        fade_ms: u32,
+        admission: &std::sync::atomic::AtomicBool,
+    ) -> Result<PendingPlaybackControl, String> {
+        self.begin_playback_control_guarded(
+            operation,
+            key,
+            command_id,
+            successor,
+            fade_ms,
+            Some(admission),
+        )
+    }
+
+    fn begin_playback_control_guarded(
+        &self,
+        operation: &str,
+        key: &str,
+        command_id: &str,
+        successor: Option<&str>,
+        fade_ms: u32,
+        admission: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<PendingPlaybackControl, String> {
+        let native_operation = match operation {
+            "stop" | "replace" if fade_ms == 0 => "playback_stop",
+            "stop" | "replace" => "playback_replace",
+            "pause" => "playback_pause",
+            "resume" => "playback_resume",
+            _ => return Err("播放控制操作无效".into()),
+        };
+        let mut request = serde_json::json!({"operation":native_operation,"playback_key":key});
+        if native_operation == "playback_replace" {
+            request["replacement_id"] = serde_json::json!(command_id);
+            request["max_ms"] = serde_json::json!(fade_ms);
+            if let Some(key) = successor {
+                request["successor_playback_key"] = serde_json::json!(key);
+            }
+        }
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let request_id = self.register_request(request, PendingReply::Async(sender), admission)?;
+        Ok(PendingPlaybackControl {
+            request_id,
+            pending: self.pending.clone(),
+            receiver: Some(receiver),
+        })
+    }
+
     /// status（状态）：仅返回当前工作进程自行确认的状态。
-    pub fn status(&mut self) -> Result<serde_json::Value, String> {
+    pub fn status(&self) -> Result<serde_json::Value, String> {
         let result = self
             .exchange("status", None, std::time::Duration::from_secs(5))
             .and_then(|response| {
@@ -1486,14 +2344,11 @@ impl ManagedWorker {
                     Err("设备工作进程状态回执无效".into())
                 }
             });
-        if result.is_err() {
-            self.stop();
-        }
         result
     }
 
     /// desktop_helper_health（桌面辅助进程健康检查）：仅请求无副作用的 health 操作。
-    pub fn desktop_helper_health(&mut self) -> Result<serde_json::Value, String> {
+    pub fn desktop_helper_health(&self) -> Result<serde_json::Value, String> {
         let response = self.exchange(
             "desktop_helper_health",
             None,
@@ -1509,7 +2364,7 @@ impl ManagedWorker {
 
     /// desktop_helper_call（受管桌面操作）：调用受限辅助协议；动作审批必须先在 DSH 授权链完成。
     pub fn desktop_helper_call(
-        &mut self,
+        &self,
         request_id: &str,
         operation: &str,
         arguments: &serde_json::Value,
@@ -1555,7 +2410,7 @@ impl ManagedWorker {
     }
 
     /// audio_devices（音频端点状态）：只读取系统格式，不启动采集或播放流。
-    pub fn audio_devices(&mut self) -> Result<serde_json::Value, String> {
+    pub fn audio_devices(&self) -> Result<serde_json::Value, String> {
         let response = self.exchange("audio_devices", None, std::time::Duration::from_secs(5))?;
         if response.get("ok").and_then(serde_json::Value::as_bool) == Some(true)
             && response.get("state").and_then(serde_json::Value::as_str) == Some("ready")
@@ -1574,7 +2429,7 @@ impl ManagedWorker {
     }
 
     /// clock_now（读取设备时钟）：与 WASAPI 采集时间戳共享 QPC 时钟域。
-    pub fn clock_now(&mut self) -> Result<u64, String> {
+    pub fn clock_now(&self) -> Result<u64, String> {
         let response = self.exchange("clock_now", None, std::time::Duration::from_secs(2))?;
         if response.get("ok").and_then(serde_json::Value::as_bool) == Some(true)
             && response.get("state").and_then(serde_json::Value::as_str) == Some("ready")
@@ -1594,7 +2449,7 @@ impl ManagedWorker {
     }
 
     /// capture_start（显式启动采集）：打开系统默认麦克风并建立有界 PCM 帧队列。
-    pub fn capture_start(&mut self) -> Result<serde_json::Value, String> {
+    pub fn capture_start(&self) -> Result<serde_json::Value, String> {
         let response = self.exchange("capture_start", None, std::time::Duration::from_secs(12))?;
         if response.get("ok").and_then(serde_json::Value::as_bool) == Some(true)
             && response.get("state").and_then(serde_json::Value::as_str) == Some("ready")
@@ -1612,10 +2467,10 @@ impl ManagedWorker {
         Err(error.to_owned())
     }
 
-    /// capture_next（读取一帧）：等待范围 1 至 250 毫秒，返回小端 PCM 字节数组。
-    pub fn capture_next(&mut self, wait_ms: u32) -> Result<Option<serde_json::Value>, String> {
-        if !(1..=250).contains(&wait_ms) {
-            return Err("采集帧等待时间只允许在 1 至 250 毫秒之间".into());
+    /// capture_next（读取一帧）：0 为即时取帧，正值最多等待 250 毫秒。
+    pub fn capture_next(&self, wait_ms: u32) -> Result<Option<serde_json::Value>, String> {
+        if wait_ms > 250 {
+            return Err("采集帧等待时间只允许在 0 至 250 毫秒之间".into());
         }
         let response = self.exchange_with_wait(
             "capture_next",
@@ -1636,7 +2491,7 @@ impl ManagedWorker {
     }
 
     /// capture_stop（停止采集）：确认释放系统麦克风及采集线程。
-    pub fn capture_stop(&mut self) -> Result<(), String> {
+    pub fn capture_stop(&self) -> Result<(), String> {
         let response = self.exchange("capture_stop", None, std::time::Duration::from_secs(3))?;
         if response.get("ok").and_then(serde_json::Value::as_bool) == Some(true)
             && response.get("state").and_then(serde_json::Value::as_str) == Some("ready")
@@ -1652,9 +2507,34 @@ impl ManagedWorker {
         }
     }
 
+    pub fn capture_stop_for_generation(&self, generation: u64) -> Result<(), String> {
+        self.control_data(
+            serde_json::json!({"operation":"capture_stop","capture_generation":generation}),
+        )
+        .map(|_| ())
+    }
+
     /// playback_start（显式启动播放）：打开系统默认扬声器并创建共享模式流。
-    pub fn playback_start(&mut self) -> Result<serde_json::Value, String> {
-        let response = self.exchange("playback_start", None, std::time::Duration::from_secs(12))?;
+    pub fn playback_start(&self) -> Result<serde_json::Value, String> {
+        self.playback_start_guarded(None)
+    }
+
+    pub fn playback_start_if_live(
+        &self,
+        admission: &std::sync::atomic::AtomicBool,
+    ) -> Result<serde_json::Value, String> {
+        self.playback_start_guarded(Some(admission))
+    }
+
+    fn playback_start_guarded(
+        &self,
+        admission: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<serde_json::Value, String> {
+        let response = self.send_request_with_admission(
+            serde_json::json!({"operation":"playback_start"}),
+            std::time::Duration::from_secs(12),
+            admission,
+        )?;
         if response.get("ok").and_then(serde_json::Value::as_bool) == Some(true)
             && response.get("state").and_then(serde_json::Value::as_str) == Some("ready")
         {
@@ -1674,7 +2554,7 @@ impl ManagedWorker {
 
     /// playback_enqueue（加入播放）：小端 16 位单声道，单次数据不超过 8 KiB。
     pub fn playback_enqueue(
-        &mut self,
+        &self,
         sample_rate: u32,
         pcm_le_bytes: &[u8],
     ) -> Result<serde_json::Value, String> {
@@ -1683,10 +2563,48 @@ impl ManagedWorker {
 
     /// playback_enqueue_for_key（按播放事务加入播放）：设备拒绝复用旧键或迟到键。
     pub fn playback_enqueue_for_key(
-        &mut self,
+        &self,
         playback_key: &str,
         sample_rate: u32,
         pcm_le_bytes: &[u8],
+    ) -> Result<serde_json::Value, String> {
+        self.playback_enqueue_guarded(playback_key, sample_rate, pcm_le_bytes, None, false)
+    }
+
+    pub fn playback_enqueue_if_live(
+        &self,
+        playback_key: &str,
+        sample_rate: u32,
+        pcm_le_bytes: &[u8],
+        admission: &std::sync::atomic::AtomicBool,
+    ) -> Result<serde_json::Value, String> {
+        self.playback_enqueue_guarded(
+            playback_key,
+            sample_rate,
+            pcm_le_bytes,
+            Some(admission),
+            false,
+        )
+    }
+
+    pub fn playback_admit_if_live(
+        &self,
+        key: &str,
+        rate: u32,
+        pcm: &[u8],
+        admission: &std::sync::atomic::AtomicBool,
+        start_if_needed: bool,
+    ) -> Result<serde_json::Value, String> {
+        self.playback_enqueue_guarded(key, rate, pcm, Some(admission), start_if_needed)
+    }
+
+    fn playback_enqueue_guarded(
+        &self,
+        playback_key: &str,
+        sample_rate: u32,
+        pcm_le_bytes: &[u8],
+        admission: Option<&std::sync::atomic::AtomicBool>,
+        start_if_needed: bool,
     ) -> Result<serde_json::Value, String> {
         if !matches!(sample_rate, 16_000 | 24_000 | 32_000 | 48_000)
             || pcm_le_bytes.is_empty()
@@ -1696,21 +2614,11 @@ impl ManagedWorker {
         {
             return Err("PCM 播放事务编号、采样率或数据长度无效".into());
         }
-        let response = self.exchange_with_payload(
-            "playback_enqueue",
-            None,
-            None,
-            Some(sample_rate),
-            Some(pcm_le_bytes),
-            None,
-            None,
-            None,
-            None,
-            Some(playback_key),
-            None,
-            None,
-            None,
-            std::time::Duration::from_secs(3),
+        let response = self.send_request_with_admission(
+            serde_json::json!({"operation":"playback_enqueue",
+            "sample_rate":sample_rate,"pcm_le_bytes":pcm_le_bytes,"playback_key":playback_key,"start_if_needed":start_if_needed}),
+            std::time::Duration::from_secs(if start_if_needed {12}else{3}),
+            admission,
         )?;
         if response.get("ok").and_then(serde_json::Value::as_bool) == Some(true)
             && response.get("state").and_then(serde_json::Value::as_str) == Some("ready")
@@ -1736,9 +2644,106 @@ impl ManagedWorker {
             .to_owned())
     }
 
+    pub fn playback_replace(
+        &self,
+        command_id: &str,
+        old_key: &str,
+        successor: Option<&str>,
+        max_ms: u32,
+    ) -> Result<serde_json::Value, String> {
+        let mut payload = serde_json::json!({"operation":"playback_replace","replacement_id":command_id,
+            "playback_key":old_key,"max_ms":max_ms});
+        if let Some(successor) = successor {
+            payload["successor_playback_key"] = serde_json::json!(successor);
+        }
+        self.control_data(payload)
+    }
+    pub fn playback_stop_for_key(&self, key: &str) -> Result<serde_json::Value, String> {
+        self.control_data(serde_json::json!({"operation":"playback_stop","playback_key":key}))
+    }
+    pub fn playback_pause_for_key(&self, key: &str) -> Result<serde_json::Value, String> {
+        self.control_data(serde_json::json!({"operation":"playback_pause","playback_key":key}))
+    }
+    pub fn playback_resume_for_key(&self, key: &str) -> Result<serde_json::Value, String> {
+        self.control_data(serde_json::json!({"operation":"playback_resume","playback_key":key}))
+    }
+    fn control_data(&self, payload: serde_json::Value) -> Result<serde_json::Value, String> {
+        let response = self.send_request(payload, std::time::Duration::from_secs(3))?;
+        if response["ok"] == true {
+            return Ok(response["data"].clone());
+        }
+        Err(response["data"]["error"]
+            .as_str()
+            .unwrap_or("设备未受理播放控制")
+            .to_owned())
+    }
+
+    pub fn playback_fact(&self, key: &str) -> Result<PlaybackEvent, String> {
+        let response = self.exchange_with_payload(
+            "playback_fact",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(key),
+            None,
+            None,
+            None,
+            std::time::Duration::from_secs(3),
+        )?;
+        serde_json::from_value(response["data"]["playback_fact"].clone())
+            .map_err(|_| "设备播放事实不可用".into())
+    }
+
+    /// playback_finish（自然结束输入）：只结清指定播放键的重采样尾部，不停止输出设备。
+    pub fn playback_finish(&self, playback_key: &str) -> Result<serde_json::Value, String> {
+        self.playback_finish_guarded(playback_key, None)
+    }
+
+    pub fn playback_finish_if_live(
+        &self,
+        playback_key: &str,
+        admission: &std::sync::atomic::AtomicBool,
+    ) -> Result<serde_json::Value, String> {
+        self.playback_finish_guarded(playback_key, Some(admission))
+    }
+
+    fn playback_finish_guarded(
+        &self,
+        playback_key: &str,
+        admission: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<serde_json::Value, String> {
+        if !valid_identifier(playback_key) {
+            return Err("PCM 播放事务编号无效".into());
+        }
+        let response = self.send_request_with_admission(
+            serde_json::json!({"operation":"playback_finish","playback_key":playback_key}),
+            std::time::Duration::from_secs(3),
+            admission,
+        )?;
+        if response.get("ok").and_then(serde_json::Value::as_bool) == Some(true)
+            && response.get("state").and_then(serde_json::Value::as_str) == Some("ready")
+        {
+            return response
+                .get("data")
+                .cloned()
+                .ok_or_else(|| "播放结束回执缺少状态".to_owned());
+        }
+        Err(response
+            .get("data")
+            .and_then(|value| value.get("error"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("播放结束请求被设备拒绝")
+            .to_owned())
+    }
+
     /// playback_prepare_replacement（准备替换）：返回原始状态，让上层保留未知性。
     pub fn playback_prepare_replacement(
-        &mut self,
+        &self,
         replacement_id: &str,
         old_playback_key: &str,
         max_ms: u32,
@@ -1769,7 +2774,7 @@ impl ManagedWorker {
 
     /// playback_bind_replacement（绑定后继）：后续帧必须使用此前固定的播放键。
     pub fn playback_bind_replacement(
-        &mut self,
+        &self,
         replacement_id: &str,
         successor_playback_key: &str,
     ) -> Result<serde_json::Value, String> {
@@ -1796,7 +2801,7 @@ impl ManagedWorker {
 
     /// playback_abort_replacement（撤销替换）：未知设备状态以原始回执交给事务层处理。
     pub fn playback_abort_replacement(
-        &mut self,
+        &self,
         replacement_id: &str,
         reason: &str,
     ) -> Result<serde_json::Value, String> {
@@ -1823,7 +2828,7 @@ impl ManagedWorker {
 
     /// playback_replacement_status（查询替换）：使用原替换编号读取设备事实，不再次执行替换。
     pub fn playback_replacement_status(
-        &mut self,
+        &self,
         replacement_id: &str,
     ) -> Result<serde_json::Value, String> {
         if !valid_identifier(replacement_id) {
@@ -1848,7 +2853,7 @@ impl ManagedWorker {
     }
 
     /// playback_snapshot（读取播放快照）：读取缓存的端点时钟及队列状态。
-    pub fn playback_snapshot(&mut self) -> Result<serde_json::Value, String> {
+    pub fn playback_snapshot(&self) -> Result<serde_json::Value, String> {
         let response =
             self.exchange("playback_snapshot", None, std::time::Duration::from_secs(3))?;
         if response.get("ok").and_then(serde_json::Value::as_bool) == Some(true)
@@ -1869,17 +2874,17 @@ impl ManagedWorker {
     }
 
     /// playback_pause（等待暂停确认）：播放队列保留，设备时钟在确认后冻结。
-    pub fn playback_pause(&mut self) -> Result<serde_json::Value, String> {
+    pub fn playback_pause(&self) -> Result<serde_json::Value, String> {
         self.playback_transition("playback_pause", true)
     }
 
     /// playback_resume（等待恢复确认）：从 WASAPI 已冻结位置继续消耗原队列。
-    pub fn playback_resume(&mut self) -> Result<serde_json::Value, String> {
+    pub fn playback_resume(&self) -> Result<serde_json::Value, String> {
         self.playback_transition("playback_resume", false)
     }
 
     fn playback_transition(
-        &mut self,
+        &self,
         operation: &str,
         expected_paused: bool,
     ) -> Result<serde_json::Value, String> {
@@ -1907,7 +2912,7 @@ impl ManagedWorker {
     }
 
     /// playback_stop（停止播放）：释放默认输出端点及设备时钟。
-    pub fn playback_stop(&mut self) -> Result<(), String> {
+    pub fn playback_stop(&self) -> Result<(), String> {
         let response = self.exchange("playback_stop", None, std::time::Duration::from_secs(3))?;
         if response.get("ok").and_then(serde_json::Value::as_bool) == Some(true)
             && response.get("state").and_then(serde_json::Value::as_str) == Some("ready")
@@ -1920,63 +2925,6 @@ impl ManagedWorker {
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("设备工作进程未确认停止播放")
                 .to_owned())
-        }
-    }
-
-    /// shutdown（优雅关闭）：先请求工作进程释放能力，再等待进程自行退出。
-    pub fn shutdown(&mut self) -> Result<(), String> {
-        if self.shutdown_requested {
-            return self.wait_for_exit(std::time::Duration::from_secs(2));
-        }
-        if self
-            .child
-            .try_wait()
-            .map_err(|error| format!("查询设备工作进程失败：{error}"))?
-            .is_some()
-        {
-            return Ok(());
-        }
-        let response = self.exchange("shutdown", None, std::time::Duration::from_secs(2))?;
-        if response.get("ok").and_then(serde_json::Value::as_bool) != Some(true)
-            || response.get("state").and_then(serde_json::Value::as_str) != Some("stopping")
-        {
-            return Err("设备工作进程未确认关闭请求".into());
-        }
-        self.shutdown_requested = true;
-        self.input.take();
-        self.wait_for_exit(std::time::Duration::from_secs(2))
-    }
-
-    fn wait_for_exit(&mut self, timeout: std::time::Duration) -> Result<(), String> {
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            if self
-                .child
-                .try_wait()
-                .map_err(|error| format!("等待设备工作进程失败：{error}"))?
-                .is_some()
-            {
-                return Ok(());
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err("设备工作进程优雅退出超时".into());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-    }
-
-    /// stop（停止）：先请求资源释放，超时后由 Job Object（作业对象）强制回收。
-    pub fn stop(&mut self) {
-        let graceful = self.shutdown().is_ok();
-        self.input.take();
-        self.replies.take();
-        if !graceful {
-            self.job.terminate();
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
         }
     }
 }
@@ -1993,10 +2941,157 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cancelled_pcm_never_writes_after_stop_and_does_not_revoke_a_successor() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let old = AtomicBool::new(true);
+        let next = AtomicBool::new(true);
+        let mut wire = Vec::new();
+        write_admitted_request(&mut wire, b"already-admitted", Some(&old)).unwrap();
+        old.store(false, Ordering::Release);
+        assert!(write_admitted_request(&mut wire, b"late-first-pcm", Some(&old)).is_err());
+        write_admitted_request(&mut wire, b"successor", Some(&next)).unwrap();
+        let mut input = wire.as_slice();
+        assert_eq!(
+            read_frame(&mut input).unwrap().unwrap(),
+            b"already-admitted"
+        );
+        assert_eq!(read_frame(&mut input).unwrap().unwrap(), b"successor");
+        assert!(read_frame(&mut input).unwrap().is_none());
+    }
+
+    #[test]
+    fn first_pcm_without_a_reply_can_be_stopped_and_old_scope_never_writes_into_successor() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let source = AtomicBool::new(true);
+        let old_scope = AtomicBool::new(true);
+        let new_scope = AtomicBool::new(true);
+        let mut wire = Vec::new();
+        write_admitted_request(&mut wire, b"first-pcm-written-no-reply", Some(&source)).unwrap();
+        source.store(false, Ordering::Release);
+        write_admitted_request(&mut wire, b"stop-original-key", Some(&old_scope)).unwrap();
+        old_scope.store(false, Ordering::Release);
+        assert!(write_admitted_request(&mut wire, b"late-old-stop", Some(&old_scope)).is_err());
+        write_admitted_request(&mut wire, b"new-first-pcm", Some(&new_scope)).unwrap();
+        let mut input = wire.as_slice();
+        for expected in [
+            b"first-pcm-written-no-reply".as_slice(),
+            b"stop-original-key",
+            b"new-first-pcm",
+        ] {
+            assert_eq!(read_frame(&mut input).unwrap().unwrap(), expected);
+        }
+        assert!(read_frame(&mut input).unwrap().is_none());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn async_control_receipts_settle_by_id_without_waiting_for_an_earlier_reply() {
+        let pending = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+        let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+        let (next_tx, next_rx) = tokio::sync::oneshot::channel();
+        pending
+            .lock()
+            .unwrap()
+            .insert("first".to_owned(), PendingReply::Async(first_tx));
+        pending
+            .lock()
+            .unwrap()
+            .insert("next".to_owned(), PendingReply::Async(next_tx));
+        let first = PendingPlaybackControl {
+            request_id: "first".into(),
+            pending: pending.clone(),
+            receiver: Some(first_rx),
+        };
+        let next = PendingPlaybackControl {
+            request_id: "next".into(),
+            pending: pending.clone(),
+            receiver: Some(next_rx),
+        };
+        let waiting = tokio::spawn(first.wait_data(std::time::Duration::from_secs(2)));
+        pending
+            .lock()
+            .unwrap()
+            .remove("next")
+            .unwrap()
+            .complete(Ok(serde_json::json!({"ok":true,"data":{"owner":"next"}})));
+        assert_eq!(
+            next.wait_data(std::time::Duration::from_secs(1))
+                .await
+                .unwrap()["owner"],
+            "next"
+        );
+        assert!(!waiting.is_finished());
+        pending
+            .lock()
+            .unwrap()
+            .remove("first")
+            .unwrap()
+            .complete(Ok(serde_json::json!({"ok":true,"data":{"owner":"first"}})));
+        assert_eq!(waiting.await.unwrap().unwrap()["owner"], "first");
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        pending
+            .lock()
+            .unwrap()
+            .insert("timeout".into(), PendingReply::Async(sender));
+        let handle = PendingPlaybackControl {
+            request_id: "timeout".into(),
+            pending: pending.clone(),
+            receiver: Some(receiver),
+        };
+        assert!(handle.wait_data(std::time::Duration::ZERO).await.is_err());
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn terminal_observation_window_recycles_old_results_without_failing_the_worker() {
+        let mut facts = TerminalCache::default();
+        for index in 0..65 {
+            facts.insert(PlaybackEvent {
+                playback_key: format!("key-{index}"),
+                source_sample_rate: 16_000,
+                accepted_samples: 320,
+                played_samples: 320,
+                rendered_frames: 320,
+                output_frames: 320,
+                output_sample_rate: 16_000,
+                output_generation: 1,
+                input_finished: true,
+                output_complete: true,
+                device_time_us: index,
+                terminal_reason: Some("completed".into()),
+            });
+        }
+        assert_eq!(facts.records.len(), 64);
+        assert_eq!(facts.order.len(), 64);
+        assert!(!facts.records.contains_key("key-0"));
+        assert!(facts.records["key-64"].output_complete);
+        let mut updated = facts.records["key-1"].clone();
+        updated.device_time_us = 100;
+        facts.insert(updated);
+        assert_eq!(facts.records.len(), 64);
+        assert_eq!(facts.order.back().map(String::as_str), Some("key-1"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn new_capture_processor_never_rewinds_the_published_reference_generation() {
+        let counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut first = ProcessingEpoch::new(counter.clone());
+        let initial = first.observe(0);
+        assert_eq!(first.observe(0), initial);
+        let changed = first.observe(3);
+        assert!(changed > initial);
+        let mut restarted = ProcessingEpoch::new(counter);
+        assert!(restarted.observe(0) > changed);
+        assert_eq!(restarted.observe(0), restarted.published);
+    }
+
+    #[test]
     fn oversized_reply_preserves_the_control_pipe_for_following_requests() {
         let mut output = Vec::new();
         let mut reply = Response {
-            protocol_version: 1,
+            protocol_version: IPC_PROTOCOL_VERSION,
             request_id: "large",
             ok: true,
             state: "ready",
@@ -2029,13 +3124,13 @@ mod tests {
     fn authentication_status_and_shutdown_use_bounded_frames() {
         let token = "a".repeat(64);
         let mut data = frame(
-            serde_json::json!({"protocol_version":1,"request_id":"a","operation":"authenticate","token":token}),
+            serde_json::json!({"protocol_version":2,"request_id":"a","operation":"authenticate","token":token}),
         );
         data.extend(frame(
-            serde_json::json!({"protocol_version":1,"request_id":"b","operation":"status"}),
+            serde_json::json!({"protocol_version":2,"request_id":"b","operation":"status"}),
         ));
         data.extend(frame(
-            serde_json::json!({"protocol_version":1,"request_id":"c","operation":"shutdown"}),
+            serde_json::json!({"protocol_version":2,"request_id":"c","operation":"shutdown"}),
         ));
         let mut output = Vec::new();
         serve(&mut data.as_slice(), &mut output, &token).unwrap();
@@ -2050,7 +3145,7 @@ mod tests {
     fn rejects_wrong_token_reuse_and_oversized_frame() {
         let token = "a".repeat(64);
         let auth = frame(
-            serde_json::json!({"protocol_version":1,"request_id":"a","operation":"authenticate","token":token}),
+            serde_json::json!({"protocol_version":2,"request_id":"a","operation":"authenticate","token":token}),
         );
         assert!(serve(&mut auth.as_slice(), &mut Vec::new(), &"b".repeat(64)).is_err());
         let repeated = [auth.as_slice(), auth.as_slice()].concat();
@@ -2063,13 +3158,13 @@ mod tests {
     fn desktop_helper_health_reports_missing_packaged_script_without_opening_desktop() {
         let token = "a".repeat(64);
         let mut data = frame(
-            serde_json::json!({"protocol_version":1,"request_id":"a","operation":"authenticate","token":token}),
+            serde_json::json!({"protocol_version":2,"request_id":"a","operation":"authenticate","token":token}),
         );
         data.extend(frame(
-            serde_json::json!({"protocol_version":1,"request_id":"b","operation":"desktop_helper_health"}),
+            serde_json::json!({"protocol_version":2,"request_id":"b","operation":"desktop_helper_health"}),
         ));
         data.extend(frame(
-            serde_json::json!({"protocol_version":1,"request_id":"c","operation":"shutdown"}),
+            serde_json::json!({"protocol_version":2,"request_id":"c","operation":"shutdown"}),
         ));
         let mut output = Vec::new();
         serve_with_helper_path(&mut data.as_slice(), &mut output, &token, None).unwrap();
@@ -2090,21 +3185,21 @@ mod tests {
     fn desktop_helper_control_rejects_unscoped_or_unbounded_operations() {
         let token = "a".repeat(64);
         for request in [
-            serde_json::json!({"protocol_version":1,"request_id":"b","operation":"desktop_helper_call",
+            serde_json::json!({"protocol_version":2,"request_id":"b","operation":"desktop_helper_call",
                 "helper_request_id":"c","helper_operation":"powershell","helper_arguments":{"script":"exit"},"helper_timeout_ms":1000}),
-            serde_json::json!({"protocol_version":1,"request_id":"b","operation":"desktop_helper_call",
+            serde_json::json!({"protocol_version":2,"request_id":"b","operation":"desktop_helper_call",
                 "helper_request_id":"c","helper_operation":"launch","helper_arguments":{"path":"notepad.exe"},"helper_timeout_ms":1000}),
-            serde_json::json!({"protocol_version":1,"request_id":"b","operation":"desktop_helper_call",
+            serde_json::json!({"protocol_version":2,"request_id":"b","operation":"desktop_helper_call",
                 "helper_request_id":"c","helper_operation":"health","helper_arguments":{},"helper_timeout_ms":1000}),
-            serde_json::json!({"protocol_version":1,"request_id":"b","operation":"desktop_helper_call",
+            serde_json::json!({"protocol_version":2,"request_id":"b","operation":"desktop_helper_call",
                 "helper_request_id":"c","helper_operation":"windows","helper_arguments":[],"helper_timeout_ms":1000}),
-            serde_json::json!({"protocol_version":1,"request_id":"b","operation":"desktop_helper_call",
+            serde_json::json!({"protocol_version":2,"request_id":"b","operation":"desktop_helper_call",
                 "helper_request_id":"c","helper_operation":"windows","helper_arguments":{},"helper_timeout_ms":600001}),
-            serde_json::json!({"protocol_version":1,"request_id":"b","operation":"status",
+            serde_json::json!({"protocol_version":2,"request_id":"b","operation":"status",
                 "helper_request_id":"c","helper_operation":"windows","helper_arguments":{},"helper_timeout_ms":1000}),
         ] {
             let mut data = frame(
-                serde_json::json!({"protocol_version":1,"request_id":"a","operation":"authenticate","token":token}),
+                serde_json::json!({"protocol_version":2,"request_id":"a","operation":"authenticate","token":token}),
             );
             data.extend(frame(request));
             assert!(serve(&mut data.as_slice(), &mut Vec::new(), &token).is_err());
@@ -2115,40 +3210,45 @@ mod tests {
     fn capture_reads_are_explicit_bounded_and_do_not_open_a_device_implicitly() {
         let token = "a".repeat(64);
         let mut data = frame(
-            serde_json::json!({"protocol_version":1,"request_id":"a","operation":"authenticate","token":token}),
+            serde_json::json!({"protocol_version":2,"request_id":"a","operation":"authenticate","token":token}),
         );
         data.extend(frame(
-            serde_json::json!({"protocol_version":1,"request_id":"b","operation":"capture_next","wait_ms":20}),
+            serde_json::json!({"protocol_version":2,"request_id":"b","operation":"capture_next","wait_ms":20}),
         ));
         data.extend(frame(
-            serde_json::json!({"protocol_version":1,"request_id":"c","operation":"capture_stop"}),
+            serde_json::json!({"protocol_version":2,"request_id":"poll","operation":"capture_next","wait_ms":0}),
         ));
         data.extend(frame(
-            serde_json::json!({"protocol_version":1,"request_id":"d","operation":"shutdown"}),
+            serde_json::json!({"protocol_version":2,"request_id":"c","operation":"capture_stop"}),
+        ));
+        data.extend(frame(
+            serde_json::json!({"protocol_version":2,"request_id":"d","operation":"shutdown"}),
         ));
         let mut output = Vec::new();
         serve(&mut data.as_slice(), &mut output, &token).unwrap();
         let mut reader = output.as_slice();
-        let responses: Vec<serde_json::Value> = (0..4)
+        let responses: Vec<serde_json::Value> = (0..5)
             .map(|_| serde_json::from_slice(&read_frame(&mut reader).unwrap().unwrap()).unwrap())
             .collect();
         assert_eq!(responses[0]["ok"], true);
         assert_eq!(responses[1]["ok"], false);
         assert_eq!(responses[1]["state"], "unavailable");
-        assert_eq!(responses[2]["data"]["capturing"], false);
-        assert_eq!(responses[3]["state"], "stopping");
+        assert_eq!(responses[2]["ok"], false);
+        assert_eq!(responses[2]["state"], "unavailable");
+        assert_eq!(responses[3]["data"]["capturing"], false);
+        assert_eq!(responses[4]["state"], "stopping");
     }
 
     #[test]
     fn capture_wait_cannot_be_attached_to_other_operations_or_exceed_limit() {
         let token = "a".repeat(64);
         for request in [
-            serde_json::json!({"protocol_version":1,"request_id":"b","operation":"status","wait_ms":20}),
-            serde_json::json!({"protocol_version":1,"request_id":"b","operation":"capture_next","wait_ms":251}),
-            serde_json::json!({"protocol_version":1,"request_id":"b","operation":"capture_next","wait_ms":0}),
+            serde_json::json!({"protocol_version":2,"request_id":"b","operation":"status","wait_ms":20}),
+            serde_json::json!({"protocol_version":2,"request_id":"b","operation":"capture_next","wait_ms":251}),
+            serde_json::json!({"protocol_version":2,"request_id":"b","operation":"capture_next","wait_ms":-1}),
         ] {
             let mut data = frame(
-                serde_json::json!({"protocol_version":1,"request_id":"a","operation":"authenticate","token":token}),
+                serde_json::json!({"protocol_version":2,"request_id":"a","operation":"authenticate","token":token}),
             );
             data.extend(frame(request));
             assert!(serve(&mut data.as_slice(), &mut Vec::new(), &token).is_err());
@@ -2159,22 +3259,22 @@ mod tests {
     fn playback_snapshot_and_stop_do_not_open_the_default_output_endpoint() {
         let token = "a".repeat(64);
         let mut data = frame(
-            serde_json::json!({"protocol_version":1,"request_id":"a","operation":"authenticate","token":token}),
+            serde_json::json!({"protocol_version":2,"request_id":"a","operation":"authenticate","token":token}),
         );
         data.extend(frame(
-            serde_json::json!({"protocol_version":1,"request_id":"b","operation":"playback_snapshot"}),
+            serde_json::json!({"protocol_version":2,"request_id":"b","operation":"playback_snapshot"}),
         ));
         data.extend(frame(
-            serde_json::json!({"protocol_version":1,"request_id":"c","operation":"playback_pause"}),
+            serde_json::json!({"protocol_version":2,"request_id":"c","operation":"playback_pause"}),
         ));
         data.extend(frame(
-            serde_json::json!({"protocol_version":1,"request_id":"d","operation":"playback_resume"}),
+            serde_json::json!({"protocol_version":2,"request_id":"d","operation":"playback_resume"}),
         ));
         data.extend(frame(
-            serde_json::json!({"protocol_version":1,"request_id":"e","operation":"playback_stop"}),
+            serde_json::json!({"protocol_version":2,"request_id":"e","operation":"playback_stop"}),
         ));
         data.extend(frame(
-            serde_json::json!({"protocol_version":1,"request_id":"f","operation":"shutdown"}),
+            serde_json::json!({"protocol_version":2,"request_id":"f","operation":"shutdown"}),
         ));
         let mut output = Vec::new();
         serve(&mut data.as_slice(), &mut output, &token).unwrap();
@@ -2192,16 +3292,55 @@ mod tests {
     }
 
     #[test]
+    fn playback_finish_requires_a_key_and_does_not_open_the_output_endpoint() {
+        let token = "a".repeat(64);
+        for request in [
+            serde_json::json!({"protocol_version":2,"request_id":"b","operation":"playback_finish"}),
+            serde_json::json!({"protocol_version":2,"request_id":"b","operation":"playback_finish","playback_key":""}),
+            serde_json::json!({"protocol_version":2,"request_id":"b","operation":"playback_finish","playback_key":"speech-a","max_ms":10}),
+            serde_json::json!({"protocol_version":2,"request_id":"b","operation":"playback_finish","playback_key":"speech-a","sample_rate":32_000,"pcm_le_bytes":[0,0]}),
+        ] {
+            let mut input = frame(
+                serde_json::json!({"protocol_version":2,"request_id":"a","operation":"authenticate","token":token}),
+            );
+            input.extend(frame(request));
+            assert!(serve(&mut input.as_slice(), &mut Vec::new(), &token).is_err());
+        }
+        let mut input = frame(
+            serde_json::json!({"protocol_version":2,"request_id":"a","operation":"authenticate","token":token}),
+        );
+        for request in [
+            serde_json::json!({"protocol_version":2,"request_id":"b","operation":"playback_finish","playback_key":"speech-a"}),
+            serde_json::json!({"protocol_version":2,"request_id":"c","operation":"playback_snapshot"}),
+            serde_json::json!({"protocol_version":2,"request_id":"d","operation":"shutdown"}),
+        ] {
+            input.extend(frame(request));
+        }
+        let mut output = Vec::new();
+        serve(&mut input.as_slice(), &mut output, &token).unwrap();
+        let mut reader = output.as_slice();
+        let responses: Vec<serde_json::Value> = (0..4)
+            .map(|_| serde_json::from_slice(&read_frame(&mut reader).unwrap().unwrap()).unwrap())
+            .collect();
+        assert_eq!(responses[1]["ok"], false);
+        assert!(matches!(
+            responses[1]["state"].as_str(),
+            Some("unavailable" | "unsupported")
+        ));
+        assert_eq!(responses[2]["data"]["playing"], false);
+    }
+
+    #[test]
     fn playback_payload_requires_an_allowed_rate_and_bounded_even_pcm_bytes() {
         let token = "a".repeat(64);
         for request in [
-            serde_json::json!({"protocol_version":1,"request_id":"b","operation":"playback_enqueue","sample_rate":22_050,"pcm_le_bytes":[0,0]}),
-            serde_json::json!({"protocol_version":1,"request_id":"b","operation":"playback_enqueue","sample_rate":16_000,"pcm_le_bytes":[0]}),
-            serde_json::json!({"protocol_version":1,"request_id":"b","operation":"playback_enqueue","sample_rate":16_000,"pcm_le_bytes":vec![0; MAX_PLAYBACK_PCM_BYTES + 1]}),
-            serde_json::json!({"protocol_version":1,"request_id":"b","operation":"status","sample_rate":16_000,"pcm_le_bytes":[0,0]}),
+            serde_json::json!({"protocol_version":2,"request_id":"b","operation":"playback_enqueue","sample_rate":22_050,"pcm_le_bytes":[0,0]}),
+            serde_json::json!({"protocol_version":2,"request_id":"b","operation":"playback_enqueue","sample_rate":16_000,"pcm_le_bytes":[0]}),
+            serde_json::json!({"protocol_version":2,"request_id":"b","operation":"playback_enqueue","sample_rate":16_000,"pcm_le_bytes":vec![0; MAX_PLAYBACK_PCM_BYTES + 1]}),
+            serde_json::json!({"protocol_version":2,"request_id":"b","operation":"status","sample_rate":16_000,"pcm_le_bytes":[0,0]}),
         ] {
             let mut data = frame(
-                serde_json::json!({"protocol_version":1,"request_id":"a","operation":"authenticate","token":token}),
+                serde_json::json!({"protocol_version":2,"request_id":"a","operation":"authenticate","token":token}),
             );
             data.extend(frame(request));
             assert!(serve(&mut data.as_slice(), &mut Vec::new(), &token).is_err());
@@ -2212,45 +3351,45 @@ mod tests {
     fn playback_replacement_requests_are_strict_and_never_claim_without_an_endpoint() {
         let token = "a".repeat(64);
         for request in [
-            serde_json::json!({"protocol_version":1,"request_id":"b","operation":"playback_prepare_replacement",
+            serde_json::json!({"protocol_version":2,"request_id":"b","operation":"playback_prepare_replacement",
                 "replacement_id":"replacement-1","playback_key":"old-key"}),
-            serde_json::json!({"protocol_version":1,"request_id":"b","operation":"playback_prepare_replacement",
+            serde_json::json!({"protocol_version":2,"request_id":"b","operation":"playback_prepare_replacement",
                 "replacement_id":"replacement-1 ","playback_key":"old-key","max_ms":300}),
-            serde_json::json!({"protocol_version":1,"request_id":"b","operation":"playback_prepare_replacement",
+            serde_json::json!({"protocol_version":2,"request_id":"b","operation":"playback_prepare_replacement",
                 "replacement_id":"replacement-1","playback_key":"old-key","max_ms":601}),
-            serde_json::json!({"protocol_version":1,"request_id":"b","operation":"playback_bind_replacement",
+            serde_json::json!({"protocol_version":2,"request_id":"b","operation":"playback_bind_replacement",
                 "replacement_id":"replacement-1","playback_key":""}),
-            serde_json::json!({"protocol_version":1,"request_id":"b","operation":"playback_abort_replacement",
+            serde_json::json!({"protocol_version":2,"request_id":"b","operation":"playback_abort_replacement",
                 "replacement_id":"replacement-1","reason":""}),
-            serde_json::json!({"protocol_version":1,"request_id":"b","operation":"playback_replacement_status",
+            serde_json::json!({"protocol_version":2,"request_id":"b","operation":"playback_replacement_status",
                 "replacement_id":"replacement-1","max_ms":300}),
-            serde_json::json!({"protocol_version":1,"request_id":"b","operation":"status",
+            serde_json::json!({"protocol_version":2,"request_id":"b","operation":"status",
                 "playback_key":"unexpected"}),
         ] {
             let mut data = frame(
-                serde_json::json!({"protocol_version":1,"request_id":"a","operation":"authenticate","token":token}),
+                serde_json::json!({"protocol_version":2,"request_id":"a","operation":"authenticate","token":token}),
             );
             data.extend(frame(request));
             assert!(serve(&mut data.as_slice(), &mut Vec::new(), &token).is_err());
         }
 
         let mut data = frame(
-            serde_json::json!({"protocol_version":1,"request_id":"a","operation":"authenticate","token":token}),
+            serde_json::json!({"protocol_version":2,"request_id":"a","operation":"authenticate","token":token}),
         );
         for request in [
-            serde_json::json!({"protocol_version":1,"request_id":"b","operation":"playback_enqueue",
+            serde_json::json!({"protocol_version":2,"request_id":"b","operation":"playback_enqueue",
                 "playback_key":"old-key","sample_rate":16_000,"pcm_le_bytes":[0,0]}),
-            serde_json::json!({"protocol_version":1,"request_id":"c","operation":"playback_prepare_replacement",
+            serde_json::json!({"protocol_version":2,"request_id":"c","operation":"playback_prepare_replacement",
                 "replacement_id":"replacement-1","playback_key":"old-key","max_ms":300}),
-            serde_json::json!({"protocol_version":1,"request_id":"d","operation":"playback_bind_replacement",
+            serde_json::json!({"protocol_version":2,"request_id":"d","operation":"playback_bind_replacement",
                 "replacement_id":"replacement-1","playback_key":"new-key"}),
-            serde_json::json!({"protocol_version":1,"request_id":"e","operation":"playback_abort_replacement",
+            serde_json::json!({"protocol_version":2,"request_id":"e","operation":"playback_abort_replacement",
                 "replacement_id":"replacement-1","reason":"cancelled"}),
-            serde_json::json!({"protocol_version":1,"request_id":"f","operation":"playback_replacement_status",
+            serde_json::json!({"protocol_version":2,"request_id":"f","operation":"playback_replacement_status",
                 "replacement_id":"replacement-1"}),
-            serde_json::json!({"protocol_version":1,"request_id":"g","operation":"playback_wait_replacement",
+            serde_json::json!({"protocol_version":2,"request_id":"g","operation":"playback_wait_replacement",
                 "replacement_id":"replacement-1"}),
-            serde_json::json!({"protocol_version":1,"request_id":"h","operation":"shutdown"}),
+            serde_json::json!({"protocol_version":2,"request_id":"h","operation":"shutdown"}),
         ] {
             data.extend(frame(request));
         }
@@ -2275,10 +3414,8 @@ mod tests {
         let mut slot = AudioProcessingSlot::new();
         assert_eq!(slot.status["state"], "stopped");
         assert_eq!(slot.start_capture()["state"], "ready");
-        let reference = vec![0_i16; 320]; // 32 kHz（每秒 32,000 个采样）的 10 毫秒参考帧。
-        let status = slot.push_reference(32_000, &reference, Some(600));
-        assert_eq!(status["state"], "ready");
-        assert_eq!(status["protected_interruption_available"], false);
+        let reference = [0_i16; 320];
+        assert_eq!(slot.status["protected_interruption_available"], false);
 
         let mut frame = crate::wasapi_capture::CaptureFrame {
             sequence: 0,
@@ -2287,7 +3424,11 @@ mod tests {
             discontinuity_before: false,
             pcm: vec![0_i16; 320],
         };
-        let frame_status = slot.process_capture(&mut frame, Some(400));
+        assert_eq!(
+            slot.process_capture(&mut frame, None)["protected_interruption_available"],
+            false
+        );
+        let frame_status = slot.process_capture(&mut frame, Some(&reference));
         assert_eq!(frame_status["near_end_voice"], false);
         assert_eq!(frame_status["protected_interruption_available"], true);
         let frame_status = slot.process_capture(&mut frame, None);

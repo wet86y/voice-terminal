@@ -48,6 +48,25 @@ def _current_input(messages):
     return json.loads(frame["content"])
 
 
+def test_pending_material_reminder_is_transient_and_never_enters_history_or_wakes():
+    ledger = SessionLedger()
+    ledger.commit_input('old', '已经入账的原话')
+    observation = SimpleNamespace(preparation_pending=True, request_frames=lambda: [])
+    ledger.screen_observation = observation
+    runtime = AgentEpisodeRuntime(None, SimpleNamespace(action_definitions=lambda: []),
+        SimpleNamespace(speak_snapshot={"queue_status": "empty", "text_only_queue": True}),
+        lambda *_: None, ledger=ledger, conversation=ConversationRuntime())
+    first = runtime.messages({'USER_INPUT_FINALIZED'})
+    assert '最新屏幕材料尚未就绪' in _request_packet(first)['runtime']['pending_context'][0]
+    history = [frame for frame in first if ContextFrame.lane_of(frame) == ContextLane.HISTORY]
+    assert 'pending_context' not in str(history) and not runtime.pending
+    observation.preparation_pending = False
+    second = runtime.messages({'USER_INPUT_FINALIZED'})
+    assert 'pending_context' not in _request_packet(second)['runtime']
+    assert history == [frame for frame in second if ContextFrame.lane_of(frame) == ContextLane.HISTORY]
+    assert 'pending_context' not in str(ledger.model_context_messages()) and not runtime.pending
+
+
 def test_responses_projects_only_static_frames_to_instructions_and_hides_lanes():
     payload = DeepSeekClient._responses_payload(
         [
@@ -159,6 +178,88 @@ def test_half_sentence_current_input_and_snapshot_continuation_are_verbatim():
     packet = _request_packet(messages)
     assert packet["speech"]["locked_text"] == locked
     assert packet["speech"]["editable_text"] == editable
+
+
+def test_reference_material_changes_only_request_tail_and_is_not_consumed():
+    from voice_terminal.agent.shadow_registry import VoiceShadowRegistry
+
+    async def emit(*_args):
+        pass
+
+    registry = VoiceShadowRegistry(available=True)
+    card = {"id": "card", "title": "已知资料", "summary": "原结论", "revision": 1, "has_body": True}
+    registry.reference_materials.replace("research_card", [card], read_action="read_research_card")
+    conversation = ConversationRuntime()
+    runtime = AgentEpisodeRuntime(None, registry, SimpleNamespace(speak_snapshot={"queue_status": "empty"}), emit,
+                                  conversation=conversation, ledger=SessionLedger())
+    runtime.episode_id = conversation.conversation_id
+    first = runtime.messages(set())
+    digests = (runtime.static_context_digest, runtime.history_context_digest, runtime.schema_digest)
+    registry.reference_materials.replace("research_card", [{**card, "summary": "修订结论", "revision": 2}],
+                                         read_action="read_research_card")
+    second = runtime.messages(set())
+    third = runtime.messages(set())
+    assert _request_packet(first)["reference_materials"]["items"][0]["summary"] == "原结论"
+    assert _request_packet(second)["reference_materials"]["items"][0]["summary"] == "修订结论"
+    assert _request_packet(second)["reference_materials"] == _request_packet(third)["reference_materials"]
+    assert (runtime.static_context_digest, runtime.history_context_digest, runtime.schema_digest) == digests
+    assert runtime.pending == set(), "资料投影本身不能登记唤醒"
+
+
+@pytest.mark.parametrize("known_prefix", ["", "一、二、三、四、"])
+def test_interruption_facts_survive_stop_acknowledgement_and_followup_wire_requests(known_prefix):
+    """实际生产投影不能被后继的‘好，停了’覆盖掉原中断事实。"""
+    ledger = SessionLedger()
+    conversation = ConversationRuntime()
+    output = SimpleNamespace(speak_snapshot={"queue_status": "empty"})
+    registry = SimpleNamespace(action_definitions=lambda: [])
+    runtime = AgentEpisodeRuntime(None, registry, output, lambda *_args: None,
+                                  conversation=conversation, ledger=ledger)
+    runtime.episode_id = conversation.conversation_id
+    ledger.commit_input("count", "从一数到二十。")
+    report = DeliveryReport(
+        status="partial" if known_prefix else "unknown", termination="interrupted",
+        heard_text=known_prefix, uncertain_text="五、六、七、八、九、十、",
+        unheard_text="十一、十二、十三、十四、十五、十六、十七、十八、十九、二十。",
+        precision="sentence",
+    )
+    ledger.commit_delivery("count-speech", "原数数计划", report,
+                           metadata={"occurred_at": "2026-11-29T12:13:45+08:00"})
+    previous_history = []
+    for index, text in enumerate(("停一下。", "刚刚念到哪儿了？", "继续念。")):
+        turn = f"followup-{index}"
+        ledger.commit_input(turn, text)
+        runtime.last_turn_id = turn
+        runtime.inputs[turn] = {"text": text, "final": True}
+        messages = runtime.messages({"USER_INPUT_FINALIZED"})
+        history = [frame for frame in messages if ContextFrame.lane_of(frame) == ContextLane.HISTORY]
+        assert history[:len(previous_history)] == previous_history
+        previous_history = history
+        payload = DeepSeekClient._responses_payload(
+            messages, model="deepseek", schema=decision_schema([]), schema_name="decision",
+            reasoning_effort="none", max_output_tokens=100,
+        )
+        wire_text = "\n".join(part["text"] for item in payload["input"] for part in item["content"]
+                              if part["type"] == "input_text")
+        assert report.uncertain_text in wire_text and report.unheard_text in wire_text
+        assert "interrupted" in wire_text
+        if known_prefix:
+            assert f"<heard>{known_prefix}</heard>" in wire_text
+            assert f"<uncertain>{report.uncertain_text}</uncertain>" in wire_text
+            assert f"<unheard>{report.unheard_text}</unheard>" in wire_text
+        else:
+            assert "上一段语音被打断" in wire_text
+            assert not any(frame["role"] == "assistant" and "原数数计划" in frame["content"]
+                           for frame in history)
+        if index == 0:
+            ledger.commit_delivery("stop-ack", "好，停了。", DeliveryReport(
+                status="full", termination="completed", heard_text="好，停了。"))
+            output.speak_snapshot = {"queue_status": "empty", "delivery": {
+                "heard_text": "好，停了。", "status": "full", "termination": "completed"}}
+    interruptions = [frame for frame in ledger.shadow_context_snapshot().frames
+                     if frame.kind == "delivery_interruption"]
+    assert len(interruptions) == 1
+    assert interruptions[0].content["uncertain"] == report.uncertain_text
 
 
 def test_dynamic_speak_parts_change_only_request_tail_and_keep_cache_prefix_frozen():
@@ -387,6 +488,7 @@ def test_queue_policy_survives_context_fit_and_is_last_before_output_guard(promp
     runtime.episode_id = runtime.conversation.conversation_id
     runtime.last_turn_id = "turn-a"
     runtime.inputs["turn-a"] = {"text": "需要回答的新问题" * 512, "final": True}
+    runtime.context_token_estimate = 1000  # 上一轮已知软预算超限，不截断本轮材料。
     signal = (RecoverySignal(
         "SPEAK_ENVELOPE_INVALID", "bad", source_request_id="request-a",
         dispatch_context={"origin_prompt_kind": prompt_kind},
@@ -395,10 +497,10 @@ def test_queue_policy_survives_context_fit_and_is_last_before_output_guard(promp
         {"EXCEPTION_RECOVERY"} if recovering else {"USER_INPUT_FINALIZED"},
         recovery_signal=signal, prompt_kind=prompt_kind, reasoning_effort="low",
     )
-    fitted, changes = runtime._fit_context(messages, [])
-    assert changes["truncated_current_input"]
+    assert _current_input(messages)["content"] == "需要回答的新问题" * 512
+    assert runtime.context_token_estimate > runtime.options.max_context_tokens
     payload = DeepSeekClient._responses_payload(
-        fitted, model="deepseek-flash", schema=decision_schema([]),
+        messages, model="deepseek-flash", schema=decision_schema([]),
         schema_name="voice_decision_v06", reasoning_effort="low", max_output_tokens=100,
     )
     assert SPEECH_QUEUE_DECISION_PROMPT in payload["instructions"]
@@ -408,7 +510,7 @@ def test_queue_policy_survives_context_fit_and_is_last_before_output_guard(promp
     assert packet["type"] == VOICE_REQUEST_CONTEXT_TYPE and packet["version"] == 2
     assert isinstance(packet["runtime"], dict) and isinstance(packet["speech"], dict)
     assert payload["input"][-2]["content"][0]["text"] == SPEECH_QUEUE_TASK
-    details = [ContextFrame.kind_of(frame) for frame in fitted
+    details = [ContextFrame.kind_of(frame) for frame in messages
                if ContextFrame.lane_of(frame) == ContextLane.REQUEST_TAIL]
     assert SPEECH_QUEUE_TASK_KIND in details
     assert "runtime_state" not in details  # runtime_state（运行状态）已原生投影为 JSON 快照。
@@ -419,29 +521,22 @@ def test_queue_policy_survives_context_fit_and_is_last_before_output_guard(promp
     assert payload["input"][-1]["content"][0]["text"] == FINAL_OUTPUT_CONSTRAINT
 
 
-def test_fit_context_locates_typed_current_input_before_final_constraint():
+def test_soft_budget_preserves_typed_current_input_before_final_constraint():
     episode = AgentEpisodeRuntime(
         None, object(), object(), lambda *_args: None,
         options=AgentOptions(max_context_tokens=128),
         conversation=ConversationRuntime(), ledger=SessionLedger(), reasoning_mode="fast",
     )
-    messages = consolidate_request_tail([
-        ContextFrame.make(
-            ContextLane.REQUEST_TAIL, "user", "x" * 4096,
-            context_kind="current_user_input",
-        ),
-        _runtime_state_frame({"runtime": {}, "speech": {"state": "empty"}}),
-    ])
-
-    fitted, changes = episode._fit_context(messages, [])
-
-    current = _current_input(fitted)
-    assert changes["truncated_current_input"] is True
-    assert current["content"].startswith("…[truncated]")
-    assert len(current["content"]) <= 1024
-    assert fitted[-3]["context_kind"] == VOICE_REQUEST_CONTEXT_TYPE
-    assert fitted[-2]["content"] == SPEECH_QUEUE_TASK
-    assert fitted[-1]["content"] == FINAL_OUTPUT_CONSTRAINT
+    episode.last_turn_id = "turn-a"
+    episode.inputs["turn-a"] = {"text": "x" * 4096}
+    episode.context_token_estimate = 1000
+    messages = episode.messages({"USER_SEGMENT_UPDATED"})
+    current = _current_input(messages)
+    assert episode.context_token_estimate > episode.options.max_context_tokens
+    assert current["content"] == "x" * 4096
+    assert messages[-3]["context_kind"] == VOICE_REQUEST_CONTEXT_TYPE
+    assert messages[-2]["content"] == SPEECH_QUEUE_TASK
+    assert messages[-1]["content"] == FINAL_OUTPUT_CONSTRAINT
 
 
 def test_calendar_epoch_persists_after_midnight_until_session_reset():
@@ -560,12 +655,13 @@ def test_late_refinement_does_not_rewrite_cached_history_prefix():
     # ``existing history frames changed during a session`` here.
     episode._guard_context_contract(after)
     after_history = [frame for frame in after if frame["context_lane"] == ContextLane.HISTORY]
-    assert after_history[:1] == before_history
-    assert after_history[1]["role"] == "assistant"
-    assert after_history[1]["content"] == (
-        '<voice_delivery status="full">已经完整播出的回答</voice_delivery>'
-    )
-    assert '"refinement":"晚到精修转录"' not in after_history[0]["content"]
+    assert after_history[:len(before_history)] == before_history
+    assert before_history[-1]["role"] == "user"
+    assert before_history[-1]["content"].endswith(" 初始转录")
+    assert after_history[-1]["role"] == "assistant"
+    assert after_history[-1]["content"].endswith(
+        '<voice_delivery status="full">已经完整播出的回答</voice_delivery>')
+    assert "晚到精修转录" not in before_history[-1]["content"]
     packet = _request_packet(after)
     runtime_content = json.dumps(packet["runtime"], ensure_ascii=False, separators=(",", ":"))
     assert '"kind":"refinement"' in runtime_content
@@ -587,7 +683,7 @@ def test_late_refinement_does_not_rewrite_cached_history_prefix():
     assert '"audio_cues"' not in json.dumps(later, ensure_ascii=False)
 
 
-def test_context_fit_preserves_oversized_locked_and_editable_snapshot_atomically():
+def test_soft_budget_preserves_oversized_locked_and_editable_snapshot_atomically():
     locked = ("不可更改的锁定正文。" * 900) + "尚未结束，"
     editable = ("仍然有效的旧尾巴；" * 800) + "最后一句。"
     text = locked + editable
@@ -616,13 +712,89 @@ def test_context_fit_preserves_oversized_locked_and_editable_snapshot_atomically
     episode.episode_id = "conversation"
     episode.last_turn_id = "turn-a"
     episode.inputs["turn-a"] = {"text": "请保留上下文", "final": False}
+    episode.context_token_estimate = 1000
     messages = episode.messages({"USER_SEGMENT_UPDATED"}, current_turn_id="turn-a")
-
-    fitted, changes = episode._fit_context(messages, [])
-
-    packet = _request_packet(fitted)
-    assert changes["over_budget_base"] is True
-    assert changes["truncated_current_input"] is False
+    packet = _request_packet(messages)
+    assert episode.context_token_estimate > episode.options.max_context_tokens
     assert packet["speech"]["locked_text"] == locked
     assert packet["speech"]["editable_text"] == editable
     assert packet["speech"]["locked_text"] + packet["speech"]["editable_text"] == text
+
+
+def test_stable_request_reuses_digests_and_appends_the_exact_history_hash(monkeypatch):
+    from types import SimpleNamespace
+    from tests.test_json_schema_shadow import _runtime
+    from voice_terminal.session.context_frames import ContextFrame, ContextLane
+    runtime = _runtime(SimpleNamespace(supports_decision_schema=True, transport='responses'))
+    runtime.last_turn_id = 'current'
+    runtime.inputs['current'] = {'text': '当前内容', 'final': False}
+    runtime.ledger.commit_input('old', '既有完整历史')
+    first = runtime.messages({'USER_INPUT_FINALIZED'})
+    canonical = runtime._canonical_digest
+    def forbidden(*args):
+        raise AssertionError('未变化的稳定片段不能重复完整序列化求摘要')
+    monkeypatch.setattr(runtime, '_canonical_digest', forbidden)
+    assert runtime.messages({'USER_INPUT_FINALIZED'}) == first
+    runtime.ledger.commit_input('new', '追加的完整历史')
+    second = runtime.messages({'USER_INPUT_FINALIZED'})
+    history = [frame for frame in second if ContextFrame.lane_of(frame) == ContextLane.HISTORY]
+    assert runtime.history_context_digest == canonical(history)
+    assert any('追加的完整历史' in str(frame) for frame in history)
+
+
+def test_unchanged_context_reuses_version_keys_without_rebuilding_nested_graphs(monkeypatch):
+    from tests.test_json_schema_shadow import _runtime
+    runtime = _runtime(SimpleNamespace(supports_decision_schema=True, transport='responses'))
+    runtime._frozen_decision_schema = runtime._decision_schema()
+    first = runtime.messages({'USER_INPUT_FINALIZED'})
+
+    def unexpected(*args):
+        raise AssertionError('稳定请求不应重新构造嵌套版本键')
+
+    monkeypatch.setattr(runtime, '_context_cache_key', unexpected)
+    assert runtime.messages({'USER_INPUT_FINALIZED'}) == first
+
+
+def test_static_render_cache_preserves_catalog_member_order_and_json_types():
+    from types import SimpleNamespace
+    from tests.test_json_schema_shadow import _runtime
+    runtime = _runtime(SimpleNamespace(supports_decision_schema=True, transport='responses'))
+    runtime._frozen_tool_catalog = ({'name': 'a', 'description': 'b'},)
+    before = runtime._static_context_frames()
+    runtime._frozen_tool_catalog = ({'description': 'b', 'name': 'a'},)
+    after = runtime._static_context_frames()
+    assert before != after
+    runtime._frozen_tool_catalog = ({'description': 'b', 'name': True},)
+    boolean = runtime._static_context_frames()
+    runtime._frozen_tool_catalog = ({'description': 'b', 'name': 1},)
+    assert runtime._static_context_frames() != boolean
+
+
+def test_cached_schema_digest_still_rejects_in_place_type_changes():
+    from tests.test_json_schema_shadow import _runtime
+    runtime = _runtime(SimpleNamespace(supports_decision_schema=True, transport='responses'))
+    runtime._frozen_decision_schema = runtime._decision_schema()
+    runtime.messages({'USER_INPUT_FINALIZED'})
+    before = runtime.schema_digest
+    runtime._frozen_decision_schema['additionalProperties'] = 0  # False == 0，但 JSON 正文不同。
+    with pytest.raises(RuntimeError, match='action schema changed'):
+        runtime.messages({'USER_INPUT_FINALIZED'})
+    assert runtime.schema_digest == before
+    runtime._frozen_decision_schema['additionalProperties'] = False
+    runtime.messages({'USER_INPUT_FINALIZED'})
+    assert runtime.schema_digest == before
+
+
+def test_ending_episode_releases_stable_context_caches():
+    import asyncio
+    from tests.test_scheduler_staircase import _speaking_runtime, _BlockingProvider
+    async def run():
+        runtime = _speaking_runtime(_BlockingProvider())
+        runtime.ledger.commit_input('old', '旧会话的完整正文')
+        runtime.messages({'USER_INPUT_FINALIZED'})
+        assert runtime._static_frame_cache and runtime._stable_digest_cache
+        await runtime.end('reset')
+        assert runtime._static_frame_cache is None
+        assert runtime._stable_digest_cache == {}
+        assert runtime._history_digest_state is None
+    asyncio.run(run())

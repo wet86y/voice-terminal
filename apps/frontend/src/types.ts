@@ -207,7 +207,7 @@ export type ConversationEntryKind = 'user_turn' | 'assistant_speech' | 'system_s
 export interface ImageAttachment {
   attachment_id: string // attachment_id（稳定附件标识）。
   conversation_id: string // conversation_id（所属会话）。
-  role: 'global' | 'local' // role（全局画面或局部区域）。
+  role: 'global' | 'local' | 'window' // role（全局画面或局部区域）。
   mime_type: 'image/jpeg' | 'image/png' // mime_type（图像媒体类型）。
   width: number // width（成品宽度）。
   height: number // height（成品高度）。
@@ -345,6 +345,8 @@ export interface ShadowProductSnapshot {
     input_tokens?: number | null
     cached_tokens?: number | null
     cache_hit_ratio?: number | null
+    output_tokens?: number | null
+    usage_scope?: 'session'
   }
 }
 
@@ -409,7 +411,7 @@ export type ServerMessageType =
   | 'speech.queued' | 'speech.started' | 'speech.delta' | 'speech.progress' | 'speech.completed'
   | 'conversation.append' | 'conversation.snapshot'
   | 'display.command' // display.command（投递到本机悬浮窗的展示操作）。
-  | 'shadow.product' | 'shadow.activity' | 'error'
+  | 'shadow.product' | 'shadow.activity' | 'wake_task.created' | 'error'
 
 /** ReasoningMode（运行模式）：快速不思考，深度直接使用低强度思考。 */
 export type ReasoningMode = 'fast' | 'deep'
@@ -448,7 +450,19 @@ export interface InputRecord {
   delivery?: TurnDelivery
 }
 
-export interface AgentTrace {
+/** RequestAttribution（请求归属）：用户回复、主动观察与系统检查独立计时。 */
+export interface RequestAttribution {
+  /** request_attempt_id（派发编号）：区分共用逻辑请求编号的重试。 */
+  request_attempt_id?: string | null
+  /** provider_attempt_id（实际调用编号）：对应一次供应方接口调用。 */
+  provider_attempt_id?: string | null
+  /** response_scope（响应归属）：不改变模型输出协议。 */
+  response_scope?: 'user' | 'observation' | 'system_check' | 'background' | 'wake' | 'compaction'
+  /** user_response（用户回复）：为否时不结算用户首音延迟。 */
+  user_response?: boolean
+}
+
+export interface AgentTrace extends RequestAttribution {
   trace_seq: number
   kind: string
   conversation_id: string | null
@@ -465,7 +479,7 @@ export interface AgentTrace {
   [key: string]: unknown
 }
 
-export interface SpeechOutputRecord {
+export interface SpeechOutputRecord extends RequestAttribution {
   speech_id: string
   conversation_id: string
   trace_id?: string

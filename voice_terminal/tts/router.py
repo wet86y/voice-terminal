@@ -197,11 +197,16 @@ class TtsBackendRouter:
                 self._local_switching = False
             logger.info("tts.local_model_switch_finished local_model=%s", local_model)
 
-    async def discard_prewarm(self, *, turn_id: str | None = None) -> None:
+    def discard_prewarm(self, *, turn_id: str | None = None):
         client = self.current_client()
         discard = getattr(client, "discard_prewarm", None)
         if callable(discard):
-            await discard(turn_id=turn_id)
+            return discard(turn_id=turn_id)
+
+        async def finished():
+            pass
+
+        return finished()
 
     @property
     def vad_prewarm(self) -> bool:

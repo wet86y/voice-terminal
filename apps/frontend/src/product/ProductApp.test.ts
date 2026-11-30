@@ -107,6 +107,7 @@ function allowBusinessReady(value: { voice: ReturnType<typeof useProductAdapter>
 }
 beforeEach(() => {
   vi.spyOn(productApi, 'stopSpeakerCapture').mockResolvedValue({ stopped: true })
+  vi.spyOn(productApi, 'controlScreenObservation').mockResolvedValue({ screen_observation: { state: 'stopped' } } as never)
   history.replaceState({}, '', '/'); vi.useFakeTimers()
   window.__VOICE_APPLICATION__ = { managed: true, origin: 'http://127.0.0.1:42123',
     voice_api_url: 'http://127.0.0.1:43876', voice_ws_url: 'ws://127.0.0.1:43876/ws' }
@@ -121,6 +122,30 @@ afterEach(() => {
   vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks()
 })
 describe('正式界面的真实控件交互', () => {
+  it('从当前设置导航进入组件设置后可启用持续屏幕观察', async () => {
+    vi.spyOn(productApi, 'snapshot').mockResolvedValue({ settings: structuredClone(DEFAULT_SETTINGS), models: structuredClone(DEFAULT_REGISTRY) } as never)
+    vi.spyOn(productApi, 'speakerStatus').mockResolvedValue({})
+    vi.spyOn(productApi, 'speakerProfile').mockResolvedValue({})
+    vi.spyOn(productApi, 'computeStatus').mockResolvedValue({} as never)
+    vi.spyOn(productApi, 'wakeTasks').mockResolvedValue({ tasks: [] } as never)
+    const save = vi.spyOn(productApi, 'saveScreenObservation').mockResolvedValue({ settings: { screen_observation: { enabled: true } } })
+    application.businessReady.value = true
+    const wrapper = render(ProductApp)
+    await flushPromises()
+    await wrapper.get('.compact-settings-button').trigger('click')
+    await button(wrapper, '组件设置').trigger('click')
+    await flushPromises()
+    const observation = wrapper.get('section[aria-label="持续屏幕观察"]')
+    expect(observation.isVisible()).toBe(true)
+    expect(observation.get<HTMLInputElement>('input[role="switch"]').element.checked).toBe(false)
+    await observation.get('input[role="switch"]').setValue(true)
+    await flushPromises()
+    expect(save).toHaveBeenCalledWith(true)
+    expect(observation.get<HTMLInputElement>('input[role="switch"]').element.checked).toBe(true)
+    expect(observation.text()).toContain('等待模型开启')
+    expect(vi.mocked(productApi.controlScreenObservation).mock.calls.every(([operation]) => operation === 'status')).toBe(true)
+  })
+
   it('进入设置和恢复远程连接时重新读取服务端设置', async () => {
     application.snapshot.value = { remote_mode: true, management_connected: true } as never
     const { value } = liveAdapter(); allowBusinessReady(value); await flushPromises()
@@ -685,7 +710,7 @@ describe('正式界面的真实控件交互', () => {
     expect(value.wakeForm.keywords).toEqual(['保留的业务设置草稿'])
   })
 
-  it('正式主窗口按悬浮模式代次转交当前图文和回执', async () => {
+  it('正式主窗口按悬浮模式代次转交图文、通知和审批', async () => {
     const sent = vi.fn()
     let socket!: { onopen: () => void; onmessage: (value: { data: string }) => void }
     vi.stubGlobal('WebSocket', class {
@@ -713,7 +738,7 @@ describe('正式界面的真实控件交互', () => {
       vi.spyOn(productApi, 'computeStatus').mockResolvedValue({} as never)
       vi.spyOn(productApi, 'wakeTasks').mockResolvedValue({ tasks: [] } as never)
       application.businessReady.value = true
-      render(ProductApp)
+      const wrapper = render(ProductApp)
       await flushPromises()
       socket.onopen()
 
@@ -746,6 +771,42 @@ describe('正式界面的真实控件交互', () => {
       mode(true, 3)
       show({ ...command, delivery: 2 })
       expect(submitted()).toHaveLength(1)
+
+      function publish(type: string, payload: unknown) {
+        socket.onmessage({ data: JSON.stringify({ type, seq: ++sequence, timestamp: '2026-11-26',
+          conversation_id: 'voice-test', payload }) })
+      }
+      function notificationUpdate() {
+        return floatingWindow.mock.calls.filter(([action]) => action.kind === 'set_notifications').at(-1)?.[0]
+      }
+      const approval = { run_seq: 4, item_id: 'item', stream: 'approval', phase: 'started', timestamp: '',
+        approval_id: 'pending', text: '需要审批的操作', tool_name: 'write' }
+      const shadow = { available: true, active: true, phase: 'working', user_input_required: false,
+        focus: '', summary: '', timeline: [], backend: 'dsh' }
+      publish('shadow.product', { ...shadow, activities: [approval] })
+      publish('wake_task.created', { task_id: 'schedule-new' })
+      await flushPromises()
+      const firstUpdate = notificationUpdate()
+      expect(firstUpdate).toMatchObject({ generation: 3, notifications: {
+        approvals: [{ approvalId: 'pending', runSeq: 4, text: approval.text }],
+        message: { text: '已创建定时任务。', fading: false },
+      } })
+      expect(wrapper.get('.save-notice').text()).toContain('已创建定时任务')
+      publish('wake_task.created', { task_id: 'schedule-new' })
+      await flushPromises()
+      expect(notificationUpdate()).toBe(firstUpdate)
+      const decide = vi.spyOn(productApi, 'decideDshApproval').mockResolvedValue({ result: 'accepted' })
+      const click = callbacks.get('voice-terminal:floating-approval')!
+      const choice = { kind: 'decide_approval', generation: 3, approval_id: 'pending', run_seq: 4, decision: 'allowed-once' }
+      click({ payload: { ...choice, generation: 1 } })
+      expect(decide).not.toHaveBeenCalled()
+      click({ payload: choice })
+      expect(decide).toHaveBeenCalledWith({ approval_id: 'pending', run_seq: 4, decision: 'allowed-once' })
+      publish('shadow.product', { ...shadow, activities: [{ ...approval, phase: 'failed' }] })
+      await flushPromises()
+      expect(notificationUpdate()).toMatchObject({ notifications: { approvals: [], message: { fading: false } } })
+      click({ payload: choice })
+      expect(decide).toHaveBeenCalledOnce()
     } finally { vi.unstubAllGlobals() }
   })
 

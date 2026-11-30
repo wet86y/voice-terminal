@@ -58,6 +58,24 @@ impl NativeAudioProcessor {
 
     /// process_capture（处理一个 20 毫秒采集帧）：AEC 和 VAD 均以 10 毫秒帧运行。
     pub fn process_capture(&mut self, frame: &CaptureFrame) -> ProcessedCaptureFrame {
+        self.process_capture_inner(frame, None)
+    }
+
+    pub fn process_aligned_capture(
+        &mut self, frame: &CaptureFrame, reference: Option<&[i16; CAPTURE_FRAME_SAMPLES]>,
+    ) -> ProcessedCaptureFrame {
+        // The render window already corresponds to the ADC sample clock. The
+        // software enqueue backlog is not an acoustic delay for these samples.
+        let reference = reference.filter(|_| !frame.discontinuity_before);
+        if self.update_playback_delay(reference.map(|_| 0)).is_err() {
+            return self.capture_passthrough(frame);
+        }
+        self.process_capture_inner(frame, reference)
+    }
+
+    fn process_capture_inner(
+        &mut self, frame: &CaptureFrame, reference: Option<&[i16; CAPTURE_FRAME_SAMPLES]>,
+    ) -> ProcessedCaptureFrame {
         if frame.pcm.len() != CAPTURE_FRAME_SAMPLES {
             self.degrade("原生前处理收到非 20 毫秒采集帧".into());
             return self.capture_passthrough(frame);
@@ -74,7 +92,15 @@ impl NativeAudioProcessor {
 
         let mut processed = Vec::with_capacity(CAPTURE_FRAME_SAMPLES);
         let mut voice = false;
-        for input in frame.pcm.chunks_exact(PROCESS_FRAME_SAMPLES) {
+        for (i, input) in frame.pcm.chunks_exact(PROCESS_FRAME_SAMPLES).enumerate() {
+            if let Some(rendered) = reference {
+                let begin = i * PROCESS_FRAME_SAMPLES;
+                if let Err(error) = self.aec.process_reverse(&rendered[begin..begin + PROCESS_FRAME_SAMPLES]) {
+                    self.degrade(error);
+                    return self.capture_passthrough(frame);
+                }
+                self.last_reverse_at = Some(Instant::now());
+            }
             let output = match self.aec.process_capture(input) {
                 Ok(output) => output,
                 Err(error) => {
@@ -101,7 +127,7 @@ impl NativeAudioProcessor {
         }
     }
 
-    /// push_playback_reference（送入播放参考）：先入 WASAPI 队列后调用，拒绝伪造未受理参考。
+    /// Process an explicitly supplied reference stream with its separately measured delay.
     pub fn push_playback_reference(
         &mut self,
         sample_rate: u32,

@@ -281,3 +281,37 @@ def test_device_file_channel_cancel_discards_partial_upload_and_invalidates_toke
         connection_generation=2, executor_generation=5, operation="file.sftp.upload", maximum_bytes=6)
     assert restarted["next_offset"] == 0
     assert restarted["channel_token"] != begin["channel_token"]
+
+
+def test_slow_ticket_digest_does_not_block_another_ticket_or_admission(tmp_path, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    store = DeviceFileTransferStore(tmp_path / "data")
+    data = b"first file"
+    digest = hashlib.sha256(data).hexdigest()
+    first = dict(transfer_id="e" * 32, device_id="device-a", connection_generation=1, executor_generation=1)
+    store.prepare_core_upload(**first, expected_bytes=len(data), expected_sha256=digest,
+                              target_path=str(tmp_path / "first.bin"))
+    store.append_core_chunk(**first, offset=0, data_base64=base64.b64encode(data).decode("ascii"))
+    entered, release = threading.Event(), threading.Event()
+    original = store._digest
+    def slow_digest(path):
+        if first["transfer_id"] in str(path):
+            entered.set()
+            assert release.wait(5)
+        return original(path)
+    monkeypatch.setattr(store, "_digest", slow_digest)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = pool.submit(store.finish_core_upload, **first, expected_bytes=len(data), expected_sha256=digest)
+        try:
+            assert entered.wait(2)
+            second = dict(transfer_id="f" * 32, device_id="device-b", connection_generation=1, executor_generation=1)
+            def other_ticket():
+                store.prepare_core_upload(**second, expected_bytes=len(data), expected_sha256=digest,
+                                          target_path=str(tmp_path / "second.bin"))
+                return store.append_core_chunk(**second, offset=0, data_base64=base64.b64encode(data).decode("ascii"))
+            assert pool.submit(other_ticket).result(timeout=2)["next_offset"] == len(data)
+        finally:
+            release.set()
+        assert pending.result(timeout=2)["state"] == "ready"

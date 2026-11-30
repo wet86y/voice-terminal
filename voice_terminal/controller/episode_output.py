@@ -3,7 +3,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections import deque
+import weakref
+from collections import OrderedDict, deque
 from uuid import uuid4
 
 from .speech_pipeline import SpeechPipeline
@@ -14,13 +15,31 @@ from .speech_controls import SpeechControlMixin
 from ..tts.controls import DEFAULT_CONTROLS
 from .turn_workspace import TurnWorkspace
 from ..core.state import RuntimeState
+from ..core.events import utc_now_iso
 from ..tts.alignment import DeliveryResolver
 from ..tts.call_options import call_tts_hook
 from ..quiet_hours import PassiveQuietSuppressed
 from ..devices.contracts import PlaybackOutcomeUnknown, PlaybackReplacementTicket, PlaybackReplacementResult
+from .. import request_audit
 
 
 logger = logging.getLogger(__name__)
+_INTERRUPTION_FADE_MS = 120  # Software tail budget; the device settles its physical output separately.
+
+# 输入时钟可在识别定稿时补齐；模型、合成、播放时钟必须由各自请求和播报持有。
+_INPUT_TIMING_KEYS = frozenset({
+    "turn_started", "last_speech", "endpoint_accepted", "asr_first_text", "asr_final", "commit",
+    "first_segment", "smart_turn_ms", "speaker_admitted", "speaker_wait_finished",
+    "speaker_inference_started", "speaker_inference_completed", "paraformer_refine_ms",
+    "sensevoice_refine_ms", "refinement_completed", "refinement_redecision_started",
+    "tts_prewarm_requested", "tts_prewarm_ready", "tts_prewarm_status",
+    "wake_detected", "wake_cue_first_pcm", "wake_asr_ready", "wake_buffer_drained",
+})
+
+
+def _refresh_input_timings(handle, source):
+    if getattr(handle, "request_metadata", {}).get("user_response", True) and isinstance(source, dict):
+        handle.workspace.timings.update({key: value for key, value in source.items() if key in _INPUT_TIMING_KEYS})
 
 
 def _identity_pair(identity):
@@ -48,21 +67,41 @@ class SpeechHandle:
         self.speech_controls = DEFAULT_CONTROLS
         self.speech_control_epoch = getattr(owner, "speech_control_epoch", 0)
         self.kind = kind
+        snapshot = getattr(owner.runtime, "request_timing_snapshot", None)
+        measured = snapshot(self.identity) if callable(snapshot) else None
+        # 旧输出适配器没有请求计量接口时保持兼容；正式运行缺少关联时归为未知后台。
+        self.request_metadata = ({key: measured[key] for key in (
+            "request_attempt_id", "provider_attempt_id", "response_scope", "user_response", "events")
+            if key in measured} if isinstance(measured, dict) else
+            {"response_scope": "background" if callable(snapshot) else "user", "user_response": not callable(snapshot)})
+        self.request_timings = dict(measured.get("timings", {})) if isinstance(measured, dict) else {}
         self.queue = asyncio.Queue(maxsize=32)
         self.output_generation = owner.generation
         self.workspace = TurnWorkspace(turn_id, generation=self.output_generation,
-                                       phase="FINALIZING", committed=True)
+                                       phase="FINALIZING", committed=True,
+                                       playback_id=self.speech_id)
         self.reason = None
         self.snapshot = None
         self.playback_ticket: PlaybackReplacementTicket | None = None  # playback_ticket（只含纯数据的替换事务票据）。
         self.playback_result: PlaybackReplacementResult | None = None  # playback_result（原设备的最终替换回执）。
         self.playback_settlement_task: asyncio.Task | None = None  # playback_settlement_task（去重后的停止确认任务）。
+        self.playback_terminal_future = None  # Original media receipt, independent of its bounded observer.
         self.playback_ticket_settlement_task: asyncio.Task | None = None  # playback_ticket_settlement_task（去重后的替换回执任务）。
+        self.interruption_fade = False
+        self.playback_hard_stop_reason = None
+        self.playback_hard_stop_requested = asyncio.Event()
+        self.playback_hard_stop_task: asyncio.Task | None = None
         self.playback_outcome_unknown = False  # playback_outcome_unknown（设备未确认结束，不能推断静音）。
         self.playback_error = None  # playback_error（设备回执失败诊断）。
+        self.revoked_delivery = None  # Frozen business fact at source revocation; fades cannot change it.
+        self.revoked_snapshot = None
+        self.delivery_settlement_task = None
+        self.delivery_committed = False
+        self.interruption_fade_start_ms = None
+        self.playback_occurred_at = None
         self.replacement_predecessor: PlaybackReplacementTicket | None = None  # replacement_predecessor（后继关联的纯数据票据）。
         self.text = ""
-        self.delivered_prefix = None  # delivered_prefix（接播段已结算的固定前缀；普通替换沿用动态前沿）。
+        self.delivered_prefix = None  # Admission fixes the prefix; late receipts never rewrite a successor.
         self.task = None
         self.finished = False
         self.envelope_validated = False  # envelope_validated（完整决策已通过协议校验）。
@@ -115,8 +154,7 @@ class SpeechHandle:
         """Whether a later decision may still replace this tail in place."""
 
         state = self.admission
-        return bool(state is not None and not getattr(state, "sending", False)
-                    and getattr(state, "producer_done", False) and self.finished
+        return bool(state is not None and getattr(state, "producer_done", False) and self.finished
                     and (state.rewritable or self.owner._can_continue(self)))
 
     async def _put(self, value):
@@ -161,10 +199,9 @@ class SpeechHandle:
 class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFrontierMixin, SpeechPipeline):
     """Generation-owned output transactions sharing the audio pipeline.
 
-    A superseded transaction is locally stopped synchronously, while its
-    provider cancellation is allowed to finish in its own task.  This makes a
-    new LLM decision eligible for TTS immediately instead of serialising it
-    behind the previous MiniMax cancel/close barrier.
+    A superseded transaction is revoked synchronously. Its bounded device
+    tail and provider cleanup settle off the input path, so a new LLM decision
+    can enter TTS without waiting for the previous cancel/close barrier.
     """
     def __init__(self, controller):
         self.controller = controller
@@ -172,6 +209,7 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
         self.options, self.bridge_options = controller.options, controller.bridge_options
         self.state = RuntimeState()
         self._delivery_resolvers = {}
+        self._unresolved_stops = OrderedDict()  # Original device receipts only; never model context.
         self._tts_session = None
         self.handle = None
         self._pending = deque()
@@ -179,6 +217,7 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
         self._handles_by_token = {}
         self.generation = 0
         self.tasks = set()
+        self._cancel_receipts: set[asyncio.Task] = set()
         self.runtime = None
         self.loop = None
         self._playback_hold = False
@@ -223,7 +262,41 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
             or bool(getattr(self.player, "replacement_active", False))
             or self._settling_speech_ids
             or any(not item.reason and not item.task.done() for item in self._pending)
+            or any(self._has_pending_device_tail(h) for h in self._handles_by_token.values())
         )
+
+    @property
+    def speech_busy(self):
+        """Semantic speech ownership; retired device tails keep only resource ownership."""
+        return bool(self.active or any(
+            not h.reason and not h.task.done() for h in self._handles_by_token.values()
+        ))
+
+    def _capture_revoked_delivery(self, h, reason):
+        if h.revoked_delivery is not None:
+            return
+        read_progress = getattr(self.player, "progress", None)
+        progress = read_progress(h.workspace.playback_key) if callable(read_progress) else {"started": False}
+        resolver = self._delivery_resolvers.get(h.speech_id)
+        delivery = resolver.resolve(progress, h.text, submitted_chars=h.sent_chars,
+                                    overlap_start_ms=h.overlap_start_ms) if resolver is not None else {}
+        h.revoked_snapshot = dict(progress)
+        h.revoked_delivery = {**delivery, "termination": reason}
+        h.interruption_fade_start_ms = int(progress.get("output_estimated_ms", 0) or 0)
+
+    def _settle_interruption(self, h):
+        """Reuse the output owner's one completion path, before any external cleanup."""
+        if not h.run_started or h.delivery_settlement_task is not None:
+            return
+        self._capture_revoked_delivery(h, "interrupted")
+        detach = getattr(h.tts_client, "detach_session", None)
+        if callable(detach):
+            detach(h.tts_session)
+        if self._tts_session is h.tts_session:
+            self._tts_session = None
+        h.delivery_settlement_task = asyncio.create_task(
+            self._settle_output(h, dict(h.revoked_delivery)), name=f"speech-interrupted-{h.speech_id}")
+        self.controller._track(h.delivery_settlement_task)
 
     @property
     def status(self):
@@ -296,7 +369,8 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
         if generation >= latest_generation:
             self._delivery_frontier_generation = generation
             self.last_delivery = {"turn_id": turn_id, "text": text, "heard_text": heard,
-                                  "status": delivery.get("status"), "termination": delivery.get("termination")}
+                                  "status": delivery.get("status"), "termination": delivery.get("termination"),
+                                  "uncertain_text": str(delivery.get("uncertain_text") or "")}
 
     def _valid(self, token):
         h, r = self.handle, self.runtime
@@ -492,7 +566,9 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
     def playback_started(self, key):
         h = self.handle
         if h and key == h.workspace.playback_key and not h.workspace.playback_started:
+            metadata = getattr(h, "request_metadata", {})
             h.workspace.playback_started = True
+            h.playback_occurred_at = utc_now_iso()
             started_at = time.monotonic()
             h.workspace.timings.setdefault("playback", started_at)
             # PcmPlayer invokes this callback from the first callback that
@@ -501,7 +577,7 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
             # existing delivery contract.
             h.workspace.timings.setdefault("first_pcm_submitted", started_at)
             source_timings = getattr(self.controller, "_turn_timings", {}).get(h.turn_id)
-            if isinstance(source_timings, dict):
+            if isinstance(source_timings, dict) and metadata.get("user_response", True):
                 source_timings.setdefault("playback", started_at)
                 source_timings.setdefault("first_pcm_submitted", started_at)
             if self.player is not None:
@@ -519,6 +595,7 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
                         await self.runtime.log("TTS_STARTED", identity=h.identity, turn_id=h.turn_id,
                                                speech_id=h.speech_id)
                         await self.runtime.emit("speech.started", {
+                            **metadata,
                             "speech_id": h.speech_id,
                             "conversation_id": h.identity[0],
                             "request_id": h.identity[1],
@@ -537,13 +614,13 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
     async def begin(self, identity, turn_id, *, emotion="calm", kind="formal",
                     controls=None, control_epoch=None, control_profile=None, _control_base=None,
                     _generation_advanced=False, _fresh_session=False, _continuation_parent=None,
-                    _replacement_ticket=None, _expected_generation=None):
+                    _expected_generation=None, _prepared_handle=None):
         if _expected_generation is not None and self.generation != _expected_generation:
             return None
         if self.runtime.gate(identity):
             raise ValueError("speech authorization expired during cleanup")
         # speak（新播报）只有空闲时可创建；显式 cancel（取消）替换由专用入口授权。
-        if not _generation_advanced and self.busy:
+        if not _generation_advanced and self.speech_busy:
             return None
         if _continuation_parent is None:
             self._invalidate_revision_window()
@@ -566,24 +643,22 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
             return None
         if _continuation_parent is not None and not self._continuation_current(_continuation_parent):
             return None
-        if not _generation_advanced and self.busy:
+        if not _generation_advanced and self.speech_busy:
             return None
         if not _generation_advanced:
             self.generation += 1
         self.loop = asyncio.get_running_loop()
         if _continuation_parent is not None:
             identity = _continuation_parent.continuation_identity or identity
-        h = SpeechHandle(self, identity, turn_id, self.generation, emotion, kind=kind)
-        if _replacement_ticket is not None:
-            bind = getattr(self.player, "bind_replacement_transaction", None)
-            if not callable(bind) or not await bind(_replacement_ticket, h.workspace.playback_key):
-                return None
-            h.replacement_predecessor = _replacement_ticket
+        h = _prepared_handle or SpeechHandle(self, identity, turn_id, self.generation, emotion, kind=kind)
         if _continuation_parent is not None:
-            # 接播严格晚于旧段结算；普通替换的旧段可能还在异步结算，不能提前冻结。
+            # A continuation inherits only its parent's already fixed semantic prefix.
             h.delivered_prefix = _continuation_parent.continuation_base
             h.revision_source_turn_id = _continuation_parent.revision_source_turn_id
             h.revision_request_id = _continuation_parent.revision_request_id
+        elif _prepared_handle is None:
+            frontier = self.delivered if isinstance(self.delivered, dict) else {}
+            h.delivered_prefix = str(frontier.get("text") or "") if frontier.get("turn_id") == turn_id else ""
         h.envelope_validated = getattr(self.runtime, "_validated_envelope_identity", None) == identity
         if hasattr(self.tts, "bind"):
             if _continuation_parent is None:
@@ -612,10 +687,10 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
         else:
             h.state = "HELD"
         source_timings = getattr(self.controller, "_turn_timings", {}).get(turn_id)
-        if isinstance(source_timings, dict):
-            source_timings.setdefault("llm_request", getattr(self.runtime, "request_started_at", None) or time.monotonic())
-            source_timings["speak_requested"] = time.monotonic()
-            h.workspace.timings.update(source_timings)
+        _refresh_input_timings(h, source_timings)
+        h.workspace.timings.update({key: value for key, value in h.request_timings.items() if value is not None})
+        h.workspace.timings.setdefault("llm_request", getattr(self.runtime, "request_started_at", None) or time.monotonic())
+        h.workspace.timings["speak_requested"] = time.monotonic()
         h.task = asyncio.create_task(self._wait_then_run(h), name=f"speech-{h.speech_id}")
         self.tasks.add(h.task)
         def forget_finished(task, handle=h):
@@ -677,14 +752,14 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
         self._pending.append(h)
         try:
             await self._activate(h)  # 先合成，设备输出仍等待播放许可。
-            await self.runtime.emit("speech.queued", {"speech_id": h.speech_id, "conversation_id": h.identity[0],
+            await self.runtime.emit("speech.queued", {**h.request_metadata, "speech_id": h.speech_id, "conversation_id": h.identity[0],
                                      "turn_id": turn_id, "output_generation": h.workspace.generation,
                                      "kind": kind, "text": h.text, "status": h.state,
                                      "provider": h.tts_backend})
             await asyncio.sleep(0)
         except BaseException:
             # 音色准备或事件发布时取消，已登记的后继也必须撤销，不能留下空事务。
-            await self.cancel_confirmed(h.speech_id, "cancelled")
+            self.request_cancel(h.speech_id, "cancelled")
             raise
         return h
 
@@ -716,16 +791,41 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
             next((item for item in self._pending if not item.task.done() and not item.reason), None)
         )
         old_speech_id = old_candidate.speech_id if old_candidate else None
-        replacement = None
-        prepare = getattr(self.player, "prepare_replacement_transaction", None)
-        if old_candidate is not None and callable(prepare):
+        successor = SpeechHandle(self, identity, turn_id, self.generation, emotion, kind="formal")
+        frontier = self.delivered if isinstance(self.delivered, dict) else {}
+        successor.delivered_prefix = str(frontier.get("text") or "") if frontier.get("turn_id") == turn_id else ""
+        request_replace = getattr(self.player, "request_replacement", None)
+        if old_candidate is not None and callable(request_replace):
+            self._capture_revoked_delivery(old_candidate, "replaced")
+            if old_candidate.turn_id == turn_id:
+                successor.delivered_prefix += str(old_candidate.revoked_delivery.get("heard_text") or "")
             options = getattr(self.runtime, "options", None)
-            replacement = await prepare(old_candidate.workspace.playback_key if old_candidate else None,
-                                        max_ms=min(600, getattr(options, "replace_grace_ms", 600)))
+            terminal = request_replace(old_candidate.workspace.playback_key, successor.workspace.playback_key,
+                max_ms=min(600, getattr(options, "replace_grace_ms", 600)))
+            async def settle_replacement():
+                try:
+                    result = await asyncio.shield(terminal)
+                    self._record_replacement_result(old_candidate, result)
+                    return result.snapshot
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    old_candidate.playback_outcome_unknown = True
+                    old_candidate.playback_error = f"replacement: {type(exc).__name__}: {str(exc)[:120]}"
+                    raise  # Observation failure does not authorize a second physical command.
+            old_candidate.playback_terminal_future = getattr(terminal, "playback_terminal", None)
+            old_candidate.playback_settlement_task = asyncio.create_task(
+                settle_replacement(), name=f"playback-replace-{old_candidate.speech_id[:8]}")
+            self.controller._track(old_candidate.playback_settlement_task)
+        else:
+            # Lightweight local adapters have no remote control contract.
+            # Their existing synchronous stop still revokes the captured key.
+            stop = getattr(self.player, "stop_and_snapshot", None)
+            if old_candidate is not None and callable(stop):
+                self._capture_revoked_delivery(old_candidate, "replaced")
+                old_candidate.snapshot = stop(old_candidate.workspace.playback_key)
         # 撤销和启动降音量必须早于任何异步诊断、音色准备及服务端清理。
-        await self.cancel_all_confirmed("replaced", replacement=replacement)
-        if replacement is not None and (old_candidate is None or old_candidate.playback_ticket is not replacement):
-            self._schedule_orphan_replacement_settlement(replacement)
+        self.cancel_all("replaced", _stop_now=False, _abort_legacy=False)
         self.last_replacement = {
             "old_speech_id": old_speech_id,
             "new_speech_id": None,
@@ -738,15 +838,23 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
             source_timings["replacement_count"] = int(source_timings.get("replacement_count", 0) or 0) + 1
         if old_candidate is not None:
             old_candidate.workspace.timings["replacement_detected"] = time.monotonic()
-            await self._emit_handle_progress(old_candidate, "replacement_detected",
-                                             reason="replaced", new_generation=self.generation)
-        handle = await self.begin(identity, turn_id, emotion=emotion, kind="formal",
-                                  controls=controls, control_epoch=control_epoch,
-                                  control_profile=control_profile, _control_base=control_base,
-                                  _generation_advanced=True, _fresh_session=True,
-                                  _replacement_ticket=replacement,
-                                  _expected_generation=replacement_generation)
+            self.controller._track(asyncio.create_task(self._emit_handle_progress(
+                old_candidate, "replacement_detected", reason="replaced", new_generation=self.generation)))
+        try:
+            handle = await self.begin(identity, turn_id, emotion=emotion, kind="formal",
+                                      controls=controls, control_epoch=control_epoch,
+                                      control_profile=control_profile, _control_base=control_base,
+                                      _generation_advanced=True, _fresh_session=True,
+                                      _expected_generation=replacement_generation, _prepared_handle=successor)
+        except BaseException:
+            stop = getattr(self.player, "request_stop_and_snapshot", None)
+            if callable(stop):
+                self.controller._track(stop(successor.workspace.playback_key))
+            raise
         if handle is None or handle.reason or handle.workspace.generation != self.generation:
+            stop = getattr(self.player, "request_stop_and_snapshot", None)
+            if callable(stop):
+                self.controller._track(stop(successor.workspace.playback_key))
             return None
         self.last_replacement["new_speech_id"] = handle.speech_id
         handle.workspace.timings["replacement_detected"] = time.monotonic()
@@ -922,6 +1030,7 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
             h.continuation_signal.set()
             if reason == "passive_quiet" and h.finished and h.envelope_validated and not h.run_started:
                 self.runtime.defer_speech(h.speech_id, h.text)
+            self._capture_revoked_delivery(h, reason)
             h.reason = reason
             h.production_ready.set()
             h.playback_ready.set()
@@ -940,7 +1049,7 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
                 h.snapshot = ticket.snapshot
             elif self.player and _stop_now:
                 h.snapshot = self.player.stop_and_snapshot(h.workspace.playback_key)
-            local_event = "local_playback_revoked" if h.playback_ticket is not None else "local_playback_stopped"
+            local_event = "local_playback_revoked" if h.playback_ticket is not None or not _stop_now else "local_playback_stopped"
             h.workspace.timings[local_event] = time.monotonic()
             if self.loop and not self.loop.is_closed():
                 self.loop.call_soon_threadsafe(
@@ -948,6 +1057,8 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
                         self._emit_handle_progress(h, event, reason=reason)
                     ))
                 )
+            if reason == "interrupted":
+                self._settle_interruption(h)
             h.task.cancel()
 
     async def _confirm_playback_stop(self, h):
@@ -955,16 +1066,27 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
         if self.player is None:
             return None
         if h.playback_settlement_task is None:
-            stop = getattr(self.player, "stop_and_snapshot_confirmed", None)
-            if not callable(stop):
-                h.playback_outcome_unknown = True
-                h.playback_error = "confirmed_stop_unavailable"
-                return None
-            h.playback_settlement_task = asyncio.create_task(
-                stop(h.workspace.playback_key), name=f"playback-stop-{h.speech_id[:8]}")
+            if h.playback_hard_stop_task is not None:
+                h.playback_settlement_task = h.playback_hard_stop_task
+            else:
+                request = getattr(self.player, "request_stop_and_snapshot", None)
+                stop = getattr(self.player, "stop_and_snapshot_confirmed", None)
+                if callable(request):
+                    h.playback_settlement_task = request(h.workspace.playback_key)
+                    h.playback_terminal_future = getattr(h.playback_settlement_task, "playback_terminal", None)
+                elif callable(stop):
+                    h.playback_settlement_task = asyncio.create_task(
+                        stop(h.workspace.playback_key), name=f"playback-stop-{h.speech_id[:8]}")
+                else:
+                    h.playback_outcome_unknown = True
+                    h.playback_error = "confirmed_stop_unavailable"
+                    return None
         try:
-            h.snapshot = await asyncio.shield(h.playback_settlement_task)
-            h.workspace.timings["local_playback_stopped"] = time.monotonic()
+            if h.interruption_fade or h.playback_hard_stop_requested.is_set():
+                _, h.snapshot = await self._await_playback_settlement(h, h.playback_settlement_task)
+            else:
+                h.snapshot = await asyncio.shield(h.playback_settlement_task)
+            h.workspace.timings.setdefault("local_playback_stopped", time.monotonic())
             return h.snapshot
         except PlaybackOutcomeUnknown as exc:
             h.playback_outcome_unknown = True
@@ -976,6 +1098,90 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
             logger.warning("episode.playback_stop_unconfirmed speech_id=%s error=%s",
                            h.speech_id, h.playback_error)
             return None
+
+    async def _await_playback_settlement(self, h, settlement_task):
+        # A reset must not wait for a delayed prepare/wait transaction once the
+        # fixed old-key hard-stop has supplied its own physical device receipt.
+        aborted = asyncio.create_task(h.playback_hard_stop_requested.wait())
+        try:
+            await asyncio.wait((settlement_task, aborted),
+                               return_when=asyncio.FIRST_COMPLETED)
+            hard_stopped = h.playback_hard_stop_requested.is_set()
+            task = h.playback_hard_stop_task if hard_stopped else settlement_task
+            return hard_stopped, await asyncio.shield(task)
+        finally:
+            aborted.cancel()
+            await asyncio.gather(aborted, return_exceptions=True)
+
+    async def _before_tts_session_close(self, ws, session):
+        # Direct clients couple provider cancellation/authorization revocation
+        # with their physical output. Keep that cleanup behind the same old-key
+        # fade receipt; this runs in output cleanup, never on the input loop.
+        h = self._handle_for_workspace(ws)
+        if h is None or not getattr(session, "direct_playback", False):
+            return
+        if h.interruption_fade or h.playback_hard_stop_requested.is_set():
+            await self._confirm_playback_stop(h)
+        elif h.reason == "replaced":
+            if h.playback_ticket is not None:
+                await self._settle_replacement_ticket(h)
+            elif h.playback_settlement_task is not None:
+                await self._confirm_playback_stop(h)
+
+    def _request_hard_playback_stop(self, h, reason):
+        h.playback_hard_stop_reason = reason
+        if self._has_pending_device_tail(h):
+            # A stop snapshot proves physical silence, but an outstanding fade
+            # receipt has not supplied its final attenuated delivery range.
+            h.playback_outcome_unknown = True
+            h.playback_error = h.playback_error or "replacement_hard_stop_before_receipt"
+        if h.playback_hard_stop_task is None:
+            request = getattr(self.player, "request_stop_and_snapshot", None)
+            if callable(request):
+                h.playback_hard_stop_task = request(h.workspace.playback_key)
+                h.playback_terminal_future = getattr(h.playback_hard_stop_task, "playback_terminal", None)
+            else:
+                async def stop_old_key():
+                    stop = getattr(self.player, "stop_and_snapshot_confirmed", None)
+                    if not callable(stop):
+                        raise PlaybackOutcomeUnknown("固定输出设备没有可用的停止确认入口。")
+                    return await stop(h.workspace.playback_key)
+                h.playback_hard_stop_task = asyncio.create_task(
+                    stop_old_key(), name=f"playback-hard-stop-{h.speech_id[:8]}")
+            self.controller._track(h.playback_hard_stop_task)
+        h.playback_hard_stop_requested.set()
+        return h.playback_hard_stop_task
+
+    @staticmethod
+    def _has_pending_device_tail(h):
+        return bool(h.playback_result is None and (
+            h.playback_ticket is not None
+            or (h.interruption_fade or h.reason == "replaced") and h.playback_settlement_task is not None
+            and not h.playback_settlement_task.done())
+            or h.playback_hard_stop_task is not None and not h.playback_hard_stop_task.done())
+
+    def _reserve_interruption_fade(self, h):
+        request = getattr(self.player, "request_stop_and_snapshot", None)
+        if (callable(request) and h.workspace.playback_started
+                and h.playback_settlement_task is None):
+            self._capture_revoked_delivery(h, "interrupted")
+            h.interruption_fade = True
+            h.workspace.timings["interruption_fade_requested"] = time.monotonic()
+            terminal = request(h.workspace.playback_key, fade_ms=_INTERRUPTION_FADE_MS)
+            h.playback_terminal_future = getattr(terminal, "playback_terminal", None)
+            async def settle_stop():
+                try:
+                    return await asyncio.shield(terminal)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    h.playback_outcome_unknown = True
+                    h.playback_error = f"interruption_fade: {type(exc).__name__}: {str(exc)[:120]}"
+                    raise  # Preserve unknown; an observation timeout is not another stop request.
+            h.playback_settlement_task = asyncio.create_task(
+                settle_stop(), name=f"interruption-stop-{h.speech_id[:8]}")
+            self.controller._track(h.playback_settlement_task)
+            return
 
     async def _settle_replacement_ticket(self, h, *, abort_reason=None):
         """Resolve a replacement by its public ID; never pass a player object across IPC."""
@@ -994,18 +1200,18 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
             async def resolve_ticket():
                 result = (await method(ticket, abort_reason) if abort_reason is not None
                           else await method(ticket))
-                h.playback_result = result
-                h.snapshot = result.snapshot
-                h.workspace.timings["replacement_duration_ms"] = result.duration_ms
-                h.workspace.timings["replacement_device_started_at_us"] = result.started_device_time_us
-                h.workspace.timings["replacement_device_finished_at_us"] = result.finished_device_time_us
-                h.workspace.timings["replacement_events_device_time_us"] = dict(result.events_device_time_us)
-                h.workspace.timings["local_playback_stopped"] = time.monotonic()
+                self._record_replacement_result(h, result)
                 return result
             h.playback_ticket_settlement_task = asyncio.create_task(
                 resolve_ticket(), name=f"playback-replacement-{ticket.replacement_id[:8]}")
+            self.controller._track(h.playback_ticket_settlement_task)
         try:
-            return await asyncio.shield(h.playback_ticket_settlement_task)
+            hard_stopped, result = await self._await_playback_settlement(h, h.playback_ticket_settlement_task)
+            if hard_stopped:
+                h.snapshot = result
+                h.workspace.timings.setdefault("local_playback_stopped", time.monotonic())
+                return None
+            return result
         except PlaybackOutcomeUnknown as exc:
             h.playback_outcome_unknown = True
             h.playback_error = str(exc)[:200]
@@ -1017,39 +1223,163 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
                            h.speech_id, h.playback_error)
             return None
 
-    def _schedule_orphan_replacement_settlement(self, ticket: PlaybackReplacementTicket) -> None:
-        """Drain a replacement ticket when no running speech handle owns its receipt."""
-        wait = getattr(self.player, "wait_replacement_transaction", None)
-        if not callable(wait):
-            return
-        async def settle():
-            try:
-                await wait(ticket)
-            except PlaybackOutcomeUnknown as exc:
-                logger.warning("episode.orphan_replacement_unconfirmed replacement_id=%s error=%s",
-                               ticket.replacement_id, str(exc)[:200])
-            except Exception as exc:
-                logger.warning("episode.orphan_replacement_failed replacement_id=%s error=%s",
-                               ticket.replacement_id, f"{type(exc).__name__}: {str(exc)[:160]}")
-        task = asyncio.create_task(settle(), name=f"playback-replacement-orphan-{ticket.replacement_id[:8]}")
-        self.tasks.add(task)
-        task.add_done_callback(self.tasks.discard)
-        self.controller._track(task)
+    @staticmethod
+    def _record_replacement_result(h, result):
+        h.playback_result = result
+        if not h.playback_hard_stop_requested.is_set():
+            h.snapshot = result.snapshot
+        h.workspace.timings["replacement_duration_ms"] = result.duration_ms
+        h.workspace.timings["replacement_device_started_at_us"] = result.started_device_time_us
+        h.workspace.timings["replacement_device_finished_at_us"] = result.finished_device_time_us
+        h.workspace.timings["replacement_events_device_time_us"] = dict(result.events_device_time_us)
+        h.workspace.timings.setdefault("local_playback_stopped", time.monotonic())
 
-    async def cancel_all_confirmed(self, reason, *, replacement: PlaybackReplacementTicket | None = None):
-        """Cancel the current output and await device stop acceptance when required."""
+    def _observe_late_delivery(self, h, record):
+        """Keep only original speech text/alignment while its receipt is still observable."""
+        future = h.playback_terminal_future
+        self._unresolved_stops[h.speech_id] = (h.workspace.playback_key, future)
+        if len(self._unresolved_stops) > 64:
+            self._unresolved_stops.popitem(last=False)
+        resolver = self._delivery_resolvers.get(h.speech_id)
+        if future is None or resolver is None:
+            return
+        owner_ref = weakref.ref(self)
+        captured = {name: record[name] for name in (
+            "speech_id", "conversation_id", "request_id", "turn_id", "output_generation", "text", "status",
+            "occurred_at", "kind", "provider", "envelope_validated", "owner_scope", "user_response", "tts_text_chars",
+        ) if name in record}
+        overlap = h.overlap_start_ms
+        fade_start = h.interruption_fade_start_ms if h.interruption_fade else None
+        notified = False
+
+        def received(receipt):
+            nonlocal notified
+            if notified:
+                return
+            if receipt.cancelled():
+                return
+            try:
+                result = getattr(receipt, "playback_resolution", None) or receipt.result()
+            except Exception:
+                return  # Retired connection/receipt evidence stays unknown.
+            if result.wire.get("outcome") != "applied":
+                return
+            owner = owner_ref()
+            runtime = owner.runtime if owner is not None else None
+            if (runtime is None or getattr(runtime, "closed", False)
+                    or getattr(runtime, "episode_id", captured["conversation_id"]) != captured["conversation_id"]):
+                return
+            if captured["status"] == "interrupted":
+                # Decorative output has no second business terminal or history update.
+                notified = True
+                owner._unresolved_stops.pop(captured["speech_id"], None)
+                return
+            fact = result.fact
+            snapshot = fact.snapshot if isinstance(fact, PlaybackReplacementResult) else fact
+            attenuated = fact.attenuated_range_ms if isinstance(fact, PlaybackReplacementResult) else None
+            if attenuated is None and fade_start is not None:
+                attenuated = (fade_start, snapshot.output_estimated_ms)
+            delivery = resolver.resolve(snapshot, captured["text"], submitted_chars=captured.get("tts_text_chars"),
+                                        overlap_start_ms=overlap,
+                                        attenuated_range_ms=attenuated)
+            delivery["termination"] = captured["status"]
+            owner.controller._add_playback_delivery_fields(delivery, snapshot)
+            confirmed = {**captured, "delivery": delivery, "late_delivery": True}
+            notified = True
+            for output in getattr(runtime, "outputs", ()):
+                if (output.get("speech_id") == captured["speech_id"]
+                        and output.get("conversation_id") == captured["conversation_id"]):
+                    output.update(delivery=dict(delivery), late_delivery=True)
+                    break
+            if owner.handle is None and owner.generation == captured["output_generation"]:
+                owner.record_delivery(confirmed)
+            # Reuse the existing delivery event. The controller deliberately
+            # omits turn, silence and model scheduling for this old-owner fact.
+            async def publish():
+                await runtime.emit("speech.completed", confirmed)
+                if delivery.get("status") != "unknown":
+                    owner._unresolved_stops.pop(captured["speech_id"], None)
+            owner.controller._track(asyncio.create_task(publish(), name=f"late-delivery-{captured['speech_id'][:8]}"))
+
+        future.playback_observer = received
+        future.add_done_callback(received)
+
+    def _request_unresolved_stops(self, reason):
+        """Only a new lifecycle intent may stop an unconfirmed captured owner."""
+        if reason not in {"reset", "stopped", "session_closed", "scope_closed", "input_unavailable"}:
+            return []
+        tasks = []
+        for key, original in tuple(getattr(self, "_unresolved_stops", {}).values()):
+            # Never resolve a retired remote key via today's player routing:
+            # that could turn an old remote outcome into a local fake success.
+            owner_ref = getattr(original, "playback_owner", None)
+            remote = owner_ref() if owner_ref is not None else None
+            if owner_ref is not None:
+                if remote is None or remote._closed:
+                    continue
+                terminal = remote.request_stop_and_snapshot(key)
+            else:
+                request = getattr(self.player, "request_stop_and_snapshot", None)
+                if not callable(request):
+                    continue
+                terminal = request(key)
+            actual = getattr(terminal, "playback_terminal", None)
+            observe = getattr(original, "playback_observer", None)
+            if actual is not None and observe is not None:
+                actual.playback_observer = observe
+                actual.add_done_callback(observe)
+            tasks.append(terminal)
+        return tasks
+
+    def request_cancel_all(self, reason, *, replacement: PlaybackReplacementTicket | None = None):
+        """Revoke output now; settle the captured device owners off the input path."""
         items = ([self.handle] if self.handle else []) + list(self._pending)
         active = [h for h in items if h is not None and h is self.handle and not h.task.done() and not h.reason]
+        fading = [h for h in self._handles_by_token.values() if self._has_pending_device_tail(h)]
+        if reason == "interrupted":
+            for h in active:
+                self._reserve_interruption_fade(h)
+        elif reason != "replaced":
+            for h in [*active, *(h for h in fading if h not in active)]:
+                self._capture_revoked_delivery(h, reason)
+                self._request_hard_playback_stop(h, reason)
+                if h not in active:
+                    active.append(h)
         self.cancel_all(reason, replacement=replacement, _stop_now=False, _abort_legacy=False)
-        for h in active:
-            if h.playback_ticket is not None:
-                if reason == "replaced":
-                    continue  # prepare_replace response already confirms revocation; fade settles independently.
-                if await self._settle_replacement_ticket(h, abort_reason=reason) is None:
+        unresolved = self._request_unresolved_stops(reason)
+        if reason == "interrupted" and not active:
+            return next((h.delivery_settlement_task for h in fading
+                         if h.delivery_settlement_task is not None), None)
+
+        async def settle():
+            for h in active:
+                if h.interruption_fade or h.playback_hard_stop_requested.is_set():
                     await self._confirm_playback_stop(h)
-            else:
-                await self._confirm_playback_stop(h)
-        return next((h.snapshot for h in active if h.snapshot is not None), None)
+                elif h.playback_ticket is not None:
+                    if reason == "replaced":
+                        continue  # prepare_replace already confirms revocation; fade settles independently.
+                    if await self._settle_replacement_ticket(h, abort_reason=reason) is None:
+                        await self._confirm_playback_stop(h)
+                else:
+                    await self._confirm_playback_stop(h)
+            if unresolved:
+                await asyncio.gather(*unresolved, return_exceptions=True)
+            return next((h.snapshot for h in active if h.snapshot is not None), None)
+
+        task = asyncio.create_task(settle(), name=f"output-stop-{reason[:24]}")
+        self._cancel_receipts.add(task)
+        task.add_done_callback(self._cancel_receipts.discard)
+        self.controller._track(task)
+        if reason == "interrupted":
+            settled = next((h.delivery_settlement_task for h in [*active, *fading]
+                            if h.delivery_settlement_task is not None), None)
+            return settled  # No running speech owner means no business settlement to join.
+        return task
+
+    async def cancel_all_confirmed(self, reason, *, replacement: PlaybackReplacementTicket | None = None):
+        """Interruption waits only for local settlement; lifecycle stops retain device receipts."""
+        task = self.request_cancel_all(reason, replacement=replacement)
+        return await asyncio.shield(task) if task is not None else None
 
     def cancel(self, speech_id, reason="cancelled", *, _stop_now=True, _abort_legacy=True):
         """Cancel exactly one queued or active speech item.
@@ -1059,6 +1389,12 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
         """
         if not isinstance(speech_id, str) or not speech_id:
             return False
+        fading = next((h for h in self._handles_by_token.values()
+                       if h.speech_id == speech_id and self._has_pending_device_tail(h)), None)
+        if fading is not None:
+            if reason not in {"interrupted", "replaced"}:
+                self._request_hard_playback_stop(fading, reason)
+            return True
         window = self._continuation_handle
         if window is not None and window.speech_id == speech_id:
             self._invalidate_revision_window()
@@ -1071,6 +1407,7 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
             h.continuation_tail = ""
             h.continuation_tickets.clear()
             h.continuation_signal.set()
+            self._capture_revoked_delivery(h, reason)
             h.reason = reason
             abort = getattr(self.player, "abort_replacement", None)
             if h is self.handle and callable(abort) and _abort_legacy:
@@ -1080,31 +1417,62 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
             if h is self.handle:
                 if self.player and _stop_now:
                     h.snapshot = self.player.stop_and_snapshot(h.workspace.playback_key)
-                h.workspace.timings["local_playback_stopped"] = time.monotonic()
+                local_event = "local_playback_stopped" if _stop_now else "local_playback_revoked"
+                h.workspace.timings[local_event] = time.monotonic()
                 if self.loop and not self.loop.is_closed():
                     self.loop.call_soon_threadsafe(
-                        lambda h=h, reason=reason: self.controller._track(asyncio.create_task(
-                            self._emit_handle_progress(h, "local_playback_stopped", reason=reason)
+                        lambda h=h, reason=reason, event=local_event: self.controller._track(asyncio.create_task(
+                            self._emit_handle_progress(h, event, reason=reason)
                         ))
                     )
+            if reason == "interrupted":
+                self._settle_interruption(h)
             h.task.cancel()
             return True
         return False
 
-    async def cancel_confirmed(self, speech_id, reason="cancelled"):
-        """Cancel one speech ID and wait for the output device stop receipt."""
-        items = ([self.handle] if self.handle else []) + list(self._pending)
+    def request_cancel(self, speech_id, reason="cancelled"):
+        """Revoke one captured speech owner without waiting on the microphone path."""
+        items = ([self.handle] if self.handle else []) + list(self._pending) + list(self._handles_by_token.values())
         target = next((h for h in items if h is not None and h.speech_id == speech_id
-                       and not h.task.done() and not h.reason), None)
+                       and (not h.task.done() and not h.reason
+                            or self._has_pending_device_tail(h))), None)
+        was_active = target is not None and target is self.handle
+        if was_active:
+            self._capture_revoked_delivery(target, reason)
         accepted = self.cancel(speech_id, reason, _stop_now=False, _abort_legacy=False)
-        if not accepted or target is None:
-            return accepted
-        if target.playback_ticket is not None:
-            if await self._settle_replacement_ticket(target, abort_reason=reason) is None:
+        if was_active and accepted:
+            if reason == "interrupted":
+                self._reserve_interruption_fade(target)
+            else:
+                self._request_hard_playback_stop(target, reason)
+        if reason == "interrupted" and not accepted:
+            return target.delivery_settlement_task if target is not None else None
+
+        async def settle():
+            if not accepted or target is None:
+                return accepted
+            if target.interruption_fade or target.playback_hard_stop_requested.is_set():
                 await self._confirm_playback_stop(target)
-        elif target is self.handle:
-            await self._confirm_playback_stop(target)
-        return True
+            elif target.playback_ticket is not None:
+                if await self._settle_replacement_ticket(target, abort_reason=reason) is None:
+                    await self._confirm_playback_stop(target)
+            elif was_active:
+                await self._confirm_playback_stop(target)
+            return accepted
+
+        task = asyncio.create_task(settle(), name=f"speech-stop-{speech_id}")
+        self._cancel_receipts.add(task)
+        task.add_done_callback(self._cancel_receipts.discard)
+        self.controller._track(task)
+        if reason == "interrupted":
+            return target.delivery_settlement_task if target is not None else None
+        return task
+
+    async def cancel_confirmed(self, speech_id, reason="cancelled"):
+        """Join one cancellation; an interruption is settled before its decorative tail."""
+        task = self.request_cancel(speech_id, reason)
+        return await asyncio.shield(task) if task is not None else None
 
     def _schedule_confirmed_cancel(self, h, reason):
         """Revoke synchronously, then collect the device receipt on the owner loop."""
@@ -1112,7 +1480,9 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
         if not accepted or self.loop is None or self.loop.is_closed():
             return accepted
         async def settle():
-            if h.playback_ticket is not None:
+            if h.interruption_fade or h.playback_hard_stop_requested.is_set():
+                await self._confirm_playback_stop(h)
+            elif h.playback_ticket is not None:
                 if await self._settle_replacement_ticket(h, abort_reason=reason) is None:
                     await self._confirm_playback_stop(h)
             elif h is self.handle:
@@ -1189,18 +1559,19 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
                 h.reason = h.reason or "scope_closed"
                 return
             source_timings = getattr(self.controller, "_turn_timings", {}).get(h.turn_id)
-            if isinstance(source_timings, dict):
-                h.workspace.timings.update(source_timings)
-            h.workspace.timings["llm_request"] = self.runtime.request_started_at or time.monotonic()
+            _refresh_input_timings(h, source_timings)
             await self._play_stream(h.workspace, h.workspace.token, h.stream(),
                                     speech_id=h.speech_id, handle=h)
             await self._notify_playback_completed(h)
-            # A zero-PCM Bidi transaction cannot have delivered any text, so
-            # one replay is safe and avoids making the user repeat a request
+            # A host-synthesised zero-PCM Bidi transaction cannot have delivered
+            # text. Direct clients intentionally return no PCM to the host and
+            # own their device output evidence, so never replay those keys.
+            # One host replay avoids making the user repeat a request
             # after a cancelled/non-reusable MiniMax session.  Never retry
             # once any PCM was returned: that could duplicate audible speech.
             if (
                 h.tts_backend == "minimax"
+                and not getattr(h.tts_client, "direct_playback", False)
                 and h.text
                 and h.workspace.timings.get("tts_text_sent")
                 and h.workspace.timings.get("tts_audio_bytes", 0) == 0
@@ -1257,16 +1628,13 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
             await self.runtime.log("SPEECH_ERROR", identity=h.identity, turn_id=h.turn_id,
                                    speech_id=h.speech_id, error=str(exc)[:300])
         finally:
-            # Preserve ownership before settlement clears ``self.handle``.
-            # A same-prefix successor may be released only when this handle
-            # was still the active generation at the cleanup boundary.
-            was_active = self.handle is h
             # 播放完成后立即结算，已排队的续句无需等待固定宽限期。
             # delivered（已送达文字边界）与 last_completed_speech（最近完成语音）
             # 会在释放旧句柄前保存，迟到的续句仍可剥离已播放前缀。
             # Session ownership is transaction-scoped.  At this point
             # ``self._tts_session`` may already belong to a replacement.
             session = h.tts_session
+            await self._before_tts_session_close(h.workspace, session)
             if session is not None and h.reason:
                 try:
                     cancel = getattr(session, "cancel", None)
@@ -1286,7 +1654,8 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
                         self._tts_session = None
             if h.playback_ticket is not None and h.playback_result is None:
                 result = await self._settle_replacement_ticket(
-                    h, abort_reason=h.reason if h.reason and h.reason != "replaced" else None)
+                    h, abort_reason=h.reason if h.reason and h.reason != "replaced"
+                    and not h.interruption_fade else None)
                 if result is not None:
                     await self._emit_handle_progress(h, "replacement_transition_completed",
                         replacement_id=result.replacement_id,
@@ -1295,246 +1664,275 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
                         transition_events_device_time_us=dict(result.events_device_time_us))
             if h.snapshot is None and self.player and not h.playback_outcome_unknown:
                 await self._confirm_playback_stop(h)
-            if h.playback_outcome_unknown:
-                sent_text = h.text[:max(0, min(len(h.text), h.sent_chars))].strip() or h.text.strip()
-                delivery = {
-                    "status": "unknown",
-                    "heard_text": "",
-                    "uncertain_text": sent_text,
-                    "unheard_text": "",
-                    "precision": "unknown",
-                    "played_ms": getattr(h.snapshot, "output_estimated_ms", 0),
-                    "reason": "playback_stop_unconfirmed",
-                    "playback_error": h.playback_error,
-                }
+            if h.delivery_settlement_task is not None:
+                record = await asyncio.shield(h.delivery_settlement_task)
+                if h.playback_outcome_unknown:
+                    self._observe_late_delivery(h, record)
             else:
-                delivery = self._delivery_resolvers[h.speech_id].resolve(
-                    h.snapshot or {"started": False}, h.text, overlap_start_ms=h.overlap_start_ms,
-                    attenuated_range_ms=(h.playback_result.attenuated_range_ms
-                                         if h.playback_result is not None else None))
-            delivery["termination"] = h.reason or "completed"
-            if h.snapshot:
-                self.controller._add_playback_delivery_fields(delivery, h.snapshot)
-            snapshot = h.snapshot
-            playback_complete = self._playback_completed_fact(h, snapshot)
-            if playback_complete:
-                provider_status = str(delivery.get("status") or "none")
-                delivery.update({
-                    "status": "full",
-                    "termination": "completed",
-                    "heard_text": h.text,
-                    "uncertain_text": "",
-                    "unheard_text": "",
-                    "precision": "playback_complete",
-                    "reason": "completed_playback_authoritative",
-                })
-                if provider_status != "full":
-                    diagnostic = self._delivery_resolvers[h.speech_id].diagnostics
-                    logger.info(
-                        "delivery.reconciled speech_id=%s provider_status=%s final_status=full "
-                        "reason=completed_playback_authoritative played_ms=%s enqueued_ms=%s "
-                        "provider_span_count=%s provider_min_ms=%s provider_max_ms=%s",
-                        h.speech_id, provider_status,
-                        getattr(snapshot, "output_estimated_ms", None),
-                        getattr(snapshot, "enqueued_ms", None),
-                        diagnostic["provider_span_count"], diagnostic["provider_min_ms"],
-                        diagnostic["provider_max_ms"],
-                    )
-                    await self.runtime.log(
-                        "DELIVERY_RECONCILED", identity=h.identity, turn_id=h.turn_id,
-                        speech_id=h.speech_id, provider_status=provider_status,
-                        final_status="full", reason="completed_playback_authoritative",
-                        played_ms=getattr(snapshot, "output_estimated_ms", None),
-                        enqueued_ms=getattr(snapshot, "enqueued_ms", None), **diagnostic,
-                    )
-            if h.reason == "passive_quiet" and h.finished and h.envelope_validated:
-                heard = str(delivery.get("heard_text") or "")
-                self.runtime.defer_speech(h.speech_id, h.text[len(heard):], heard_text=heard)
-            source_timings = getattr(self.controller, "_turn_timings", {}).get(h.turn_id)
-            if isinstance(source_timings, dict):
-                h.workspace.timings.update(source_timings)
-            timings = h.workspace.timings
-            # Output completion is the final boundary for a speech-bearing
-            # turn.  The Episode controller may have recorded an earlier
-            # provisional completion when it committed the input, so update
-            # the shared timestamp before emitting the settled record.
-            completed_at = time.monotonic()
-            timings["completed"] = completed_at
-            if isinstance(source_timings, dict):
-                source_timings["completed"] = completed_at
-            input_finished_at = self.runtime.input_finished_at.get(h.turn_id)
-            input_to_playback = None
-            if input_finished_at is not None and "playback" in timings:
-                input_to_playback = max(0, round((timings["playback"] - input_finished_at) * 1000))
-            def elapsed(a, b):
-                return round((timings[b] - timings[a]) * 1000) if a in timings and b in timings else None
-            def since_turn(key):
-                return round((timings[key] - timings["turn_started"]) * 1000) \
-                    if key in timings and "turn_started" in timings else None
-            turn_latency = {
-                "turn_id": h.turn_id,
-                "input_id": h.turn_id,
-                "speech_id": h.speech_id,
-                "asr_first_text_ms": since_turn("asr_first_text"),
-                "speech_end_confirmation_ms": elapsed("last_speech", "endpoint_accepted"),
-                "asr_final_ms": since_turn("asr_final"),
-                "finalized_ms": since_turn("commit"),
-                "llm_first_token_ms": since_turn("first_token"),
-                "speak_requested_ms": since_turn("speak_requested"),
-                "tts_first_audio_ms": since_turn("first_audio"),
-                "player_first_pcm_submitted_ms": since_turn("first_pcm_submitted"),
-                "refinement_ms": timings.get("paraformer_refine_ms", timings.get("sensevoice_refine_ms")),
-                "prewarm_status": getattr(self.controller.workspace, "tts_prewarm_status", None)
-                if getattr(self.controller, "workspace", None) is not None else timings.get("tts_prewarm_status"),
-                "prewarm_used": bool(timings.get("tts_prewarm_used")),
-                "replacement_count": int(timings.get("replacement_count", 0) or 0),
-                "llm_request_to_first_speech_text_ms": timings.get("llm_request_to_first_speech_text_ms"),
-                "first_speech_text_to_json_finish_ms": timings.get("first_speech_text_to_json_finish_ms"),
-                "speech_started_before_envelope_commit": bool(timings.get("speech_started_before_envelope_commit")),
-                "partial_speech_protocol_error": bool(timings.get("partial_speech_protocol_error")),
-                "partial_speech_tool_recovery": bool(timings.get("partial_speech_tool_recovery")),
-            }
-            # The input workspace may already be retired when playback ends.
-            # Start from the controller's finalized-turn snapshot so the
-            # output-owned record still contains one complete latency view.
-            settled_latency = dict(
-                getattr(getattr(self.controller, "state", None), "latency", {}).get("values") or {}
-            )
-            settled_latency.update({
-                "speaker_wait_ms": elapsed("turn_started", "speaker_admitted"),
-                "speaker_inference_ms": elapsed("speaker_inference_started", "speaker_inference_completed"),
-                "wake_to_cue_first_pcm_ms": elapsed("wake_detected", "wake_cue_first_pcm"),  # 命中到提示音首帧。
-                "wake_to_llm_request_ms": elapsed("wake_detected", "llm_request"),  # 命中到模型请求。
-                "wake_to_asr_ready_ms": elapsed("wake_detected", "wake_asr_ready"),  # 命中到识别服务就绪。
-                "wake_to_buffer_drained_ms": elapsed("wake_detected", "wake_buffer_drained"),  # 命中到缓存回放完成。
-                "wake_to_tts_prewarm_ms": elapsed("wake_detected", "tts_prewarm_requested"),  # 命中到合成预热请求。
-                "wake_to_confirmation_first_pcm_ms": elapsed("wake_detected", "first_pcm_submitted"),  # 命中到确认语首帧。
-                "llm_first_token_ms": elapsed("llm_request", "first_token"),
-                "llm_request_to_first_tts_text_ms": elapsed("llm_request", "first_tts_text"),
-                "tts_text_to_first_audio_ms": elapsed("first_tts_text", "first_audio"),
-                "first_audio_to_playback_ms": elapsed("first_audio", "playback"),
-                "input_end_to_playback_ms": input_to_playback,
-                "asr_final_to_commit_ms": elapsed("asr_final", "commit"),
-                "speech_end_confirmation_ms": elapsed("last_speech", "endpoint_accepted"),
-                "refine_to_redecision_ms": elapsed("refinement_completed", "refinement_redecision_started"),
-                "tts_prewarm_requested_ms": since_turn("tts_prewarm_requested"),
-                "speech_end_to_first_pcm_ms": elapsed("last_speech", "first_pcm_submitted"),
-                "first_pcm_to_player_submit_ms": elapsed("first_audio", "first_pcm_submitted"),
-                "agent_request_to_speak_ms": elapsed("llm_request", "speak_requested"),
-                "refine_duration_ms": timings.get("paraformer_refine_ms", timings.get("sensevoice_refine_ms")),
-                "tts_prewarm_ready_ms": elapsed("tts_prewarm_requested", "tts_prewarm_ready"),
-                "tts_checkout_ms": elapsed("tts_prewarm_requested", "tts_prewarm_checkout"),
-                "tts_cold_start_ms": elapsed("tts_session_start", "tts_session_ready")
-                if not timings.get("tts_prewarm_used") else None,
-                "replacement_count": int(timings.get("replacement_count", 0) or 0),
-                "llm_request_to_first_speech_text_ms": timings.get("llm_request_to_first_speech_text_ms"),
-                "llm_request_to_speak_queued_ms": (
-                    elapsed("llm_request", "speak_queued") if "speak_queued" in timings else None
-                ),
-                "first_speech_text_to_json_finish_ms": timings.get("first_speech_text_to_json_finish_ms"),
-                "speech_started_before_envelope_commit": bool(timings.get("speech_started_before_envelope_commit")),
-                "partial_speech_protocol_error": bool(timings.get("partial_speech_protocol_error")),
-                "partial_speech_tool_recovery": bool(timings.get("partial_speech_tool_recovery")),
-                "turn_total_ms": since_turn("completed"),
+                if h.playback_outcome_unknown:
+                    sent_text = h.text[:max(0, min(len(h.text), h.sent_chars))].strip() or h.text.strip()
+                    delivery = {
+                        "status": "unknown",
+                        "heard_text": "",
+                        "uncertain_text": sent_text,
+                        "unheard_text": "",
+                        "precision": "unknown",
+                        "played_ms": getattr(h.snapshot, "output_estimated_ms", 0),
+                        "reason": "playback_stop_unconfirmed",
+                        "playback_error": h.playback_error,
+                    }
+                else:
+                    attenuated = h.playback_result.attenuated_range_ms if h.playback_result is not None else None
+                    if h.interruption_fade and attenuated is None and h.interruption_fade_start_ms is not None:
+                        read = h.snapshot.get if isinstance(h.snapshot, dict) else lambda key, default=0: getattr(h.snapshot, key, default)
+                        attenuated = (h.interruption_fade_start_ms, int(read("output_estimated_ms", 0) or 0))
+                    delivery = self._delivery_resolvers[h.speech_id].resolve(
+                        h.snapshot or {"started": False}, h.text, submitted_chars=h.sent_chars,
+                        overlap_start_ms=h.overlap_start_ms,
+                        attenuated_range_ms=attenuated)
+                await self._settle_output(h, delivery)
+
+    async def _settle_output(self, h, delivery):
+        """Publish one frozen business completion through the original ledger event."""
+        was_active = self.handle is h
+        delivery["termination"] = h.reason or "completed"
+        snapshot = h.revoked_snapshot if h.reason == "interrupted" else h.snapshot
+        if snapshot:
+            self.controller._add_playback_delivery_fields(delivery, snapshot)
+        playback_complete = self._playback_completed_fact(h, snapshot)
+        if playback_complete:
+            provider_status = str(delivery.get("status") or "none")
+            delivery.update({
+                "status": "full",
+                "termination": "completed",
+                "heard_text": h.text,
+                "uncertain_text": "",
+                "unheard_text": "",
+                "precision": "playback_complete",
+                "reason": "completed_playback_authoritative",
             })
-            record = {"speech_id": h.speech_id, "conversation_id": h.identity[0],
-                       "request_id": h.identity[1], "trace_id": h.identity[1],
-                       # Compatibility aliases are correlation-only; no
-                       # semantic version participates in delivery.
-                       "episode_id": h.identity[0], "agent_step_id": h.identity[1],
-                       "input_id": h.turn_id,
-                       "turn_id": h.turn_id, "output_generation": h.workspace.generation, "text": h.text,
-                       "kind": h.kind, "queued_at": h.queued_at,
-                       "envelope_validated": h.envelope_validated,
-                      "emotion_requested": h.emotion_requested, "emotion_applied": h.emotion_applied,
-                      "emotion_transport": getattr(h.tts_client, "emotion_transport", "voice_setting"),
-                      "emotion_status": getattr(h.tts_client, "emotion_status", "applied"),
-                      "provider": h.tts_backend,
-                       "status": h.reason or "completed", "delivery": delivery,
-                       # How much of ``text`` the provider actually received.
-                       # A replacement or a barge-in can stop a transaction
-                       # before the whole answer was synthesised, and the
-                       # delivery frontier must never claim that audio.
-                       "tts_text_chars": int(getattr(h, "sent_chars", len(h.text)) or 0),
-                       "turn_latency": turn_latency,
-                        "latency": {**settled_latency,
-                                     "queue_to_playback_ms": round((timings["playback"] - h.queued_at) * 1000)
-                                     if "playback" in timings else None}}
-            if h.revision_source_turn_id is not None:
-                record["revision_source_turn_id"] = h.revision_source_turn_id  # 最近修订来源轮次。
-                record["revision_request_id"] = h.revision_request_id  # 最近修订来源请求。
-            completed_speech = {
-                "speech_id": h.speech_id,
-                "conversation_id": h.identity[0],
-                "turn_id": h.turn_id,
-                "output_generation": h.workspace.generation,
-                "text": h.text,
-                "heard_text": str(delivery.get("heard_text") or ""),
-                "delivery_status": delivery.get("status"),
-                "termination": delivery.get("termination"),
-                "status": record["status"],
-            }
-            if (self.last_completed_speech is None or h.workspace.generation >=
-                    self.last_completed_speech.get("output_generation", -1)):
-                self.last_completed_speech = completed_speech
-            self.record_delivery(record)
-            logger.info(
-                "episode.speech_final speech_id=%s conversation_id=%s request_id=%s turn_id=%s "
-                "status=%s delivery=%s tts_text_sent=%s tts_audio_bytes=%s playback_started=%s "
-                "text_chars=%s heard_chars=%s uncertain_chars=%s unheard_chars=%s termination=%s precision=%s",
-                h.speech_id, h.identity[0], h.identity[1], h.turn_id,
-                record["status"], delivery.get("status"), timings.get("tts_text_sent"),
-                timings.get("tts_audio_bytes"), h.workspace.playback_started,
-                len(h.text), len(str(delivery.get("heard_text") or "")),
-                len(str(delivery.get("uncertain_text") or "")), len(str(delivery.get("unheard_text") or "")),
-                delivery.get("termination"), delivery.get("precision"),
-            )
-            self._settling_speech_ids.add(h.speech_id)
-            logger.info(
-                "speech.settling_started speech_id=%s turn_id=%s",
-                h.speech_id, h.turn_id,
-            )
+            if provider_status != "full":
+                diagnostic = self._delivery_resolvers[h.speech_id].diagnostics
+                logger.info(
+                    "delivery.reconciled speech_id=%s provider_status=%s final_status=full "
+                    "reason=completed_playback_authoritative played_ms=%s enqueued_ms=%s "
+                    "provider_span_count=%s provider_min_ms=%s provider_max_ms=%s",
+                    h.speech_id, provider_status,
+                    getattr(snapshot, "output_estimated_ms", None),
+                    getattr(snapshot, "enqueued_ms", None),
+                    diagnostic["provider_span_count"], diagnostic["provider_min_ms"],
+                    diagnostic["provider_max_ms"],
+                )
+                await self.runtime.log(
+                    "DELIVERY_RECONCILED", identity=h.identity, turn_id=h.turn_id,
+                    speech_id=h.speech_id, provider_status=provider_status,
+                    final_status="full", reason="completed_playback_authoritative",
+                    played_ms=getattr(snapshot, "output_estimated_ms", None),
+                    enqueued_ms=getattr(snapshot, "enqueued_ms", None), **diagnostic,
+                )
+        if h.reason == "passive_quiet" and h.finished and h.envelope_validated:
+            heard = str(delivery.get("heard_text") or "")
+            self.runtime.defer_speech(h.speech_id, h.text[len(heard):], heard_text=heard)
+        source_timings = getattr(self.controller, "_turn_timings", {}).get(h.turn_id)
+        _refresh_input_timings(h, source_timings)
+        timings = h.workspace.timings
+        # Output completion is the final boundary for a speech-bearing
+        # turn.  The Episode controller may have recorded an earlier
+        # provisional completion when it committed the input, so update
+        # the shared timestamp before emitting the settled record.
+        completed_at = time.monotonic()
+        timings["completed"] = completed_at
+        if isinstance(source_timings, dict) and h.request_metadata.get("user_response", True):
+            source_timings["completed"] = completed_at
+        input_finished_at = self.runtime.input_finished_at.get(h.turn_id)
+        input_to_playback = None
+        if h.request_metadata.get("user_response", True):
+            input_to_playback = request_audit.interval(input_finished_at, timings.get("playback"))
+        def elapsed(a, b):
+            return request_audit.interval(timings.get(a), timings.get(b))
+        def since_turn(key):
+            return request_audit.interval(timings.get("turn_started"), timings.get(key))
+        turn_latency = {
+            "turn_id": h.turn_id,
+            "input_id": h.turn_id,
+            "speech_id": h.speech_id,
+            "asr_first_text_ms": since_turn("asr_first_text"),
+            "speech_end_confirmation_ms": elapsed("last_speech", "endpoint_accepted"),
+            "asr_final_ms": since_turn("asr_final"),
+            "finalized_ms": since_turn("commit"),
+            "llm_first_token_ms": since_turn("first_token"),
+            "speak_requested_ms": since_turn("speak_requested"),
+            "tts_first_audio_ms": since_turn("first_audio"),
+            "player_first_pcm_submitted_ms": since_turn("first_pcm_submitted"),
+            "refinement_ms": timings.get("paraformer_refine_ms", timings.get("sensevoice_refine_ms")),
+            "prewarm_status": timings.get("tts_prewarm_status"),
+            "prewarm_used": bool(timings.get("tts_prewarm_used")),
+            "replacement_count": int(timings.get("replacement_count", 0) or 0),
+            "llm_request_to_first_speech_text_ms": timings.get("llm_request_to_first_speech_text_ms"),
+            "first_speech_text_to_json_finish_ms": timings.get("first_speech_text_to_json_finish_ms"),
+            "speech_started_before_envelope_commit": bool(timings.get("speech_started_before_envelope_commit")),
+            "partial_speech_protocol_error": bool(timings.get("partial_speech_protocol_error")),
+            "partial_speech_tool_recovery": bool(timings.get("partial_speech_tool_recovery")),
+        }
+        # The input workspace may already be retired when playback ends.
+        # Start from the controller's finalized-turn snapshot so the
+        # output-owned record still contains one complete latency view.
+        settled_latency = {
+            "wake_detection_ms": None,
+            "asr_first_text_ms": since_turn("asr_first_text"),
+            "speech_end_to_playback_ms": elapsed("last_speech", "playback"),
+            "first_segment_ms": since_turn("first_segment"),
+            "smart_turn_ms": timings.get("smart_turn_ms"),
+            "sensevoice_refine_ms": timings.get("paraformer_refine_ms", timings.get("sensevoice_refine_ms")),
+        }
+        settled_latency.update({
+            "speaker_wait_ms": elapsed("turn_started", "speaker_admitted"),
+            "speaker_inference_ms": elapsed("speaker_inference_started", "speaker_inference_completed"),
+            "wake_to_cue_first_pcm_ms": elapsed("wake_detected", "wake_cue_first_pcm"),  # 命中到提示音首帧。
+            "wake_to_llm_request_ms": elapsed("wake_detected", "llm_request"),  # 命中到模型请求。
+            "wake_to_asr_ready_ms": elapsed("wake_detected", "wake_asr_ready"),  # 命中到识别服务就绪。
+            "wake_to_buffer_drained_ms": elapsed("wake_detected", "wake_buffer_drained"),  # 命中到缓存回放完成。
+            "wake_to_tts_prewarm_ms": elapsed("wake_detected", "tts_prewarm_requested"),  # 命中到合成预热请求。
+            "wake_to_confirmation_first_pcm_ms": elapsed("wake_detected", "first_pcm_submitted"),  # 命中到确认语首帧。
+            "llm_first_token_ms": elapsed("llm_request", "first_token"),
+            "llm_request_to_first_tts_text_ms": elapsed("llm_request", "first_tts_text"),
+            "tts_text_to_first_audio_ms": elapsed("first_tts_text", "first_audio"),
+            "first_audio_to_playback_ms": elapsed("first_audio", "playback"),
+            "input_end_to_playback_ms": input_to_playback,
+            "asr_final_to_commit_ms": elapsed("asr_final", "commit"),
+            "speech_end_confirmation_ms": elapsed("last_speech", "endpoint_accepted"),
+            "refine_to_redecision_ms": elapsed("refinement_completed", "refinement_redecision_started"),
+            "tts_prewarm_requested_ms": since_turn("tts_prewarm_requested"),
+            "speech_end_to_first_pcm_ms": elapsed("last_speech", "first_pcm_submitted"),
+            "first_pcm_to_player_submit_ms": elapsed("first_audio", "first_pcm_submitted"),
+            "agent_request_to_speak_ms": elapsed("llm_request", "speak_requested"),
+            "refine_duration_ms": timings.get("paraformer_refine_ms", timings.get("sensevoice_refine_ms")),
+            "tts_prewarm_ready_ms": elapsed("tts_prewarm_requested", "tts_prewarm_ready"),
+            "tts_checkout_ms": elapsed("tts_prewarm_requested", "tts_prewarm_checkout"),
+            "tts_cold_start_ms": elapsed("tts_session_start", "tts_session_ready")
+            if not timings.get("tts_prewarm_used") else None,
+            "replacement_count": int(timings.get("replacement_count", 0) or 0),
+            "llm_request_to_first_speech_text_ms": timings.get("llm_request_to_first_speech_text_ms"),
+            "llm_request_to_speak_queued_ms": (
+                elapsed("llm_request", "speak_queued") if "speak_queued" in timings else None
+            ),
+            "first_speech_text_to_json_finish_ms": timings.get("first_speech_text_to_json_finish_ms"),
+            "speech_started_before_envelope_commit": bool(timings.get("speech_started_before_envelope_commit")),
+            "partial_speech_protocol_error": bool(timings.get("partial_speech_protocol_error")),
+            "partial_speech_tool_recovery": bool(timings.get("partial_speech_tool_recovery")),
+            "turn_total_ms": since_turn("completed"),
+        })
+        record = {**h.request_metadata, "speech_id": h.speech_id, "conversation_id": h.identity[0],
+                   "request_id": h.identity[1], "trace_id": h.identity[1],
+                   # Compatibility aliases are correlation-only; no
+                   # semantic version participates in delivery.
+                   "episode_id": h.identity[0], "agent_step_id": h.identity[1],
+                   "input_id": h.turn_id,
+                   "turn_id": h.turn_id, "output_generation": h.workspace.generation, "text": h.text,
+                   "kind": h.kind, "queued_at": h.queued_at,
+                   "occurred_at": h.playback_occurred_at,
+                   "envelope_validated": h.envelope_validated,
+                  "emotion_requested": h.emotion_requested, "emotion_applied": h.emotion_applied,
+                  "emotion_transport": getattr(h.tts_client, "emotion_transport", "voice_setting"),
+                  "emotion_status": getattr(h.tts_client, "emotion_status", "applied"),
+                  "provider": h.tts_backend,
+                   "status": h.reason or "completed", "delivery": delivery,
+                   # How much of ``text`` the provider actually received.
+                   # A replacement or a barge-in can stop a transaction
+                   # before the whole answer was synthesised, and the
+                   # delivery frontier must never claim that audio.
+                   "tts_text_chars": int(getattr(h, "sent_chars", len(h.text)) or 0),
+                   "turn_latency": turn_latency,
+                    "latency": {**settled_latency,
+                                 "queue_to_playback_ms": request_audit.interval(h.queued_at, timings.get("playback"))}}
+        request_audit.write_record("speech_metrics", **h.request_metadata,
+            conversation_id=h.identity[0], request_id=h.identity[1], turn_id=h.turn_id,
+            speech_id=h.speech_id, status=record["status"], latency=record["latency"],
+            milestones={key: value for key, value in timings.items() if type(value) in {int, float, bool}})
+        if h.revision_source_turn_id is not None:
+            record["revision_source_turn_id"] = h.revision_source_turn_id  # 最近修订来源轮次。
+            record["revision_request_id"] = h.revision_request_id  # 最近修订来源请求。
+        completed_speech = {
+            "speech_id": h.speech_id,
+            "conversation_id": h.identity[0],
+            "turn_id": h.turn_id,
+            "output_generation": h.workspace.generation,
+            "text": h.text,
+            "heard_text": str(delivery.get("heard_text") or ""),
+            "delivery_status": delivery.get("status"),
+            "termination": delivery.get("termination"),
+            "status": record["status"],
+        }
+        if (self.last_completed_speech is None or h.workspace.generation >=
+                self.last_completed_speech.get("output_generation", -1)):
+            self.last_completed_speech = completed_speech
+        self.record_delivery(record)
+        logger.info(
+            "episode.speech_final speech_id=%s conversation_id=%s request_id=%s turn_id=%s "
+            "status=%s delivery=%s tts_text_sent=%s tts_audio_bytes=%s playback_started=%s "
+            "text_chars=%s heard_chars=%s uncertain_chars=%s unheard_chars=%s termination=%s precision=%s",
+            h.speech_id, h.identity[0], h.identity[1], h.turn_id,
+            record["status"], delivery.get("status"), timings.get("tts_text_sent"),
+            timings.get("tts_audio_bytes"), h.workspace.playback_started,
+            len(h.text), len(str(delivery.get("heard_text") or "")),
+            len(str(delivery.get("uncertain_text") or "")), len(str(delivery.get("unheard_text") or "")),
+            delivery.get("termination"), delivery.get("precision"),
+        )
+        self._settling_speech_ids.add(h.speech_id)
+        logger.info(
+            "speech.settling_started speech_id=%s turn_id=%s",
+            h.speech_id, h.turn_id,
+        )
+        if self.handle is h:
+            self.handle = None
+        source_timings = getattr(self.controller, "_turn_timings", {}).get(h.turn_id)
+        if (isinstance(source_timings, dict) and h.workspace.generation == self.generation
+                and h.request_metadata.get("user_response", True)):
+            source_timings.update(h.workspace.timings)
+        try:
+            await self.runtime.output_completed(record)
+            h.delivery_committed = True
             await self.runtime.log(
                 "SPEECH_SETTLING_STARTED", identity=h.identity, turn_id=h.turn_id,
                 speech_id=h.speech_id,
             )
-            if self.handle is h:
-                self.handle = None
-            source_timings = getattr(self.controller, "_turn_timings", {}).get(h.turn_id)
-            if isinstance(source_timings, dict) and h.workspace.generation == self.generation:
-                source_timings.update(h.workspace.timings)
-            try:
-                await self.runtime.output_completed(record)
-            finally:
-                self._settling_speech_ids.discard(h.speech_id)
-                settled = getattr(self.runtime, "output_transaction_settled", None)
-                if callable(settled):
-                    try:
-                        result = settled(record)
-                        if asyncio.iscoroutine(result):
-                            await result
-                    except Exception:
-                        logger.exception(
-                            "episode.output_settlement_callback_failed speech_id=%s turn_id=%s",
-                            h.speech_id, h.turn_id,
-                        )
-                logger.info(
-                    "speech.settling_finished speech_id=%s turn_id=%s",
-                    h.speech_id, h.turn_id,
-                )
-                await self.runtime.log(
-                    "SPEECH_SETTLING_FINISHED", identity=h.identity, turn_id=h.turn_id,
-                    speech_id=h.speech_id,
-                )
-            # A verified same-prefix extension is intentionally held while
-            # this generation drains.  Activate it only after the old player
-            # key has been settled, so its normal ``allow`` call cannot clear
-            # audible PCM from the preceding response.
-            if was_active and not h.reason and not self._playback_hold:
-                self.release_held()
-            self._schedule_continuation(h)
+            if h.playback_outcome_unknown and h.reason != "interrupted":
+                self._observe_late_delivery(h, record)
+        finally:
+            self._settling_speech_ids.discard(h.speech_id)
+            settled = getattr(self.runtime, "output_transaction_settled", None)
+            if callable(settled):
+                try:
+                    result = settled(record)
+                    if asyncio.iscoroutine(result):
+                        await result
+                except Exception:
+                    logger.exception(
+                        "episode.output_settlement_callback_failed speech_id=%s turn_id=%s",
+                        h.speech_id, h.turn_id,
+                    )
+            logger.info(
+                "speech.settling_finished speech_id=%s turn_id=%s",
+                h.speech_id, h.turn_id,
+            )
+            await self.runtime.log(
+                "SPEECH_SETTLING_FINISHED", identity=h.identity, turn_id=h.turn_id,
+                speech_id=h.speech_id,
+            )
+        # A verified same-prefix extension is intentionally held while
+        # this generation drains.  Activate it only after the old player
+        # key has been settled, so its normal ``allow`` call cannot clear
+        # audible PCM from the preceding response.
+        if was_active and not h.reason and not self._playback_hold:
+            self.release_held()
+        self._schedule_continuation(h)
+        return record
 
     async def close(self):
+        self._capabilities_closed = True
+        if self._capability_task is not None:
+            self._capability_task.cancel()
+            await asyncio.gather(self._capability_task, return_exceptions=True)
         self._playback_hold = False
         self._playback_release.set()
         await self.cancel_all_confirmed("stopped")

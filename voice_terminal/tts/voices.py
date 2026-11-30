@@ -1381,8 +1381,41 @@ class ModelVoiceLibraries:
         return self.for_model(model).resolve_draft(model, payload, **kwargs)
 
     def selections(self):
-        with self.shared._lock:
-            return {model: _ScopedVoiceLibrary(self, model).active_selection for model in self.shared._index['models']}
+        # _save_index publishes a fresh index only after the atomic file
+        # commit.  Capture that immutable committed view instead of waiting
+        # for a background writer's disk I/O on the live snapshot path.
+        index = self.shared._index
+        return {
+            model: dict(selected) if selected else None
+            for model, bucket in index['models'].items()
+            for selected in [bucket.get('active_voice') or bucket.get('default_voice')]
+        }
+
+    def selected_voice(self, model: str):
+        """Project an already registered selection from the existing index.
+
+        Display does not re-open asset files.  The real resolve/prepare/pin
+        boundaries still check the selected asset before it is used.
+        """
+        index = self.shared._index
+        bucket = index['models'].get(model)
+        if bucket is None:
+            return None
+        selection = bucket.get('active_voice') or bucket.get('default_voice')
+        if not selection:
+            return None
+        stored = bucket['voices'].get(selection['voice_id'])
+        if stored is None:
+            raise FileNotFoundError('音色条目不存在。')
+        revision = selection.get('revision')
+        if revision is None:
+            revision = stored['latest_revision']
+        record = stored['revisions'].get(str(revision))
+        if not isinstance(record, dict):
+            raise FileNotFoundError('音色版本不存在。')
+        if record['reference_asset_id'] not in index['assets']:
+            raise FileNotFoundError('音频素材不存在。')
+        return {'id': selection['voice_id'], **json.loads(json.dumps(record))}
 
     def pin(self, snapshot):
         return self.for_model(snapshot.base_model_id or snapshot.model).pin(snapshot)

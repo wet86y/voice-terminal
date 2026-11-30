@@ -201,15 +201,19 @@ class AsrWorkerProtocolTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_final_empty_text_is_explicit_ack(self) -> None:
         messages: list[dict] = []
+        received = asyncio.Event()  # received（真实结束回执已到达），不依赖固定调度延迟。
         async def on_result(message):
             messages.append(message)
+            received.set()
 
         client = AsrWorkerClient(self.url, on_result=on_result)
-        await client.connect()
-        await client.send_audio(AudioChunk("turn-empty", b"", is_final=True))
-        await asyncio.sleep(0.05)
-        self.assertEqual(messages, [{"type": "asr.final", "turn_id": "turn-empty", "text": ""}])
-        await client.close()
+        try:
+            await client.connect()
+            await client.send_audio(AudioChunk("turn-empty", b"", is_final=True))
+            await asyncio.wait_for(received.wait(), 1)
+            self.assertEqual(messages, [{"type": "asr.final", "turn_id": "turn-empty", "text": ""}])
+        finally:
+            await client.close()
 
     async def test_final_reports_audio_backlog_separately_from_model_time(self) -> None:
         """前一音频包阻塞时，结束包报告积压，不能把等待全记成模型执行。"""

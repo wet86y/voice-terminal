@@ -8,6 +8,7 @@ import { productApi, ProductApiError } from './api'
 import { nativeDeviceApi, type DeviceConfigStatus, type RemoteManagementOperation, type RemoteManagementResponse, type RemoteVoiceForwarderResult } from './native-device-api'
 import { DEFAULT_REGISTRY, DEFAULT_SETTINGS } from './normalization'
 import { useProductAdapter } from './useProductAdapter'
+import { refreshRemoteConnection } from './remote-client-runtime'
 
 class FakeEventSource {
   /** instances（事件流实例列表）：用于断言不会重复建立状态连接。 */
@@ -375,6 +376,24 @@ describe('远程 Host 管理代次', () => {
     devices: [{ device_id: 'client-a', media_ready: mediaReady, recording_phase: phase }],
   })
 
+  it('远程宿主只订阅监督快照，备用定时器不再查询同一远端状态', async () => {
+    vi.spyOn(nativeDeviceApi, 'remoteVoiceForwarder').mockResolvedValue({ state: 'running', url: 'ws://127.0.0.1:43127/token/ws', fields: {} })
+    const management = vi.spyOn(nativeDeviceApi, 'remoteManagementRequest').mockImplementation(async operation =>
+      remoteManagementResponse(operation, { core_state: 'ready' }))
+    await host.start()
+    await flushPromises()
+    const reads = management.mock.calls.length
+    const tasks = vi.mocked(nativeDeviceApi.remoteTaskChannel).mock.calls.length
+    await vi.advanceTimersByTimeAsync(6000)
+    expect(management).toHaveBeenCalledTimes(reads)
+    expect(nativeDeviceApi.remoteTaskChannel).toHaveBeenCalledTimes(tasks)
+    vi.mocked(nativeDeviceApi.sshHostStatus).mockResolvedValue({ state: 'disconnected', connected: false, fields: {} })
+    await refreshRemoteConnection()
+    await flushPromises()
+    expect(host.snapshot.value?.management_connected).toBe(false)
+    expect(host.snapshot.value?.voice_ws_url).toBe('')
+  })
+
   it('开始请求可立即取消，迟到开始回执和旧设备状态均不会覆盖停止结果', async () => {
     vi.spyOn(nativeDeviceApi, 'remoteVoiceForwarder').mockResolvedValue({ state: 'running', url: 'ws://127.0.0.1:43127/token/ws', fields: {} })
     vi.spyOn(nativeDeviceApi, 'remoteManagementRequest').mockImplementation(async operation =>
@@ -426,6 +445,111 @@ describe('远程 Host 管理代次', () => {
     await host.refresh(); await flushPromises()
     expect(adapter.listeningControlReady.value).toBe(false)
     expect(socket.close).toHaveBeenCalledOnce()
+  })
+
+  it('设置页补读期间任务状态读取失败，仍存活的同身份语音连接保留录制和播放投影', async () => {
+    const url = 'ws://127.0.0.1:43127/token/ws'
+    const forwarder = vi.spyOn(nativeDeviceApi, 'remoteVoiceForwarder').mockImplementation(async action => action === 'stop'
+      ? { state: 'stopped', fields: {} } : { state: 'running', url, fields: {} })
+    vi.spyOn(nativeDeviceApi, 'remoteManagementRequest').mockImplementation(async operation =>
+      remoteManagementResponse(operation, { core_state: 'ready' }))
+    await host.refresh(); await flushPromises()
+    const socket = FakeWebSocket.instances.at(-1)!
+    socket.open()
+    socket.push('devices.snapshot', 1, deviceSnapshot(1, 'recording'))
+    socket.push('speech.started', 2, { speech_id: 'speech-a', conversation_id: 'conversation_a',
+      turn_id: 'turn-a', text: '一到五十', status: 'playing' })
+    adapter.page.value = 'settings'; await flushPromises()
+    forwarder.mockClear()
+    vi.mocked(nativeDeviceApi.remoteTaskChannel).mockRejectedValueOnce(new Error('任务状态暂不可读'))
+    await host.refresh(); await flushPromises()
+    expect(host.snapshot.value?.remote_voice_error).toBe('任务状态暂不可读')
+    expect(host.snapshot.value?.voice_ws_url).toBe(url)
+    expect(host.snapshot.value?.endpoint_revision).toBe(12)
+    expect(forwarder).toHaveBeenCalledExactlyOnceWith('status')
+    expect(socket.close).not.toHaveBeenCalled()
+    expect(adapter.sessionListening.value).toBe(true)
+    expect(adapter.voice.activeSpeech.value?.speech_id).toBe('speech-a')
+    expect(socket.sent.map(raw => JSON.parse(raw)).some(value => value.command === 'session.stop')).toBe(false)
+    await host.refresh(); await flushPromises()
+    expect(host.snapshot.value?.remote_voice_error).toBeNull()
+    expect(FakeWebSocket.instances).toHaveLength(1)
+  })
+
+  it.each(['stopped', 'error'] as const)('真实任务 %s 后恢复只建立一个新实时连接，不先建立再因同次快照关闭', async state => {
+    const url = 'ws://127.0.0.1:43127/token/ws'
+    vi.spyOn(nativeDeviceApi, 'remoteVoiceForwarder').mockImplementation(async action => action === 'stop'
+      ? { state: 'stopped', fields: {} } : { state: 'running', url, fields: {} })
+    vi.spyOn(nativeDeviceApi, 'remoteManagementRequest').mockImplementation(async operation =>
+      remoteManagementResponse(operation, { core_state: 'ready' }))
+    await host.refresh(); await flushPromises()
+    const socket = FakeWebSocket.instances.at(-1)!
+    socket.open()
+    socket.push('devices.snapshot', 1, deviceSnapshot(1, 'recording'))
+    vi.mocked(nativeDeviceApi.remoteTaskChannel).mockResolvedValueOnce({ state, fields: {} })
+    await host.refresh(); await flushPromises()
+    expect(socket.close).toHaveBeenCalledOnce()
+    expect(adapter.sessionListening.value).toBe(false)
+    await host.refresh(); await flushPromises()
+    expect(FakeWebSocket.instances).toHaveLength(2)
+    expect(FakeWebSocket.instances[1]!.close).not.toHaveBeenCalled()
+    FakeWebSocket.instances[1]!.open()
+    FakeWebSocket.instances[1]!.push('devices.snapshot', 1, deviceSnapshot(2, 'recording'))
+    expect(adapter.sessionListening.value).toBe(true)
+  })
+
+  it('任务真实代次改变时，即使转发地址相同也关闭旧连接并接续新身份', async () => {
+    const url = 'ws://127.0.0.1:43127/token/ws'
+    vi.spyOn(nativeDeviceApi, 'remoteVoiceForwarder').mockImplementation(async action => action === 'stop'
+      ? { state: 'stopped', fields: {} } : { state: 'running', url, fields: {} })
+    vi.spyOn(nativeDeviceApi, 'remoteManagementRequest').mockImplementation(async operation =>
+      remoteManagementResponse(operation, { core_state: 'ready' }))
+    await host.refresh(); await flushPromises()
+    const socket = FakeWebSocket.instances.at(-1)!
+    socket.open()
+    vi.mocked(nativeDeviceApi.remoteTaskChannel).mockResolvedValueOnce({ state: 'running', device_id: 'client-a',
+      connection_generation: 13, executor_generation: 2, fields: {} })
+    await host.refresh(); await flushPromises()
+    expect(host.snapshot.value?.endpoint_revision).toBe(13)
+    expect(socket.close).toHaveBeenCalledOnce()
+    expect(FakeWebSocket.instances).toHaveLength(2)
+    expect(FakeWebSocket.instances[1]!.close).not.toHaveBeenCalled()
+  })
+
+  it.each(['配对主机改变', '配对撤销', '暂停重连', 'SSH 已断开', '转发地址改变', '转发已停止', '转发状态不可读'])
+  ('任务状态读取失败且%s时不保留旧语音身份', async change => {
+    const url = 'ws://127.0.0.1:43127/token/ws'
+    const forwarder = vi.spyOn(nativeDeviceApi, 'remoteVoiceForwarder').mockImplementation(async action => action === 'stop'
+      ? { state: 'stopped', fields: {} } : { state: 'running', url, fields: {} })
+    vi.spyOn(nativeDeviceApi, 'remoteManagementRequest').mockImplementation(async operation =>
+      remoteManagementResponse(operation, { core_state: 'ready' }))
+    await host.refresh(); await flushPromises()
+    const socket = FakeWebSocket.instances.at(-1)!
+    socket.open()
+    socket.push('devices.snapshot', 1, deviceSnapshot(1, 'recording'))
+    vi.mocked(nativeDeviceApi.remoteTaskChannel).mockRejectedValueOnce(new Error('任务状态暂不可读'))
+    if (change === '配对主机改变') {
+      vi.mocked(nativeDeviceApi.deviceConfigStatus).mockResolvedValueOnce({ ...remoteDeviceStatus,
+        device_config: { ...remoteDeviceStatus.device_config!, paired_host: { host_id: 'server-b', display_name: '服务端 B' } } } as DeviceConfigStatus)
+    } else if (change === '配对撤销') {
+      vi.mocked(nativeDeviceApi.deviceConfigStatus).mockResolvedValueOnce({ ...remoteDeviceStatus,
+        device_config: { ...remoteDeviceStatus.device_config!, paired_host: null } } as DeviceConfigStatus)
+    } else if (change === '暂停重连') {
+      vi.mocked(nativeDeviceApi.deviceConfigStatus).mockResolvedValueOnce({ ...remoteDeviceStatus,
+        device_config: { ...remoteDeviceStatus.device_config!, reconnect_suspended_reason: 'user_disconnected' } } as DeviceConfigStatus)
+    } else if (change === 'SSH 已断开') {
+      vi.mocked(nativeDeviceApi.sshHostStatus).mockResolvedValueOnce({ state: 'disconnected', connected: false, fields: {} })
+    } else if (change === '转发地址改变') {
+      forwarder.mockResolvedValueOnce({ state: 'running', url: 'ws://127.0.0.1:43128/new_token/ws', fields: {} })
+    } else if (change === '转发状态不可读') {
+      forwarder.mockRejectedValueOnce(new Error('转发状态暂不可读'))
+    } else {
+      forwarder.mockResolvedValueOnce({ state: 'stopped', fields: {} })
+    }
+    await host.refresh(); await flushPromises()
+    expect(host.snapshot.value?.voice_ws_url).toBe('')
+    expect(socket.close).toHaveBeenCalledOnce()
+    expect(adapter.sessionListening.value).toBe(false)
   })
 
   it('只接受当前配对主机和同一管理代次的产品状态', async () => {

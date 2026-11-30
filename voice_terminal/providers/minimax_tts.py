@@ -5,6 +5,7 @@ from collections import deque
 import json
 import logging
 import tempfile
+import time
 from typing import Any
 
 from ..tts.scheduling import TtsSegmentReceipt
@@ -100,6 +101,7 @@ class MiniMaxTtsSession:
         self._send_lock = asyncio.Lock()
         self._audio_chunks_received = 0
         self._audio_bytes_received = 0
+        self.first_audio_ready_at: float | None = None
         self._last_event: str | None = None
         self._cancel_confirmed = asyncio.Event()
         self._cancel_requested = False
@@ -511,6 +513,10 @@ class MiniMaxTtsSession:
                 if (not self.bidi or self._generation_active) and not self._cancel_requested and not cancel_confirmation and isinstance(data, dict) and isinstance(data.get("audio"), str) and data["audio"]:
                     try:
                         pcm = self._decode_audio(data["audio"])
+                        # Provider readiness precedes local cache work and any
+                        # delayed consumer or playback-permission wait.
+                        if pcm and self.first_audio_ready_at is None:
+                            self.first_audio_ready_at = time.monotonic()
                         self._store_audio(pcm)
                         audio_chunks += 1
                         audio_bytes += len(pcm)
@@ -785,6 +791,7 @@ class MiniMaxTtsSession:
         self._finish_requested = False
         self._audio_chunks_received = 0
         self._audio_bytes_received = 0
+        self.first_audio_ready_at = None
         self._last_event = None
         self._cancel_confirmed.clear()
         self._cancel_requested = False
@@ -1077,6 +1084,15 @@ class MiniMaxTtsClient:
             payload["subtitle_type"] = self.subtitle_type
         return payload
 
+    def detach_session(self, session) -> None:
+        """The retiring output owns cleanup; a new prewarm must never borrow its socket."""
+        session = getattr(session, "provider_session", session)
+        if session is not None and self._prewarm_session is session:
+            self._prewarm_session = None
+            self._prewarm_turn_id = None
+        if session is not None and self._bidi_session is session:
+            self._bidi_session = None
+
     async def prepare_emotion(self, emotion: str | None, *, detach_active: bool = False) -> str:
         """Select a voice setting before a Bidi task starts.
 
@@ -1257,6 +1273,7 @@ class MiniMaxTtsClient:
         if session.generation_active:
             return {"status": "FALLBACK", "reason": "session_busy"}
         session._prewarm_inflight = True
+        session._prewarm_turn_id = turn_id
         session._prewarm_ready.clear()
         try:
             await session.start()
@@ -1336,27 +1353,28 @@ class MiniMaxTtsClient:
         self.last_prewarm_checkout_reason = "hit"
         return True
 
-    async def discard_prewarm(self, turn_id: str | None = None) -> None:
-        """Close an unused warm candidate owned by a cancelled turn."""
-
+    def discard_prewarm(self, turn_id: str | None = None):
+        """Detach an unused candidate now and return its asynchronous cleanup."""
+        candidates = []
         if self.transport == "websocket":
-            if self._prewarm_session is None:
-                return
-            if turn_id is not None and self._prewarm_turn_id != turn_id:
-                return
             session = self._prewarm_session
-            self._prewarm_session = None
-            self._prewarm_turn_id = None
-            if getattr(session, "_prewarmed", False) or getattr(session, "_prewarm_inflight", False):
-                await session.close()
-            return
-        session = self._bidi_session
-        if session is not None and (
-            getattr(session, "_prewarmed", False) or getattr(session, "_prewarm_inflight", False)
-        ):
-            await session.close()
-            if session is self._bidi_session:
+            if session is not None and (turn_id is None or self._prewarm_turn_id == turn_id):
+                self._prewarm_session = None
+                self._prewarm_turn_id = None
+                if session._prewarmed or session._prewarm_inflight:
+                    candidates.append(session)
+        else:
+            session = self._bidi_session
+            if (session is not None and (session._prewarmed or session._prewarm_inflight)
+                    and (turn_id is None or getattr(session, "_prewarm_turn_id", None) in {None, turn_id})):
                 self._bidi_session = None
+                candidates.append(session)
+
+        async def close_candidates():
+            for session in candidates:
+                await session.close()
+
+        return close_candidates()
 
     async def close(self) -> None:
         """Close retained Bidi and unused standard prewarm connections."""

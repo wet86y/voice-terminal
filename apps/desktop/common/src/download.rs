@@ -316,6 +316,21 @@ fn download_github_with_policy(
     )
     .map_err(|error| error.message)
 }
+#[cfg(test)]
+/// download_with_candidates（固定候选下载）：保留调用方核验的镜像顺序，原始来源必须作为最终候选。
+pub fn download_with_candidates(
+    file: &DownloadFile,
+    target: &Path,
+    cancel: Arc<AtomicBool>,
+    callback: &mut dyn FnMut(&str, u64, u64),
+    sources: &[String],
+) -> Result<u64, String> {
+    if sources.last() != Some(&file.url) {
+        return Err("固定下载候选必须保留原站作为最终备用".into());
+    }
+    download_with_sources(file, target, cancel, callback, 0, sources)
+}
+
 fn download_with_sources(
     file: &DownloadFile,
     target: &Path,

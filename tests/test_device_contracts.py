@@ -206,6 +206,7 @@ def test_pcm_stream_rejects_old_lease_and_unreliable_clock():
 
 @pytest.mark.parametrize("field,value", [("device_id", "C"), ("core_session_id", "old"),
                                         ("connection_generation", 2), ("executor_generation", 2),
+                                        ("connection_generation", True), ("executor_generation", True),
                                         ("interaction_generation", 2), ("interaction_generation", True)])
 def test_pcm_stream_rejects_other_device_core_or_generation(field, value):
     registry = DeviceRegistry()
@@ -214,6 +215,8 @@ def test_pcm_stream_rejects_other_device_core_or_generation(field, value):
     assert registry.commit_switch(lease)
     stream = PcmInputStream(stream_id="s", core_session_id="core", lease=lease,
                             registry=registry, map_device_time=float)
+    frame = replace(_frame("s", 0, 0, 320, 0, b"\0\0" * 320), **{field: value})
+    assert not stream.matches_current_lease(frame)
     with pytest.raises(MediaProtocolError, match="代次不匹配"):
-        stream.accept(replace(_frame("s", 0, 0, 320, 0, b"\0\0" * 320), **{field: value}))
+        stream.accept(frame)
     assert stream.closed

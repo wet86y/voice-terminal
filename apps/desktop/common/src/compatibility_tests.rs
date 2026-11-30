@@ -82,6 +82,26 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn retired_tts_handoff_never_restarts_removed_components_or_erases_other_repairs() {
+    let fixture = Fixture::new();
+    let path = fixture.context.data.join("state/component-maintenance.json");
+    let record = json!({"schema":1,"workspace_id":fixture.context.workspace_id,"build":"first",
+        "operation":"integrity","issues":[
+            {"resource_id":"tts-voxcpm1","reason":"retired record","content_failure":false,"dispatched":false},
+            {"resource_id":"fsmn-vad","reason":"current repair","content_failure":true,"dispatched":false}],
+        "migrations":[{"resource_id":"tts-audiocpp-runtime","dispatched":false},
+            {"resource_id":"campplus-zh-cn-common","dispatched":false}]});
+    atomic_json(&path, &record).unwrap();
+    let before = fs::read(&path).unwrap();
+    let requests = crate::component_maintenance::pending_requests(&fixture.context).unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["resource_id"], "fsmn-vad");
+    assert_eq!(requests[1]["resource_id"], "campplus-zh-cn-common");
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(crate::component_maintenance::load(&fixture.context).unwrap().unwrap(), record);
+}
+
+#[test]
 fn device_runtime_v2_migration_archives_the_original_and_requires_remote_repairing() {
     let fixture = Fixture::new();
     let path = fixture.context.data.join("config/device-runtime.json");

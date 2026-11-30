@@ -6,6 +6,8 @@ import threading
 import time
 from typing import Any
 
+from .reference import RenderReference
+
 logger = logging.getLogger(__name__)
 
 
@@ -33,6 +35,7 @@ class AudioPreprocessor:
         enable_ns: bool = True,
         enable_agc: bool = False,
         vad_aggressiveness: int = 2,
+        timed_reference: bool = False,
     ) -> None:
         if vad_aggressiveness < 0 or vad_aggressiveness > 3:
             raise ValueError("vad_aggressiveness must be between 0 and 3")
@@ -50,6 +53,8 @@ class AudioPreprocessor:
         self._input_remainder = bytearray()
         self._reverse_remainder = bytearray()
         self._reverse_format = (0, reverse_sample_rate)  # 反向流的代次与来源采样率。
+        self._rendered = RenderReference(reverse_sample_rate, channels) if timed_reference else None
+        self._frame_has_reference = False
         self._reverse_queue: queue.Queue[tuple[tuple[int, int], bytes] | None] | None = None
         self._reverse_thread: threading.Thread | None = None
         self._reverse_stop = threading.Event()
@@ -91,13 +96,12 @@ class AudioPreprocessor:
             # speech candidate; this detector is the independent protection
             # gate used while the assistant is playing.
             self._near_end_vad = webrtcvad.Vad(self.vad_aggressiveness)
-            self._reverse_queue = queue.Queue(maxsize=128)
-            self._reverse_thread = threading.Thread(
-                target=self._reverse_loop,
-                name="audio-aec-reverse",
-                daemon=True,
-            )
-            self._reverse_thread.start()
+            if self._rendered is None:
+                self._reverse_queue = queue.Queue(maxsize=128)
+                self._reverse_thread = threading.Thread(
+                    target=self._reverse_loop, name="audio-aec-reverse", daemon=True,
+                )
+                self._reverse_thread.start()
             self.status = "READY" if initial else "RECOVERED"
             self.error = None
             logger.info(
@@ -126,7 +130,7 @@ class AudioPreprocessor:
 
     @property
     def protected_interruption_available(self) -> bool:
-        if not self.available or self._reverse_thread is None:
+        if not self.available or (self._rendered is None and self._reverse_thread is None):
             return False
         # A healthy processor without a current player reference must not be
         # advertised as protected.  The callback may stop while the native
@@ -138,7 +142,14 @@ class AudioPreprocessor:
         if time.monotonic() - self._last_reverse_at > 0.5:
             self._degrade(RuntimeError("AEC reverse reference stream stalled"))
             return False
-        return True
+        return self._rendered is None or self._frame_has_reference
+
+    @property
+    def reference_window_missing(self) -> bool:
+        # A healthy output may just have started, or this ADC block may
+        # precede its first DAC sample. Rebuilding the AEC cannot supply it.
+        return (self._rendered is not None and self.available and self._last_reverse_at is not None
+                and not self._frame_has_reference)
 
     def _configure_format(self) -> None:
         if self._processor is None:
@@ -166,6 +177,12 @@ class AudioPreprocessor:
                 reverse(self.sample_rate, self.channels)
             except TypeError:
                 pass
+
+    def push_rendered(self, pcm: bytes, dac_at: float) -> None:
+        rendered = self._rendered
+        if rendered is not None and self.available and pcm:
+            rendered.submit(pcm, dac_at)
+            self._last_reverse_at = time.monotonic()
 
     def push_reverse(self, pcm: bytes) -> None:
         """Queue the player reference without doing DSP in PortAudio's callback."""
@@ -206,6 +223,9 @@ class AudioPreprocessor:
                 return
             self.reverse_sample_rate = rate
             self._reverse_format = (self._reverse_format[0] + 1, rate)
+            if self._rendered is not None:
+                self._rendered = RenderReference(rate, self.channels)
+                self._frame_has_reference = False
             self._reverse_remainder.clear()
             self._last_reverse_at = None
             if self._reverse_queue is not None:
@@ -260,11 +280,18 @@ class AudioPreprocessor:
             return pcm + b"\x00" * (expected_bytes - len(pcm))
         return pcm[:expected_bytes]
 
-    def process(self, pcm: bytes) -> bytes:
-        if not pcm or not self.available:
+    def process(self, pcm: bytes, *, adc_at: float | None = None) -> bytes:
+        if not pcm:
             return pcm
         with self._processor_lock:
+            if not self.available:
+                return pcm
             frame_bytes = max(2, self.sample_rate // 100 * self.channels * 2)
+            reference = None
+            if self._rendered is not None:
+                if adc_at is not None:
+                    reference = self._rendered.read(adc_at, len(pcm) // (2 * self.channels), self.sample_rate)
+                self._frame_has_reference = reference is not None
             input_before = bytes(self._input_remainder)
             self._input_remainder.extend(pcm)
             output_frames: list[bytes] = []
@@ -272,6 +299,9 @@ class AudioPreprocessor:
             while len(self._input_remainder) >= frame_bytes:
                 frame = bytes(self._input_remainder[:frame_bytes])
                 del self._input_remainder[:frame_bytes]
+                if reference is not None:
+                    offset = len(output_frames) * frame_bytes
+                    self._process_reverse_frames(reference[offset:offset + frame_bytes])
                 processed: bytes | None = None
                 for name in ("process_stream", "process"):
                     method = getattr(self._processor, name, None)
@@ -312,6 +342,8 @@ class AudioPreprocessor:
                 tail = bytes(self._input_remainder)
                 self._input_remainder.clear()
                 padded = tail + b"\x00" * (frame_bytes - len(tail))
+                if reference is not None:
+                    self._process_reverse_frames(reference[-len(tail):].ljust(frame_bytes, b"\x00"))
                 processed_tail: bytes | None = None
                 for name in ("process_stream", "process"):
                     method = getattr(self._processor, name, None)
@@ -338,7 +370,9 @@ class AudioPreprocessor:
                 # padded frame is the exact stream presented to the native
                 # processor; use it for the activity decision and trim only
                 # the returned PCM exposed to the caller.
-                frame_voice = self._update_near_end_voice(padded)
+                frame_voice = self._update_near_end_voice(self._fit_frame(
+                    processed_tail if processed_tail is not None else padded, frame_bytes,
+                ))
                 if frame_voice is not None:
                     voice_in_call = bool(voice_in_call) or frame_voice
             # Capture callbacks normally contain two 10 ms frames.  Keep an
@@ -366,21 +400,23 @@ class AudioPreprocessor:
             return None
 
     def reset(self) -> None:
-        self._input_remainder.clear()
-        self._reverse_remainder.clear()
-        self.last_voice_activity = None
-        self._last_reverse_at = None
-        if self._reverse_queue is not None:
-            while True:
-                try:
-                    self._reverse_queue.get_nowait()
-                except queue.Empty:
-                    break
-        if self._processor is not None:
-            with self._processor_lock:
-                method = getattr(self._processor, "reset", None)
-                if method is not None:
-                    method()
+        with self._processor_lock:
+            if self._rendered is not None:
+                self._rendered = RenderReference(self.reverse_sample_rate, self.channels)
+                self._frame_has_reference = False
+            self._input_remainder.clear()
+            self._reverse_remainder.clear()
+            self.last_voice_activity = None
+            self._last_reverse_at = None
+            if self._reverse_queue is not None:
+                while True:
+                    try:
+                        self._reverse_queue.get_nowait()
+                    except queue.Empty:
+                        break
+            method = getattr(self._processor, "reset", None)
+            if method is not None:
+                method()
 
     def recover(self) -> bool:
         """Rebuild a degraded processor and wait for a new reverse reference.
@@ -413,6 +449,12 @@ class AudioPreprocessor:
         return ok
 
     def close(self) -> None:
+        if self._rendered is not None:
+            with self._processor_lock:
+                self.status = "STOPPED"
+                self._rendered = RenderReference(self.reverse_sample_rate, self.channels)
+                self._frame_has_reference = False
+                self._last_reverse_at = None
         self._reverse_stop.set()
         if self._reverse_queue is not None:
             try:

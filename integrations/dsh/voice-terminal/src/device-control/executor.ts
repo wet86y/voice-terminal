@@ -33,7 +33,7 @@ export interface DeviceActionApproval {
 
 /** DeviceActionError（设备动作错误）：区分未执行拒绝与执行后未知。 */
 export class DeviceActionError extends Error {
-  constructor(readonly code: string, message: string) { super(message); this.name = 'DeviceActionError' }
+  constructor(readonly code: string, message: string, readonly task?: { device_id: string; task_id: string }) { super(message); this.name = 'DeviceActionError' }
 }
 
 const WINDOW_ACTIONS = new Set<WindowActionName>(['click', 'type', 'scroll', 'key', 'move', 'window_control', 'invoke', 'multi_action'])
@@ -73,9 +73,9 @@ function copyAction(action: WindowAction): WindowAction {
 /** DeviceActionExecutor（设备动作执行器）：失败时绝不自动重发。 */
 export class DeviceActionExecutor {
   constructor(private readonly observations: ObservationStore, private readonly backend: DeviceActionBackend,
-    private readonly approval: DeviceActionApproval) {}
+    private readonly approval?: DeviceActionApproval) {}
 
-  async execute(input: WindowAction, signal: AbortSignal): Promise<unknown> {
+  prepare(input: WindowAction, signal: AbortSignal): { action: WindowAction; record: ObservationRecord } {
     const action = copyAction(input)
     if (signal.aborted) throw new DeviceActionError('CANCELLED', '设备动作已取消。')
     const record = this.observations.get(action.basedOn)
@@ -85,8 +85,22 @@ export class DeviceActionExecutor {
     if (!sameTarget(this.backend.currentTarget(record.target.deviceId), record.target)) {
       throw new DeviceActionError('STALE_DEVICE', '设备连接或执行器已变化。')
     }
-    if (!await this.approval.approve(action, record, signal)) throw new DeviceActionError('DENIED', '设备动作未获授权。')
+    return { action, record }
+  }
+
+  async execute(input: WindowAction, signal: AbortSignal): Promise<unknown> {
+    const prepared = this.prepare(input, signal)
+    if (!await this.approval?.approve(prepared.action, prepared.record, signal)) {
+      throw new DeviceActionError('DENIED', '设备动作未获授权。')
+    }
+    return this.executeApproved(prepared, signal)
+  }
+
+  async executeApproved({ action, record }: ReturnType<DeviceActionExecutor['prepare']>, signal: AbortSignal): Promise<unknown> {
     if (signal.aborted) throw new DeviceActionError('CANCELLED', '设备动作已取消。')
+    if (this.observations.get(action.basedOn) !== record) {
+      throw new DeviceActionError('UNKNOWN_OBSERVATION', '观察不存在或已经过期。')
+    }
     // 审批结束后只观察一次，确认执行时的窗口身份及所需内容。
     const fresh = await this.backend.observe(record, signal)
     const target = this.backend.currentTarget(record.target.deviceId)
@@ -99,7 +113,8 @@ export class DeviceActionExecutor {
     } catch (error) {
       if (error instanceof DeviceActionError && error.code !== 'OUTCOME_UNKNOWN') throw error
       throw new DeviceActionError('OUTCOME_UNKNOWN',
-        `设备动作结果未知，请用 device_task_query（原任务查询）查询设备 ${action.deviceId} 的原任务 ${action.requestId}，不要重放。`)
+        `设备动作结果未知，请用 device_task_query（原任务查询）查询设备 ${action.deviceId} 的原任务 ${action.requestId}，不要重放。`,
+        { device_id: action.deviceId, task_id: action.requestId })
     }
   }
 }

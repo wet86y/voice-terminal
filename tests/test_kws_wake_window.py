@@ -1,8 +1,7 @@
 """Reproduction of the KWS wake-window defect.
 
-These are *characterization* tests for the behaviour diagnosed in
-``docs/testing/known-issues.md``.  They pin down, with the
-real controller code, why a user who repeats the wake word hears nothing:
+These characterization tests use the real controller to explain why a user
+who repeats the wake word hears nothing:
 
 1. while the microphone belongs to ASR (the "continuous conversation" window
    that follows every answer), no captured frame is handed to the keyword
@@ -28,6 +27,7 @@ from voice_terminal.controller.episode_controller import EpisodeController
 from voice_terminal.controller.realtime_controller import RealtimeController
 from voice_terminal.controller.turn_workspace import AudioFrame, TurnWorkspace
 from voice_terminal.kws.keywords import strip_wake_prefix
+from voice_terminal.vad.barge_in import BargeInGate
 
 class _RecordingKws:
     running = True
@@ -67,6 +67,7 @@ def _frame_controller(owner: str) -> RealtimeController:
     controller.wake_preroll_ms = 0
     controller.kws = _RecordingKws()
     controller.vad = _Vad()
+    controller.barge_in_gate = BargeInGate()
     controller.state = SimpleNamespace(input_owner=owner, listening=True)
     controller.workspace = None
     controller._last_frame = None

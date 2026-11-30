@@ -55,13 +55,17 @@ async function withBlockedStore(work) {
 test('preserves project history, keeps native tasks separate, and delivers to the current voice mainline', async () => {
   const calls = []
   const originalFetch = globalThis.fetch
+  const notices = []
   globalThis.fetch = async (url, options) => {
     calls.push({ url, body: JSON.parse(options.body) })
     return { ok: true, json: async () => ({ result: 'accepted', dsh_session_id: 'voice-shadow-current' }) }
   }
   let service
   try {
-    service = new TaskService()
+    service = new TaskService(async taskId => {
+      notices.push({ taskId, saved: JSON.parse(readFileSync(store, 'utf8')).tasks.some(task => task.task_id === taskId) })
+      throw new Error('Voice 暂时离线')
+    })
     assert.equal(service.list().find(row => row.task_id === 'schedule-old').status, 'archived')
     assert.equal(service.list().some(row => row.task_id === 'native-task'), false)
     assert.equal(service.reference('schedule-old').reference, '已有上下文')
@@ -89,6 +93,7 @@ test('preserves project history, keeps native tasks separate, and delivers to th
       cron: { expression: '0 9 * * 1-5', timeZone: 'Asia/Hong_Kong' } }), /exactly expression and time_zone/u,
     'Cron（定时表达式）应拒绝与官方接口不兼容的字段名')
     assert.equal(daily.creation_source, 'manual')
+    assert.deepEqual(notices, [created, weekly, cron].map(task => ({ taskId: task.task_id, saved: true })))
     assert.equal(daily.has_reference, false)
     await new Promise(resolve => setTimeout(resolve, 1300))
     assert.equal(calls.length, 1)

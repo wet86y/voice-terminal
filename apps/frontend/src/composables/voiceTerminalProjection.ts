@@ -194,8 +194,9 @@ export function readShadowProduct(value: unknown): ShadowProductSnapshot | null 
     summary: value.summary.slice(0, 400),
     timeline,
     context: readTelemetry(value.context, ['used_tokens', 'limit_tokens', 'usage_percent']),
-    provider: readTelemetry(value.provider, ['input_tokens', 'cached_tokens', 'cache_hit_ratio']),
+    provider: readTelemetry(value.provider, ['input_tokens', 'cached_tokens', 'cache_hit_ratio', 'output_tokens']),
   }
+  if (isRecord(value.provider) && value.provider.usage_scope === 'session') result.provider!.usage_scope = 'session'
   if (value.backend === 'native' || value.backend === 'dsh') result.backend = value.backend
   if (value.model_management === 'voice_terminal' || value.model_management === 'dsh_harness') {
     result.model_management = value.model_management

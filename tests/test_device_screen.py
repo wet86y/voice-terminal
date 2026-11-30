@@ -22,7 +22,7 @@ class LocalScreen:
         self.release = asyncio.Event()
         self.release.set()
 
-    def invalidate(self, **kwargs):
+    def reset_route(self, **kwargs):
         self.invalidations.append(kwargs)
 
     async def grab(self, *, source, scope, binary=False):
@@ -195,3 +195,58 @@ def test_switch_during_capture_invalidates_old_result():
             await pending
         assert local.invalidations[-1] == {"source": "llm", "scope": "session"}
     asyncio.run(run())
+
+def test_cursor_detail_keeps_original_global_and_local_bytes():
+    from voice_terminal.devices.screen import _capture_packet
+    full, detail = _images()
+    facts = dict(monitor_width=1280, monitor_height=720, center_x=930, center_y=650,
+                 center_source="cursor", executable="fixture.exe", crop_left=320, crop_top=80,
+                 crop_width=960, crop_height=640, global_bytes=len(full))
+    packet = _capture_packet("fixture", ScreenCaptureConfig(), facts, full + detail)
+    assert packet["center_point"] == (930, 650) and packet["cursor_in_monitor"] and packet["cursor_visible"]
+    assert [(i["role"], i["data"]) for i in packet["attachments"]] == [("global", full), ("local", detail)]
+
+
+def test_codec_preparation_is_shared_and_does_not_wait_for_or_capture_a_screen(monkeypatch):
+    import threading
+    from voice_terminal.devices import screen
+
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def slow_prepare():
+        calls.append("prepare")
+        entered.set()
+        assert release.wait(5), "测试须能在编码器仍准备时继续推进事件循环"
+
+    monkeypatch.setattr(screen, "prepare_screen_codecs", slow_prepare)
+
+    async def run():
+        local = LocalScreen()
+        router = ScreenCaptureRouter(local, DeviceRegistry())
+        router.prepare_codecs()
+        original = router._codec_preparation
+        router.prepare_codecs()
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            assert calls == ["prepare"] and not original.done()
+            assert local.calls == [] and not router._targets
+        finally:
+            release.set()
+            await original
+        router.prepare_codecs()
+        assert router._codec_preparation is original
+        assert local.calls == [] and calls == ["prepare"]
+
+    asyncio.run(run())
+
+
+def test_prepared_codecs_keep_the_existing_real_dual_image_contract():
+    from voice_terminal.devices.screen import prepare_screen_codecs, _capture_packet
+    prepare_screen_codecs()
+    full, detail = _images()
+    facts = dict(monitor_width=1280, monitor_height=720, center_x=640, center_y=360,
+                 center_source="cursor", executable="fixture.exe", crop_left=160, crop_top=40,
+                 crop_width=960, crop_height=640, global_bytes=len(full))
+    packet = _capture_packet("prepared", ScreenCaptureConfig(), facts, full + detail)
+    assert [item["data"] for item in packet["attachments"]] == [full, detail]

@@ -10,6 +10,7 @@ the internal Agent/Shadow trace.
 from __future__ import annotations
 
 from ..screen_capture import ScreenCaptureConfig
+from ..screen_observation.settings import ScreenObservationConfig
 from ..tts.settings import DEFAULT_LOCAL_MODEL, ANIFLIVE_OPTION_DEFAULTS, migrate_choice, valid_local_model, validate_options
 from ..audio_enhancements import AudioEnhancements
 
@@ -28,7 +29,7 @@ from typing import TYPE_CHECKING, Any, Mapping
 from uuid import uuid4
 
 from ..speaker.settings import TUNING_DEFAULTS, validate_controls, validate_tuning
-from ..config import AppConfig, COMPUTE_DEVICE_MODES, COMPUTE_MODEL_IDS, ComputeConfig, resolve_tts_sample_rate, validate_tts_inference_steps
+from ..config import AppConfig, COMPUTE_DEVICE_MODES, COMPUTE_MODEL_IDS, ComputeConfig, resolve_tts_sample_rate
 from ..custom_instructions import validate_entries
 from ..asr.hotwords import DEFAULT_HOTWORDS, validate_hotwords
 from ..quiet_hours import QuietHoursConfig
@@ -101,6 +102,7 @@ def _default_settings(config: AppConfig) -> dict[str, Any]:
         "inference": {"backend": "deepseek"},  # 旧设置默认保持 DeepSeek（深度求索）。
         "audio_enhancements": config.audio_enhancements.snapshot(),
         "screen_capture": config.screen_capture.snapshot(),
+        "screen_observation": vars(config.screen_observation),
         "quiet_hours": config.quiet_hours.snapshot(),
         "wake": {
             "enabled": bool(config.wake.enabled),
@@ -233,6 +235,10 @@ def _merge_settings(defaults: dict[str, Any], value: Any, *,
     except (ValueError, TypeError):
         result["screen_capture"] = defaults["screen_capture"]
     result["schema_version"] = PRODUCT_SETTINGS_SCHEMA_VERSION
+    try:
+        result["screen_observation"] = vars(ScreenObservationConfig(**value.get("screen_observation", defaults["screen_observation"])))
+    except (ValueError, TypeError):
+        result["screen_observation"] = defaults["screen_observation"]
     from ..audio_enhancements import AudioEnhancements
     try:
         result["audio_enhancements"] = AudioEnhancements.from_mapping(
@@ -365,7 +371,7 @@ def _settings_validation_warning(value: Mapping[str, Any]) -> str | None:
         ("silence", ("seconds",)),
         ("shadow", ("experimental_context_gate_enabled",)),
         ("approvals", ("voice_confirmation_enabled", "continuous_enabled")),
-        ("tts", ("backend", "local_model", "online_model", "online_voice_id", "local_optimization", "acoustic_continuation", "speech_control_enabled", "inference_steps_by_model", "active_voice_by_model")),
+        ("tts", ("backend", "local_model", "online_model", "online_voice_id", "local_optimization", "acoustic_continuation", "speech_control_enabled", "active_voice_by_model")),
         ("speaker", ("mode", "confirm_threshold", "continuity_threshold", "continuity_relaxation", "intra_turn_relaxation", "owner_only_barge_in")),
     ):
         section = value.get(section_name)
@@ -402,11 +408,6 @@ def _settings_validation_warning(value: Mapping[str, Any]) -> str | None:
                 invalid = invalid or not isinstance(candidate, str) or candidate not in PRODUCT_MINIMAX_TTS_MODELS
             elif section_name == "tts" and field == "online_voice_id":
                 invalid = invalid or not isinstance(candidate, str) or not candidate.strip()
-            elif section_name == "tts" and field == "inference_steps_by_model":
-                try:
-                    validate_tts_inference_steps(candidate)
-                except ValueError:
-                    invalid = True
             elif section_name == "silence" and field == "seconds":
                 invalid = invalid or type(candidate) is not int or not MIN_SILENCE_SECONDS <= candidate <= MAX_SILENCE_SECONDS
             elif section_name == "shadow" and field == "experimental_context_gate_enabled":
@@ -623,7 +624,7 @@ def apply_settings_to_config(config: AppConfig, settings: Mapping[str, Any]) -> 
     quiet = QuietHoursConfig(**dict(settings.get("quiet_hours", config.quiet_hours.snapshot())))
     if quiet.enabled and not next_wake.enabled:
         raise ProductSettingsError("被动静默要求开启 KWS（关键词唤醒）。")
-    return replace(config, screen_capture=ScreenCaptureConfig(**settings.get("screen_capture", config.screen_capture.snapshot())), quiet_hours=quiet, wake=next_wake, agent=next_agent, shadow_agent=next_shadow,
+    return replace(config, screen_observation=ScreenObservationConfig(**settings.get("screen_observation", vars(config.screen_observation))), screen_capture=ScreenCaptureConfig(**settings.get("screen_capture", config.screen_capture.snapshot())), quiet_hours=quiet, wake=next_wake, agent=next_agent, shadow_agent=next_shadow,
                    speaker=next_speaker, tts=next_tts, compute=next_compute,
                    audio_enhancements=AudioEnhancements.from_mapping(
                        settings.get("audio_enhancements", config.audio_enhancements.snapshot())))
@@ -1177,6 +1178,25 @@ class ProductSettingsStore:
         return value
 
     @_settings_locked
+    def save_screen_observation(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """观察存储参数与授权开关共用原子持久化边界；部分更新保留其余配置。"""
+        fields = {"enabled", "memory_window_seconds", "memory_limit_mib", "archive_limit_mib"}
+        if not payload or set(payload) - fields:
+            raise ProductSettingsError("持续观察设置包含未知字段或为空")
+        try:
+            value = vars(ScreenObservationConfig(**{**self._settings.get("screen_observation", {}), **dict(payload)}))
+        except (ValueError, TypeError) as error:
+            raise ProductSettingsError(str(error)) from error
+        previous = self._settings
+        self._settings = {**previous, "screen_observation": value, "schema_version": PRODUCT_SETTINGS_SCHEMA_VERSION}
+        try:
+            self._save_settings()
+        except BaseException:
+            self._settings = previous
+            raise
+        return value
+
+    @_settings_locked
     def save_approvals(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """save_approvals（保存审批确认偏好）：不保存已授予的连续授权。"""
         fields = {"voice_confirmation_enabled", "continuous_enabled"}
@@ -1638,6 +1658,8 @@ class ShadowProductProjection:
                 "input_tokens": runtime.get("provider_input_tokens"),
                 "cached_tokens": runtime.get("provider_cached_tokens"),
                 "cache_hit_ratio": runtime.get("provider_cache_hit_ratio"),
+                "output_tokens": runtime.get("provider_output_tokens"),
+                "usage_scope": runtime.get("provider_usage_scope"),
             }
             provider = {key: value for key, value in provider_values.items() if value is not None}
         return {

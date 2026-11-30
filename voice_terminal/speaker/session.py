@@ -9,14 +9,12 @@ from uuid import uuid4
 
 import numpy as np
 
-from .engine import WeSpeakerOnnxEngine
+from .engine import cosine_similarity as cosine
 from .contracts import SpeakerState
 from .settings import TUNING_DEFAULTS
 from .turn_admission import TurnAdmission
 from .continuity import OwnerContinuity
 from .audit import audit, parameter_snapshot, parameter_effects, transcript_audit
-
-cosine = WeSpeakerOnnxEngine.similarity
 
 
 def unit(vector) -> tuple[float, ...]:

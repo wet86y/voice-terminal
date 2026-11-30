@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 logger = logging.getLogger(__name__)
 
@@ -13,12 +13,19 @@ class VadError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class VadBoundary:
+    kind: Literal["start", "end"]
+    sample: int
+
+
+@dataclass(frozen=True)
 class VadActivity:
     is_speech: bool
     speech_started: bool
     speech_ended: bool
     speech_end_sample: int | None = None
     speech_start_sample: int | None = None
+    boundaries: tuple[VadBoundary, ...] = ()
 
 
 class FsmnVadDetector:
@@ -135,32 +142,27 @@ class FsmnVadDetector:
             raise VadError(f"FSMN-VAD 推理失败：{exc}") from exc
 
         segments = self._segments(result)
-        has_open_segment = any(
-            isinstance(segment, (list, tuple))
-            and len(segment) >= 2
-            and segment[1] in (-1, None)
-            for segment in segments
-        )
-        has_closed_segment = any(
-            isinstance(segment, (list, tuple))
-            and len(segment) >= 2
-            and segment[1] not in (-1, None)
-            for segment in segments
-        )
-        was_active = self._active
         # In FunASR streaming mode an empty ``value`` means "no new VAD
-        # event".  It must not clear the active speech state.  A start event
-        # opens the segment; an end event or explicit finalization closes it.
-        speech_started = (has_open_segment or has_closed_segment) and not was_active
-        speech_ended = (
-            (has_closed_segment or is_final)
-            and not has_open_segment
-            and (was_active or has_closed_segment)
-        )
-        if has_open_segment and not has_closed_segment:
-            self._active = True
-        elif has_closed_segment or is_final:
+        # event".  A single result can close one segment and open another;
+        # preserve that order instead of letting any close clear the final
+        # active state.  A close-only event never invents a speech onset.
+        boundaries: list[VadBoundary] = []
+        sample_rate = getattr(self, "sample_rate", 16000)
+        for segment in segments:
+            if not isinstance(segment, (list, tuple)) or len(segment) < 2:
+                continue
+            start, end = segment[:2]
+            if isinstance(start, (int, float)) and start >= 0 and not self._active:
+                boundaries.append(VadBoundary("start", int(start * sample_rate / 1000)))
+                self._active = True
+            if isinstance(end, (int, float)) and end >= 0:
+                boundaries.append(VadBoundary("end", int(end * sample_rate / 1000)))
+                self._active = False
+        if is_final and self._active:
+            boundaries.append(VadBoundary("end", self._samples))
             self._active = False
+        speech_started = any(boundary.kind == "start" for boundary in boundaries)
+        speech_ended = any(boundary.kind == "end" for boundary in boundaries)
         open_segment = self._active
         if self._feed_count == 1 or self._feed_count % 50 == 0 or segments or speech_started or speech_ended or is_final:
             logger.info(
@@ -172,7 +174,7 @@ class FsmnVadDetector:
                 is_final,
                 segments,
                 open_segment,
-                has_closed_segment,
+                speech_ended,
                 speech_started,
                 speech_ended,
                 sorted(self._cache.keys()),
@@ -181,8 +183,7 @@ class FsmnVadDetector:
             is_speech=open_segment,
             speech_started=speech_started,
             speech_ended=speech_ended,
-            speech_end_sample=max((int(s[1] * getattr(self, "sample_rate", 16000) / 1000) for s in segments
-                                   if isinstance(s, (list, tuple)) and len(s) >= 2 and isinstance(s[1], (int, float)) and s[1] >= 0), default=None),
-            speech_start_sample=min((int(s[0] * getattr(self, "sample_rate", 16000) / 1000) for s in segments
-                                     if isinstance(s, (list, tuple)) and len(s) >= 2 and isinstance(s[0], (int, float)) and s[0] >= 0), default=None),
+            speech_end_sample=max((boundary.sample for boundary in boundaries if boundary.kind == "end"), default=None),
+            speech_start_sample=min((boundary.sample for boundary in boundaries if boundary.kind == "start"), default=None),
+            boundaries=tuple(boundaries),
         )

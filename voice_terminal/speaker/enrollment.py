@@ -25,7 +25,7 @@ try:
 except ImportError:  # pragma: no cover
     np = None  # type: ignore[assignment]
 
-from .engine import WeSpeakerOnnxEngine
+from .engine import cosine_similarity
 from .registry import (
     ENROLLMENT_MIN_SEGMENT_SPEECH_MS,
     ENROLLMENT_MIN_SPEECH_RATIO,
@@ -83,7 +83,7 @@ def pairwise_similarity(embeddings: Sequence[Sequence[float]]) -> dict[str, Any]
             if j < i:
                 row.append(matrix[j][i])
                 continue
-            score = WeSpeakerOnnxEngine.similarity(
+            score = cosine_similarity(
                 tuple(float(x) for x in embeddings[i]),
                 tuple(float(x) for x in embeddings[j]),
             )

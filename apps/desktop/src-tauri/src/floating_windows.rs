@@ -1,8 +1,9 @@
 //! 悬浮窗原生控制器：正式窗口与独立测试台共用定位、动画与展示状态。
 use crate::floating_geometry::{
-    Bounds, Dock, Placement, Point, WorkArea, DISPLAY_HEIGHT, DISPLAY_WIDTH, ORB_HEIGHT, ORB_WIDTH,
+    Bounds, Contour, DisplaySurface, Dock, Placement, Point, WorkArea, APPROVAL_HEIGHT,
+    DISPLAY_HEIGHT, DISPLAY_WIDTH, NOTICE_HEIGHT, ORB_HEIGHT, ORB_WIDTH,
 };
-use crate::floating_motion::{window_bounds, DisplayClip, Motion, WindowMotion};
+use crate::floating_motion::{window_bounds, Motion, WindowClip, WindowMotion};
 use crate::{agent_debug, floating_double_click_ms, set_floating_menu_checked, Desktop};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -20,6 +21,7 @@ pub const PRODUCT_DISPLAY: &str = "floating-display"; // PRODUCT_DISPLAY（正�
 const PRODUCT_EVENT: &str = "voice-terminal:floating-layout"; // PRODUCT_EVENT（正式悬浮布局快照）。
 const MODE_EVENT: &str = "voice-terminal:floating-mode"; // MODE_EVENT（正式窗口模式）。
 const RESULT_EVENT: &str = "voice-terminal:floating-display-result"; // RESULT_EVENT（正式展示回执）。
+const APPROVAL_EVENT: &str = "voice-terminal:floating-approval";
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -49,6 +51,66 @@ pub enum DisplayStatus {
     Cleared,
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ApprovalDecision {
+    AllowedOnce,
+    AllowedUntilSilence,
+    Rejected,
+}
+
+#[derive(Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ApprovalPrompt {
+    approval_id: String,
+    run_seq: u64,
+    text: String,
+}
+
+#[derive(Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct SystemMessage {
+    id: u64,
+    text: String,
+    fading: bool,
+}
+
+#[derive(Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Notifications {
+    approvals: Vec<ApprovalPrompt>,
+    busy: bool,
+    continuous: bool,
+    error: Option<ApprovalPrompt>,
+    message: Option<SystemMessage>,
+}
+
+impl Notifications {
+    fn height(&self) -> f64 {
+        (if self.approvals.is_empty() { 0. } else { APPROVAL_HEIGHT })
+            + if self.message.is_some() { NOTICE_HEIGHT } else { 0. }
+    }
+
+    fn valid(&self) -> bool {
+        self.approvals.len() <= 8
+            && self.approvals.iter().all(|item| {
+                !item.approval_id.is_empty() && item.approval_id.chars().count() <= 160
+                    && item.text.chars().count() <= 12_000
+            })
+            && self.error.as_ref().is_none_or(|error| error.text.chars().count() <= 1000
+                && self.approvals.iter().any(|item| item.approval_id == error.approval_id && item.run_seq == error.run_seq))
+            && self.message.as_ref().is_none_or(|message| {
+                !message.text.trim().is_empty() && message.text.chars().count() <= 500
+            })
+    }
+
+    fn can_decide(&self, approval_id: &str, run_seq: u64, decision: ApprovalDecision) -> bool {
+        !self.busy
+            && (decision != ApprovalDecision::AllowedUntilSilence || self.continuous)
+            && self.approvals.iter().any(|item| item.approval_id == approval_id && item.run_seq == run_seq)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
@@ -56,6 +118,16 @@ pub enum Action {
     Snapshot,
     ModeStatus,
     InvalidateDisplay,
+    SetNotifications {
+        generation: u64,
+        notifications: Notifications,
+    },
+    DecideApproval {
+        generation: u64,
+        approval_id: String,
+        run_seq: u64,
+        decision: ApprovalDecision,
+    },
     Submit {
         generation: u64,              // generation（正式浮窗模式代次）。
         delivery: u64,                // delivery（语音投递序号）。
@@ -63,6 +135,10 @@ pub enum Action {
         duration_seconds: Option<u8>, // duration_seconds（展示时长）。
     },
     Ready,
+    CaptionPresence {
+        generation: u64,
+        shown: bool,
+    },
     Mode {
         enabled: bool,
     },
@@ -81,8 +157,9 @@ pub enum Action {
     Return,
     Toggle,
     Drag {
-        x: f64, // x（窗口内按下横坐标，逻辑像素）。
-        y: f64, // y（窗口内按下纵坐标，逻辑像素）。
+        x: f64,                // x（窗口内按下横坐标，逻辑像素）。
+        y: f64,                // y（窗口内按下纵坐标，逻辑像素）。
+        center: Option<Point>, // 正在贴边时接续已绘制的球心。
     },
     Hover {
         id: u64,
@@ -97,19 +174,24 @@ pub enum Action {
 
 #[derive(Default)]
 struct Session {
-    revision: u64,                   // revision（快照递增序号）。
-    active: bool,                    // active（已进入悬浮测试模式）。
-    hide_console: bool,              // hide_console（窗口就绪后隐藏测试台）。
-    mode_generation: u64,            // mode_generation（窗口模式代次）。
-    presented: bool,                 // presented（悬浮球已实际显示）。
-    display_ready: bool,             // display_ready（图文页面已订阅）。
-    visible_delivery: Option<u64>,   // visible_delivery（已显示卡片的语音投递序号）。
-    last_delivery: u64,              // last_delivery（本代次最新受理投递序号）。
-    orb_ready: bool,                 // orb_ready（悬浮球已订阅状态）。
-    place: Option<Placement>,        // place（当前吸附边与物理位置）。
-    drag: Option<u64>,               // drag（当前拖动代次）。
-    voice: VoiceState,               // voice（模拟语音状态）。
-    caption: String,                 // caption（模拟识别或播报字幕）。
+    revision: u64,                 // revision（快照递增序号）。
+    active: bool,                  // active（已进入悬浮测试模式）。
+    hide_console: bool,            // hide_console（窗口就绪后隐藏测试台）。
+    mode_generation: u64,          // mode_generation（窗口模式代次）。
+    presented: bool,               // presented（悬浮球已实际显示）。
+    display_ready: bool,           // display_ready（图文页面已订阅）。
+    visible_delivery: Option<u64>, // visible_delivery（已显示卡片的语音投递序号）。
+    last_delivery: u64,            // last_delivery（本代次最新受理投递序号）。
+    orb_ready: bool,               // orb_ready（悬浮球已订阅状态）。
+    place: Option<Placement>,      // place（当前吸附边与物理位置）。
+    drag: Option<u64>,             // drag（当前拖动代次）。
+    voice: VoiceState,             // voice（模拟语音状态）。
+    caption: String,               // caption（模拟识别或播报字幕）。
+    product_caption: Value,
+    product_voice_active: bool,
+    caption_shown: bool,
+    notifications: Notifications,
+    hide_epoch: u64,
     caption_revision: u64,           // caption_revision（字幕测试轮次）。
     request: Option<DisplayRequest>, // request（最近一次展示提交）。
     visible: Option<u64>,            // visible（已通过排版校验的活动展示编号）。
@@ -118,6 +200,14 @@ struct Session {
 }
 
 impl Session {
+    fn has_card(&self) -> bool {
+        self.caption_shown || self.visible.is_some() || self.notifications.height() > 0.
+    }
+
+    fn display_surface(&self, place: Placement) -> DisplaySurface {
+        place.display_surface(self.caption_shown, self.visible.is_some(), self.focused, self.notifications.height())
+    }
+
     fn snapshot(&self) -> Value {
         let size = self.caption.encode_utf16().count();
         let start = self
@@ -145,12 +235,14 @@ impl Session {
             VoiceState::Listening | VoiceState::Speaking => [0.35, 0.6, 0.9, 0.62, 0.44],
             _ => [0.; 5],
         };
-        let display_focus = self.visible.map(|_| self.focused);
+
         json!({
             "revision":self.revision, "active":self.active, "dock":self.place.map_or(Dock::Free, |place| place.dock),
+            "generation":self.mode_generation, "caption":self.product_caption, "dragging":self.drag.is_some(),
             "request":self.request, "visible":self.visible, "focused":self.focused, "notice":self.notice,
-            "orb_frame":self.place.and_then(|place| place.orb_frame(display_focus)),
-            "display_frame":self.place.map(|place| place.display_surface().frame(self.focused)),
+            "notifications":self.notifications,
+            "orb_frame":self.place.map(|place| place.orb_frame()),
+            "display_frame":self.place.map(|place| self.display_surface(place).frame),
             "model":{"revision":self.revision,"doubleClickMs":floating_double_click_ms(),
                 "state":self.voice,"sessionActive":listening,"silenced":!listening,
                 "canControl":true,"audioLevels":levels,"caption":caption},
@@ -165,7 +257,8 @@ pub struct FloatingWindows {
     creating: tokio::sync::Mutex<()>, // creating（子窗口创建顺序）。
     orb_motion: WindowMotion,         // orb_motion（菱形窗口的位置与裁切过渡）。
     display_motion: WindowMotion,     // display_motion（图文画布随悬浮球定位时的过渡）。
-    display_clip: DisplayClip,        // display_clip（图文卡片可见形状和输入区域）。
+    orb_clip: WindowClip,
+    display_clip: WindowClip, // display_clip（图文卡片可见形状和输入区域）。
 }
 
 pub fn page_allowed(url: &tauri::Url, label: &str) -> bool {
@@ -295,6 +388,7 @@ impl FloatingWindows {
                     session.presented = false;
                     session.mode_generation += 1;
                     session.last_delivery = 0;
+                    session.notifications = Notifications::default();
                 }
                 presented
             };
@@ -309,6 +403,7 @@ impl FloatingWindows {
         } else if label == self.display() {
             let was_ready = {
                 let mut session = self.session.lock().unwrap();
+                session.caption_shown = false;
                 std::mem::take(&mut session.display_ready)
             };
             if was_ready {
@@ -347,6 +442,51 @@ impl FloatingWindows {
                 }
             });
         });
+        Ok(())
+    }
+
+    pub fn update_voice(
+        &self,
+        app: &AppHandle,
+        caption: &Value,
+        voice_active: bool,
+    ) -> Result<(), String> {
+        let mut session = self.session.lock().unwrap();
+        let resized = session.product_voice_active != voice_active;
+        let changed = session.product_caption != *caption;
+        if !resized && !changed {
+            return Ok(());
+        }
+        session.product_voice_active = voice_active;
+        if changed {
+            session.product_caption = caption.clone();
+        }
+        let active = session.active;
+        drop(session);
+        if active {
+            if changed {
+                self.publish_to(app, &[self.display()]);
+            }
+            if resized {
+                self.update_orb_contour(app, 80)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn update_orb_contour(&self, app: &AppHandle, duration_ms: u64) -> Result<(), String> {
+        let shape = {
+            let session = self.session.lock().unwrap();
+            let active = if self.product {
+                session.product_voice_active
+            } else {
+                !matches!(session.voice, VoiceState::Standby)
+            };
+            session.place.map(|p| p.orb_contour(active))
+        };
+        if let (Some(shape), Some(window)) = (shape, app.get_webview_window(self.orb())) {
+            self.orb_clip.apply(&window, shape, duration_ms)?;
+        }
         Ok(())
     }
 
@@ -434,6 +574,8 @@ impl FloatingWindows {
                 .resizable(false)
                 .decorations(false)
                 .transparent(true)
+                // 让合成器直接叠加透明网页，宿主不保留上一位置的重定向位图。
+                .no_redirection_bitmap(true)
                 .background_color(tauri::window::Color(0, 0, 0, 0))
                 .always_on_top(true)
                 .skip_taskbar(true)
@@ -471,9 +613,13 @@ impl FloatingWindows {
     }
 
     fn update_bounds(&self, app: &AppHandle, move_orb: bool, motion: Motion) -> Result<(), String> {
-        let (place, visible, focused) = {
+        let (place, surface, shown) = {
             let session = self.session.lock().unwrap();
-            (session.place, session.visible.is_some(), session.focused)
+            (
+                session.place,
+                session.place.map(|place| session.display_surface(place)),
+                session.has_card(),
+            )
         };
         let Some(place) = place else {
             return Ok(());
@@ -482,19 +628,73 @@ impl FloatingWindows {
             if let Some(window) = app.get_webview_window(self.orb()) {
                 self.orb_motion
                     .apply(&window, place.orb_bounds(), motion, false)?;
+                self.update_orb_contour(app, if motion == Motion::Animate { 160 } else { 0 })?;
             }
         }
-        if visible {
-            if let Some(window) = app.get_webview_window(self.display()) {
-                let surface = place.display_surface();
+        if let (Some(surface), Some(window)) = (surface, app.get_webview_window(self.display())) {
+            if shown || window.is_visible().unwrap_or(false) {
                 let animate_clip = motion == Motion::Animate
                     || (motion == Motion::Follow && self.display_motion.active());
                 self.display_motion
                     .apply(&window, surface.canvas, motion, true)?;
-                self.display_clip
-                    .apply(&window, surface.region(focused), animate_clip)?;
+                self.display_clip.apply(
+                    &window,
+                    Contour {
+                        bounds: surface.region,
+                        radius: 10. * surface.frame.scale * place.area.scale,
+                        diamond: false,
+                    },
+                    if animate_clip || !move_orb { 160 } else { 0 },
+                )?;
             }
         }
+        Ok(())
+    }
+
+    // 最后一项内容消失后留出收回动画，新内容出现会使旧的隐藏回调失效。
+    fn sync_card(&self, app: &AppHandle) -> Result<(), String> {
+        let Some(window) = app.get_webview_window(self.display()) else {
+            return Ok(());
+        };
+        let (active, shown, interactive, epoch) = {
+            let mut session = self.session.lock().unwrap();
+            session.hide_epoch += 1;
+            (
+                session.active && session.presented && session.display_ready,
+                session.has_card(),
+                !session.notifications.approvals.is_empty(),
+                session.hide_epoch,
+            )
+        };
+        if active && shown {
+            window
+                .set_ignore_cursor_events(false)
+                .map_err(|e| e.to_string())?;
+            self.update_bounds(app, false, Motion::Follow)?;
+            if !window.is_visible().unwrap_or(false) {
+                window.show().map_err(|e| e.to_string())?;
+            }
+        } else if active && window.is_visible().unwrap_or(false) {
+            window
+                .set_ignore_cursor_events(true)
+                .map_err(|e| e.to_string())?;
+            self.update_bounds(app, false, Motion::Follow)?;
+            let windows = app.state::<Arc<FloatingWindows>>().inner().clone();
+            let render = window.clone();
+            crate::floating_motion::start_window_timer(&window, 200, move || {
+                if windows.session.lock().unwrap().hide_epoch == epoch {
+                    let _ = render.hide();
+                    windows.display_clip.cancel();
+                    windows.display_motion.cancel();
+                }
+                false
+            })?;
+        } else {
+            self.display_clip.cancel();
+            self.display_motion.cancel();
+            window.hide().map_err(|e| e.to_string())?;
+        }
+        window.set_focusable(active && interactive).map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -516,7 +716,12 @@ impl FloatingWindows {
         session.drag = None;
         drop(session);
         self.publish(app);
-        self.update_bounds(app, true, Motion::Animate)?;
+        let motion = if existing.is_some_and(|p| p.area == area) {
+            Motion::Animate
+        } else {
+            Motion::Instant
+        };
+        self.update_bounds(app, true, motion)?;
         Ok(())
     }
 
@@ -547,11 +752,15 @@ impl FloatingWindows {
                     }
                 }
             }
-            let changed = {
+            let (changed, has_card) = {
                 let mut session = self.session.lock().unwrap();
-                !std::mem::replace(&mut session.presented, true)
+                let changed = !std::mem::replace(&mut session.presented, true);
+                (changed, session.has_card())
             };
             if changed {
+                if has_card {
+                    self.sync_card(app)?;
+                }
                 self.emit_mode(app);
             }
         }
@@ -582,6 +791,8 @@ impl FloatingWindows {
             session.active = enabled;
             if !enabled {
                 session.presented = false;
+                session.caption_shown = false;
+                session.notifications = Notifications::default();
             }
             session.hide_console = hide;
             if !enabled {
@@ -615,8 +826,6 @@ impl FloatingWindows {
     }
 
     fn clear(&self, app: &AppHandle) {
-        self.display_motion.cancel();
-        self.display_clip.cancel();
         let mut session = self.session.lock().unwrap();
         session.request = None;
         session.visible = None;
@@ -624,14 +833,13 @@ impl FloatingWindows {
         session.focused = false;
         session.notice.clear();
         drop(session);
-        if let Some(window) = app.get_webview_window(self.display()) {
-            let _ = window.hide();
-        }
         self.publish(app);
+        let _ = self.sync_card(app);
     }
 
     pub fn conceal(&self, app: &AppHandle) {
         self.session.lock().unwrap().drag = None;
+        self.orb_clip.cancel();
         self.orb_motion.cancel();
         self.display_motion.cancel();
         self.display_clip.cancel();
@@ -681,24 +889,43 @@ impl FloatingWindows {
         }
     }
 
-    pub fn begin_drag(self: &Arc<Self>, window: &WebviewWindow, origin: Point) -> Result<(), String> {
+    pub fn begin_drag(
+        self: &Arc<Self>,
+        window: &WebviewWindow,
+        origin: Point,
+        center: Option<Point>,
+    ) -> Result<(), String> {
         #[cfg(windows)]
         {
             use crate::floating_geometry::{pulled_inward, snap};
-            use crate::floating_motion::start_window_timer;
+            use crate::floating_motion::start_window_frames;
             use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
             let bounds = window_bounds(window)?;
+            let mut interrupted = false;
             let (id, original, pointer) = {
                 let mut session = self.session.lock().unwrap();
                 if !session.active || session.drag.is_some() {
                     return Ok(());
                 }
-                let original = session.place.ok_or("悬浮球位置尚未就绪。")?;
+                let mut original = session.place.ok_or("悬浮球位置尚未就绪。")?;
                 let scale = original.area.scale;
                 if !(0. ..=bounds.width / scale).contains(&origin.x)
                     || !(0. ..=bounds.height / scale).contains(&origin.y)
                 {
                     return Err("拖动起点超出悬浮球窗口。".into());
+                }
+                if self.orb_motion.active() {
+                    if let Some(center) = center.filter(|p| p.x.is_finite() && p.y.is_finite()) {
+                        original.anchor = Point {
+                            x: bounds.origin.x + (center.x * scale).clamp(0., bounds.width),
+                            y: bounds.origin.y + (center.y * scale).clamp(0., bounds.height),
+                        };
+                        original.dock = Dock::Free;
+                        session.place = Some(original);
+                        interrupted = true;
+                        self.orb_motion.cancel();
+                        self.display_motion.cancel();
+                    }
                 }
                 // 即使松手发生在命令到达前，仍以真实按下位置结算这个拖动。
                 let pointer = tauri::PhysicalPosition::new(
@@ -710,10 +937,18 @@ impl FloatingWindows {
                 session.drag = Some(id);
                 (id, original, pointer)
             };
+            self.publish_to(window.app_handle(), &[self.orb(), self.display()]);
+            if interrupted {
+                if let Err(error) = self.update_bounds(window.app_handle(), true, Motion::Instant) {
+                    self.session.lock().unwrap().drag = None;
+                    return Err(error);
+                }
+            }
             let preview = self.clone();
             let source = window.clone();
             let mut retained = original.dock;
             let mut previous = pointer;
+            let mut area = original.area;
             let mut dragged_away = false;
             // 直接在桌面线程读取最新输入。窗口过渡繁忙时让系统合并计时消息。
             let mut sample = move || {
@@ -730,7 +965,15 @@ impl FloatingWindows {
                     x: current.x,
                     y: current.y,
                 };
-                let area = monitor_at(&source, point).unwrap_or(original.area);
+                let work = area.bounds;
+                if !pressed
+                    || point.x < work.origin.x
+                    || point.x >= work.right()
+                    || point.y < work.origin.y
+                    || point.y >= work.bottom()
+                {
+                    area = monitor_at(&source, point).unwrap_or(area);
+                }
                 let dx = current.x - pointer.x;
                 let dy = current.y - pointer.y;
                 if retained != Dock::Free
@@ -762,7 +1005,7 @@ impl FloatingWindows {
                 pressed
             };
             if sample() {
-                if let Err(error) = start_window_timer(window, 16, sample) {
+                if let Err(error) = start_window_frames(window, sample) {
                     let mut session = self.session.lock().unwrap();
                     if session.drag == Some(id) {
                         session.drag = None;
@@ -774,14 +1017,14 @@ impl FloatingWindows {
         }
         #[cfg(not(windows))]
         {
-            let _ = origin;
+            let _ = (origin, center);
             window.start_dragging().map_err(|error| error.to_string())
         }
     }
 
     #[cfg(windows)]
     fn drag_frame(&self, app: &AppHandle, id: u64, place: Placement, pressed: bool) {
-        let (arrangement_changed, frame_changed) = {
+        let (motion, frame_changed) = {
             let mut session = self.session.lock().unwrap();
             if session.drag != Some(id) {
                 return;
@@ -789,44 +1032,42 @@ impl FloatingWindows {
             let previous = session.place;
             let arrangement_changed =
                 previous.is_none_or(|previous| !previous.same_arrangement(place));
-            let display_focus = session.visible.map(|_| session.focused);
-            let frame_changed = previous.and_then(|previous| previous.orb_frame(display_focus))
-                != place.orb_frame(display_focus)
-                || (session.visible.is_some()
-                    && previous.map(|p| p.display_surface().frame(session.focused))
-                        != Some(place.display_surface().frame(session.focused)));
+            let frame = |p: Placement| session.display_surface(p).frame;
+            let frame_changed = previous.map(Placement::orb_frame) != Some(place.orb_frame())
+                || (session.has_card() && previous.map(frame) != Some(frame(place)));
             session.place = Some(place);
             if !pressed {
                 session.drag = None;
             }
-            (arrangement_changed, frame_changed)
+            let motion = if previous.is_none_or(|p| p.area != place.area) {
+                Motion::Instant
+            } else if arrangement_changed {
+                Motion::Animate
+            } else {
+                Motion::Follow
+            };
+            (motion, frame_changed)
         };
-        if arrangement_changed || !pressed {
+        if motion != Motion::Follow || !pressed {
             self.publish(app);
         } else if frame_changed {
             self.publish_to(app, &[self.orb(), self.display()]);
         }
-        let _ = self.update_bounds(
-            app,
-            true,
-            if arrangement_changed {
-                Motion::Animate
-            } else {
-                Motion::Follow
-            },
-        );
+        let _ = self.update_bounds(app, true, motion);
     }
 }
 
 // 正式窗口收到自身布局，只有图文子窗口读取展示正文。
 fn product_snapshot(snapshot: &Value, label: &str) -> Value {
     if label == PRODUCT_ORB {
-        json!({"revision":snapshot["revision"],"orb_frame":snapshot["orb_frame"]})
+        json!({"revision":snapshot["revision"],"orb_frame":snapshot["orb_frame"],"dragging":snapshot["dragging"]})
     } else {
         json!({
             "revision":snapshot["revision"],"active":snapshot["active"],
             "request":snapshot["request"],"visible":snapshot["visible"],
             "focused":snapshot["focused"],"display_frame":snapshot["display_frame"],
+            "generation":snapshot["generation"],"caption":snapshot["caption"],"dragging":snapshot["dragging"],
+            "notifications":snapshot["notifications"],
         })
     }
 }
@@ -882,6 +1123,7 @@ fn apply_product_action(
             if session.presented {
                 session.mode_generation += 1;
                 session.last_delivery = 0;
+                session.notifications = Notifications::default();
                 drop(session);
                 windows.clear(app);
                 windows.emit_mode(app);
@@ -935,10 +1177,17 @@ fn apply_product_action(
             }
             Ok(Value::Null)
         }
+        ("main", action @ Action::SetNotifications { .. }) => {
+            apply_action(window, desktop, windows, action).map(|_| Value::Null)
+        }
         (PRODUCT_ORB, action @ (Action::Ready | Action::Drag { .. } | Action::Snapshot))
         | (
             PRODUCT_DISPLAY,
-            action @ (Action::Snapshot | Action::Hover { .. } | Action::DisplayStatus { .. }),
+            action @ (Action::Snapshot
+            | Action::CaptionPresence { .. }
+            | Action::DecideApproval { .. }
+            | Action::Hover { .. }
+            | Action::DisplayStatus { .. }),
         ) => apply_action(window, desktop, windows, action)
             .map(|snapshot| product_snapshot(&snapshot, label)),
         _ => Err("当前窗口没有此悬浮窗操作权限。".into()),
@@ -986,8 +1235,15 @@ fn apply_action(
     match action {
         Action::Snapshot => {
             let mut session = preview.session.lock().unwrap();
-            if label == preview.display() {
+            if label == preview.display() && !session.display_ready {
                 session.display_ready = true;
+                // 首次布局事件可能先于网页的订阅就绪回执到达。
+                let shown = session.active && session.has_card();
+                if shown {
+                    drop(session);
+                    preview.sync_card(app)?;
+                    return Ok(preview.session.lock().unwrap().snapshot());
+                }
             }
             return Ok(session.snapshot());
         }
@@ -1013,6 +1269,8 @@ fn apply_action(
             session.voice = state;
             session.caption = caption;
             session.caption_revision += 1;
+            drop(session);
+            preview.update_orb_contour(app, 80)?;
         }
         Action::Toggle if label == ORB => {
             let mut session = preview.session.lock().unwrap();
@@ -1021,9 +1279,11 @@ fn apply_action(
             } else {
                 VoiceState::Standby
             };
+            drop(session);
+            preview.update_orb_contour(app, 80)?;
         }
-        Action::Drag { x, y } if label == preview.orb() => {
-            preview.begin_drag(window, Point { x, y })?;
+        Action::Drag { x, y, center } if label == preview.orb() => {
+            preview.begin_drag(window, Point { x, y }, center)?;
             return Ok(preview.session.lock().unwrap().snapshot());
         }
         Action::Show {
@@ -1050,21 +1310,59 @@ fn apply_action(
             session.notice = "正在检查图文排版。".into();
         }
         Action::Clear if label == "main" => preview.clear(app),
+        Action::SetNotifications { generation, notifications } if label == "main" => {
+            let mut session = preview.session.lock().unwrap();
+            if !session.presented || generation != session.mode_generation || session.notifications == notifications {
+                return Ok(session.snapshot());
+            }
+            if !notifications.valid() {
+                return Err("悬浮窗通知内容无效。".into());
+            }
+            let layout_changed = session.notifications.height() != notifications.height();
+            session.notifications = notifications;
+            drop(session);
+            if layout_changed {
+                preview.sync_card(app)?;
+            }
+        }
+        Action::DecideApproval { generation, approval_id, run_seq, decision } if label == preview.display() => {
+            let mut session = preview.session.lock().unwrap();
+            if !session.presented || generation != session.mode_generation || !session.notifications.can_decide(&approval_id, run_seq, decision) {
+                return Ok(session.snapshot());
+            }
+            if preview.product {
+                drop(session);
+                app.emit_to("main", APPROVAL_EVENT, json!({
+                    "kind":"decide_approval", "generation":generation, "approval_id":approval_id,
+                    "run_seq":run_seq, "decision":decision,
+                })).map_err(|error| error.to_string())?;
+                return Ok(preview.session.lock().unwrap().snapshot());
+            }
+            session.notifications.approvals.retain(|item| item.approval_id != approval_id || item.run_seq != run_seq);
+            session.notifications.error = None;
+            drop(session);
+            preview.sync_card(app)?;
+        }
+        Action::CaptionPresence { generation, shown } if label == preview.display() => {
+            let mut session = preview.session.lock().unwrap();
+            if !session.active
+                || session.mode_generation != generation
+                || session.caption_shown == shown
+            {
+                return Ok(session.snapshot());
+            }
+            session.caption_shown = shown;
+            drop(session);
+            preview.sync_card(app)?;
+        }
         Action::Hover { id, focused } if label == preview.display() => {
-            let place = {
-                let session = preview.session.lock().unwrap();
-                if session.visible != Some(id) || session.focused == focused {
-                    return Ok(session.snapshot());
-                }
-                session.place.ok_or("图文展示位置尚未就绪。")?
-            };
-            // 悬停只切换合成层的目标比例和输入区，网页引擎的画布保持固定。
-            preview.display_clip.apply(
-                window,
-                place.display_surface().region(focused),
-                !focused,
-            )?;
-            preview.session.lock().unwrap().focused = focused;
+            let mut session = preview.session.lock().unwrap();
+            if session.visible != Some(id) || session.focused == focused {
+                return Ok(session.snapshot());
+            }
+            session.focused = focused;
+            drop(session);
+            preview.update_bounds(app, false, Motion::Follow)?;
         }
         Action::DisplayStatus { id, status, reason } if label == preview.display() => {
             let mut session = preview.session.lock().unwrap();
@@ -1091,10 +1389,7 @@ fn apply_action(
                     session.visible_delivery = delivery;
                     session.notice = "展示中。".into();
                     drop(session);
-                    if let Err(error) = preview
-                        .update_bounds(app, false, Motion::Follow)
-                        .and_then(|()| window.show().map_err(|error| error.to_string()))
-                    {
+                    if let Err(error) = preview.sync_card(app) {
                         preview.clear(app);
                         preview.emit_result(
                             app,
@@ -1121,15 +1416,13 @@ fn apply_action(
                     }
                     session.visible = None;
                     session.visible_delivery = None;
-                    preview.display_motion.cancel();
-                    preview.display_clip.cancel();
                     session.focused = false;
                     if latest {
                         session.request = None;
                         session.notice = "展示已收起。".into();
                     }
                     drop(session);
-                    let _ = window.hide();
+                    preview.sync_card(app)?;
                 }
             }
             preview.emit_result(app, delivery, status, reason.as_deref());
@@ -1137,4 +1430,45 @@ fn apply_action(
         _ => return Err("此操作不属于当前测试窗口。".into()),
     }
     Ok(preview.publish(app))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn product_content_reaches_only_the_card_with_the_current_generation() {
+        let caption = json!({"text":"正在播放","role":"assistant","active":true,
+            "key":"speech:7","focusStart":0,"focusEnd":2});
+        let session = Session {
+            active: true,
+            caption_shown: true,
+            product_caption: caption.clone(),
+            mode_generation: 3,
+            visible: Some(7),
+            notifications: Notifications {
+                approvals: vec![ApprovalPrompt { approval_id: "pending".into(), run_seq: 8, text: "需要授权".into() }],
+                ..Notifications::default()
+            },
+            request: Some(DisplayRequest {
+                id: 7,
+                content: "提示".to_owned(),
+                duration_seconds: 10,
+                delivery: Some(2),
+            }),
+            ..Session::default()
+        };
+        let layout = session.snapshot();
+        let card = product_snapshot(&layout, PRODUCT_DISPLAY);
+        assert_eq!(card["caption"], caption);
+        assert_eq!(card["request"]["content"], "提示");
+        assert_eq!(card["notifications"]["approvals"][0]["approvalId"], "pending");
+        assert_eq!(card["generation"], 3);
+        let orb = product_snapshot(&layout, PRODUCT_ORB);
+        assert!(orb.get("caption").is_none() && orb.get("request").is_none());
+        assert!(orb.get("notifications").is_none());
+        assert!(session.notifications.can_decide("pending", 8, ApprovalDecision::AllowedOnce));
+        assert!(!session.notifications.can_decide("pending", 7, ApprovalDecision::AllowedOnce));
+        assert!(!session.notifications.can_decide("pending", 8, ApprovalDecision::AllowedUntilSilence));
+    }
 }

@@ -176,6 +176,7 @@ def collect_program(program: Path, desktop: Path, *, include_desktop: bool = Tru
     if not required_native_notices.issubset(actual_native_notices):
         raise ValueError("原生音频静态依赖的许可证、作者或专利声明不完整。")
     copy_tree(native_audio_notices, program / "licenses/native-audio")
+    copy_tree(ROOT / "licenses/screen-observation", program / "licenses/screen-observation")
     opus_runtime = ROOT / ".local/build/audio/opus-shared-install/bin/opus.dll"
     if not opus_runtime.is_file():
         raise FileNotFoundError("缺少官方 libopus 1.6.1 共享库，请运行 scripts/prepare-libopus.ps1（固定 Opus 准备）。")
@@ -194,8 +195,7 @@ def collect_program(program: Path, desktop: Path, *, include_desktop: bool = Tru
     for name in ("startup.css", "app-icon.svg"):
         shutil.copy2(ROOT / "apps/desktop/boot" / name, startup_assets / name)
     for relative in ("voice_terminal", "apps/server", "config/dsh", "config/shadow_agent", "config/templates", "config/resources", "config/runtime", "assets/smart-turn"):
-        excludes = ("audiocpp",) if relative == "config/resources" else (("audio_cpp_tts.py",) if relative == "voice_terminal" else ())
-        copy_tree(ROOT / relative, program / relative, excludes=excludes)
+        copy_tree(ROOT / relative, program / relative)
     (program / "scripts").mkdir()
     for name in ("backend-entry.py", "managed-node.cjs", "check-desktop-environment.py", "prepare-webview2.ps1", "local-context.ps1",
                  "manage-resources.py", "package-resources.py", "install-official-dsh.py", "dsh-npm.mjs", "relocate-workspace.py", "voice-environment-worker.py",
@@ -334,6 +334,11 @@ def refresh_program(output: Path, desktop: Path, build: str, dsh_runtime=None, p
                     changed.append(relative)
                 effective = current if same else candidate / relative
                 components.append({'kind': kind, 'path': relative, 'build': record['build'], 'manifest_sha256': digest(effective / 'manifest.json')})
+            node = output / 'runtimes/node'
+            if (node / 'manifest.json').is_file():
+                record = json.loads((node / 'manifest.json').read_text(encoding='utf-8-sig'))
+                verify(node, record)
+                components.append({'kind': 'node', 'path': 'runtimes/node', 'build': record['build'], 'manifest_sha256': digest(node / 'manifest.json')})
             roots = root_files(candidate, desktop)
             release = manifest(program, kind='app', build=build)
             release['compatibility_engine'] = {'schema': 1, 'rules_file': 'config/compatibility.json',

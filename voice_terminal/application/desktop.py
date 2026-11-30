@@ -18,6 +18,7 @@ DEVICE_HELPER_OPERATIONS = frozenset({
     "windowControl", "invokePattern", "readText", "readTable", "clipboard", "process", "displays",
     "cursorPosition", "notify", "file.list", "file.read", "file.stat", "terminal.create", "terminal.input",
     "terminal.output", "terminal.status", "terminal.cancel", "terminal.close",
+    "window.capture",
 })
 
 

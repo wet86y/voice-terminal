@@ -823,7 +823,7 @@ class ProductApiTests(unittest.TestCase):
 
             with patch("voice_terminal.server.http_api.DshShadowAgentSession", FakeDshShadowSession):
                 with patch.dict(os.environ, {"VOICE_APP_INTERNAL_TOKEN": "isolated-host-token"}):
-                    accepted = await management("dsh.approval.decide", {
+                    accepted = await management("approval.decide", {
                         "approval_id": "approval-9",
                         "decision": "allowed-until-silence",
                         "run_seq": 12,
@@ -1294,27 +1294,26 @@ class ProductApiTests(unittest.TestCase):
 
         asyncio.run(scenario())
 
-    def test_signed_playback_stop_task_crosses_gateway_poll_and_settles_original_transaction(self) -> None:
-        from voice_terminal.devices.playback import RemotePlaybackTransactions
-
+    def test_signed_task_crosses_gateway_poll_and_settles_original_request(self) -> None:
         async def scenario():
             private_key = Ed25519PrivateKey.generate()
-            device_id = "client-playback-stop"
+            device_id = "client-notify"
             self.runtime.device_trust_store.approve(
                 device_id, self._ssh_public_key(private_key), trusted_at_ms=1_000,
             )
             opened, _headers = await self._signed_gateway_request(
                 private_key, device_id, "/v1/session/open",
-                {"protocol_version": 1, "capabilities": ["audio_stream"]},
+                {"protocol_version": 1, "capabilities": ["desktop_control"]},
             )
             assert opened.status_code == 200, opened.text
             lease = opened.json()
             router = self.runtime.device_router
             assert router is not None
-            pending_stop = asyncio.create_task(
-                RemotePlaybackTransactions(router, device_id, timeout_seconds=3)
-                .stop_and_snapshot_confirmed("speech-playback-1")
-            )
+            arguments = {"title": "Task fixture", "body": "Signed notification"}
+            pending = asyncio.create_task(router.execute(
+                request_id="notification-task-1", device_id=device_id,
+                operation="notify", arguments=arguments, timeout_seconds=3,
+            ))
 
             poll_body = {
                 "protocol_version": 1,
@@ -1329,19 +1328,10 @@ class ProductApiTests(unittest.TestCase):
             task = polled.json()["task"]
             assert task["device_id"] == device_id
             assert task["core_session_id"] == self.runtime.core_session_id
-            assert task["operation"] == "playback.stop_and_snapshot"
-            assert task["arguments"] == {"playback_key": "speech-playback-1"}
+            assert task["operation"] == "notify"
+            assert task["arguments"] == arguments
 
-            snapshot = {
-                "playback_key": "speech-playback-1",
-                "enqueued_ms": 420,
-                "played_ms": 280,
-                "buffered_ms": 140,
-                "output_estimated_ms": 240,
-                "started": True,
-                "device_time_us": 9_000_000,
-                "precision": "device_time",
-            }
+            result = {"delivered": True}
             completed, _headers = await self._signed_gateway_request(
                 private_key, device_id, "/v1/session/complete",
                 {
@@ -1352,19 +1342,16 @@ class ProductApiTests(unittest.TestCase):
                     "sequence": task["sequence"],
                     "core_session_id": task["core_session_id"],
                     "succeeded": True,
-                    "result": snapshot,
+                    "result": result,
                 },
             )
             assert completed.status_code == 200, completed.text
             assert completed.json()["result"] == "accepted"
 
-            settled = await pending_stop
-            assert settled.key == "speech-playback-1"
-            assert settled.played_ms == 280
-            assert settled.buffered_ms == 140
-            assert settled.device_time_us == 9_000_000
+            settled = await pending
+            assert settled.status == "succeeded" and settled.result == result
             record = await router.query(request_id=task["request_id"], device_id=device_id)
-            assert record is not None and record.status == "succeeded"
+            assert record is not None and record.status == "succeeded" and record.result == result
 
             closed, _headers = await self._signed_gateway_request(
                 private_key, device_id, "/v1/session/close",
@@ -1932,7 +1919,7 @@ class ProductApiTests(unittest.TestCase):
                 self.assertEqual(accepted.json()["device_id"], "local")
                 execute.assert_awaited_once_with(request_id="observe-1", device_id="local", operation="tree",
                     arguments={"target": {"windowId": 10}, "maxElements": 20, "maxDepth": 5, "includePixels": False},
-                    timeout_seconds=20.0)
+                    timeout_seconds=20.0, expected_connection=connection)
 
                 action = {"protocol_version": "2.0", "request_id": "action-1", "voice_session_id": "current",
                           "dsh_session_id": "dsh", "epoch": 2, "context_revision": 1, "activation_id": "active",
@@ -1975,6 +1962,52 @@ class ProductApiTests(unittest.TestCase):
             hub.unregister(session)
         asyncio.run(scenario())
 
+    def test_dsh_auxiliary_requires_binding_fixed_generation_and_queries_unknown_without_replay(self) -> None:
+        from types import SimpleNamespace
+
+        async def scenario():
+            session = SimpleNamespace(voice_session_id="current", dsh_session_id="dsh", epoch=2,
+                                      activation_id="active", prepare_callback_binding=AsyncMock())
+            hub = self.runtime.dsh.bridge_hub
+            hub.register(session)
+            headers = {"authorization": f"Bearer {hub._token}"}
+            connection = self.runtime.device_registry.connection("local")
+            body = {"protocol_version": "2.0", "request_id": "auxiliary-1", "voice_session_id": "current",
+                    "dsh_session_id": "dsh", "epoch": 2, "context_revision": 1, "activation_id": "active",
+                    "device_id": "local", "connection_generation": connection.connection_generation,
+                    "executor_generation": connection.executor_generation, "operation": "clipboard",
+                    "arguments": {"action": "set", "text": "正文"}}
+            path = "/api/internal/dsh-bridge/device.auxiliary"
+            with patch.object(self.runtime, "execute_device_task", new_callable=AsyncMock) as execute:
+                assert (await self._request("POST", path, json=body)).status_code == 401
+                assert (await self._request("POST", path, json={**body, "activation_id": "old"}, headers=headers)).status_code == 409
+                assert (await self._request("POST", path, json={**body,
+                    "executor_generation": connection.executor_generation + 1}, headers=headers)).status_code == 409
+                assert (await self._request("POST", path, json={**body,
+                    "connection_generation": True}, headers=headers)).status_code == 409
+                assert (await self._request("POST", path, json={**body,
+                    "operation": "shot", "arguments": {}}, headers=headers)).status_code == 422
+                assert (await self._request("POST", path, json={**body,
+                    "operation": "process", "arguments": {"action": "kill", "name": "*"}}, headers=headers)).status_code == 422
+                assert (await self._request("POST", path, json={**body,
+                    "device_id": "missing"}, headers=headers)).status_code == 503
+                execute.assert_not_awaited()
+                execute.return_value = SimpleNamespace(request_id="auxiliary-1", device_id="local",
+                    operation="clipboard", status="succeeded", result={"action": "set", "text": "正文"})
+                response = await self._request("POST", path, json=body, headers=headers)
+                assert response.status_code == 200, response.text
+                assert response.headers["cache-control"] == "no-store"
+                assert response.json()["task"]["result"]["text"] == "正文"
+                execute.assert_awaited_once_with(request_id="auxiliary-1", device_id="local", operation="clipboard",
+                    arguments=body["arguments"], timeout_seconds=38.0, expected_connection=connection)
+                execute.side_effect = DeviceOutcomeUnknown("隔离测试回执丢失")
+                unknown = await self._request("POST", path, json={**body, "request_id": "auxiliary-unknown"}, headers=headers)
+                assert unknown.status_code == 504
+                assert "auxiliary-unknown" in unknown.json()["detail"]
+                assert execute.await_count == 2
+            hub.unregister(session)
+        asyncio.run(scenario())
+
     def test_dsh_capture_explicit_local_target_is_not_redirected_by_voice_switch(self) -> None:
         from types import SimpleNamespace
         from unittest.mock import Mock
@@ -1990,7 +2023,7 @@ class ProductApiTests(unittest.TestCase):
             for image in captured["attachments"]:
                 image["data"] = base64.b64decode(image.pop("base64"), validate=True)
             local = SimpleNamespace(config=SimpleNamespace(enabled=True), available=True, generation=1,
-                                    lease_generation=Mock(return_value=0), invalidate=Mock(), consume=Mock(),
+                                    lease_generation=Mock(return_value=0), reset_route=Mock(), invalidate=Mock(), consume=Mock(),
                                     grab=AsyncMock(return_value=captured))
             registry = self.runtime.device_registry
             registry.connect("remote")
@@ -2059,11 +2092,11 @@ class ProductApiTests(unittest.TestCase):
     def test_speaker_capture_commit_and_reload_keep_three_templates_without_raw_audio(self) -> None:
         """声纹完整接口链路：替代硬件采样和推理，实际提交、存储并重新加载资料。"""
         from types import SimpleNamespace
-        from voice_terminal.speaker.features import FRONTEND_VERSION
+        from voice_terminal.speaker.features import CAMPLUS_FRONTEND_VERSION
         from voice_terminal.speaker.registry import SpeakerProfileStore
 
         pcm = b"\x00\x10" * (16000 * 8)
-        fingerprint = {"frontend_version": FRONTEND_VERSION,
+        fingerprint = {"frontend_version": CAMPLUS_FRONTEND_VERSION,
                        "model_id": self.runtime.config.speaker.model_id, "embedding_dim": 3}
 
         def captured_segment(**kwargs):
@@ -2234,8 +2267,10 @@ class ProductApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         body = response.json()
         self.assertEqual(
-            set(body), {"schema_version", "runtime", "conversation", "shadow", "dsh", "settings", "models", "warnings", "screen_capture_available"},
+            set(body), {"schema_version", "runtime", "conversation", "shadow", "dsh", "settings", "models", "warnings", "screen_capture_available", "screen_observation"},
         )
+        self.assertEqual(body["screen_observation"], {"state": "disabled", "enabled": False, "requested": False, "error": None})
+        self.assertFalse({"data", "base64", "token", "path"} & set(body["screen_observation"]))
         self.assertIn("current", body["conversation"])
         self.assertIn("services", body["runtime"])
         rendered = repr(body).lower()

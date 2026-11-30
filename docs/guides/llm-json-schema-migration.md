@@ -1,6 +1,6 @@
 # LLM JSON Schema 迁移与回滚 Runbook
 
-本文是当前 LLM transport、输出校验、恢复和回滚的唯一操作说明。历史 provider 调查不再单独维护；当前未关闭的问题集中在[当前已知问题](../testing/known-issues.md#开放问题)。
+本文维护 LLM transport（模型传输方式）、输出校验、恢复和回滚；下面的配置与模式示例针对 DeepSeek（深度求索）主语音链。MiniMax（在线模型供应方）的固定思考强度及双后端切换规则见[主语音双后端与共享凭据](../development/inference-backends.md)，不由本页的模式示例覆盖。仍需复验的问题在本机台账维护，入口见[文档写入与保留](../development/documentation.md#写入与保留)。
 
 ## 当前生产配置
 
@@ -86,13 +86,13 @@ llm:
   transport: chat_completions
 ```
 
-`docs/llm-protocol-baseline.json` 是 2026-09-10 保存的历史回滚基线，使用 Chat Completions + `json_object`，不代表当前默认运行路径。回滚前必须确认该文件对应的测试和 provider 能力仍可用；不能在一次用户轮次中自动双发或静默切换。
+2026-09-10 的历史回滚基线使用 Chat Completions + `json_object`，原 JSON 存于本机 `.local/reports/archive/docs/testing/llm-protocol-baseline.json`。回滚前确认相应测试和供应方能力仍可用，保持同一用户轮次只走一种传输方式。
 
 回滚后仍必须保留本地 envelope 校验、action registry、错误处理和安全边界。
 
 ## 发布门槛
 
-在宣称当前 transport 稳定前，至少完成：
+本节只用于首次启用、替换传输协议或重新评估协议稳定性的专项验收，不是所有发布、界面或文档修订的前置条件。按供应方、模型和改动风险选择代表性样例，覆盖普通响应、动作、空白、截断和恢复。以下是早期 Responses（响应接口）迁移的观察目标，样本量、使用日和人工复核数量可按实际风险调整；记录调整依据、样本分布、观测指标及未覆盖边界，不因数量不足就把无关改动阻塞数日，也不把少量成功请求写成长期稳定性结论：
 
 - 300 次真实或等价的 Responses 决策，跨至少 3 个使用日；
 - 本地 envelope 有效率 ≥ 99.5%；
@@ -103,14 +103,13 @@ llm:
 - p95 首段安全语音文本延迟不劣化超过 200ms；
 - 至少 50 条代表性决策通过人工语义复核。
 
-同时执行：
+指标未达到或样本不足以支持结论时，保留失败、待验范围及供应方限制。自动化先运行受影响的协议、结构校验或思考模式测试，例如：
 
 ```powershell
-.\.local\runtimes\python\python.exe -B -X utf8 scripts/test-backend.py -q
-npm test
-npm run typecheck
-npm run build
+.\.local\runtimes\python\python.exe -B -X utf8 scripts/test-backend.py -q tests/test_session_protocol.py tests/test_json_schema_shadow.py tests/test_reasoning_modes.py
 ```
+
+若改动涉及调度、会话或其他调用方，再补对应回归；涉及前端协议消费者才补前端测试和类型检查，需要检验产物闭包时再构建。完整套件与发行验证的选择统一见[测试、启动与现场验收入口](../testing/operations-and-quality.md)，不因本页曾列过完整命令而重复执行全部后端测试和桌面构建。
 
 真实 provider 验收必须从 `SessionRuntime.start_listening()` 的生产装配进入；可以用 fake ASR/TTS 控制输入输出边界，但不能只调用 runtime 私有方法冒充端到端结果。
 
@@ -118,4 +117,6 @@ npm run build
 
 LLM context audit（大语言模型上下文审计）默认写入 `.local/cache/logs/voice-server-llm-context.jsonl`（本机上下文日志），通过 `conversation_id`（会话标识）、`request_id`（请求标识）、`turn_id`（轮次标识）和 `wire_sha256`（请求正文摘要）关联请求和终态。日志可以包含真实会话文本，不能提交到仓库；API key（接口密钥）和 Authorization header（鉴权请求头）永远不得写入。
 
-非法 JSON、恢复耗尽、缺少 terminal event 或 provider capability 变化，统一先更新[当前已知问题](../testing/known-issues.md)，再决定是否修改本 runbook。不要重新建立一份按日期命名的长期调查文档。
+资料冻结并确认消费后，正文审计和普通控制日志沿已有后台队列留档，模型派发不等序列化、哈希或写盘。请求与终态通过 `request_attempt_id`（本次派发编号）关联；`llm.context` 中的 `context_digest`（正文摘要）允许为空，`audit_status=queued` 仅表示已入队。审计失败不撤销消费或触发模型重试，导出和退出沿原后台排空入口收拢；主责边界见[主语音实时链路手册](../development/realtime-voice.md#各阶段的交接)。
+
+非法 JSON、恢复耗尽、缺少 terminal event 或供应方能力变化，先更新 `.local/reports/current/known-issues.md` 中对应事项。恢复或回滚契约发生变化时同步更新本手册。

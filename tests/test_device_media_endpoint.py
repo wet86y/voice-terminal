@@ -22,9 +22,9 @@ from voice_terminal.audio.player import PcmPlayer
 from voice_terminal.devices.capture_router import SelectableCapturePort
 from voice_terminal.devices.client_tts import RemoteClientTtsSession
 from voice_terminal.devices.media_protocol import (
-    MediaFrame, MediaProtocolError, create_tts_control, encode_frame,
+    PROTOCOL_VERSION, MediaFrame, MediaProtocolError, create_tts_control, encode_frame,
 )
-from voice_terminal.devices.opus_codec import OpusEncoder, find_opus_library
+from voice_terminal.devices.opus_codec import OpusDecoder, OpusEncoder, find_opus_library
 from voice_terminal.devices.remote_playback import RemotePlaybackOutbox, decode_playback_frame
 from voice_terminal.devices.trust import (
     DeviceRequestAuthenticator,
@@ -55,7 +55,7 @@ def test_media_endpoint_releases_cancelled_frame_without_claiming_playback() -> 
         executor_generation=3, interaction_generation=4,
     )
     message = {
-        "type": "playback.cancelled", "protocol_version": 4,
+        "type": "playback.cancelled", "protocol_version": PROTOCOL_VERSION,
         "device_id": "client-media", "delivery_device_id": "client-media",
         "core_session_id": "core-media", "connection_generation": 2,
         "executor_generation": 3, "interaction_generation": 4,
@@ -63,9 +63,14 @@ def test_media_endpoint_releases_cancelled_frame_without_claiming_playback() -> 
         "reason": "stopped",
         "fields": {"sequence": "停止后丢弃的帧序号"},
     }
-    assert _device_media_playback_acceptance(
-        message, lease=lease, core_session_id="core-media", stream_id="stream-media",
-    ) == (7, "stopped")
+    for annotation in ({"sequence": "停止后丢弃的帧序号"}, None, "文档不参与接纳"):
+        if annotation is None:
+            message.pop("fields", None)
+        else:
+            message["fields"] = annotation
+        assert _device_media_playback_acceptance(
+            message, lease=lease, core_session_id="core-media", stream_id="stream-media",
+        ) == (7, "stopped")
 
     def get(self, _reference: str) -> str | None:
         return None
@@ -149,8 +154,9 @@ async def _signed_gateway_post(app, private_key, device_id: str, path: str, payl
 
 
 @pytest.mark.parametrize("downlink_codec", ["pcm", "opus"])
-def test_signed_media_websocket_maps_device_clock_and_client_tts_direct_output(
-    tmp_path: Path, caplog, monkeypatch, downlink_codec: str,
+@pytest.mark.parametrize("client_tts_direct", [False, True])
+def test_signed_media_websocket_maps_device_clock_and_output_eof(
+    tmp_path: Path, caplog, monkeypatch, downlink_codec: str, client_tts_direct: bool,
 ) -> None:
     async def scenario() -> None:
         from voice_terminal.server import http_api as server_http_api
@@ -164,8 +170,17 @@ def test_signed_media_websocket_maps_device_clock_and_client_tts_direct_output(
 
         monkeypatch.setattr(
             server_http_api, "time",
-            SimpleNamespace(monotonic=monotonic_clock, time=time.time),
+            SimpleNamespace(monotonic=monotonic_clock, monotonic_ns=time.monotonic_ns, time=time.time),
         )
+        clock_instances = []
+        original_clock_sync = server_http_api.MediaClockSync
+
+        class ClockSync(original_clock_sync):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                clock_instances.append(self)
+
+        monkeypatch.setattr(server_http_api, "MediaClockSync", ClockSync)
         # 媒体时钟独立于系统时钟注入，测试使用可重放的确定性时钟。
         monkeypatch.setattr(server_http_api, "media_clock", monotonic_clock)
         config = AppConfig(
@@ -187,6 +202,7 @@ def test_signed_media_websocket_maps_device_clock_and_client_tts_direct_output(
             app.state.test_gateway_origin = f"http://127.0.0.1:{gateway_port}"
 
         accepted_pcm: list[bytes] = []
+        priority_stops = []
         playback_progress: list[dict] = []
         client_tts_progress: list[tuple[str, dict]] = []
         runtime.audio_meter = type("Meter", (), {
@@ -237,7 +253,9 @@ def test_signed_media_websocket_maps_device_clock_and_client_tts_direct_output(
 
         private_key = Ed25519PrivateKey.generate()
         _simulate_native_trust_write(runtime, "client-media", _ssh_public_key(private_key))
-        connection = await runtime.open_remote_device_session("client-media", ["audio_stream", "client_tts"])
+        connection = await runtime.open_remote_device_session(
+            "client-media", ["audio_stream", "client_tts"] if client_tts_direct else ["audio_stream"],
+        )
         prepare = await _signed_gateway_post(app, private_key, "client-media", "/v1/interaction/prepare", {
             "protocol_version": 1, "connection_generation": connection.connection_generation,
         })
@@ -255,7 +273,7 @@ def test_signed_media_websocket_maps_device_clock_and_client_tts_direct_output(
                 downlink_pre_skip = encoder.lookahead_samples
 
         handshake = {
-            "protocol_version": 4,
+            "protocol_version": PROTOCOL_VERSION,
             "stream_id": "stream-media-1",
             "connection_generation": connection.connection_generation,
             "executor_generation": connection.executor_generation,
@@ -291,7 +309,7 @@ def test_signed_media_websocket_maps_device_clock_and_client_tts_direct_output(
             (b"x-voice-terminal-signature", base64.b64encode(private_key.sign(proof))),
         ]
         query = (
-            "protocol_version=4&stream_id=stream-media-1"
+            f"protocol_version={PROTOCOL_VERSION}&stream_id=stream-media-1"
             f"&connection_generation={connection.connection_generation}"
             f"&executor_generation={connection.executor_generation}"
             f"&interaction_generation={lease_generation}"
@@ -314,21 +332,29 @@ def test_signed_media_websocket_maps_device_clock_and_client_tts_direct_output(
         acknowledged_samples = 0
         receipt_sequence = 0
         playback_task: asyncio.Task | None = None
+        last_playback_frame = None
+        output_done = asyncio.Event()
+        host_pcm = b"\x01\x00" * 1609  # 非整帧尾部也必须先传完，再进入 EOF。
+        decoded_samples = 0
+        decoder = OpusDecoder(48_000) if downlink_codec == "opus" and not client_tts_direct else None
 
         async def receive():
             return await incoming.get()
 
         async def send(message: dict) -> None:
-            nonlocal acknowledged_samples, receipt_sequence
+            nonlocal acknowledged_samples, receipt_sequence, last_playback_frame, decoded_samples
             sent.append(message)
             if message.get("type") == "websocket.send" and isinstance(message.get("bytes"), bytes):
                 sent_binary.append(message["bytes"])
                 playback_frame = decode_playback_frame(message["bytes"])
+                last_playback_frame = playback_frame
+                if decoder is not None:
+                    decoded_samples += len(decoder.decode(playback_frame.payload)) // 2
                 acknowledged_samples += playback_frame.sample_count
                 receipt_sequence += 1
                 enqueued_ms = acknowledged_samples * 1_000 // playback_frame.sample_rate
                 await incoming.put({"type": "websocket.receive", "text": json.dumps({
-                    "type": "playback.accepted", "protocol_version": 4,
+                    "type": "playback.accepted", "protocol_version": PROTOCOL_VERSION,
                     "device_id": "client-media", "delivery_device_id": "client-media",
                     "core_session_id": runtime.core_session_id,
                     "connection_generation": connection.connection_generation,
@@ -342,7 +368,7 @@ def test_signed_media_websocket_maps_device_clock_and_client_tts_direct_output(
                     "buffered_ms": 0, "paused": False,
                 })})
                 await incoming.put({"type": "websocket.receive", "text": json.dumps({
-                    "type": "playback.progress", "protocol_version": 4,
+                    "type": "playback.progress", "protocol_version": PROTOCOL_VERSION,
                     "device_id": "client-media", "delivery_device_id": "client-media",
                     "core_session_id": runtime.core_session_id,
                     "connection_generation": connection.connection_generation,
@@ -352,7 +378,15 @@ def test_signed_media_websocket_maps_device_clock_and_client_tts_direct_output(
                     "receipt_sequence": receipt_sequence, "sequence": playback_frame.sequence,
                     "enqueued_ms": enqueued_ms, "played_ms": enqueued_ms, "buffered_ms": 0,
                     "output_estimated_ms": enqueued_ms, "started": True,
+                    "input_finished": False,
                     "device_time_us": 1_100_000 + receipt_sequence * 20_000, "precision": "device_time",
+                    "samples": {"playback_key": playback_frame.playback_key,
+                        "source_sample_rate": playback_frame.sample_rate,
+                        "accepted_samples": acknowledged_samples, "played_samples": acknowledged_samples,
+                        "rendered_frames": acknowledged_samples, "output_frames": acknowledged_samples,
+                        "output_sample_rate": playback_frame.sample_rate, "output_generation": 1,
+                        "input_finished": False, "output_complete": False,
+                        "device_time_us": 1_100_000 + receipt_sequence * 20_000, "terminal_reason": None},
                     "fields": {"played_ms": "设备已提交输出的时长"},
                 })})
                 return
@@ -370,7 +404,7 @@ def test_signed_media_websocket_maps_device_clock_and_client_tts_direct_output(
                 )
                 device_receive_us = 1_000_000 + sample_index * 10_000
                 await incoming.put({"type": "websocket.receive", "text": json.dumps({
-                    "type": "clock.sync.response", "protocol_version": 4,
+                    "type": "clock.sync.response", "protocol_version": PROTOCOL_VERSION,
                     "sync_id": body["sync_id"],
                     "device_receive_us": device_receive_us,
                     "device_send_us": device_receive_us + ((100_000 if downlink_codec == "pcm" else -1_000)
@@ -379,6 +413,23 @@ def test_signed_media_websocket_maps_device_clock_and_client_tts_direct_output(
                 await asyncio.sleep(0)
             elif body.get("type") == "media.ready":
                 nonlocal playback_task
+                # A ready stop must be written before an already-due clock
+                # probe, even when its Queue.get task has not run yet.
+                clock_instances[-1].next_request_at = 0.0
+                priority_stops.append(runtime._remote_playback_outboxes["client-media"].controls
+                    .request_stop_and_snapshot("priority-only", fade_ms=120))
+                if not client_tts_direct:
+                    async def drive_host_tts() -> None:
+                        await player.enqueue_async("speech-media-1", host_pcm[:2048])
+                        await player.enqueue_async("speech-media-1", host_pcm[2048:])
+                        await player.finish_stream_async("speech-media-1")
+                        await player.wait_until_output_complete(timeout_seconds=2.0)
+                        output_done.set()
+                        assert player.progress("speech-media-1")["output_estimated_ms"] == 100
+                        await incoming.put({"type": "websocket.disconnect", "code": 1000})
+                    playback_task = asyncio.create_task(drive_host_tts())
+                    await incoming.put({"type": "websocket.receive", "bytes": encode_frame(frame)})
+                    return
                 active = runtime.active_remote_client_tts_outbox()
                 assert active is not None
                 lease, tts_outbox = active
@@ -394,12 +445,60 @@ def test_signed_media_websocket_maps_device_clock_and_client_tts_direct_output(
                     await session.flush()
                     output = await session.wait_until_output_complete()
                     assert output["played_samples"] == 1_600
+                    assert session.alignment_events[0]["value"] == {"text": "汉" * 600}
                     assert player.progress("speech-media-1")["output_estimated_ms"] == 100
                     assert player.has_started("speech-media-1")
                     await session.close()
 
                 playback_task = asyncio.create_task(drive_client_tts())
                 await incoming.put({"type": "websocket.receive", "bytes": encode_frame(frame)})
+            elif body.get("type") == "media.playback.command":
+                assert body["operation"] == "stop" and body["playback_key"] == "priority-only"
+                assert body["fade_ms"] == 120
+                await incoming.put({"type": "websocket.receive", "text": json.dumps({
+                    **{key: item for key, item in body.items()
+                       if key not in {"successor_playback_key", "fade_ms"}},
+                    "type": "media.playback.result", "outcome": "applied",
+                    "samples": {"playback_key": "priority-only", "source_sample_rate": 16_000,
+                        "accepted_samples": 0, "played_samples": 0, "rendered_frames": 0,
+                        "output_frames": 0, "output_sample_rate": 16_000, "output_generation": 1,
+                        "input_finished": False, "output_complete": False,
+                        "device_time_us": 1_100_000, "terminal_reason": "stopped"},
+                    "snapshot": {"playback_key": "priority-only", "enqueued_ms": 0, "played_ms": 0,
+                        "buffered_ms": 0, "output_estimated_ms": 0, "started": False,
+                        "device_time_us": 1_100_000, "precision": "device_time"},
+                })})
+            elif body.get("type") == "media.playback.finish":
+                assert not client_tts_direct and last_playback_frame is not None
+                assert not output_done.is_set(), "EOF 到达前的空缓冲不能被判成完整输出"
+                assert body["end_sample"] == acknowledged_samples
+                assert body["sample_rate"] == last_playback_frame.sample_rate
+                assert body["playback_key"] == last_playback_frame.playback_key == "speech-media-1"
+                assert body["device_id"] == body["delivery_device_id"] == "client-media"
+                assert body["stream_id"] == "stream-media-1"
+                assert "fields" not in body
+                receipt_sequence += 1
+                enqueued_ms = acknowledged_samples * 1_000 // body["sample_rate"]
+                await incoming.put({"type": "websocket.receive", "text": json.dumps({
+                    "type": "playback.progress", "protocol_version": PROTOCOL_VERSION,
+                    "device_id": "client-media", "delivery_device_id": "client-media",
+                    "core_session_id": runtime.core_session_id,
+                    "connection_generation": connection.connection_generation,
+                    "executor_generation": connection.executor_generation,
+                    "interaction_generation": lease_generation,
+                    "stream_id": "stream-media-1", "playback_key": body["playback_key"],
+                    "receipt_sequence": receipt_sequence, "sequence": last_playback_frame.sequence,
+                    "enqueued_ms": enqueued_ms, "played_ms": enqueued_ms, "buffered_ms": 0,
+                    "output_estimated_ms": enqueued_ms, "started": True, "input_finished": True,
+                    "device_time_us": 1_100_000 + receipt_sequence * 20_000, "precision": "device_time",
+                    "samples": {"playback_key": body["playback_key"], "source_sample_rate": body["sample_rate"],
+                        "accepted_samples": acknowledged_samples, "played_samples": acknowledged_samples,
+                        "rendered_frames": acknowledged_samples, "output_frames": acknowledged_samples,
+                        "output_sample_rate": body["sample_rate"], "output_generation": 1,
+                        "input_finished": True, "output_complete": True,
+                        "device_time_us": 1_100_000 + receipt_sequence * 20_000, "terminal_reason": "completed"},
+                    "fields": {"input_finished": "原生转换器已完成本轮输入"},
+                })})
             elif body.get("type") == "media.tts.authorize":
                 receipt = create_tts_control("media.tts.authorization_accepted", {
                     "device_id": "client-media", "core_session_id": runtime.core_session_id,
@@ -428,6 +527,19 @@ def test_signed_media_websocket_maps_device_clock_and_client_tts_direct_output(
 
                 await client_receipt("media.tts.accepted", accepted=True)
                 await client_receipt("media.tts.started")
+                # A real native sender caps compact UTF8, not ASCII escape
+                # expansion. Deliver the raw wire message through the signed
+                # media endpoint rather than pre-validating it in the test peer.
+                alignment = create_tts_control("media.tts.alignment", identity,
+                    authorization_id=authorization_id, playback_key=playback_key,
+                    request_id=request_id, segment_index=segment_index, event="task_continued",
+                    sample_cursor=800, sentence_start_sample=0, generated_samples=1600,
+                    sentence_index=0, alignment=None)
+                alignment["alignment"] = {"text": "汉" * 600}
+                compact = json.dumps(alignment["alignment"], ensure_ascii=False, separators=(",", ":"))
+                escaped = json.dumps(alignment["alignment"], ensure_ascii=True, separators=(",", ":"))
+                assert len(compact.encode("utf-8")) <= 2048 < len(escaped.encode("utf-8"))
+                await incoming.put({"type": "websocket.receive", "text": json.dumps(alignment, ensure_ascii=False)})
                 await client_receipt("media.tts.segment_finished", text_chars=3,
                                      start_sample=0, end_sample=1_600)
                 await client_receipt("media.tts.output_progress", progress_sequence=1,
@@ -442,6 +554,17 @@ def test_signed_media_websocket_maps_device_clock_and_client_tts_direct_output(
                                      playback_end_sample=1_600, accepted_samples=1_600,
                                      played_samples=1_600, buffered_samples=0,
                                      output_complete=True, device_time_us=2_110_000)
+            elif body.get("type") == "media.tts.finish":
+                identity = {name: body[name] for name in (
+                    "device_id", "core_session_id", "connection_generation", "executor_generation",
+                    "interaction_generation", "stream_id",
+                )}
+                await incoming.put({"type": "websocket.receive", "text": json.dumps(create_tts_control(
+                    "media.tts.finished", identity, authorization_id=body["authorization_id"],
+                    playback_key=body["playback_key"], success=True, end_sample=body["end_sample"],
+                    accepted_samples=1600, played_samples=1600, buffered_samples=0,
+                    output_complete=True, device_time_us=2_120_000,
+                ))})
             elif body.get("type") == "media.tts.authorization_revoked":
                 await incoming.put({"type": "websocket.disconnect", "code": 1000})
 
@@ -464,7 +587,8 @@ def test_signed_media_websocket_maps_device_clock_and_client_tts_direct_output(
         sent_json = [json.loads(item["text"]) for item in sent
                      if item.get("type") == "websocket.send" and isinstance(item.get("text"), str)]
         # 第一轮故意返回坏样本，第二轮成功后立即进入媒体流。
-        assert sum(item.get("type") == "clock.sync.request" for item in sent_json) == 2
+        # Two handshake probes plus the explicitly due renewal above.
+        assert sum(item.get("type") == "clock.sync.request" for item in sent_json) == 3
         ready = next((item for item in sent_json if item.get("type") == "media.ready"), None)
         assert ready is not None, sent
         assert "device.clock_sample_rejected" in caplog.text
@@ -474,19 +598,39 @@ def test_signed_media_websocket_maps_device_clock_and_client_tts_direct_output(
         assert ready["interaction_generation"] == lease_generation
         assert ready["encoder_pre_skip_samples"] == 0
         assert ready["downlink_codec"] == downlink_codec
-        assert ready["client_tts_enabled"] is True
+        assert ready["client_tts_enabled"] is client_tts_direct
         assert ready["downlink_encoder_pre_skip_samples"] == downlink_pre_skip
         assert accepted_pcm == [frame_pcm]
-        assert sent_binary == [], "客户端直放合成 PCM 不得经媒体通道回传主机"
-        assert playback_progress == [], "客户端直放不得生成主机 PCM 下行帧回执"
-        assert len(client_tts_progress) >= 2
-        assert all(key == "speech-media-1" for key, _receipt in client_tts_progress)
-        final_progress = client_tts_progress[-1][1]
-        assert final_progress["sample_rate"] == 16_000
-        assert final_progress["accepted_samples"] == 1_600
-        assert final_progress["played_samples"] == 1_600
-        assert final_progress["buffered_samples"] == 0
-        assert final_progress["output_complete"] is True
+        if client_tts_direct:
+            assert "reason=客户端直放字词对齐数据" not in caplog.text
+            assert sent_binary == [], "客户端直放合成 PCM 不得经媒体通道回传主机"
+            assert playback_progress == [], "客户端直放不得生成主机 PCM 下行帧回执"
+            assert len(client_tts_progress) >= 2
+            assert all(key == "speech-media-1" for key, _receipt in client_tts_progress)
+            final_progress = client_tts_progress[-1][1]
+            assert final_progress["sample_rate"] == 16_000
+            assert final_progress["accepted_samples"] == 1_600
+            assert final_progress["played_samples"] == 1_600
+            assert final_progress["buffered_samples"] == 0
+            assert final_progress["output_complete"] is True
+        else:
+            frames = [decode_playback_frame(raw) for raw in sent_binary]
+            assert [item.sequence for item in frames] == list(range(len(frames)))
+            assert acknowledged_samples == (1609 if downlink_codec == "pcm" else 4827)
+            if decoder is None:
+                assert b"".join(item.payload for item in frames) == host_pcm
+            else:
+                assert decoded_samples - downlink_pre_skip >= acknowledged_samples
+                decoder.close()
+            assert playback_progress[-1]["input_finished"] is True
+            assert playback_progress[-1]["output_estimated_ms"] == 100
+            assert output_done.is_set()
+            assert not client_tts_progress
+        outgoing_controls = [item["type"] for item in sent_json]
+        ready_position = outgoing_controls.index("media.ready")
+        assert outgoing_controls[ready_position + 1] == "media.playback.command"
+        assert "clock.sync.request" in outgoing_controls[ready_position + 2:]
+        assert (await priority_stops[0]).key == "priority-only"
         assert runtime._remote_playback_outboxes == {}
         assert runtime._remote_client_tts_outboxes == {}
         assert capture_route.active_device_id == "local"

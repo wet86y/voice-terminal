@@ -30,8 +30,8 @@ def packet():
 @pytest.mark.parametrize("values,source,center", [
     ({}, "cursor", (-1400, 200)),
     ({"cursor": (200, 200)}, "window_center", (-800, 450)),
-    ({"cursor_visible": False}, "window_center", (-800, 450)),
-    ({"client_bounds": (-1600, 0, 0, 900), "cursor_visible": False}, "screen_center", (-800, 450)),
+    ({"cursor_visible": False}, "cursor", (-1400, 200)),
+    ({"client_bounds": (-1600, 0, 0, 900), "cursor": None}, "screen_center", (-800, 450)),
     ({"client_bounds": (-1600, 0, 0, 900)}, "cursor", (-1400, 200)),
     ({"cursor": None}, "window_center", (-800, 450)),
 ])
@@ -40,10 +40,10 @@ def test_system_selected_screen_center_rules(values, source, center):
     assert selected == center and facts["center_source"] == source
 
 
-def test_case_insensitive_override_and_unconfirmed_exclusive():
+def test_cursor_priority_with_legacy_override_and_unconfirmed_exclusive():
     cfg = ScreenCaptureConfig(app_overrides=({"executable": "game.exe", "mode": "center"},))
     center, facts = choose_center(state(), cfg)
-    assert center == (-800, 450) and facts["exclusive"] is None
+    assert center == (-1400, 200) and facts["exclusive"] is None
     assert choose_center(state(client_bounds=(-1600, 0, 0, 900), notification_state=3), cfg)[1]["exclusive"] is True
 
 
@@ -55,14 +55,14 @@ def test_settings_reject_invalid_combinations(values):
         ScreenCaptureConfig(**values)
 
 
-def test_same_frame_crop_padding_and_no_global_upscale():
+def test_same_frame_crop_at_edge_without_padding_or_upscale():
     result = packet()
     full, local = [Image.open(io.BytesIO(base64.b64decode(a["base64"]))) for a in result["attachments"]]
     assert full.size == (1600, 900) and local.size == (960, 640)
-    assert local.getpixel((0, 0)) == (0, 0, 0)
+    assert local.getpixel((0, 0)) == (120, 40, 210)
     assert local.getpixel((480, 320)) == (120, 40, 210)
-    assert result["crop_rect"] == (-1880, -120, -920, 520)
-    assert result["valid_region"] == (-1600, 0, -920, 520)
+    assert result["crop_rect"] == (-1600, 0, -640, 640)
+    assert result["valid_region"] == (-1600, 0, -640, 640)
 
 
 @pytest.mark.parametrize("stable_retry", [True, False])
@@ -116,6 +116,7 @@ def test_real_provider_payload_and_audit_never_stringify_image_blocks():
 def test_restart_preserves_single_encoded_record_and_descriptive_snapshot(tmp_path):
     ledger = SessionLedger(); ledger.attach_storage(tmp_path, resume=True)
     p = ledger.store_screen_capture(packet(), "conversation", "turn")
+    assert not ledger.image_cache_dir.exists(), "捕获就绪不应提前解码并写入界面临时缓存"
     assert ledger.commit_screen_capture(p)
     assert not ledger.commit_screen_capture(p)
     aid = p["attachments"][0]["attachment_id"]
@@ -138,6 +139,36 @@ def test_restart_preserves_single_encoded_record_and_descriptive_snapshot(tmp_pa
         assert (tmp_path / "screen-images" / aid).is_file()
     finally:
         restored.close_storage()
+
+
+@pytest.mark.parametrize("projection", ["model_context_messages", "context_messages"])
+def test_model_attachment_loading_never_materializes_ui_image_cache(tmp_path, projection):
+    ledger = SessionLedger()
+    ledger.attach_storage(tmp_path, resume=True)
+    stored = ledger.store_screen_capture(packet(), "conversation", "turn")
+    assert ledger.commit_screen_capture(stored)
+    directory = ledger.image_cache_dir
+
+    class NoModelDiskAccess:
+        def mkdir(self, *args, **kwargs):
+            raise AssertionError("模型读取不能顺带解码并写出界面缓存")
+
+    try:
+        ledger.image_cache_dir = NoModelDiskAccess()
+        project = getattr(ledger, projection)
+        before = project() if projection == "model_context_messages" else project("")
+        images = [part for frame in before if isinstance(frame["content"], list)
+                  for part in frame["content"] if part["type"] == "image"]
+        assert [part["data"] for part in images] == [row["base64"] for row in stored["attachments"]]
+        ledger.image_cache_dir = directory
+        assert not directory.exists()
+        attachment_id = stored["attachments"][0]["attachment_id"]
+        assert ledger.screen_attachment("conversation", attachment_id)["base64"] == images[0]["data"]
+        assert (directory / attachment_id).read_bytes() == base64.b64decode(images[0]["data"])
+        assert (project() if projection == "model_context_messages" else project("")) == before
+    finally:
+        ledger.image_cache_dir = directory
+        ledger.close_storage()
 
 
 def test_archive_contains_encoding_once_but_readable_and_organizer_material_do_not(tmp_path):
@@ -272,4 +303,156 @@ def test_captured_images_dispatch_on_next_heartbeat_and_remain_in_stable_history
         assert later == first
         assert len([e for e in r.ledger.entries if e.kind == "observation"]) == 1
         await r.end("test"); service.close()
+    asyncio.run(scenario())
+
+
+def test_live_screenshot_dispatch_and_file_replacement_do_not_wait_for_archive(tmp_path, monkeypatch):
+    import threading
+    import httpx
+    from tests.test_scheduler_staircase import _BlockingProvider, _speaking_runtime, _finish_blocking_request
+    from voice_terminal.providers.request_encoding import PreparedImage
+
+    async def scenario():
+        file_gate = asyncio.Event()
+        files_started = asyncio.Event()
+        requests = []
+        archive_entered, archive_release = threading.Event(), threading.Event()
+        images = DeepSeekClient(base_url="https://api.deepseek.com", model="deepseek-flash",
+                                api_key="fixture", transport="responses")
+
+        async def reply(request):
+            requests.append(request)
+            files_started.set()
+            await file_gate.wait()
+            return httpx.Response(200, json={"id": f"file-api-{len(requests)}"})
+
+        images._client = httpx.AsyncClient(transport=httpx.MockTransport(reply))
+
+        class Provider(_BlockingProvider):
+            def __init__(self):
+                super().__init__()
+                self.messages = []
+                self.started = asyncio.Event()
+            upload_images = staticmethod(images.upload_images)
+            prepare_messages = staticmethod(images.prepare_messages)
+
+            def stream_events(self, messages, **kwargs):
+                self.messages.append(messages)
+                self.started.set()
+                return super().stream_events(messages, **kwargs)
+
+        provider = Provider()
+        runtime = _speaking_runtime(provider)
+        ledger = runtime.ledger
+        ledger.attach_storage(tmp_path, cache_bytes=0, resume=True)
+        ledger.commit_input("turn-a", "看看当前画面")
+        await ledger.prepare_model_context()
+        assert await asyncio.to_thread(ledger.journal.flush)
+        encode = ledger.journal._encode_image
+        read = ledger.journal.read
+
+        def delayed(value):
+            if isinstance(value, dict) and "attachments" in value:
+                archive_entered.set()
+                assert archive_release.wait(5)
+            return encode(value)
+
+        def no_cold_image_read(key, decode):
+            if key[0].startswith("screen_images-"):
+                raise AssertionError(f"当前图片派发不能回读图片日志：{key}")
+            return read(key, decode)
+
+        monkeypatch.setattr(ledger.journal, "_encode_image", delayed)
+        monkeypatch.setattr(ledger.journal, "read", no_cold_image_read)
+        source = packet()
+        ledger.screen_capture = ScreenCaptureService(capture=lambda _: source)
+        runtime.scheduler.start_heartbeat(0)
+        try:
+            await runtime._capture_screen_action(runtime.identity(), "turn-a")
+            assert "SCREEN_CAPTURE_READY" in runtime.pending
+            assert await asyncio.to_thread(archive_entered.wait, 2)
+            stored = runtime._screen_pending
+            assert all(isinstance(row["base64"], PreparedImage) for row in stored["attachments"])
+            # 再次领取同一未消费截图，不能扫描/重写历史或启动重复上传。
+            await runtime._capture_screen_action(runtime.identity(), "turn-a")
+            assert len(ledger.image_records) == 1
+            assert stored is runtime._screen_pending or any(item is stored for item in runtime._screen_requests.values())
+            await runtime._on_heartbeat(.4)
+            await asyncio.wait_for(provider.started.wait(), 2)
+            await asyncio.wait_for(files_started.wait(), 2)
+            assert provider.calls == 1
+            assert not archive_release.is_set() and not file_gate.is_set()
+            first = provider.messages[0]
+            parts = [part for frame in first if isinstance(frame["content"], list)
+                     for part in frame["content"] if part["type"] == "image"]
+            assert len(parts) == 2 and all("data" in part and "file_id" not in part for part in parts)
+            assert all(part["data"] is row["base64"] for part, row in zip(parts, stored["attachments"]))
+            file_gate.set()
+            await asyncio.gather(*tuple(images._image_upload_tasks.values()))
+            later = images.prepare_messages(ledger.model_context_messages())
+            later_parts = [part for frame in later if isinstance(frame["content"], list)
+                           for part in frame["content"] if part["type"] == "image"]
+            assert len(requests) == 2 and all("file_id" in part and "data" not in part for part in later_parts)
+            assert all("data" in part and "file_id" not in part for part in parts)
+            frozen = runtime._retry_model_context["prepared_messages"]
+            assert all("data" in part for frame in frozen if isinstance(frame["content"], list)
+                       for part in frame["content"] if part["type"] == "image")
+            assert not archive_release.is_set(), "后续 file_id 可在本地归档完成前使用"
+            await _finish_blocking_request(runtime, provider)
+        finally:
+            archive_release.set()
+            file_gate.set()
+            provider.release.set()
+            await runtime.end("test")
+            await images.close()
+            monkeypatch.undo()
+            assert await asyncio.to_thread(ledger.close_storage)
+
+    asyncio.run(scenario())
+
+
+def test_voice_window_screenshot_uses_title_and_delivers_one_unmarked_image():
+    from unittest.mock import AsyncMock, Mock
+    from voice_terminal.agent.decision_envelope import Action, DecisionEnvelope, SpeechDecision
+    from voice_terminal.agent.episode import AgentEpisodeRuntime
+    from voice_terminal.agent.shadow_registry import VoiceShadowRegistry
+    from voice_terminal.devices.registry import DeviceRegistry
+    from voice_terminal.devices.screen import ScreenCaptureRouter
+    from voice_terminal.session.runtime import ConversationRuntime
+
+    async def scenario():
+        devices = DeviceRegistry()
+        connection = devices.connect("local")
+        devices.commit_switch(devices.prepare_switch("local", devices.generation))
+        source = packet()["attachments"][0]
+        rect = dict(x=-1600, y=0, width=1600, height=900)
+        window = dict(windowId=12, processId=91, className="Fixture", title="测试窗口", rect=rect)
+        image = dict(data_base64=source["base64"], bytes=source["bytes"], sha256=source["sha256"],
+                     media_type="image/jpeg", width=1600, height=900, source_width=1600, source_height=900,
+                     capture_method="windows_graphics_capture", capture_rect=rect)
+        execute = AsyncMock(side_effect=[SimpleNamespace(status="succeeded", result=[window]),
+            SimpleNamespace(status="succeeded", result={"snapshot": window, "image": image})])
+        ledger = SessionLedger()
+        router = ScreenCaptureRouter(ledger.screen_capture, devices, execute=execute)
+        ledger.screen_capture = router
+        registry = VoiceShadowRegistry(available=False, supports_images=True, capture_service=router)
+        runtime = AgentEpisodeRuntime(None, registry, SimpleNamespace(status="IDLE"), AsyncMock(),
+                                      conversation=ConversationRuntime(), ledger=ledger)
+        runtime.episode_id = "fixture"; runtime.closed = False; runtime.input_scope_closed = False
+        runtime._wake = Mock()
+        try:
+            decision = DecisionEnvelope(SpeechDecision("wait"), (
+                Action("capture_screen", {"request":True, "target":window["title"]}),))
+            await runtime._dispatch_actions_v06(("fixture", "request"), "turn", decision)
+            await runtime._screen_task
+            assert [call.kwargs["operation"] for call in execute.await_args_list] == ["windows", "window.capture"]
+            assert all(call.kwargs["expected_connection"] == connection for call in execute.await_args_list)
+            stored = runtime._screen_pending
+            assert stored["capture_scope"] == "window" and stored["screen_rect"] == rect
+            assert [a["role"] for a in stored["attachments"]] == ["window"]
+            assert stored["attachments"][0]["sha256"] == source["sha256"]
+            from voice_terminal.session.multimodal import observation
+            assert "无标注原图" in observation(stored)["parts"][0]["text"]
+        finally:
+            router.close()
     asyncio.run(scenario())

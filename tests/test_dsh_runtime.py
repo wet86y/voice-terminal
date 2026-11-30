@@ -296,7 +296,13 @@ class DshRuntimeAsyncTests(unittest.IsolatedAsyncioTestCase):
             root = Path(directory)
             runtime = root / 'runtime'
             runtime.mkdir()
-            config = DshConfig()
+            # 测试配置必须完全归属临时目录，不能依赖真实工作区已经存在的代理资料。
+            profile_patch = root / 'profile.patch.yml'
+            profile_patch.write_text('[]\n', encoding='utf-8')
+            config = DshConfig(source_dir=root / 'source', home_dir=root / 'home', profile_patch=profile_patch)
+            managed_patch = config.home_dir / 'profiles/web/cordis.patch.yml'
+            managed_patch.parent.mkdir(parents=True)
+            managed_patch.write_text('[]\n', encoding='utf-8')
             metadata = {'schema': 1, 'version': config.expected_version, 'commit': config.expected_commit,
                         'bridge_protocol': config.bridge_protocol_version, 'node': 'node.exe',
                         'entry': 'runtime-bootstrap.mjs', 'schedule': 'node_modules/@deepseek-ai/dsh-schedule/lib/index.js', 'modules': 'node_modules'}

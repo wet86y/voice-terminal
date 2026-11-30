@@ -40,7 +40,7 @@ def _frame(sequence: int, *, device_id: str = "device-remote") -> MediaFrame:
     )
 
 
-def test_remote_capture_uses_six_frame_bound_and_preserves_gap_for_controller():
+def test_remote_capture_matches_local_bound_and_preserves_overflow_gap():
     observed = []
     capture, _ = _capture(on_audio_frame=observed.append)
 
@@ -49,20 +49,22 @@ def test_remote_capture_uses_six_frame_bound_and_preserves_gap_for_controller():
         await capture.start()  # 重复启动保持幂等，不重置有效流。
 
     asyncio.run(run())
-    for sequence in range(7):
+    capacity = capture.QUEUE_FRAMES
+    assert capacity == 64
+    for sequence in range(capacity + 1):
         accepted = capture.accept_frame(_frame(sequence))
         assert accepted.start_sample == sequence * 320
 
-    assert capture.pending_frame_count() == 6
-    assert capture.diagnostics["blocks"] == 7
-    assert capture.diagnostics["bytes"] == 7 * 640
+    assert capture.pending_frame_count() == capacity
+    assert capture.diagnostics["blocks"] == capacity + 1
+    assert capture.diagnostics["bytes"] == (capacity + 1) * 640
     assert capture.diagnostics["dropped_chunks"] == 1
-    assert len(observed) == 7
-    pending = [capture.read_pending_frame() for _ in range(6)]
-    assert [frame.start_sample for frame in pending] == [320, 640, 960, 1280, 1600, 1920]
-    assert pending[-1].captured_at == 20.14
+    assert len(observed) == capacity + 1
+    pending = [capture.read_pending_frame() for _ in range(capacity)]
+    assert [frame.start_sample for frame in pending] == [sequence * 320 for sequence in range(1, capacity + 1)]
+    assert pending[-1].captured_at == 20.0 + (capacity + 1) * .02
     assert pending[-1].clock_uncertainty_seconds == 0.004
-    assert capture.preroll(40) == bytes([5, 0]) * 320 + bytes([6, 0]) * 320
+    assert capture.preroll(40) == bytes([capacity - 1, 0]) * 320 + bytes([capacity, 0]) * 320
 
 
 def test_remote_capture_refuses_unstarted_stopped_and_old_lease_frames():

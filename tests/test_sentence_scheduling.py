@@ -4,7 +4,7 @@ import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -322,6 +322,63 @@ def _sentence_output_harness(*, min_effective_chars=10):
     output.handle = handle
     output._handles_by_token[handle.workspace.token] = handle
     return output, handle, tts.session_instance, player
+
+
+@pytest.mark.parametrize("terminal", ["completed", "cancelled", "failed"])
+def test_audio_tail_is_flushed_only_after_normal_source_completion(terminal) -> None:
+    async def scenario():
+        output, handle, session, player = _sentence_output_harness(min_effective_chars=1)
+        handle.text = "测试语音。"
+        player.played_ms = 10 ** 9
+        player.finish_stream_async = AsyncMock()
+        player.abort_stream_async = AsyncMock()
+        enqueued = asyncio.Event()
+        closed = asyncio.Event()
+        player.enqueue = lambda _key, _pcm: enqueued.set()
+        original_audio = session.audio_chunks
+
+        async def audio_chunks():
+            try:
+                async for pcm in original_audio():
+                    yield pcm
+                    if terminal == "failed":
+                        raise RuntimeError("provider stream failed")
+            finally:
+                closed.set()
+
+        session.audio_chunks = audio_chunks
+
+        async def deltas():
+            yield handle.text
+            if terminal == "cancelled":
+                await asyncio.Event().wait()
+            yield None
+
+        running = asyncio.create_task(output._play_stream(
+            handle.workspace, handle.workspace.token, deltas(),
+            speech_id=handle.speech_id, handle=handle,
+        ))
+        try:
+            await asyncio.wait_for(enqueued.wait(), 2)
+            if terminal == "cancelled":
+                running.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await running
+            else:
+                await asyncio.wait_for(running, 2)
+            assert closed.is_set()
+            if terminal == "completed":
+                player.finish_stream_async.assert_awaited_once_with(handle.workspace.playback_key)
+                player.abort_stream_async.assert_not_awaited()
+            else:
+                player.finish_stream_async.assert_not_awaited()
+                player.abort_stream_async.assert_awaited_once_with(handle.workspace.playback_key)
+        finally:
+            if not running.done():
+                running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
+
+    asyncio.run(scenario())
 
 
 def test_sentence_window_keeps_only_current_and_one_prefetched_block() -> None:

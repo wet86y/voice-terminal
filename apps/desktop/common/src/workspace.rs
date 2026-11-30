@@ -204,7 +204,16 @@ impl Locator {
             return Err("分发工作区不能复用开发仓库的 .local（本机资源）。".into());
         }
         if self.qualification.is_some() {
-            let sandbox = canonical_path(Path::new("D:/ExampleWorkspace/测试"))?;
+            let sandbox = PathBuf::from(
+                std::env::var_os("VOICE_QUALIFICATION_ROOT").ok_or("验收模式缺少测试根目录。")?,
+            );
+            if !sandbox.is_absolute() {
+                return Err("验收测试根目录必须使用绝对路径。".into());
+            }
+            let sandbox = canonical_path(&sandbox)?;
+            if sandbox.parent().is_none() {
+                return Err("验收测试根目录必须是独立目录。".into());
+            }
             if !root.starts_with(&sandbox) || root == sandbox {
                 return Err("验收工作区操作必须限定在测试目录的独立子目录内。".into());
             }
@@ -1855,76 +1864,6 @@ pub fn verify_tree(root: &Path, manifest_name: &str) -> Result<(), String> {
         &mut |_, _, _| {},
     )
 }
-#[cfg(test)] // legacy_verify_tree（只读性能对照）：正式程序不包含旧的串行实现。
-fn legacy_verify_tree(
-    root: &Path,
-    manifest_name: &str,
-    cancel: Option<Arc<AtomicBool>>,
-    progress: &mut dyn FnMut(u64, u64),
-) -> Result<(), String> {
-    let value = load(&root.join(manifest_name))?;
-    let records = value["files"].as_array().ok_or("组件清单缺少文件集合")?;
-    let total = records.iter().try_fold(0u64, |sum, item| {
-        sum.checked_add(item["size"].as_u64().ok_or("清单大小无效")?)
-            .ok_or("清单大小溢出")
-    })?;
-    let mut completed = 0u64;
-    progress(completed, total);
-    let mut expected = std::collections::HashSet::new();
-    for item in records {
-        if cancel
-            .as_ref()
-            .is_some_and(|value| value.load(Ordering::Acquire))
-        {
-            return Err("已取消基础组件校验，已下载归档保留。".into());
-        }
-        let relative = item["path"].as_str().ok_or("清单路径无效")?;
-        if !expected.insert(relative.to_lowercase()) {
-            return Err("组件清单包含重复路径。".into());
-        }
-        let path = safe_path(root, item["path"].as_str().ok_or("清单路径无效")?)?;
-        if fs::metadata(&path).map_err(|e| e.to_string())?.len()
-            != item["size"].as_u64().ok_or("清单大小无效")?
-            || file_hash(&path)? != item["sha256"].as_str().ok_or("清单摘要无效")?
-        {
-            return Err(format!("组件文件校验失败：{}", path.display()));
-        }
-        completed += item["size"].as_u64().unwrap();
-        progress(completed, total);
-    }
-    fn actual(
-        root: &Path,
-        path: &Path,
-        out: &mut std::collections::HashSet<String>,
-    ) -> Result<(), String> {
-        for entry in fs::read_dir(path).map_err(|e| e.to_string())? {
-            let path = entry.map_err(|e| e.to_string())?.path();
-            if reparse(&path) {
-                return Err("组件含链接。".into());
-            }
-            if path.is_dir() {
-                actual(root, &path, out)?;
-            } else {
-                let relative = path
-                    .strip_prefix(root)
-                    .unwrap()
-                    .to_string_lossy()
-                    .replace('\\', "/")
-                    .to_lowercase();
-                if !["manifest.json", "release.json"].contains(&relative.as_str()) {
-                    out.insert(relative);
-                }
-            }
-        }
-        Ok(())
-    }
-    let mut present = std::collections::HashSet::new();
-    actual(root, root, &mut present)?;
-    if expected != present {
-        return Err("组件文件集合与发布清单不一致。".into());
-    }
-    Ok(())
-}
 fn validation_cancel(cancel: &AtomicBool) -> Result<(), String> {
     if cancel.load(Ordering::Acquire) {
         Err("组件校验已取消，原组件保持不变。".into())
@@ -3212,126 +3151,5 @@ mod component_validation_tests {
         fs::remove_dir(&linked).unwrap();
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(external).unwrap();
-    }
-    #[test]
-    #[ignore = "手动只读验收：对指定真实组件目录测量完整摘要校验与取消延迟"]
-    fn benchmark_existing_component_read_only() {
-        let root = PathBuf::from(
-            std::env::var_os("VOICE_VALIDATION_TEST_ROOT")
-                .expect("需要 VOICE_VALIDATION_TEST_ROOT（只读组件目录）"),
-        );
-        let report = PathBuf::from(
-            std::env::var_os("VOICE_VALIDATION_REPORT")
-                .expect("需要 VOICE_VALIDATION_REPORT（测试报告路径）"),
-        );
-        let input = load(&root.join("manifest.json")).unwrap();
-        let count = input["files"].as_array().unwrap().len();
-        let total = input["files"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|row| row["size"].as_u64().unwrap())
-            .sum::<u64>();
-        let original = file_hash(&root.join("manifest.json")).unwrap();
-        let mut runs = vec![];
-        // 两轮反转执行顺序；旧实现最多运行 30 秒，完整结果与截断结果分别记录。
-        for (round, order) in [(1, ["legacy", "optimized"]), (2, ["optimized", "legacy"])] {
-            for mode in order {
-                let started = Instant::now();
-                let mut bytes = 0;
-                let mut calls = 0;
-                let mut phase = String::new();
-                let mut report_clock = Instant::now();
-                let signal = Arc::new(AtomicBool::new(false));
-                let result = if mode == "legacy" {
-                    legacy_verify_tree(
-                        &root,
-                        "manifest.json",
-                        Some(signal.clone()),
-                        &mut |done, _| {
-                            bytes = done;
-                            calls += 1;
-                            if started.elapsed() >= Duration::from_secs(30) {
-                                signal.store(true, Ordering::Release);
-                            }
-                        },
-                    )
-                } else {
-                    verify_tree_with_progress(
-                        &root,
-                        "manifest.json",
-                        &signal,
-                        &mut |current, done, total| {
-                            bytes = done;
-                            calls += 1;
-                            if phase != current && report_clock.elapsed() >= Duration::from_secs(5)
-                            {
-                                println!("第 {round} 轮 {mode}（校验模式）：{current}，{done} / {total} 字节");
-                                report_clock = Instant::now();
-                            }
-                            phase = current.into();
-                        },
-                    )
-                };
-                let elapsed = started.elapsed().as_secs_f64();
-                println!("第 {round} 轮 {mode}（校验模式）：{elapsed:.3} 秒，{bytes} / {total} 字节，完整完成={}",result.is_ok());
-                if mode == "optimized" {
-                    assert!(result.is_ok(), "优化校验失败：{result:?}");
-                } else if result.is_err() {
-                    assert!(signal.load(Ordering::Acquire), "旧校验异常：{result:?}");
-                }
-                runs.push(json!({"round":round,"mode":mode,"seconds":elapsed,"complete":result.is_ok(),"verified_bytes":bytes,"progress_calls":calls,"error":result.err()}));
-            }
-        }
-        let cancel = AtomicBool::new(false);
-        let started = Instant::now();
-        let mut requested = None;
-        let result =
-            verify_tree_with_progress(&root, "manifest.json", &cancel, &mut |phase, _, _| {
-                if phase.starts_with("校验组件文件内容（") && requested.is_none() {
-                    requested = Some(Instant::now());
-                    cancel.store(true, Ordering::Release);
-                }
-            });
-        assert!(result.unwrap_err().contains("取消"));
-        assert!(requested.is_some());
-        let cancel_latency = requested.unwrap().elapsed().as_secs_f64();
-        assert!(cancel_latency < 2.0);
-        assert_eq!(file_hash(&root.join("manifest.json")).unwrap(), original);
-        let cancelled_test_seconds = started.elapsed().as_secs_f64();
-        let mut runtime_cancel_verified = false;
-        if root.file_name().is_some_and(|name| name == "python")
-            && root
-                .parent()
-                .is_some_and(|path| path.file_name().is_some_and(|name| name == "runtimes"))
-        {
-            let workspace = root.parent().unwrap().parent().unwrap();
-            let context = LaunchContext::portable(workspace).unwrap();
-            let signal = Arc::new(AtomicBool::new(false));
-            let mut activated = false;
-            let mut phases = vec![];
-            let result = crate::runtime::configure_with_activation(
-                &context,
-                "all",
-                signal.clone(),
-                &mut |phase, _, _| {
-                    phases.push(phase.to_string());
-                    if phase == "校验现有语音环境：校验组件文件内容" {
-                        signal.store(true, Ordering::Release);
-                    }
-                },
-                &mut |_, _| {
-                    activated = true;
-                    Ok(())
-                },
-            );
-            assert!(result.unwrap_err().contains("取消"));
-            assert!(!activated);
-            assert!(phases.iter().all(|phase| !phase.contains("下载")));
-            assert_eq!(file_hash(&root.join("manifest.json")).unwrap(), original);
-            runtime_cancel_verified = true;
-        }
-        atomic_json(&report,&json!({"success":true,"files":count,"total_bytes":total,"runs":runs,"cancellation_seconds":cancel_latency,"cancelled_test_seconds":cancelled_test_seconds,"runtime_cancel_verified":runtime_cancel_verified,"manifest_preserved":true,
-            "fields":{"success":"两轮完整校验及取消验收通过","files":"实际组件文件数","total_bytes":"清单文件总字节数","runs":"两轮反转顺序的旧串行与优化校验","round":"测量轮次","mode":"legacy（旧串行）或 optimized（优化校验）","seconds":"该轮耗时秒数","complete":"是否完成全部内容及文件集合校验","verified_bytes":"该轮校验完的字节数；旧实现可能因30秒预算截断","progress_calls":"进度回调次数","error":"截断或校验错误","cancellation_seconds":"发出取消后到返回的秒数","cancelled_test_seconds":"含目录扫描在内的取消测试总秒数","runtime_cancel_verified":"真实配置入口取消后没有下载或启用环境","manifest_preserved":"原组件清单摘要不变"}})).unwrap();
     }
 }

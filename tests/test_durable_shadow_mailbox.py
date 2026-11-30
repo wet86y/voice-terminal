@@ -37,6 +37,7 @@ def test_dsh_event_waits_for_manual_voice_start(tmp_path):
         runtime._voice_mailbox = DurableVoiceMailbox(tmp_path / "mailbox.json")
         runtime.shadow_session = SimpleNamespace(
             dsh_session_id="voice-shadow-current", last_applied_revision=0,
+            voice_session_id="voice-current", epoch=1,
         )
         accepted = []
 
@@ -50,6 +51,7 @@ def test_dsh_event_waits_for_manual_voice_start(tmp_path):
         runtime.state.listening = False
         assert await runtime.publish_voice_event({
             "event_id": "event-42", "source_session_id": "voice-shadow-current",
+            "voice_session_id": "voice-current", "epoch": 1,
             "text": "定时汇报内容",
         }) == "accepted"
         assert accepted == []

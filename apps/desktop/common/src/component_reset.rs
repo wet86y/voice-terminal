@@ -92,6 +92,8 @@ fn targets(c: &LaunchContext, id: &str) -> Result<Vec<String>, String> {
                 "cache/npm",
                 "tmp/dsh-npm",
                 "cache/component-validation/dsh.json",
+                "runtimes/node",
+                "cache/node",
             ]
             .map(str::to_owned),
         );
@@ -427,7 +429,7 @@ fn execute_mode(c: &LaunchContext, id: &str, token: &str, progress: &mut resourc
                 !matches!(
                     r["path"].as_str(),
                     Some("models/manifest.json" | "app/release.json")
-                )
+                ) && !(id == "dsh" && journal["target"] == "runtimes/dsh" && r["path"] == "runtimes/node" && r["replacement"].is_boolean() && (r["replacement"] == true || r["original"] == true))
             })
         {
             return Err("旧事务包含需保护的用户资料，请先校验完整性。".into());
@@ -471,7 +473,7 @@ fn execute_mode(c: &LaunchContext, id: &str, token: &str, progress: &mut resourc
         ""
     };
     if let Some(rows) = release["components"].as_array_mut() {
-        rows.retain(|r| r["kind"] != kind);
+        rows.retain(|r| r["kind"] != kind && !(id == "dsh" && r["kind"] == "node"));
     }
     atomic_json(&release_path, &release)?;
     if kind.is_empty() && !matches!(id, "tts-aniflive-runtime" | "tts-aniflive-converter") {

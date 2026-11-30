@@ -92,7 +92,7 @@ pub fn load(context: &LaunchContext) -> Result<Option<Value>, String> {
         for row in migrations {
             if !matches!(
                 row["resource_id"].as_str(),
-                Some("campplus-zh-cn-common" | "tts-audiocpp-runtime")
+                Some("campplus-zh-cn-common" | "tts-audiocpp-runtime") // 旧交接只读兼容，requests 不再派发退役模型。
             ) || !row["dispatched"].is_boolean()
             {
                 return Err("离线迁移交接包含未知组件。".into());
@@ -185,6 +185,7 @@ pub fn pending_requests(context: &LaunchContext) -> Result<Vec<Value>, String> {
             .filter(|row| row["dispatched"] == false)
         {
             if let Some(id) = issue["resource_id"].as_str() {
+                if matches!(id, "tts-audiocpp-runtime" | "tts-voxcpm1" | "tts-voxcpm2") { continue; }
                 seen.insert(id.to_owned());
                 requests.push(json!({"resource_id":id,"offline":false,"repair_action":issue["repair_action"],"repair_scope":issue["repair_scope"],"runtime_profile":issue["runtime_profile"],"fields":{"resource_id":"待处理组件编号","offline":"仅可使用随包或本机资源，不允许网络下载","repair_action":"全面校验决定的修复动作","repair_scope":"全面校验决定的修复范围","runtime_profile":"已确认安装的显卡组合，修复时继续保留"}}));
             }
@@ -197,6 +198,7 @@ pub fn pending_requests(context: &LaunchContext) -> Result<Vec<Value>, String> {
         .filter(|row| row["dispatched"] == false)
     {
         if let Some(id) = row["resource_id"].as_str() {
+            if id == "tts-audiocpp-runtime" { continue; }
             if seen.insert(id.to_owned()) {
                 requests.push(json!({"resource_id":id,"offline":true,"fields":{"resource_id":"待处理组件编号","offline":"仅可使用随包或本机资源，不允许网络下载"}}));
             }

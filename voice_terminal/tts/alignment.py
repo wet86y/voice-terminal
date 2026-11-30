@@ -476,6 +476,7 @@ class DeliveryResolver:
         snapshot: PlaybackSnapshot | Mapping[str, Any],
         generated_text: str = "",
         *,
+        submitted_chars: int | None = None,
         overlap_start_ms: int | None = None,
         overlap_stop_ms: int | None = None,
         attenuated_range_ms: tuple[int, int] | None = None,  # 降音量源区间，不能确认完整传达。
@@ -486,14 +487,19 @@ class DeliveryResolver:
         else:
             played_ms = int(snapshot.get("output_estimated_ms", snapshot.get("played_ms", 0)) or 0)
             started = bool(snapshot.get("started", False))
+        unsubmitted = ""
+        if submitted_chars is not None:
+            boundary = max(0, min(len(generated_text), submitted_chars))
+            unsubmitted = generated_text[boundary:].strip()
+            generated_text = generated_text[:boundary]
         spans = list(self._provider_spans or self._local_spans)
         if not spans:
-            if played_ms <= 0:
+            if played_ms <= 0 or not generated_text.strip():
                 return {
                     "status": "none",
                     "heard_text": "",
                     "uncertain_text": "",
-                    "unheard_text": generated_text.strip(),
+                    "unheard_text": generated_text.strip() + unsubmitted,
                     "precision": "unknown",
                     "played_ms": played_ms,
                 }
@@ -501,7 +507,7 @@ class DeliveryResolver:
                 "status": "unknown" if started else "none",
                 "heard_text": "",
                 "uncertain_text": generated_text.strip() if started else "",
-                "unheard_text": generated_text.strip() if not started else "",
+                "unheard_text": (generated_text.strip() if not started else "") + unsubmitted,
                 "precision": "unknown",
                 "played_ms": played_ms,
             }
@@ -561,6 +567,8 @@ class DeliveryResolver:
                     precision = "uncertain"
         if uncertain:
             precision = "uncertain"
+        if unsubmitted:
+            unheard.append(unsubmitted)
         status = "full" if not unheard and not uncertain else ("partial" if heard else ("unknown" if uncertain else "none"))
         return {
             "status": status,

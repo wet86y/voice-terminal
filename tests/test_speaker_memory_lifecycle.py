@@ -19,8 +19,8 @@ from voice_terminal.speaker.client import SpeakerWorkerClient
 def runtime_stub():
     runtime = SessionRuntime.__new__(SessionRuntime)
     runtime.config = SimpleNamespace(
-        speaker_model_path=Path("test-model.onnx"),
-        speaker=SimpleNamespace(model_id="wespeaker-cnceleb-resnet34"),
+        speaker_model_path=Path("test-model.bin"),
+        speaker=SimpleNamespace(model_id="campplus-zh-cn-common"),
         audio=SimpleNamespace(sample_rate=16000),
         compute=SimpleNamespace(devices={"campplus": "cpu"}, fallback_devices={}),
     )

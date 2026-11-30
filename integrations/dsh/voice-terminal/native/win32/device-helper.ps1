@@ -60,6 +60,15 @@ public static class DshRemoteWin32 {
   public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
 
   [DllImport("user32.dll")]
+  public static extern bool GetClientRect(IntPtr hWnd, out RECT rect);
+
+  [DllImport("user32.dll")]
+  public static extern bool ScreenToClient(IntPtr hWnd, ref POINT point);
+
+  [DllImport("user32.dll")]
+  public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+
+  [DllImport("user32.dll")]
   public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
 
   [DllImport("user32.dll")]
@@ -99,6 +108,9 @@ public static class DshRemoteWin32 {
   public struct RECT {
     public int Left; public int Top; public int Right; public int Bottom;
   }
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct POINT { public int X; public int Y; }
 
   // ---------------------------------------------------------------------
   // Real hardware input (SendInput) - the opt-in "hardware: true" delivery
@@ -234,6 +246,11 @@ public static class DshRemoteWin32 {
   }
 }
 '@ | Out-Null
+
+# DPI（像素缩放）坐标与原生窗口观察保持一致，避免坐标被系统虚拟化。
+if ([DshRemoteWin32]::SetThreadDpiAwarenessContext([IntPtr](-4)) -eq [IntPtr]::Zero) {
+  throw '无法固定设备辅助线程的物理屏幕坐标上下文。'
+}
 
 try {
   Add-Type -AssemblyName UIAutomationClient | Out-Null
@@ -377,6 +394,9 @@ function Get-ElementPatterns($element) {
   if ($element.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$probe)) { $patterns += 'toggle' }
   if ($element.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$probe)) { $patterns += 'selection-item' }
   if ($element.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$probe)) { $patterns += 'expand-collapse' }
+  if ($element.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$probe)) { $patterns += 'text' }
+  if ($element.TryGetCurrentPattern([System.Windows.Automation.GridPattern]::Pattern, [ref]$probe)) { $patterns += 'grid' }
+  if ($element.TryGetCurrentPattern([System.Windows.Automation.TablePattern]::Pattern, [ref]$probe)) { $patterns += 'table' }
   return $patterns
 }
 
@@ -441,6 +461,9 @@ function Get-TreeHashText($nodes) {
 function Get-WindowBitmap($hwnd) {
   $rectInfo = Get-WindowRectInfo $hwnd
   if ($rectInfo.width -le 0 -or $rectInfo.height -le 0) { throw "window $hwnd has no drawable rect" }
+  if ([DshRemoteWin32]::IsIconic($hwnd)) { throw '目标窗口已最小化，请还原后观察。' }
+  if ($rectInfo.width -gt 16384 -or $rectInfo.height -gt 16384 -or
+      [int64]$rectInfo.width * $rectInfo.height -gt 64000000) { throw '目标窗口像素范围超过捕获上限。' }
   $bitmap = New-Object System.Drawing.Bitmap($rectInfo.width, $rectInfo.height)
   $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
   try {
@@ -523,13 +546,19 @@ function Get-ElementCenter($element) {
   return @{ x = [int]($bounds.X + $bounds.Width / 2); y = [int]($bounds.Y + $bounds.Height / 2) }
 }
 
-function Get-ClientPoint($windowRect, $screenX, $screenY) {
-  $cx = $screenX - $windowRect.x
-  $cy = $screenY - $windowRect.y
-  if ($cx -lt 0 -or $cy -lt 0 -or $cx -ge $windowRect.width -or $cy -ge $windowRect.height) {
-    throw "point ($screenX, $screenY) lies outside the target window"
+function Get-ClientPoint($hwnd, $windowRect, $screenX, $screenY) {
+  Assert-ScreenPointInWindow $windowRect $screenX $screenY
+  # 客户区原点与窗口外框不同；让系统处理标题栏、边框及当前 DPI（显示缩放）。
+  $point = New-Object DshRemoteWin32+POINT
+  $point.X = [int]$screenX; $point.Y = [int]$screenY
+  $clientRect = New-Object DshRemoteWin32+RECT
+  if (-not [DshRemoteWin32]::ScreenToClient($hwnd, [ref]$point) -or -not [DshRemoteWin32]::GetClientRect($hwnd, [ref]$clientRect)) {
+    throw '无法转换目标窗口客户区坐标。'
   }
-  return @{ x = $cx; y = $cy }
+  if ($point.X -lt $clientRect.Left -or $point.Y -lt $clientRect.Top -or $point.X -ge $clientRect.Right -or $point.Y -ge $clientRect.Bottom) {
+    throw '目标点位于标题栏或系统边框，不支持作为客户区鼠标消息执行；请使用明确的窗口管理动作。'
+  }
+  return @{ x = $point.X; y = $point.Y }
 }
 
 function Get-LParam($cx, $cy) {
@@ -540,8 +569,9 @@ function Post-Click($hwnd, $cx, $cy, $button) {
   $down = if ($button -eq 'right') { 0x204 } else { 0x201 }
   $up = if ($button -eq 'right') { 0x205 } else { 0x202 }
   $lparam = Get-LParam $cx $cy
-  [void][DshRemoteWin32]::PostMessage($hwnd, $down, [IntPtr]1, $lparam)
-  [void][DshRemoteWin32]::PostMessage($hwnd, $up, [IntPtr]0, $lparam)
+  $buttonFlag = if ($button -eq 'right') { 2 } else { 1 }
+  if (-not [DshRemoteWin32]::PostMessage($hwnd, $down, [IntPtr]$buttonFlag, $lparam)) { throw '系统拒绝投递鼠标按下消息。' }
+  if (-not [DshRemoteWin32]::PostMessage($hwnd, $up, [IntPtr]0, $lparam)) { throw '鼠标按下已投递，释放消息失败，请先观察窗口。' }
 }
 
 # ---------------------------------------------------------------------------
@@ -714,6 +744,7 @@ function Post-KeyCombo($hwnd, $keysText) {
 # Operations.
 # ---------------------------------------------------------------------------
 function Invoke-OpWindows {
+  $foreground = [DshRemoteWin32]::GetForegroundWindow()
   $windows = @()
   foreach ($hwnd in [DshRemoteWin32]::EnumVisibleWindows()) {
     $pidValue = 0
@@ -726,6 +757,7 @@ function Invoke-OpWindows {
       rect = (Get-WindowRectInfo $hwnd)
       executablePath = $null
       visible = $true
+      foreground = ($hwnd -eq $foreground)
       minimized = [bool][DshRemoteWin32]::IsIconic($hwnd)
       maximized = [bool][DshRemoteWin32]::IsZoomed($hwnd)
     }
@@ -750,7 +782,57 @@ function Invoke-OpWindows {
   return ,$windows
 }
 
-function Invoke-OpApps {
+function Get-DeviceMetadataPage($items, $opArgs, [string]$collection) {
+  # Metadata page（元数据分页）：预留外层任务回执容量，按最坏字符转义长度计费。
+  $offset = [int]$opArgs.offset
+  $limit = [int]$opArgs.limit
+  if ($offset -lt 0 -or $limit -lt 1 -or $limit -gt 200) { throw '元数据分页范围无效。' }
+  $page = @()
+  $budget = 220000
+  $position = $offset
+  $metadataTruncated = $false
+  while ($position -lt $items.Count -and $page.Count -lt $limit) {
+    $entry = @{}
+    foreach ($key in $items[$position].Keys) {
+      $value = $items[$position][$key]
+      if ($value -is [string] -and $value.Length -gt 240) {
+        $value = $value.Substring(0, 240)
+        $metadataTruncated = $true
+      }
+      if ($key -eq 'windows') {
+        $windows = @()
+        foreach ($window in @($value | Select-Object -First 16)) {
+          $copy = @{}
+          foreach ($windowKey in $window.Keys) {
+            $windowValue = $window[$windowKey]
+            if ($windowValue -is [string] -and $windowValue.Length -gt 240) {
+              $windowValue = $windowValue.Substring(0, 240)
+              $metadataTruncated = $true
+            }
+            $copy[$windowKey] = $windowValue
+          }
+          $windows += $copy
+        }
+        if ($value.Count -gt 16) { $entry.windowsTruncated = $true; $metadataTruncated = $true }
+        $value = $windows
+      }
+      $entry[$key] = $value
+    }
+    $cost = ($entry | ConvertTo-Json -Depth 24 -Compress).Length * 6
+    if ($cost -gt $budget) { break }
+    $budget -= $cost
+    $page += $entry
+    $position++
+  }
+  $truncated = $position -lt $items.Count
+  $result = @{ totalCount=$items.Count; truncated=$truncated; metadataTruncated=$metadataTruncated }
+  $result[$collection] = $page
+  if ($truncated) { $result.nextOffset = $position }
+  return $result
+}
+
+function Invoke-OpApps($opArgs) {
+  $foreground = [DshRemoteWin32]::GetForegroundWindow()
   $byPid = @{}
   foreach ($hwnd in [DshRemoteWin32]::EnumVisibleWindows()) {
     $pidValue = 0
@@ -766,6 +848,7 @@ function Invoke-OpApps {
       rect = (Get-WindowRectInfo $hwnd)
       executablePath = $null
       visible = $true
+      foreground = ($hwnd -eq $foreground)
       minimized = [bool][DshRemoteWin32]::IsIconic($hwnd)
       maximized = [bool][DshRemoteWin32]::IsZoomed($hwnd)
     }
@@ -791,23 +874,39 @@ function Invoke-OpApps {
   # single running application with windows would collapse to a bare
   # hashtable instead of a 1-element array once it crosses the pipeline back
   # to the caller.
+  if ($null -ne $opArgs.limit) { return (Get-DeviceMetadataPage $apps $opArgs 'apps') }
   return ,$apps
 }
 
-function Get-SnapshotRecord($hwnd, $maxElements, $maxDepth) {
+function Get-SnapshotRecord($hwnd, $maxElements, $maxDepth, $visualOnly = $false, $capturedBitmap = $null) {
   $facts = Get-ProcessFacts $hwnd
   $rect = Get-WindowRectInfo $hwnd
   $foreground = ([DshRemoteWin32]::GetForegroundWindow() -eq $hwnd)
   $script:TreeNodes = @()
-  $element = Get-UiaElement $hwnd
-  Walk-UiaTree $element 0 $maxDepth $maxElements
+  $script:TreeStatus = 'skipped' # TreeStatus（结构读取状态）。
+  $script:TreeError = '' # TreeError（结构读取失败原因）。
+  if (-not $visualOnly) {
+    try {
+      $element = Get-UiaElement $hwnd
+      Walk-UiaTree $element 0 $maxDepth $maxElements
+      $script:TreeStatus = if ($script:TreeNodes.Count -gt 0) { 'available' } else { 'empty' }
+    } catch {
+      $script:TreeNodes = @()
+      $script:TreeStatus = 'unavailable'
+      $script:TreeError = [string]$_.Exception.Message
+    }
+  }
   $treeHash = Get-StringHash (Get-TreeHashText $script:TreeNodes)
-  $bitmap = Get-WindowBitmap $hwnd
-  $shotHash = $null
+  $bitmap = $capturedBitmap
+  $shotHash = ''
   try {
+    if ($null -eq $bitmap) { $bitmap = Get-WindowBitmap $hwnd }
     $shotHash = Get-BitmapHash $bitmap
+  } catch {
+    # 捕获失败仍可返回有效结构；坐标动作在观察复核层拒绝缺少图像摘要的记录。
+    $shotHash = ''
   } finally {
-    $bitmap.Dispose()
+    if ($null -eq $capturedBitmap -and $null -ne $bitmap) { $bitmap.Dispose() }
   }
   return @{
     windowId = [int64]$hwnd
@@ -827,7 +926,7 @@ function Invoke-OpSnapshot($opArgs) {
   $hwnd = Resolve-Window @{ windowId = $opArgs.windowId }
   $maxElements = if ($null -ne $opArgs.maxElements) { [int]$opArgs.maxElements } else { 500 }
   $maxDepth = if ($null -ne $opArgs.maxDepth) { [int]$opArgs.maxDepth } else { 32 }
-  return (Get-SnapshotRecord $hwnd $maxElements $maxDepth)
+  return (Get-SnapshotRecord $hwnd $maxElements $maxDepth ([bool]$opArgs.visualOnly))
 }
 
 function Get-ScreenRegionBitmap($left, $top, $width, $height) {
@@ -896,7 +995,7 @@ function Invoke-OpShot($opArgs) {
     # observation it cites.
     $hwnd = Resolve-Window $target
     $bitmap = Get-WindowBitmap $hwnd
-    $snapshot = Get-SnapshotRecord $hwnd $maxElements $maxDepth
+    $snapshot = Get-SnapshotRecord $hwnd $maxElements $maxDepth ([bool]$opArgs.visualOnly) $bitmap
   }
   try {
     $bitmap = Resize-BitmapIfNeeded $bitmap $maxSide
@@ -946,6 +1045,8 @@ function Invoke-OpTree($opArgs) {
     snapshot = $snapshot
     elements = @($script:TreeNodes)
     pixels = $pixels
+    structure_status = $script:TreeStatus
+    structure_error = $script:TreeError.Substring(0, [Math]::Min(240, $script:TreeError.Length))
   }
 }
 
@@ -988,11 +1089,11 @@ function Invoke-OpClick($opArgs) {
   $hwnd = Resolve-Window @{ windowId = $request.windowId }
   if ($focusFallback -or $hardware) { [void][DshRemoteWin32]::SetForegroundWindow($hwnd) }
   $windowRect = Get-WindowRectInfo $hwnd
-  $windowElement = Get-UiaElement $hwnd
   $delivered = 'posted'
   $selectionMode = $request.selectionMode
   $hasSelectionMode = ($null -ne $selectionMode -and $selectionMode -is [string] -and $selectionMode.Length -gt 0)
   if ($null -ne $request.elementId -and $request.elementId -is [string] -and $request.elementId.Length -gt 0) {
+    $windowElement = Get-UiaElement $hwnd
     $element = Find-ElementByRuntimeId $windowElement ([string]$request.elementId)
     if ($null -eq $element) { throw "element '$($request.elementId)' not found in window $hwnd (re-run screen_read)" }
     if ($hasSelectionMode -and (Invoke-SelectionItemAction $element $selectionMode)) {
@@ -1003,12 +1104,12 @@ function Invoke-OpClick($opArgs) {
       $delivered = 'hardware'
     } else {
       $invoke = $null
-      if ($element.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) {
+      if ($request.button -ne 'right' -and $element.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) {
         $invoke.Invoke()
         $delivered = 'uia'
       } else {
         $center = Get-ElementCenter $element
-        $client = Get-ClientPoint $windowRect $center.x $center.y
+        $client = Get-ClientPoint $hwnd $windowRect $center.x $center.y
         Post-Click $hwnd $client.x $client.y ([string]$request.button)
         $delivered = 'posted'
       }
@@ -1020,7 +1121,7 @@ function Invoke-OpClick($opArgs) {
       Send-HardwareClick ([int]$request.x) ([int]$request.y) ([string]$request.button)
       $delivered = 'hardware'
     } else {
-      $client = Get-ClientPoint $windowRect ([int]$request.x) ([int]$request.y)
+      $client = Get-ClientPoint $hwnd $windowRect ([int]$request.x) ([int]$request.y)
       Post-Click $hwnd $client.x $client.y ([string]$request.button)
       $delivered = 'posted'
     }
@@ -1054,7 +1155,9 @@ function Invoke-OpType($opArgs) {
     $original = [string]$value.Current.Value
     try {
       $value.SetValue([string]$request.text)
-      return (Get-ActionOutcome $hwnd 'type' 'uia' $false $null)
+      $outcome = Get-ActionOutcome $hwnd 'type' 'uia' $false $null
+      try { $outcome.textMatches = [string]::Equals([string]$value.Current.Value, [string]$request.text, [StringComparison]::Ordinal) } catch { }
+      return $outcome
     } catch {
       $restored = $false
       if ($rollback) {
@@ -1122,8 +1225,8 @@ function Invoke-OpScroll($opArgs) {
   }
   if ($focusFallback) { [void][DshRemoteWin32]::SetForegroundWindow($hwnd) }
   $wparam = [IntPtr][int64]($delta * 65536)
-  $client = Get-ClientPoint $rect $centerX $centerY
-  [void][DshRemoteWin32]::PostMessage($hwnd, 0x20A, $wparam, (Get-LParam $client.x $client.y))
+  # WM_MOUSEWHEEL（滚轮消息）使用屏幕坐标，与点击和移动的客户区坐标不同。
+  [void][DshRemoteWin32]::PostMessage($hwnd, 0x20A, $wparam, (Get-LParam $centerX $centerY))
   return (Get-ActionOutcome $hwnd 'scroll' 'posted' $null 'posted wheel message to the window')
 }
 
@@ -1154,10 +1257,11 @@ function Invoke-OpMove($opArgs) {
   $hwnd = Resolve-Window @{ windowId = $request.windowId }
   if ($focusFallback -or $hardware) { [void][DshRemoteWin32]::SetForegroundWindow($hwnd) }
   $windowRect = Get-WindowRectInfo $hwnd
-  $windowElement = Get-UiaElement $hwnd
+  $windowElement = $null
 
   function Resolve-ScreenPoint($elementId, $x, $y) {
     if ($null -ne $elementId -and $elementId -is [string] -and $elementId.Length -gt 0) {
+      $windowElement = Get-UiaElement $hwnd
       $element = Find-ElementByRuntimeId $windowElement ([string]$elementId)
       if ($null -eq $element) { throw "element '$elementId' not found in window $hwnd (re-run screen_read)" }
       return Get-ElementCenter $element
@@ -1178,8 +1282,8 @@ function Invoke-OpMove($opArgs) {
       Send-HardwareDrag $sourceScreen.x $sourceScreen.y $destScreen.x $destScreen.y 'left'
       return (Get-ActionOutcome $hwnd 'move' 'hardware' $null 'dragged via real SendInput mouse events (reaches real OLE/shell drag-and-drop)')
     }
-    $source = Get-ClientPoint $windowRect $sourceScreen.x $sourceScreen.y
-    $destination = Get-ClientPoint $windowRect $destScreen.x $destScreen.y
+    $source = Get-ClientPoint $hwnd $windowRect $sourceScreen.x $sourceScreen.y
+    $destination = Get-ClientPoint $hwnd $windowRect $destScreen.x $destScreen.y
     # Posted-message drag only: WM_MOUSEMOVE to the source, WM_LBUTTONDOWN,
     # several interpolated WM_MOUSEMOVE steps with the button held, then
     # WM_LBUTTONUP at the destination. This works for controls that react to
@@ -1204,7 +1308,7 @@ function Invoke-OpMove($opArgs) {
     [DshRemoteWin32]::HardwareMoveTo($sourceScreen.x, $sourceScreen.y)
     return (Get-ActionOutcome $hwnd 'move' 'hardware' $null $null)
   }
-  $source = Get-ClientPoint $windowRect $sourceScreen.x $sourceScreen.y
+  $source = Get-ClientPoint $hwnd $windowRect $sourceScreen.x $sourceScreen.y
   Post-MouseMove $hwnd $source.x $source.y $false
   return (Get-ActionOutcome $hwnd 'move' 'posted' $null $null)
 }
@@ -1329,6 +1433,7 @@ function Invoke-OpInvokePattern($opArgs) {
 function Invoke-OpReadText($opArgs) {
   $hwnd = Resolve-Window @{ windowId = $opArgs.windowId }
   $maxLength = if ($null -ne $opArgs.maxLength) { [int]$opArgs.maxLength } else { 20000 }
+  if ($maxLength -lt 1 -or $maxLength -gt 20000) { throw 'maxLength（读取字符上限）必须为 1 至 20000。' }
   $windowElement = Get-UiaElement $hwnd
   $element = Find-ElementByRuntimeId $windowElement ([string]$opArgs.elementId)
   if ($null -eq $element) { throw "element '$($opArgs.elementId)' not found in window $hwnd (re-run screen_read)" }
@@ -1341,25 +1446,33 @@ function Invoke-OpReadText($opArgs) {
     $controlType = Get-ControlTypeName $element
     throw "element does not support the Text pattern (control type $controlType) - use screen_read for its plain name/value instead"
   }
-  $fullText = [string]$textPattern.DocumentRange.GetText(-1)
+  $fullText = [string]$textPattern.DocumentRange.GetText($maxLength + 1)
   $truncated = $false
   if ($fullText.Length -gt $maxLength) {
     $fullText = $fullText.Substring(0, $maxLength)
     $truncated = $true
   }
   $selectionText = ''
+  $selectionTruncated = $false # selectionTruncated（选中文本是否截断）。
   try {
     $selectionRanges = $textPattern.GetSelection()
     $parts = @()
     foreach ($range in $selectionRanges) {
-      $t = [string]$range.GetText(-1)
+      $remaining = $maxLength - $selectionText.Length
+      $t = [string]$range.GetText($remaining + 1)
+      if ($t.Length -gt $remaining) {
+        $t = $t.Substring(0, $remaining)
+        $selectionTruncated = $true
+      }
       if ($t.Length -gt 0) { $parts += $t }
+      $selectionText = ($parts -join '')
+      if ($selectionTruncated) { break }
     }
     $selectionText = ($parts -join '')
   } catch {
     $selectionText = ''
   }
-  $result = @{ text = $fullText; truncated = $truncated }
+  $result = @{ text = $fullText; truncated = $truncated; selectionTruncated = $selectionTruncated }
   if ($selectionText.Length -gt 0) { $result.selectionText = $selectionText }
   return $result
 }
@@ -1367,6 +1480,9 @@ function Invoke-OpReadText($opArgs) {
 function Invoke-OpReadTable($opArgs) {
   $hwnd = Resolve-Window @{ windowId = $opArgs.windowId }
   $maxCells = if ($null -ne $opArgs.maxCells) { [int]$opArgs.maxCells } else { 500 }
+  if ($maxCells -lt 1 -or $maxCells -gt 2000) { throw 'maxCells（单元格上限）必须为 1 至 2000。' }
+  $textBudget = 20000 # textBudget（表头及单元格正文总字符预算）。
+  $cellTextTruncated = $false # cellTextTruncated（正文是否截断）。
   $windowElement = Get-UiaElement $hwnd
   $element = Find-ElementByRuntimeId $windowElement ([string]$opArgs.elementId)
   if ($null -eq $element) { throw "element '$($opArgs.elementId)' not found in window $hwnd (re-run screen_read)" }
@@ -1399,7 +1515,13 @@ function Invoke-OpReadTable($opArgs) {
       $headers = $tablePattern.GetColumnHeaders()
       if ($null -ne $headers -and $headers.Count -gt 0) {
         $names = @()
-        foreach ($header in $headers) { $names += [string]$header.Current.Name }
+        foreach ($header in $headers) {
+          if ($names.Count -ge $maxCells) { $cellTextTruncated = $true; break }
+          $headerText = [string]$header.Current.Name
+          if ($headerText.Length -gt $textBudget) { $headerText = $headerText.Substring(0, $textBudget); $cellTextTruncated = $true }
+          $textBudget -= $headerText.Length
+          $names += $headerText
+        }
         $columnHeaders = $names
       }
     } catch {
@@ -1410,7 +1532,7 @@ function Invoke-OpReadTable($opArgs) {
   $cells = @()
   $truncated = $false
   if ($hasGrid) {
-    $total = $rowCount * $columnCount
+    $total = [int64]$rowCount * [int64]$columnCount
     $limit = [Math]::Min($total, $maxCells)
     $count = 0
     for ($r = 0; $r -lt $rowCount -and $count -lt $limit; $r++) {
@@ -1427,6 +1549,8 @@ function Invoke-OpReadTable($opArgs) {
             if ($valueText.Length -gt 0) { $text = $valueText }
           }
         }
+        if ($text.Length -gt $textBudget) { $text = $text.Substring(0, $textBudget); $cellTextTruncated = $true }
+        $textBudget -= $text.Length
         $rowValues += $text
         $count += 1
       }
@@ -1440,7 +1564,7 @@ function Invoke-OpReadTable($opArgs) {
     if ($total -gt $maxCells) { $truncated = $true }
   }
 
-  $result = @{ rowCount = $rowCount; columnCount = $columnCount; truncated = $truncated; cells = $cells }
+  $result = @{ rowCount = $rowCount; columnCount = $columnCount; truncated = $truncated; cells = $cells; cellTextTruncated = $cellTextTruncated }
   if ($null -ne $columnHeaders) { $result.columnHeaders = $columnHeaders }
   return $result
 }
@@ -1448,17 +1572,16 @@ function Invoke-OpReadTable($opArgs) {
 function Invoke-OpClipboard($opArgs) {
   $action = [string]$opArgs.action
   if ($action -eq 'get') {
-    # Get-Clipboard/Set-Clipboard (Microsoft.PowerShell.Management, built
-    # into PS 5.1 on Windows) only see the *session's* clipboard - this must
-    # run inside the interactive Scheduled-Task session like every other op,
-    # never a plain non-interactive SSH exec.
-    $text = $null
-    try { $text = Get-Clipboard -Raw -ErrorAction Stop } catch { $text = $null }
+    # 无文本时返回空串。系统访问失败沿用请求的错误回执，避免把仍有内容的剪贴板误报为空。
+    $text = Get-Clipboard -Raw -ErrorAction Stop
     if ($null -eq $text) { $text = '' }
-    return @{ action = 'get'; text = $text }
+    $truncated = $text.Length -gt 20000
+    if ($truncated) { $text = $text.Substring(0, 20000) }
+    return @{ action = 'get'; text = $text; truncated = $truncated }
   } elseif ($action -eq 'set') {
     $text = [string]$opArgs.text
-    Set-Clipboard -Value $text
+    if ($text.Length -gt 20000) { throw 'text（剪贴板正文）不能超过 20000 字符。' }
+    Set-Clipboard -Value $text -ErrorAction Stop
     return @{ action = 'set'; text = $text }
   } else {
     throw "unknown clipboard action '$action'"
@@ -1469,7 +1592,7 @@ function Invoke-OpProcess($opArgs) {
   $action = [string]$opArgs.action
   if ($action -eq 'list') {
     $result = @()
-    foreach ($p in (Get-Process)) {
+    foreach ($p in (Get-Process | Sort-Object Id)) {
       $path = $null
       try { $path = $p.Path } catch { $path = $null }
       $title = $null
@@ -1477,6 +1600,11 @@ function Invoke-OpProcess($opArgs) {
         if ($p.MainWindowHandle -ne [IntPtr]::Zero) { $title = $p.MainWindowTitle }
       } catch { $title = $null }
       $result += @{ pid = [int]$p.Id; name = [string]$p.ProcessName; executablePath = $path; mainWindowTitle = $title }
+    }
+    if ($null -ne $opArgs.limit) {
+      $page = Get-DeviceMetadataPage $result $opArgs 'processes'
+      $page.action = 'list'
+      return $page
     }
     return @{ action = 'list'; processes = $result }
   } elseif ($action -eq 'kill') {
@@ -1688,7 +1816,7 @@ while ($true) {
     switch ([string]$request.op) {
     'health' { $result = @{ session_id = [System.Diagnostics.Process]::GetCurrentProcess().SessionId } }
     'windows' { $result = Invoke-OpWindows }
-    'apps' { $result = Invoke-OpApps }
+    'apps' { $result = Invoke-OpApps $opArgs }
     'snapshot' { $result = Invoke-OpSnapshot $opArgs }
     'shot' { $result = Invoke-OpShot $opArgs }
     'tree' { $result = Invoke-OpTree $opArgs }

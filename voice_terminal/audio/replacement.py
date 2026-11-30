@@ -112,7 +112,8 @@ class ReplacementTransition:
         lag = max(0, device_latency_ms - max(0, now - anchor) * 1000)
         estimated = max(self.initial.output_estimated_ms, int(played - lag))
         return replace(self.initial, played_ms=played, buffered_ms=0,
-                       output_estimated_ms=min(played, estimated), captured_at=now)
+                       output_estimated_ms=min(played, estimated), captured_at=now,
+                       device_time_us=round(now * 1_000_000))
 
     @property
     def attenuated_range_ms(self):

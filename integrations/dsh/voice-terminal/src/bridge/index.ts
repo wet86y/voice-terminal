@@ -7,23 +7,37 @@ import { initializeVoiceTerminalSettings } from './settings.js'
 import { registerSessionEvents, stopRuntimeActivity } from './events.js'
 import { createBridgeRoute } from './http.js'
 import { stopRuntimeReminder } from './context.js'
-import { registerExtendedActivity } from './runtime-details.js'
+import { ownedBinding, registerExtendedActivity } from './runtime-details.js'
+import { NativeApprovalTools } from './native-approval-tools.js'
 import { registerVoiceContextProjection } from './image-history.js'
 import { taskDeliveryProjection } from './task-delivery.js'
+import { voiceBoundaryProjection } from './session-lifecycle.js'
 import { registerVoiceImageSummaryGuard } from './images.js'
+import { VoiceObservationRuntime } from './observation-runtime.js'
 import type { Binding, Config, RetiredBinding } from './contracts.js'
+import { VoiceSessionContexts } from '../shared/voice-session-context.js'
 export type { Config } from './contracts.js'
 export const name = BRIDGE_NAME
-export const inject = ['webServer', 'agents', 'sessions', 'sessionProjections', 'agentPresets', 'agentDefaultModel', 'llm', 'attachments', 'sessionTitle', 'settings', 'credentials', 'workspaceRegistry', 'loader', 'approval', 'jobs', 'deviceControl']
+export const inject = ['webServer', 'agents', 'sessions', 'sessionPersistence', 'sessionProjections', 'agentPresets', 'agentDefaultModel', 'llm', 'attachments', 'sessionTitle', 'settings', 'credentials', 'workspaceRegistry', 'loader', 'approval', 'jobs', 'tools', 'deviceControl']
 
 export function apply(ctx: Context, config: Config): void {
+  ctx.provide('voiceSessionContexts', new VoiceSessionContexts())
   if (!TOKEN) throw new Error('VOICE_DSH_BRIDGE_TOKEN is required')
   if (!CALLBACK_ORIGIN.startsWith('http://127.0.0.1:')) throw new Error('VOICE_DSH_CALLBACK_ORIGIN must be loopback HTTP')
   if (!config.routePrefix.startsWith('/') || config.routePrefix.endsWith('/')) throw new Error('invalid routePrefix')
   const bindings = new Map<string, Binding>()
+  const nativeTools = new NativeApprovalTools(ctx)
   const retiredBindings = new Map<string, RetiredBinding>() // retiredBindings（仅供旧回执去重的退役身份）。
+  ctx.on('agent/pre-step', (payload, next) => {
+    const binding = bindings.get(String(payload.agent.id))
+    return binding && (binding.state !== 'active' || binding.runtimePrepared)
+      ? Promise.resolve({ kind: 'reject' as const }) : next()
+  })
+  const observationRoot = process.env.VOICE_DSH_OBSERVATION_ROOT
+  const observations = observationRoot ? new VoiceObservationRuntime(ctx, bindings, observationRoot) : undefined
   registerVoiceContextProjection(ctx)
   ctx.sessionProjections.register(taskDeliveryProjection)
+  ctx.sessionProjections.register(voiceBoundaryProjection)
   registerVoiceImageSummaryGuard(ctx, bindings)
   let startupError: unknown
   const settingsReady = initializeVoiceTerminalSettings(ctx, config).catch((error) => {
@@ -36,21 +50,36 @@ export function apply(ctx: Context, config: Config): void {
   void settingsReady.catch(() => undefined)
 
   registerSessionEvents(ctx, bindings)
-  registerExtendedActivity(ctx, bindings)
-  const route = createBridgeRoute(ctx, config, bindings, settingsReady, () => startupError, retiredBindings)
+  registerExtendedActivity(ctx, bindings, nativeTools)
+  ctx.on('agent/created', ({ agent }) => {
+    const binding = ownedBinding(ctx, bindings, agent)
+    if (binding && binding.handle?.agent !== agent) {
+      nativeTools.install(agent, binding)
+      binding.approvalJobs?.installResultTool(agent.ctx)
+    }
+    return undefined
+  })
+  const route = createBridgeRoute(ctx, config, bindings, settingsReady, () => startupError, retiredBindings, nativeTools, observations)
   ctx.effect(() => {
     const dispose = ctx.webServer.register(route)
     return async () => {
-      for (const binding of bindings.values()) {
+      dispose()
+      const closing = [...bindings.values()]
+      for (const binding of closing) {
         binding.state = 'retired'
         stopRuntimeReminder(binding, true)
         stopRuntimeActivity(binding)
       }
-      if (typeof dispose === 'function') dispose()
-      await Promise.all([...bindings.values()].map(binding => binding.callbacks?.dispose()))
-      await Promise.all([...bindings.values()].map(binding => binding.actionQueue))
-      bindings.clear()
-      retiredBindings.clear()
+      try {
+        const contexts = await Promise.allSettled(closing.map(binding => binding.contextPort?.closing('unload')))
+        await Promise.all(closing.map(binding => binding.callbacks?.dispose()))
+        const failure = contexts.find(outcome => outcome.status === 'rejected')
+        if (failure) throw failure.reason
+      } finally {
+        await observations?.close()
+        bindings.clear()
+        retiredBindings.clear()
+      }
     }
   }, `voice-terminal-shadow-bridge: ${config.routePrefix}`)
 }

@@ -97,35 +97,31 @@ async def test_cache_hot_update_clear_and_disable(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_timeout_busy_late_result_and_exception(monkeypatch):
+async def test_slow_matching_is_background_and_only_latest_text_is_selected(monkeypatch):
     service = InstructionMatcher()
-    release = Event()
+    started, release = Event(), Event()
     calls = []
-    monkeypatch.setattr(service, "prepare", lambda _: InstructionBank(None, {}, ()))
-    def slow(_bank, _texts):
-        calls.append(1)
-        release.wait(2)
-        return ("quiet",)
-    monkeypatch.setattr(service, "run", slow)
+    monkeypatch.setattr(service, 'prepare', lambda _: InstructionBank(None, {}, ()))
+    def slow(_bank, texts):
+        calls.append(texts); started.set(); release.wait(2)
+        return ('quiet',)
+    monkeypatch.setattr(service, 'run', slow)
     try:
         await service.configure([entry()])
-        assert await service.match("turn", ("静默",)) == ()
-        assert service.last_status == "timeout"
-        for _ in range(5):
-            assert await service.match("turn", ("静默",)) == ()
-            assert service.last_status == "busy"
-        assert len(calls) == 1
-        release.set()
-        await service._pending
-        assert not service._turns["turn"]  # 迟到完成没有写入结果缓存。
-        monkeypatch.setattr(service, "run", lambda *_: (_ for _ in ()).throw(ValueError("failure")))
-        assert await service.match("turn", ("静默",)) == ()
-        assert service.last_status == "error"
-        monkeypatch.setattr(service, "run", lambda *_: ("quiet",))
-        assert await service.match("turn", ("静默",)) == ("quiet",)
+        service.update('turn', ('旧文本',))
+        await asyncio.to_thread(started.wait, 1)
+        service.update('turn', ('中间文本',))
+        service.update('turn', ('最新文本',))
+        assert service.snapshot('turn', ('最新文本',)) == ()
+        assert not service._worker.done()
+        release.set(); await service._worker
+        assert calls == [('旧文本',), ('最新文本',)]
+        assert service.snapshot('turn', ('最新文本',)) == ('quiet',)
+        monkeypatch.setattr(service, 'run', lambda *_: (_ for _ in ()).throw(ValueError('fixture')))
+        service.update('turn', ('异常文本',)); await service._worker
+        assert service.snapshot('turn', ('异常文本',)) == () and service.last_status == 'error'
     finally:
-        release.set()
-        service.close()
+        release.set(); service.close()
 
 
 @pytest.mark.asyncio
@@ -156,28 +152,28 @@ async def test_frozen_candidates_retries_and_no_system_replay():
     from voice_terminal.agent.episode import AgentEpisodeRuntime
     from collections import OrderedDict
     calls = []
-    async def match(turn, texts):
+    def snapshot(turn, texts):
         calls.append((turn, texts))
         return ("quiet",)
     runtime = SimpleNamespace(
-        instruction_matcher=SimpleNamespace(match=match), closed=False,
+        instruction_matcher=SimpleNamespace(snapshot=snapshot), closed=False,
         custom_instructions=[entry(keywords=["荆墨"])],
         inputs={"turn": {"text": "静默", "refined_text": "进墨"}},
         _instruction_candidates_by_turn=OrderedDict(),
     )
     method = AgentEpisodeRuntime._request_instruction_candidates
-    first = await method(runtime, "turn", {"USER_INPUT_FINALIZED"})
+    first = method(runtime, "turn", {"USER_INPUT_FINALIZED"})
     assert "用户要求进入静默" in first and "荆墨" not in first and "keywords" not in first
     runtime.inputs["turn"] = {"text": "不需要静默"}
-    assert await method(runtime, "turn", {"LLM_RETRY"}) == first
-    assert await method(runtime, "turn", {"EXCEPTION_RECOVERY"}, recovery=True) == first
+    assert method(runtime, "turn", {"LLM_RETRY"}) == first
+    assert method(runtime, "turn", {"EXCEPTION_RECOVERY"}, recovery=True) == first
     for kind in ("final_silence", "kws_wake", "secondary_mailbox"):
-        assert await method(runtime, "turn", {"SYSTEM_CHECK"}, prompt_kind=kind) == ""
-    assert await method(runtime, "turn", {"SHADOW_INFORMATION"}) == ""
+        assert method(runtime, "turn", {"SYSTEM_CHECK"}, prompt_kind=kind) == ""
+    assert method(runtime, "turn", {"SHADOW_INFORMATION"}) == ""
     assert len(calls) == 1
-    await method(runtime, "turn", {"LLM_RETRY", "USER_INPUT_FINALIZED"})
+    method(runtime, "turn", {"LLM_RETRY", "USER_INPUT_FINALIZED"})
     assert calls[-1][1] == ("不需要静默",)
-    await method(runtime, "turn", {"USER_INPUT_FINALIZED"})
+    method(runtime, "turn", {"USER_INPUT_FINALIZED"})
     assert calls[-1][1] == ("不需要静默",)
 
 
@@ -210,24 +206,23 @@ async def test_cancelled_configuration_finishes_and_does_not_queue_more(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_configuration_not_blocked_by_timed_out_matching(monkeypatch):
+async def test_configuration_not_blocked_by_background_matching(monkeypatch):
     service = InstructionMatcher()
-    release = Event()
-    monkeypatch.setattr(service, "prepare", lambda _: InstructionBank(None, {}, ()))
+    started, release = Event(), Event()
+    monkeypatch.setattr(service, 'prepare', lambda _: InstructionBank(None, {}, ()))
     def slow(*_):
-        release.wait(2)
-        return ("old",)
-    monkeypatch.setattr(service, "run", slow)
+        started.set(); release.wait(2); return ('old',)
+    monkeypatch.setattr(service, 'run', slow)
     try:
-        await service.configure([entry("old")])
-        assert await service.match("turn", ("静默",)) == ()
-        assert service.last_status == "timeout" and not service._pending.done()
-        await asyncio.wait_for(service.configure([entry("new")]), 0.5)
-        assert service.configured_for([entry("new")])
+        await service.configure([entry('old')])
+        service.update('turn', ('静默',))
+        await asyncio.to_thread(started.wait, 1)
+        await asyncio.wait_for(service.configure([entry('new')]), .5)
+        assert service.configured_for([entry('new')])
         assert not service._pending.done()
+        release.set(); await service._worker
     finally:
-        release.set()
-        service.close()
+        release.set(); service.close()
 
 
 @pytest.mark.asyncio
@@ -301,8 +296,10 @@ async def test_real_request_tail_contains_only_projected_candidates(tmp_path):
         custom_instructions_provider=lambda: rules, instruction_matcher=service)
     try:
         await runtime.ensure_episode(turn_id="turn", text="静默")
+        service.update("turn", ("静默",))
+        await service._worker
         kinds = {"USER_INPUT_FINALIZED"}
-        candidates = await runtime._request_instruction_candidates("turn", kinds)
+        candidates = runtime._request_instruction_candidates("turn", kinds)
         assert candidates
         frames = runtime.messages(kinds, instruction_candidates=candidates)
         reminder = next(frame["content"] for frame in frames if "【本次自定义指令核对】" in str(frame["content"]))
@@ -316,55 +313,35 @@ async def test_real_request_tail_contains_only_projected_candidates(tmp_path):
     finally:
         service.close()
         await runtime.end("test_complete")
-        if runtime._tokenizer_prewarm_task is not None:
-            await runtime._tokenizer_prewarm_task
 
 
 @pytest.mark.asyncio
-async def test_early_timer_expiry_keeps_original_budget_without_resubmitting(monkeypatch):
-    import voice_terminal.instruction_matching as matching
+async def test_identical_stream_updates_share_one_background_match(monkeypatch):
     service = InstructionMatcher()
     calls = []
-    monkeypatch.setattr(service, "prepare", lambda _: InstructionBank(None, {}, ()))
-    monkeypatch.setattr(service, "run", lambda *_: calls.append(1) or ("quiet",))
-    wait_for = asyncio.wait_for
-    early = True
-    async def early_once(future, timeout):
-        nonlocal early
-        if early:
-            early = False
-            raise asyncio.TimeoutError
-        return await wait_for(future, timeout)
+    monkeypatch.setattr(service, 'prepare', lambda _: InstructionBank(None, {}, ()))
+    monkeypatch.setattr(service, 'run', lambda *args: calls.append(args) or ('quiet',))
     try:
         await service.configure([entry()])
-        monkeypatch.setattr(matching.asyncio, "wait_for", early_once)
-        assert await service.match("turn", ("静默",)) == ("quiet",)
+        for _ in range(20): service.update('turn', ('静默',))
+        await service._worker
+        for _ in range(20): assert service.snapshot('turn', ('静默',)) == ('quiet',)
         assert len(calls) == 1
     finally:
         service.close()
 
 
 @pytest.mark.asyncio
-async def test_new_transcript_during_matching_cannot_install_old_reminder():
+async def test_new_transcript_cannot_read_old_matching_snapshot():
     from collections import OrderedDict
     from voice_terminal.agent.episode import AgentEpisodeRuntime
-    started, release = asyncio.Event(), asyncio.Event()
-    async def match(*_):
-        started.set()
-        await release.wait()
-        return ("quiet",)
     runtime = SimpleNamespace(
-        instruction_matcher=SimpleNamespace(match=match), closed=False,
-        custom_instructions=[entry()], inputs={"turn": {"text": "静默"}},
-        _instruction_candidates_by_turn=OrderedDict(),
-    )
-    task = asyncio.create_task(AgentEpisodeRuntime._request_instruction_candidates(
-        runtime, "turn", {"USER_INPUT_FINALIZED"}))
-    await started.wait()
-    runtime.inputs["turn"] = {"text": "不用静默了"}
-    release.set()
-    assert await task == ""
-    assert not runtime._instruction_candidates_by_turn
+        instruction_matcher=SimpleNamespace(snapshot=lambda turn, texts: ('quiet',) if texts == ('静默',) else ()),
+        closed=False, custom_instructions=[entry()], inputs={'turn': {'text': '静默'}},
+        _instruction_candidates_by_turn=OrderedDict())
+    assert AgentEpisodeRuntime._request_instruction_candidates(runtime, 'turn', {'USER_INPUT_FINALIZED'})
+    runtime.inputs['turn'] = {'text': '不用静默了'}
+    assert AgentEpisodeRuntime._request_instruction_candidates(runtime, 'turn', {'USER_INPUT_FINALIZED'}) == ''
 
 
 @pytest.mark.asyncio

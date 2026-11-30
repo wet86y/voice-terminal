@@ -74,6 +74,7 @@ struct ServiceState {
 /// RemoteManagementService（远程管理服务）：使用原生 ResourceManager（资源管理器），不调用 Python 网关。
 pub struct RemoteManagementService {
     manager: Arc<ResourceManager>, // manager（现有原生资源事务管理器）。
+    native_instance_id: String,
     target_host_id: String,        // target_host_id（本机服务端稳定编号）。
     trust_store: Arc<DeviceTrustStore>, // trust_store（主会话提供的原生设备信任快照）。
     import_coordinator: Arc<RemoteImportCoordinator>, // import_coordinator（校验 FILE 通道设备绑定和摘要的导入协调器）。
@@ -108,6 +109,7 @@ impl RemoteManagementService {
         let generation = generation_seed();
         Ok(Arc::new(Self {
             manager,
+            native_instance_id: format!("native-{}-{generation}", std::process::id()),
             target_host_id,
             trust_store,
             import_coordinator,
@@ -275,10 +277,11 @@ impl RemoteManagementService {
         {
             return Err("SSH 桥接前导帧设备编号与强制命令绑定身份不一致。".into());
         }
-        self.validate_bridge_identity(&prelude)?;
+        let initial_trust = DeviceTrustStore::open(&self.manager.context().data)?;
+        self.validate_bridge_identity(&prelude, &initial_trust)?;
         let _active_connection = self.controls.enter(&prelude.client_device_id)?;
-        let initial_identity = DeviceTrustStore::open(&self.manager.context().data)?
-            .record_token(&prelude.client_device_id).ok_or("客户端登记已失效。")?;
+        let initial_identity = initial_trust.record_token(&prelude.client_device_id)
+            .ok_or("客户端登记已失效。")?;
 
         let open_bytes = read_line_bounded(&mut reader, MAX_OPEN_LINE_BYTES)?
             .ok_or("远程管理连接未发送会话申请。")?;
@@ -312,7 +315,6 @@ impl RemoteManagementService {
                 return Err("管理操作代次不属于当前已认证连接，已拒绝请求。".into());
             }
             // 持续管理通道每次操作重新确认当前构建与设备信任，撤销后不能继续使用旧连接。
-            request.validate()?;
             if request.target_host_id != self.target_host_id { return Err("管理通知目标不匹配。".into()); }
             let fresh = DeviceTrustStore::open(&self.manager.context().data)?;
             if fresh.snapshot().state == "invalid" { return Err("设备信任登记无效，连接已关闭。".into()); }
@@ -327,7 +329,7 @@ impl RemoteManagementService {
                     &response(&request, 410, connection_notice_body(&notice)), MAX_RESPONSE_LINE_BYTES)?;
                 return Ok(());
             }
-            self.validate_bridge_identity(&prelude)?;
+            self.validate_bridge_identity(&prelude, &fresh)?;
             let response = self.dispatch_request(request);
             write_json_line(
                 &mut writer
@@ -350,7 +352,7 @@ impl RemoteManagementService {
         )
     }
 
-    fn validate_bridge_identity(&self, prelude: &DeviceBridgePrelude) -> Result<(), String> {
+    fn validate_bridge_identity(&self, prelude: &DeviceBridgePrelude, fresh_store: &DeviceTrustStore) -> Result<(), String> {
         let context = self.manager.context();
         if prelude.workspace_id != context.workspace_id {
             return Err("SSH 桥接工作区编号与当前正式程序不匹配。".into());
@@ -358,7 +360,7 @@ impl RemoteManagementService {
         if voice_desktop_common::system_feature::current_user_sid()? != prelude.owner_sid {
             return Err("SSH 桥接账户 SID 与当前 Windows 登录账户不匹配。".into());
         }
-        let release = voice_desktop_common::resources::load(&context.program.join("release.json"))?;
+        let release = voice_desktop_common::resources::load(&context.installed_program().join("release.json"))?;
         let build = release["build"]
             .as_str()
             .ok_or("当前正式程序缺少有效构建编号。")?;
@@ -368,7 +370,6 @@ impl RemoteManagementService {
         if self.trust_store.snapshot().state == "invalid" {
             return Err("原生设备信任存储无效；拒绝 SSH 管理会话。".into());
         }
-        let fresh_store = DeviceTrustStore::open(&context.data)?;
         let trust = fresh_store.snapshot();
         if trust.state != "valid"
             || fresh_store
@@ -414,6 +415,10 @@ impl RemoteManagementService {
             client_device_id: request.client_device_id.clone(),
             session_generation: generation,
             expires_at_ms,
+            product_version: env!("CARGO_PKG_VERSION").into(),
+            build: voice_desktop_common::resources::load(&self.manager.context().installed_program().join("release.json"))?["build"]
+                .as_str().filter(|value| !value.is_empty()).ok_or("正式程序缺少构建身份。")?.into(),
+            native_instance_id: self.native_instance_id.clone(),
             fields: open_response_fields(),
         };
         state.sessions.insert(
@@ -455,7 +460,16 @@ impl RemoteManagementService {
         }
         match request.operation.as_str() {
             "management.status" if exact_keys(args, &[], &[]) => {
-                (200, self.manager.remote_management_status())
+                let mut status = self.manager.remote_management_status();
+                status["product_version"] = json!(env!("CARGO_PKG_VERSION"));
+                status["native_instance_id"] = json!(self.native_instance_id);
+                status["build"] = json!(voice_desktop_common::resources::load(
+                    &self.manager.context().installed_program().join("release.json")).ok()
+                    .and_then(|release| release["build"].as_str().map(str::to_owned)));
+                status["fields"]["product_version"] = json!("当前正式产品版本");
+                status["fields"]["native_instance_id"] = json!("当前原生服务启动身份");
+                status["fields"]["build"] = json!("当前本体构建身份");
+                (200, status)
             }
             "system.ssh.status" if exact_keys(args, &[], &[]) => {
                 match self.manager.open_ssh_server_status(false) {
@@ -1108,6 +1122,9 @@ fn open_response_fields() -> std::collections::BTreeMap<String, String> {
             "本机管理服务独立签发的会话代次".into(),
         ),
         ("expires_at_ms".into(), "管理会话到期时刻，Unix 毫秒".into()),
+        ("product_version".into(), "当前正式产品版本".into()),
+        ("build".into(), "当前本体构建身份".into()),
+        ("native_instance_id".into(), "当前原生服务启动身份".into()),
     ])
 }
 

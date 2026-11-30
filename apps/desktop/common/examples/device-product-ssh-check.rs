@@ -391,14 +391,50 @@ fn run() -> Result<(), String> {
     }
 }
 
-const ACCEPTANCE_HOST: &str = "EXAMPLE-TEST-HOST"; // ACCEPTANCE_HOST（唯一授权产品验收主机）。
-const ACCEPTANCE_USER: &str = "example-test-user"; // ACCEPTANCE_USER（获准主机的 SSH 验收账户）。
-const ACCEPTANCE_FINGERPRINT: &str = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"; // ACCEPTANCE_FINGERPRINT（固定主机公钥指纹）。
-const ACCEPTANCE_CLEANUP_ROOT: &str = r"D:\AI\example-test\VoiceTerminal-DeviceValidation-20261115\cleanup"; // ACCEPTANCE_CLEANUP_ROOT（唯一允许写入的远端验收目录）。
+struct AcceptanceTarget {
+    host: &'static str,
+    user: &'static str,
+    fingerprint: &'static str,
+    cleanup_root: &'static str,
+}
+
+impl AcceptanceTarget {
+    /// 固定目标从本机编译配置取得，命令参数仅用于匹配。
+    fn configured() -> Result<Self, String> {
+        let (Some(host), Some(user), Some(fingerprint), Some(cleanup_root)) = (
+            option_env!("VOICE_ACCEPTANCE_HOST"),
+            option_env!("VOICE_ACCEPTANCE_USER"),
+            option_env!("VOICE_ACCEPTANCE_FINGERPRINT"),
+            option_env!("VOICE_ACCEPTANCE_CLEANUP_ROOT"),
+        ) else {
+            return Err("未配置固定 SSH 验收目标；请加载本机配置后重新构建辅助程序。".into());
+        };
+        let root = Path::new(cleanup_root);
+        if host.is_empty()
+            || user.is_empty()
+            || fingerprint.is_empty()
+            || !root.is_absolute()
+            || root.file_name().and_then(|name| name.to_str()) != Some("cleanup")
+            || root.ancestors().count() < 5
+            || root
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+        {
+            return Err("固定 SSH 验收目标或 cleanup 目录无效。".into());
+        }
+        Ok(Self {
+            host,
+            user,
+            fingerprint,
+            cleanup_root,
+        })
+    }
+}
 
 /// inspect_isolated_device_config（读取隔离设备配置）：只检查 cleanup 内的有效配置，不创建或修改。
 fn inspect_isolated_device_config(data_root: &Path) -> Result<serde_json::Value, String> {
-    let cleanup_root = Path::new(ACCEPTANCE_CLEANUP_ROOT)
+    let acceptance = AcceptanceTarget::configured()?;
+    let cleanup_root = Path::new(acceptance.cleanup_root)
         .canonicalize()
         .map_err(|_| "获准验收 cleanup 根目录不存在，拒绝检查其他位置。".to_string())?;
     let data_root = data_root
@@ -426,12 +462,11 @@ fn inspect_isolated_device_config(data_root: &Path) -> Result<serde_json::Value,
         .as_ref()
         .and_then(|value| value.host.as_ref())
         .is_some_and(|host| {
-            matches!(
-                host.address.as_str(),
-                "127.0.0.1" | "localhost" | ACCEPTANCE_HOST
-            ) && host.port == 22
-                && host.username == ACCEPTANCE_USER
-                && host.host_key_sha256 == ACCEPTANCE_FINGERPRINT
+            (matches!(host.address.as_str(), "127.0.0.1" | "localhost")
+                || host.address == acceptance.host)
+                && host.port == 22
+                && host.username == acceptance.user
+                && host.host_key_sha256 == acceptance.fingerprint
                 && host.transport_credential_ref.is_some()
         });
     let (product_identity_state, transport_identity_state) = match config.as_ref() {
@@ -481,7 +516,8 @@ fn inspect_isolated_device_config(data_root: &Path) -> Result<serde_json::Value,
 fn submit_pairing_request_from_isolated_config(
     data_root: &Path,
 ) -> Result<serde_json::Value, String> {
-    let cleanup_root = Path::new(ACCEPTANCE_CLEANUP_ROOT)
+    let acceptance = AcceptanceTarget::configured()?;
+    let cleanup_root = Path::new(acceptance.cleanup_root)
         .canonicalize()
         .map_err(|_| "获准验收 cleanup 根目录不存在，拒绝连接。".to_string())?;
     let data_root = data_root
@@ -505,12 +541,11 @@ fn submit_pairing_request_from_isolated_config(
     let host = config
         .host
         .ok_or("有效 RemoteClient 配置缺少主机资料；未更改配置。")?;
-    if !matches!(
-        host.address.as_str(),
-        "127.0.0.1" | "localhost" | ACCEPTANCE_HOST
-    ) || host.port != 22
-        || host.username != ACCEPTANCE_USER
-        || host.host_key_sha256 != ACCEPTANCE_FINGERPRINT
+    if (!matches!(host.address.as_str(), "127.0.0.1" | "localhost")
+        && host.address != acceptance.host)
+        || host.port != 22
+        || host.username != acceptance.user
+        || host.host_key_sha256 != acceptance.fingerprint
     {
         return Err(
             "已保存客户端目标不匹配本次固定验收主机、SSH 用户、端口或指纹；未连接。".into(),
@@ -674,10 +709,11 @@ async fn verify_remote_client_package(
     archive_sha256: &str,
     attempt_id: &str,
 ) -> Result<String, String> {
-    if host != ACCEPTANCE_HOST
+    let acceptance = AcceptanceTarget::configured()?;
+    if host != acceptance.host
         || port != 22
-        || username != ACCEPTANCE_USER
-        || fingerprint != ACCEPTANCE_FINGERPRINT
+        || username != acceptance.user
+        || fingerprint != acceptance.fingerprint
     {
         return Err("远端包校验仅允许访问本计划登记的固定验收主机、SSH 账户及指纹。".into());
     }
@@ -724,8 +760,13 @@ async fn verify_remote_client_package(
         return Err("SSH 登录凭据引用格式无效。".into());
     }
 
-    let command =
-        remote_package_verify_command(source_build, client_build, archive_sha256, attempt_id)?;
+    let command = remote_package_verify_command(
+        acceptance.cleanup_root,
+        source_build,
+        client_build,
+        archive_sha256,
+        attempt_id,
+    )?;
     let private_key = voice_desktop_common::credentials::load_device_ssh_key(transport_ref)?;
     let private_key = PrivateKey::from_openssh(private_key.as_str())
         .map_err(|_| "本机 Windows 凭据库中的 SSH 登录密钥无法解析。".to_string())?;
@@ -856,6 +897,7 @@ async fn verify_remote_client_package(
 }
 
 fn remote_package_verify_command(
+    cleanup_root: &str,
     source_build: &str,
     client_build: &str,
     archive_sha256: &str,
@@ -892,7 +934,10 @@ $fields = @{
 }
 $record = $null
 try {
-    foreach ($path in @('D:\AI', 'D:\AI\example-test', 'D:\AI\example-test\VoiceTerminal-DeviceValidation-20261115', $root, (Join-Path $root 'fixtures'), (Join-Path $root 'reports'))) {
+    $validationRoot = Split-Path -LiteralPath $root
+    $testRoot = Split-Path -LiteralPath $validationRoot
+    $validationParent = Split-Path -LiteralPath $testRoot
+    foreach ($path in @($validationParent, $testRoot, $validationRoot, $root, (Join-Path $root 'fixtures'), (Join-Path $root 'reports'))) {
         $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
         if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw '验收目录包含重解析点，拒绝继续。' }
     }
@@ -954,7 +999,7 @@ try {
 }
 "#;
     let script = template
-        .replace("__ROOT__", ACCEPTANCE_CLEANUP_ROOT)
+        .replace("__ROOT__", &cleanup_root.replace('\'', "''"))
         .replace("__SOURCE_BUILD__", source_build)
         .replace("__CLIENT_BUILD__", client_build)
         .replace("__ATTEMPT_ID__", attempt_id)
@@ -979,10 +1024,11 @@ async fn read_remote_client_package_report(
     client_build: &str,
     attempt_id: &str,
 ) -> Result<String, String> {
-    if host != ACCEPTANCE_HOST
+    let acceptance = AcceptanceTarget::configured()?;
+    if host != acceptance.host
         || port != 22
-        || username != ACCEPTANCE_USER
-        || fingerprint != ACCEPTANCE_FINGERPRINT
+        || username != acceptance.user
+        || fingerprint != acceptance.fingerprint
     {
         return Err("验收报告读取仅允许访问本计划登记的固定主机、账户及指纹。".into());
     }
@@ -1030,7 +1076,7 @@ $bytes = [IO.File]::ReadAllBytes($report)
 exit 0
 "#;
     let script = template
-        .replace("__ROOT__", ACCEPTANCE_CLEANUP_ROOT)
+        .replace("__ROOT__", &acceptance.cleanup_root.replace('\'', "''"))
         .replace("__CLIENT_BUILD__", client_build)
         .replace("__ATTEMPT_ID__", attempt_id);
     let utf16 = script
@@ -1140,10 +1186,11 @@ async fn inspect_remote_client_host(
     transport_ref: &str,
     fingerprint: &str,
 ) -> Result<String, String> {
-    if host != ACCEPTANCE_HOST
+    let acceptance = AcceptanceTarget::configured()?;
+    if host != acceptance.host
         || port != 22
-        || username != ACCEPTANCE_USER
-        || fingerprint != ACCEPTANCE_FINGERPRINT
+        || username != acceptance.user
+        || fingerprint != acceptance.fingerprint
     {
         return Err("主机预检仅允许访问本计划登记的固定主机、账户及指纹。".into());
     }
@@ -1161,7 +1208,7 @@ async fn inspect_remote_client_host(
     let template = r#"
 $ErrorActionPreference = 'Stop'
 $cleanupRoot = '__ROOT__'
-$testRoot = 'D:\AI\example-test'
+$testRoot = Split-Path -LiteralPath (Split-Path -LiteralPath $cleanupRoot)
 $sshd = Get-Service -Name 'sshd' -ErrorAction SilentlyContinue
 $shells = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='explorer.exe'" -ErrorAction SilentlyContinue |
     Select-Object -ExpandProperty SessionId -Unique | Where-Object { $_ -gt 0 })
@@ -1327,7 +1374,7 @@ $record = [ordered]@{
         computer = '主机名'
         sshd_service_state = 'OpenSSH 服务状态；not-visible 表示服务不存在或当前账户不可见'
         explorer_session_ids = '当前 explorer shell 所在的非零 Windows 交互会话编号；不包含用户名'
-        test_root_entries = '获准 D:\AI\example-test 根目录最多 64 个直接子项名称与类型；仅读取名称，不读取内容'
+        test_root_entries = '获准测试根目录最多 64 个直接子项名称与类型；仅读取名称，不读取内容'
         cleanup_root_exists = '获准远端 cleanup 目录是否存在'
         cleanup_entries = '获准 cleanup 根目录的最多 64 个直接子项名称与类型；仅读取名称，不读取内容'
         cleanup_nested_entries = 'fixtures 和 temp 子目录的最多 64 个直接子项名称与类型；仅读取名称，不读取内容'
@@ -1346,7 +1393,7 @@ $record = [ordered]@{
 $json = $record | ConvertTo-Json -Depth 4 -Compress
 [Console]::WriteLine([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)))
 "#;
-    let script = template.replace("__ROOT__", ACCEPTANCE_CLEANUP_ROOT);
+    let script = template.replace("__ROOT__", &acceptance.cleanup_root.replace('\'', "''"));
     let encoded = base64::engine::general_purpose::STANDARD.encode(
         script
             .encode_utf16()
@@ -1459,10 +1506,11 @@ async fn inspect_remote_device_config(
     fingerprint: &str,
     data_root: &str,
 ) -> Result<String, String> {
-    if host != ACCEPTANCE_HOST
+    let acceptance = AcceptanceTarget::configured()?;
+    if host != acceptance.host
         || port != 22
-        || username != ACCEPTANCE_USER
-        || fingerprint != ACCEPTANCE_FINGERPRINT
+        || username != acceptance.user
+        || fingerprint != acceptance.fingerprint
     {
         return Err("远端设备配置检查仅允许本计划固定的主机、账户及指纹。".into());
     }
@@ -1476,7 +1524,7 @@ async fn inspect_remote_device_config(
     {
         return Err("SSH 登录凭据引用格式无效。".into());
     }
-    let root = ACCEPTANCE_CLEANUP_ROOT.trim_end_matches('\\');
+    let root = acceptance.cleanup_root.trim_end_matches('\\');
     let lower_root = root.to_ascii_lowercase();
     let lower_data_root = data_root.to_ascii_lowercase();
     if !lower_data_root.starts_with(&(lower_root + "\\"))
@@ -1506,7 +1554,7 @@ $payload = [Convert]::FromBase64String($encodedJson)
 exit 0
 "#;
     let script = template
-        .replace("__ROOT__", ACCEPTANCE_CLEANUP_ROOT)
+        .replace("__ROOT__", &acceptance.cleanup_root.replace('\'', "''"))
         .replace("__DATA_ROOT__", &escaped_data_root);
     let encoded = base64::engine::general_purpose::STANDARD.encode(
         script
@@ -1625,10 +1673,11 @@ async fn verify_remote_program_package(
     archive_sha256: &str,
     attempt_id: &str,
 ) -> Result<String, String> {
-    if host != ACCEPTANCE_HOST
+    let acceptance = AcceptanceTarget::configured()?;
+    if host != acceptance.host
         || port != 22
-        || username != ACCEPTANCE_USER
-        || fingerprint != ACCEPTANCE_FINGERPRINT
+        || username != acceptance.user
+        || fingerprint != acceptance.fingerprint
     {
         return Err("正式程序包校验仅允许本计划固定的主机、账户、端口及指纹。".into());
     }
@@ -1752,7 +1801,7 @@ if ($result -ne 'passed') { exit 5 }
 exit 0
 "#;
     let script = template
-        .replace("__ROOT__", ACCEPTANCE_CLEANUP_ROOT)
+        .replace("__ROOT__", &acceptance.cleanup_root.replace('\'', "''"))
         .replace("__BUILD__", build)
         .replace("__SHA256__", archive_sha256)
         .replace("__ATTEMPT__", attempt_id);
@@ -1894,10 +1943,11 @@ async fn launch_remote_client_workspace(
     client_build: &str,
     attempt_id: &str,
 ) -> Result<String, String> {
-    if host != ACCEPTANCE_HOST
+    let acceptance = AcceptanceTarget::configured()?;
+    if host != acceptance.host
         || port != 22
-        || username != ACCEPTANCE_USER
-        || fingerprint != ACCEPTANCE_FINGERPRINT
+        || username != acceptance.user
+        || fingerprint != acceptance.fingerprint
     {
         return Err("轻量客户端启动仅允许本计划固定的主机、账户、端口及指纹。".into());
     }
@@ -1992,7 +2042,10 @@ function Get-WorkspaceProcesses([string]$path) {
 }
 
 try {
-    foreach ($path in @('D:\AI', 'D:\AI\example-test', 'D:\AI\example-test\VoiceTerminal-DeviceValidation-20261115', $root, $fixtures, (Join-Path $root 'reports'))) {
+    $validationRoot = Split-Path -LiteralPath $root
+    $testRoot = Split-Path -LiteralPath $validationRoot
+    $validationParent = Split-Path -LiteralPath $testRoot
+    foreach ($path in @($validationParent, $testRoot, $validationRoot, $root, $fixtures, (Join-Path $root 'reports'))) {
         $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
         if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw '验收目录包含重解析点；未启动客户端。' }
     }
@@ -2150,7 +2203,7 @@ if ($record.result -ne 'passed') { exit 5 }
 exit 0
 "#;
     let script = template
-        .replace("__ROOT__", ACCEPTANCE_CLEANUP_ROOT)
+        .replace("__ROOT__", &acceptance.cleanup_root.replace('\'', "''"))
         .replace("__CLIENT_BUILD__", client_build)
         .replace("__ATTEMPT__", attempt_id);
     let encoded = base64::engine::general_purpose::STANDARD.encode(

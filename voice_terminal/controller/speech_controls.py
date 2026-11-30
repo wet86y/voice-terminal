@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import asyncio
 
 from ..tts.controls import DEFAULT_CONTROLS, SpeechControls, SpeechControlError, merge_controls, profile_for
 
@@ -11,12 +12,34 @@ logger = logging.getLogger(__name__)
 
 class SpeechControlMixin:
     def _init_speech_controls(self) -> None:
+        self._capability_task = None
+        self._capability_identity = None
+        self._capability_requested = None
+        self._capabilities_closed = False
         self.speech_control_epoch = 0  # speech_control_epoch（参数刷新代次），只留执行层。
         self._session_speech_controls = DEFAULT_CONTROLS  # _session_speech_controls（本会话保持值）。
 
     @property
     def speech_control_profile(self):
         return profile_for(self.tts, enabled=getattr(self.tts, "speech_control_enabled", True))
+
+    def schedule_speech_capabilities(self) -> None:
+        if self._capabilities_closed or getattr(self.tts, "backend", None) != "aniflive":
+            return
+        client = self.tts.current_client() if callable(getattr(self.tts, "current_client", None)) else self.tts
+        library = getattr(client, "voice_library", None)
+        selection = library.active_selection if library else None
+        self._capability_requested = (getattr(client, "model_id", None),
+            selection.get("voice_id") if selection else None, selection.get("revision") if selection else None)
+        if self._capability_requested == self._capability_identity or (self._capability_task and not self._capability_task.done()):
+            return
+        self._capability_task = asyncio.create_task(self._update_speech_capabilities(), name="speech-capabilities")
+
+    async def _update_speech_capabilities(self):
+        while self._capability_requested != self._capability_identity:
+            identity = self._capability_requested
+            await self.prepare_speech_capabilities()
+            self._capability_identity = identity
 
     async def prepare_speech_capabilities(self) -> None:
         """空闲时先准备当前音色，模型请求只看到已经准备成功的情绪。"""
@@ -32,7 +55,7 @@ class SpeechControlMixin:
         if prepared and prepared[:3] == identity:
             return
         try:
-            snapshot = library.resolve('aniflive', selection)
+            snapshot = await asyncio.to_thread(library.resolve, 'aniflive', selection)
             if not snapshot.references:
                 return
             await client.ensure_ready()
@@ -49,6 +72,7 @@ class SpeechControlMixin:
 
     def refresh_speech_controls(self, reason: str, *, reset: bool = True) -> None:
         """reset（清空保持值）与旧请求失效分离；监听边界仅推进代次。"""
+        self.schedule_speech_capabilities()
         self.speech_control_epoch += 1
         if reset:
             self._session_speech_controls = DEFAULT_CONTROLS

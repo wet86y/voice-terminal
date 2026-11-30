@@ -13,7 +13,7 @@ class DshPresetTests(unittest.TestCase):
         self.root = Path(__file__).resolve().parents[1]
         self.preset_dir = self.root / "integrations/dsh/voice-terminal/preset/shadow-agent"
 
-    def test_preset_keeps_complete_default_tool_surface_and_subagents(self) -> None:
+    def test_preset_disables_bash_and_keeps_other_default_tools_and_subagents(self) -> None:
         class Loader(yaml.SafeLoader):
             pass
 
@@ -24,6 +24,8 @@ class DshPresetTests(unittest.TestCase):
         )
         by_id = {row["id"]: row for row in rows}
         self.assertTrue(by_id["persona"]["config"]["complete"])
+        self.assertIs(by_id["tool-bash"]["disabled"], True)
+        self.assertEqual(by_id["tool-pwsh"]["disabled"], "process.platform !== 'win32'")
         for required in (
             "tool-bash", "tool-pwsh", "tool-fs", "tool-fs-search", "tool-jobs",
             "tool-skill", "tool-goal", "compaction", "tool-web", "tool-ask-user",
@@ -46,7 +48,8 @@ class DshPresetTests(unittest.TestCase):
         self.assertEqual(manifest["exports"]["."], "./lib/bridge/plugin.js")
         self.assertEqual(manifest["exports"]["./wake-tasks"], "./lib/wake-tasks/plugin.js")
         self.assertEqual(manifest["dsh"]["client"]["platform"], "web")
-        self.assertEqual({component["id"] for component in declaration["components"]}, {"bridge", "wake-tasks", "client", "preset", "shared", "device-control"})
+        self.assertEqual({component["id"] for component in declaration["components"]},
+                         {"bridge", "wake-tasks", "client", "preset", "shared", "device-control", "presearch"})
         rules = (self.root / "config/dsh/shadow-agent.rules.md").read_text(encoding="utf-8")
         self.assertIn("子代理", rules)
         self.assertIn("普通 assistant 正文", rules)

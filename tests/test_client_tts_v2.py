@@ -9,6 +9,7 @@ import pytest
 
 from voice_terminal.devices.client_tts import RemoteClientTtsError, RemoteClientTtsOutbox, RemoteClientTtsSession
 from voice_terminal.devices.media_protocol import (
+    PROTOCOL_VERSION,
     ClientTtsAudioFrame,
     MediaProtocolError,
     create_tts_control,
@@ -51,7 +52,8 @@ def test_client_tts_segment_with_no_terminal_receipt_expires(monkeypatch) -> Non
         session = object.__new__(RemoteClientTtsSession)
         session.outbox = _outbox()
         session.playback_key = "speech-stalled"
-        state = SimpleNamespace(finished=asyncio.Event(), reported_generated_samples=0, error=None, cancelled=False)
+        state = SimpleNamespace(finished=asyncio.Event(), segment_finished=asyncio.Event(),
+                                reported_generated_samples=0, error=None, cancelled=False)
         session._requests = [state]
         with pytest.raises(RemoteClientTtsError, match="没有继续推进"):
             await asyncio.wait_for(session.wait_for_segment(0), 0.5)
@@ -68,9 +70,9 @@ def test_v2_authorization_is_separate_and_request_has_no_credential() -> None:
         )
         grant = await outbox.next_control()
         assert grant["type"] == "media.tts.authorize"
-        assert grant["protocol_version"] == 4
+        assert grant["protocol_version"] == PROTOCOL_VERSION
         assert grant["credential"] == "unit-test-server-key"
-        assert grant["fields"]["credential"]
+        assert "fields" not in grant
         outbox.accept_control(_receipt(
             outbox, "media.tts.authorization_accepted",
             authorization_id=authorization_id, playback_key="speech:1",
@@ -82,7 +84,7 @@ def test_v2_authorization_is_separate_and_request_has_no_credential() -> None:
         )
         request = await outbox.next_control()
         assert request["type"] == "media.tts.request"
-        assert request["protocol_version"] == 4
+        assert request["protocol_version"] == PROTOCOL_VERSION
         assert request["playback_key"] == "speech:1"
         assert request["request_id"] == state.request_id
         assert "credential" not in request
@@ -149,10 +151,16 @@ def test_v2_outbox_requires_real_keyed_output_before_completed_receipt() -> None
             played_samples=3_200, buffered_samples=0, output_complete=True, device_time_us=301,
         ))
         assert state.finished.is_set()
+        assert outbox.playback_progress("speech:2")["output_complete"] is False
+        await outbox.finish("speech:2", authorization_id, 1, 3200)
+        assert (await outbox.next_control())["type"] == "media.tts.finish"
+        outbox.accept_control(_receipt(outbox, "media.tts.finished", authorization_id=authorization_id,
+            playback_key="speech:2", success=True, end_sample=3200, accepted_samples=3200,
+            played_samples=3200, buffered_samples=0, output_complete=True, device_time_us=302))
         assert outbox.playback_progress("speech:2") == {
             "sample_rate": 32_000,
             "accepted_samples": 3_200, "played_samples": 3_200, "buffered_samples": 0,
-            "output_complete": True, "device_time_us": 301,
+            "output_complete": True, "device_time_us": 302,
         }
         await outbox.close()
 
@@ -187,7 +195,6 @@ def test_v2_duplicate_producer_stale_generation_and_short_audio_are_rejected() -
             playback_key="speech:3", request_id=state.request_id, segment_index=0,
         )
         stale["interaction_generation"] = 5
-        stale["fields"]["interaction_generation"] = "旧交互代次"
         with pytest.raises(MediaProtocolError, match="身份"):
             outbox.accept_control(stale)
         outbox.accept_control(_receipt(
@@ -260,8 +267,8 @@ def test_session_never_exposes_pcm_and_waits_for_device_output_receipt() -> None
             progress_sequence=1, generated_samples=3_200, accepted_samples=3_200,
             played_samples=1_600, buffered_samples=1_600, output_complete=False, device_time_us=100,
         ))
-        await asyncio.sleep(0)
-        assert not waiting.done()
+        receipt = await asyncio.wait_for(waiting, .5)
+        assert not state.finished.is_set(), "生成边界不能冒充设备输出完成"
         outbox.accept_control(_receipt(
             outbox, "media.tts.output_progress", authorization_id=auth_id,
             playback_key="speech:4", request_id=state.request_id, segment_index=0,
@@ -274,13 +281,22 @@ def test_session_never_exposes_pcm_and_waits_for_device_output_receipt() -> None
             total_samples=3_200, playback_end_sample=3_200, accepted_samples=3_200,
             played_samples=3_200, buffered_samples=0, output_complete=True, device_time_us=201,
         ))
-        receipt = await waiting
         assert receipt["end_sample"] == 3_200
         assert receipt["end_received_bytes"] == 6_400
-        assert await session.wait_until_output_complete() == {
+        assert await session.wait_for_segment(0) == receipt
+        assert session.received_bytes == 6_400
+        await session.flush()
+        assert (await outbox.next_control())["type"] == "media.tts.finish"
+        output_wait = asyncio.create_task(session.wait_until_output_complete())
+        await asyncio.sleep(0)
+        assert not output_wait.done(), "每段完成不能冒充完整输入 EOF 的设备回执"
+        outbox.accept_control(_receipt(outbox, "media.tts.finished", authorization_id=auth_id,
+            playback_key="speech:4", success=True, end_sample=3200, accepted_samples=3200,
+            played_samples=3200, buffered_samples=0, output_complete=True, device_time_us=202))
+        assert await output_wait == {
             "sample_rate": 32_000,
             "accepted_samples": 3_200, "played_samples": 3_200, "buffered_samples": 0,
-            "output_complete": True, "device_time_us": 201,
+            "output_complete": True, "device_time_us": 202,
         }
         with pytest.raises(RuntimeError, match="禁止读取或回传 PCM"):
             async for _chunk in session.audio_chunks():
@@ -361,3 +377,195 @@ def test_v2_parser_rejects_legacy_pcm_and_duplicate_json_keys() -> None:
         encode_client_tts_audio_frame(frame)
     with pytest.raises(MediaProtocolError, match="重复字段"):
         parse_tts_control('{"type":"media.tts.request","type":"media.tts.request"}')
+
+
+async def _authorized_session(playback_key):
+    outbox = _outbox()
+
+    async def bind(_key, _lease):
+        return True
+
+    session = RemoteClientTtsSession(runtime=SimpleNamespace(bind_remote_playback_target=bind),
+        lease=outbox.lease, outbox=outbox, playback_key=playback_key, credential="fixture-service-key",
+        model="speech-2.8-hd", voice_id="voice-a", sample_rate=32000, emotion="calm")
+    starting = asyncio.create_task(session.start())
+    grant = await outbox.next_control()
+    outbox.accept_control(_receipt(outbox, "media.tts.authorization_accepted",
+        authorization_id=grant["authorization_id"], playback_key=playback_key))
+    await starting
+    return outbox, session
+
+
+async def _submit(outbox, session, text):
+    sending = asyncio.create_task(session.send_text(text))
+    control = await asyncio.wait_for(outbox.next_control(), .5)
+    assert control["type"] == "media.tts.request"
+    bound = {name: control[name] for name in ("authorization_id", "playback_key", "request_id", "segment_index")}
+    outbox.accept_control(_receipt(outbox, "media.tts.accepted", **bound, accepted=True))
+    outbox.accept_control(_receipt(outbox, "media.tts.started", **bound))
+    await sending
+    return control, bound
+
+
+def test_prefetch_uses_generated_boundary_and_late_segment_receipts_cannot_regress_output():
+    async def scenario():
+        outbox, session = await _authorized_session("prefetch:1")
+        first, first_id = await _submit(outbox, session, "第一段。")
+        outbox.accept_control(_receipt(outbox, "media.tts.output_progress", **first_id,
+            progress_sequence=1, generated_samples=1024, accepted_samples=640, played_samples=0,
+            buffered_samples=640, output_complete=False, device_time_us=100))
+        first_audio = session.first_audio_ready_at
+        assert first_audio is not None and session.completed_segments == 0
+        outbox.accept_control(_receipt(outbox, "media.tts.segment_finished", **first_id,
+            text_chars=len(first["text"]), start_sample=0, end_sample=320000))
+        generated = await asyncio.wait_for(session.wait_for_segment(0), .5)
+        assert generated["end_sample"] == 320000
+        assert not outbox.request(first["request_id"]).finished.is_set()
+        assert session.first_audio_ready_at == first_audio
+        second, second_id = await _submit(outbox, session, "预取第二段。")
+        assert second["playback_start_sample"] == 320000, "起点必须来自生成边界，不能取仅640样本的设备接纳位置"
+        # The device is still playing the preceding segment; do not invent a played=start boundary.
+        outbox.accept_control(_receipt(outbox, "media.tts.output_progress", **second_id,
+            progress_sequence=1, generated_samples=1024, accepted_samples=640, played_samples=0,
+            buffered_samples=0, output_complete=False, device_time_us=300))
+        outbox.accept_control(_receipt(outbox, "media.tts.segment_finished", **second_id,
+            text_chars=len(second["text"]), start_sample=320000, end_sample=640000))
+        await session.wait_for_segment(1)
+        outbox.accept_control(_receipt(outbox, "media.tts.output_progress", **second_id,
+            progress_sequence=2, generated_samples=320000, accepted_samples=332800, played_samples=320000,
+            buffered_samples=12800, output_complete=False, device_time_us=500))
+        # A slower prior task reports a lower, older snapshot that remains valid for that request.
+        outbox.accept_control(_receipt(outbox, "media.tts.completed", **first_id,
+            total_samples=320000, playback_end_sample=320000, accepted_samples=320000, played_samples=320000,
+            buffered_samples=0, output_complete=True, device_time_us=450))
+        progress = session.playback_progress()
+        assert progress["accepted_samples"] == 332800 and progress["played_samples"] == 320000
+        assert progress["device_time_us"] == 500 and progress["buffered_samples"] == 12800
+        assert not progress["output_complete"], "旧段完成不能把预取段标记完成"
+        await session.flush()
+        eof = await outbox.next_control()
+        assert eof["type"] == "media.tts.finish" and eof["segment_count"] == 2 and eof["end_sample"] == 640000
+        waiting = asyncio.create_task(session.wait_until_output_complete(timeout_seconds=1))
+        outbox.accept_control(_receipt(outbox, "media.tts.finished",
+            authorization_id=second_id["authorization_id"], playback_key=session.playback_key, success=True,
+            end_sample=640000, accepted_samples=640000, played_samples=640000,
+            buffered_samples=0, output_complete=True, device_time_us=700))
+        await asyncio.sleep(0)
+        assert not waiting.done() and not session.playback_progress()["output_complete"], "完整EOF也不能省略分段输出结算"
+        outbox.accept_control(_receipt(outbox, "media.tts.completed", **second_id,
+            total_samples=320000, playback_end_sample=640000, accepted_samples=640000, played_samples=640000,
+            buffered_samples=0, output_complete=True, device_time_us=600))
+        assert (await waiting)["played_samples"] == 640000
+        assert session.playback_progress()["device_time_us"] == 700
+        await session.close()
+        await outbox.close()
+
+    asyncio.run(scenario())
+
+
+def test_cancelling_prefetch_settles_all_unfinished_segments_with_one_real_stop_snapshot():
+    async def scenario():
+        outbox, session = await _authorized_session("prefetch:cancel")
+        first, first_id = await _submit(outbox, session, "第一段。")
+        outbox.accept_control(_receipt(outbox, "media.tts.segment_finished", **first_id,
+            text_chars=len(first["text"]), start_sample=0, end_sample=320000))
+        second, second_id = await _submit(outbox, session, "第二段。")
+        stopping = asyncio.create_task(session.cancel(timeout_seconds=1))
+        cancel = await outbox.next_control()
+        assert cancel["request_id"] == second["request_id"]
+        outbox.accept_control(_receipt(outbox, "media.tts.cancelled", **second_id,
+            accepted_samples=12800, played_samples=6400, buffered_samples=0,
+            output_complete=False, device_time_us=500))
+        assert await stopping is True
+        for request in (first, second):
+            state = outbox.request(request["request_id"])
+            assert state.finished.is_set() and state.cancelled
+        with pytest.raises(RemoteClientTtsError, match="取消"):
+            await session.wait_for_segment(0)
+        assert session.playback_progress()["played_samples"] == 6400
+        assert not session.playback_progress()["output_complete"]
+        await session.close()
+        await outbox.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("with_stop_proof", [False, True])
+def test_whole_eof_failure_releases_waiters_without_fabricating_output(with_stop_proof):
+    async def scenario():
+        outbox, session = await _authorized_session("eof:failed")
+        request, bound = await _submit(outbox, session, "等待自然结束。")
+        outbox.accept_control(_receipt(outbox, "media.tts.segment_finished", **bound,
+            text_chars=len(request["text"]), start_sample=0, end_sample=320000))
+        await session.flush()
+        assert (await outbox.next_control())["type"] == "media.tts.finish"
+        waiting = asyncio.create_task(session.wait_until_output_complete(timeout_seconds=1))
+        proof = dict(accepted_samples=12800, played_samples=6400, buffered_samples=0,
+                     output_complete=False, device_time_us=500) if with_stop_proof else {}
+        outbox.accept_control(_receipt(outbox, "media.tts.finished", authorization_id=bound["authorization_id"],
+            playback_key=session.playback_key, end_sample=320000, success=False,
+            error="设备自然输出结束失败。", **proof))
+        with pytest.raises(RemoteClientTtsError, match="设备自然输出结束失败"):
+            await waiting
+        assert outbox.request(request["request_id"]).finished.is_set()
+        assert not session.playback_progress()["output_complete"]
+        assert session.playback_progress()["played_samples"] == (6400 if with_stop_proof else 0)
+        await session.close()
+        await outbox.close()
+
+    asyncio.run(scenario())
+
+
+def test_whole_eof_wire_requires_complete_output_evidence_for_success():
+    outbox = _outbox()
+    common = dict(authorization_id="auth", playback_key="wire:eof", success=True, end_sample=3200)
+    with pytest.raises(MediaProtocolError, match="字段"):
+        _receipt(outbox, "media.tts.finished", **common)
+    with pytest.raises(MediaProtocolError, match="字段"):
+        _receipt(outbox, "media.tts.finished", **{**common, "success": False}, error="故障。", played_samples=0)
+    message = _receipt(outbox, "media.tts.finished", **common, accepted_samples=3200,
+        played_samples=3200, buffered_samples=0, output_complete=True, device_time_us=100)
+    assert parse_tts_control(json.dumps(message)) == message
+
+
+def test_close_after_segment_output_does_not_leave_whole_eof_waiter_suspended():
+    async def scenario():
+        outbox, session = await _authorized_session("eof:revoked")
+        request, bound = await _submit(outbox, session, "等待完整结束。")
+        outbox.accept_control(_receipt(outbox, "media.tts.segment_finished", **bound,
+            text_chars=len(request["text"]), start_sample=0, end_sample=3200))
+        await session.flush()
+        await outbox.next_control()
+        outbox.accept_control(_receipt(outbox, "media.tts.completed", **bound,
+            total_samples=3200, playback_end_sample=3200, accepted_samples=3200, played_samples=3200,
+            buffered_samples=0, output_complete=True, device_time_us=500))
+        waiting = asyncio.create_task(session.wait_until_output_complete(timeout_seconds=1))
+        await session.close()
+        with pytest.raises(RemoteClientTtsError, match="授权已撤销"):
+            await waiting
+        await outbox.close()
+
+    asyncio.run(scenario())
+
+
+def test_prefetch_rejection_fails_all_waiters_without_waiting_for_forbidden_old_receipts():
+    async def scenario():
+        outbox, session = await _authorized_session("prefetch:rejected")
+        first, first_id = await _submit(outbox, session, "第一段。")
+        outbox.accept_control(_receipt(outbox, "media.tts.segment_finished", **first_id,
+            text_chars=len(first["text"]), start_sample=0, end_sample=320000))
+        sending = asyncio.create_task(session.send_text("被拒绝的预取段。"))
+        request = await outbox.next_control()
+        bound = {name: request[name] for name in ("authorization_id", "playback_key", "request_id", "segment_index")}
+        outbox.accept_control(_receipt(outbox, "media.tts.accepted", **bound, accepted=False,
+            error="客户端合成任务未能启动。"))
+        with pytest.raises(RemoteClientTtsError, match="未能启动"):
+            await asyncio.wait_for(sending, .5)
+        with pytest.raises(RemoteClientTtsError, match="未能启动"):
+            await asyncio.wait_for(session.flush(), .5)
+        assert outbox.request(first["request_id"]).finished.is_set()
+        assert not session.playback_progress()["output_complete"]
+        await session.close()
+        await outbox.close()
+
+    asyncio.run(scenario())

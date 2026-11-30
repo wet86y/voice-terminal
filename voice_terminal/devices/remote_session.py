@@ -19,6 +19,25 @@ MAX_REMOTE_SESSION_PENDING = 64  # 单个设备会话最大在途请求数。
 REMOTE_SESSION_IDLE_SECONDS = 90.0  # 最后一次客户端回执或轮询后的空闲失效时限。
 
 
+def valid_device_request_id(value):
+    return (isinstance(value, str) and 1 <= len(value) <= 128 and value == value.strip()
+            and value[0].isalnum() and all(char.isalnum() or char in "._:-" for char in value))
+
+
+def validate_task_completion(payload):
+    """控制回执与材料交付共用同一个正式结果信封。"""
+    expected = {"protocol_version", "connection_generation", "executor_generation", "task_id",
+                "sequence", "core_session_id", "succeeded", "result"}
+    if (not isinstance(payload, dict) or set(payload) != expected
+            or type(payload.get("protocol_version")) is not int or payload["protocol_version"] != 1
+            or any(type(payload.get(name)) is not int or payload[name] < 1 for name in
+                   ("connection_generation", "executor_generation", "sequence"))
+            or not valid_device_request_id(payload.get("task_id"))
+            or not isinstance(payload.get("core_session_id"), str)
+            or type(payload.get("succeeded")) is not bool):
+        raise ValueError("设备任务回执字段无效。")
+
+
 @dataclass(frozen=True)
 class RemoteDeviceTask:
     """RemoteDeviceTask（远端设备任务）：固定目标及所有相关代次。"""
@@ -148,22 +167,20 @@ class RemoteDeviceSessionHub:
                     and time.monotonic() - session.last_seen < REMOTE_SESSION_IDLE_SECONDS)
 
     async def poll(self, device_id: str, connection_generation: int, executor_generation: int,
-                   wait_ms: int = 1000, *, lane: str | None = None) -> RemoteDeviceTask | None:
-        """poll（轮询任务）：分离实时播报控制和普通设备任务，保留各自的领取顺序。"""
+                   wait_ms: int = 1000) -> RemoteDeviceTask | None:
+        """poll（轮询普通任务）：按原入队顺序领取，各任务独立完成。"""
         if type(wait_ms) is not int or not 0 <= wait_ms <= 5000:
             raise ValueError("设备任务轮询等待范围必须为 0 至 5000 毫秒。")
-        if lane not in (None, "general", "playback"):
-            raise ValueError("设备任务轮询类别无效。")
         session = self._get_session(device_id, connection_generation, executor_generation)
         async with session.ready:
             session.last_seen = time.monotonic()
             deadline = session.last_seen + wait_ms / 1000
             while not session.closed:
-                for index, task in enumerate(session.queue):
-                    if lane is None or task.operation.startswith("playback.") == (lane == "playback"):
-                        session.pending[task.task_id].claimed = True
-                        session.last_seen = time.monotonic()
-                        return session.queue.pop(index)
+                if session.queue:
+                    task = session.queue.pop(0)
+                    session.pending[task.task_id].claimed = True
+                    session.last_seen = time.monotonic()
+                    return task
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
@@ -244,6 +261,20 @@ class RemoteDeviceSessionHub:
             succeeded=succeeded, result=result,
         )
         return "accepted"
+
+    def material_task(self, device_id, completion, transfer_id):
+        """交付头直接复用已领取的原任务归属；没有额外查询、授权往返或新票据。"""
+        validate_task_completion(completion)
+        session = self._get_session(device_id, completion["connection_generation"], completion["executor_generation"])
+        pending = session.pending.get(completion["task_id"])
+        task = pending.task if pending is not None else None
+        if (task is None or not pending.claimed or pending.future.done()
+                or task.sequence != completion["sequence"] or task.core_session_id != completion["core_session_id"]
+                or task.operation not in {"screen.capture_file", "file.sftp.upload", "file.sftp.download"}
+                or not isinstance(task.arguments, dict) or task.arguments.get("transfer_id") != transfer_id
+                or completion["succeeded"] is not True):
+            raise DeviceUnavailable("材料交付没有匹配已领取的原任务。")
+        return task
 
     async def query_completed(self, device_id: str, task_id: str) -> dict[str, Any]:
         """query_completed（只读原任务查询）：只返回已保存回执，不派发或重放操作。"""

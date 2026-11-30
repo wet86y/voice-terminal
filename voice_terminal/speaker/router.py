@@ -4,7 +4,7 @@ from dataclasses import replace
 from typing import Any
 
 from .contracts import SpeakerDecision, SpeakerObservation
-from .engine import WeSpeakerOnnxEngine
+from .engine import cosine_similarity
 from .registry import SpeakerProfileStore
 from .state import SpeakerStateConfig, SpeakerStateMachine, TurnAggregate
 
@@ -70,13 +70,13 @@ class SpeakerRouter:
             # A model/profile dimension mismatch is unavailable evidence, not
             # a low-confidence non-owner observation.
             return None
-        return WeSpeakerOnnxEngine.similarity(aggregate.embedding, centre)
+        return cosine_similarity(aggregate.embedding, centre)
 
     def score_embedding(self, embedding: tuple[float, ...]) -> float | None:
         centre = self.centroid()
         if centre is None or not embedding or len(embedding) != len(centre):
             return None
-        return WeSpeakerOnnxEngine.similarity(embedding, centre)
+        return cosine_similarity(embedding, centre)
 
     def observe(self, observation: SpeakerObservation) -> SpeakerObservation:
         if not self.profile.available:

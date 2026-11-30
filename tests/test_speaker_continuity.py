@@ -260,6 +260,7 @@ def test_real_freeze_records_audio_boundary_without_publishing_qualification_bef
         ws.timings["last_speech"] = 2
         ws.hard_closed = reason == "max_duration"
         c._speech_start_sample, c._active_input = (16000 if ongoing else None), True
+        c._speech_end_sample = None
         c._schedule_segment_refinements, c._queue_asr, c._track = Mock(), Mock(), Mock()
         c._detail, c._state_event, c._complete = AsyncMock(), AsyncMock(), AsyncMock()
         c._sub_id, c._refine_task = "asr-a", None

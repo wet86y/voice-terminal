@@ -7,8 +7,10 @@ import struct
 from dataclasses import dataclass, field
 from typing import Any
 
+from ..audio.processing_status import AudioProcessingStatus
 
-PROTOCOL_VERSION = 4  # PROTOCOL_VERSION（设备媒体协议版本；客户端 TTS 不回传 PCM）。
+
+PROTOCOL_VERSION = 7  # 固定媒体租约及同源 Opus 严格数字零事实；严格旧版须同步更新。
 MAX_HEADER_BYTES = 4096  # MAX_HEADER_BYTES（音频帧头最大字节数）。
 MAX_PAYLOAD_BYTES = 256 * 1024  # MAX_PAYLOAD_BYTES（音频帧负载最大字节数）。
 MAX_CONTROL_BYTES = 16 * 1024  # MAX_CONTROL_BYTES（媒体控制消息最大字节数）。
@@ -17,7 +19,7 @@ _ALLOWED_RATES = frozenset({16_000, 24_000, 32_000, 48_000})  # _ALLOWED_RATES�
 _PREFIX = struct.Struct("!I")  # _PREFIX（四字节网络字节序帧头长度）。
 _PROCESSING_STATES = frozenset({"ready", "degraded", "error", "unavailable"})  # _PROCESSING_STATES（允许的设备前处理健康状态）。
 _PROCESSING_FIELDS = frozenset({
-    "state", "near_end_voice", "protected_interruption_available", "reverse_generation", "error", "fields",
+    "state", "near_end_voice", "protected_interruption_available", "reverse_generation", "error",
 })  # _PROCESSING_FIELDS（设备前处理状态对象的精确字段集）。
 _PROCESSING_LABELS = {
     "state": "AEC、降噪与近端 VAD 前处理健康状态",
@@ -30,7 +32,7 @@ _PROCESSING_LABELS = {
 _TTS_BASE_FIELDS = frozenset({
     "type", "protocol_version", "device_id", "core_session_id", "connection_generation",
     "executor_generation", "interaction_generation", "stream_id",
-})  # _TTS_BASE_FIELDS（媒体 v3 客户端直放共用身份字段）。
+})  # _TTS_BASE_FIELDS（媒体 v5 客户端直放共用身份字段）。
 _TTS_CONTROL_FIELDS: dict[str, frozenset[str]] = {
     "media.tts.authorize": frozenset({"authorization_id", "playback_key", "provider", "ttl_ms", "credential"}),
     "media.tts.authorization_accepted": frozenset({"authorization_id", "playback_key"}),
@@ -38,6 +40,8 @@ _TTS_CONTROL_FIELDS: dict[str, frozenset[str]] = {
     "media.tts.request": frozenset({"authorization_id", "playback_key", "request_id", "segment_index",
                                       "playback_start_sample", "text", "model", "voice_id", "sample_rate",
                                       "speed", "volume", "emotion"}),
+    "media.tts.finish": frozenset({"authorization_id", "playback_key", "segment_count", "end_sample"}),
+    "media.tts.finished": frozenset({"authorization_id", "playback_key", "success", "end_sample"}),
     "media.tts.cancel": frozenset({"authorization_id", "playback_key", "request_id", "segment_index", "reason"}),
     "media.tts.accepted": frozenset({"authorization_id", "playback_key", "request_id", "segment_index", "accepted"}),
     "media.tts.started": frozenset({"authorization_id", "playback_key", "request_id", "segment_index"}),
@@ -55,102 +59,43 @@ _TTS_CONTROL_FIELDS: dict[str, frozenset[str]] = {
                                       "accepted_samples", "played_samples", "buffered_samples",
                                       "output_complete", "device_time_us"}),
     "media.tts.failed": frozenset({"authorization_id", "playback_key", "request_id", "segment_index", "error"}),
-}  # _TTS_CONTROL_FIELDS（媒体 v3 TTS 控制类型的精确字段集）。
+}  # _TTS_CONTROL_FIELDS（媒体 v5 TTS 控制类型的精确字段集）。
 _TTS_PROGRESS_FIELDS = frozenset({
     "accepted_samples", "played_samples", "buffered_samples", "output_complete", "device_time_us",
 })  # _TTS_PROGRESS_FIELDS（客户端原生设备时钟输出证据字段集）。
-_TTS_FIELD_LABELS = {
-    "type": "设备媒体控制消息类型", "protocol_version": "设备媒体协议版本，必须为 3",
-    "device_id": "固定目标设备编号", "core_session_id": "权威核心运行编号",
-    "connection_generation": "SSH 设备连接代次", "executor_generation": "设备工作进程代次",
-    "interaction_generation": "主机授予的语音占用代次", "stream_id": "SSH 连续媒体流编号",
-    "authorization_id": "服务端签发的临时授权编号", "playback_key": "固定播放事务编号",
-    "request_id": "单个文本分段请求编号", "segment_index": "播放事务内从零递增的文本分段序号",
-    "playback_start_sample": "本段应接续的播放事务累计采样位置", "text": "待合成文本",
-    "model": "MiniMax 合成模型编号", "voice_id": "MiniMax 音色编号", "provider": "固定在线供应商编号",
-    "ttl_ms": "客户端收到授权后起算的有效毫秒数", "credential": "服务端临时授权的供应商密钥",
-    "sample_rate": "客户端 PCM 输出采样率", "speed": "语速控制值", "volume": "音量控制值",
-    "emotion": "可选语音情绪", "reason": "停止、替换、打断或撤销授权的固定控制原因",
-    "accepted": "客户端是否接纳此播放分段", "event": "MiniMax 提供方事件类型",
-    "sample_cursor": "播放事务累计 PCM 样本位置", "sentence_index": "句子顺序编号",
-    "generated_samples": "客户端本段已经生成的 PCM 样本数",
-    "sentence_start_sample": "播放事务累计句子起始采样位置", "alignment": "经边界约束的字词对齐数据",
-    "text_chars": "已确认文本字符数", "start_sample": "播放事务累计本段起始采样位置",
-    "end_sample": "播放事务累计本段结束采样位置", "progress_sequence": "当前分段内单调递增的输出进度序号",
-    "accepted_samples": "固定播放事务内设备已接纳的累计 PCM 样本数",
-    "played_samples": "固定播放事务内设备时钟确认已输出的累计 PCM 样本数",
-    "buffered_samples": "该固定播放事务仍在设备缓冲的 PCM 样本数",
-    "output_complete": "设备是否已确认固定播放事务输出完成",
-    "device_time_us": "客户端原生设备时钟单调微秒值", "total_samples": "MiniMax 合成确认的本段 PCM 样本数",
-    "playback_end_sample": "设备时钟确认完成的播放事务累计采样位置",
-    "error": "不含凭据或请求正文的错误摘要",
-}  # _TTS_FIELD_LABELS（媒体 v3 TTS 字段中文说明）。
+
 
 
 class MediaProtocolError(ValueError):
     """MediaProtocolError（设备音频协议错误）。"""
 
 
-@dataclass(frozen=True)
-class AudioProcessingStatus:
-    """AudioProcessingStatus（设备帧 AEC/NS/VAD 状态）：与已处理采样及播放参考代次对齐。"""
+def decode_processing_status(value: Any) -> AudioProcessingStatus:
+    """Validate external evidence once; labels are documentation, not audio."""
+    if not isinstance(value, dict) or set(value) != _PROCESSING_FIELDS:
+        raise MediaProtocolError("音频帧 audio_processing（前处理状态）字段不完整。")
+    state = value.get("state")
+    near_voice = value.get("near_end_voice")
+    protected = value.get("protected_interruption_available")
+    reverse_generation = value.get("reverse_generation")
+    error = value.get("error")
+    if not isinstance(state, str) or state not in _PROCESSING_STATES:
+        raise MediaProtocolError("设备前处理健康状态无效。")
+    if near_voice is not None and type(near_voice) is not bool:
+        raise MediaProtocolError("设备近端语音结论必须为布尔值或 null。")
+    if type(protected) is not bool:
+        raise MediaProtocolError("受保护打断状态必须为布尔值。")
+    if type(reverse_generation) is not int or not 0 <= reverse_generation <= (1 << 53) - 1:
+        raise MediaProtocolError("设备反向参考代次不是有效安全整数。")
+    if error is not None and (not isinstance(error, str) or not error or len(error) > 300 or "\0" in error):
+        raise MediaProtocolError("设备前处理故障摘要无效。")
+    if state == "ready":
+        if near_voice is None or error is not None:
+            raise MediaProtocolError("健康的设备前处理必须提供近端语音结论且不能带故障。")
+    elif near_voice is not None or protected:
+        raise MediaProtocolError("不健康的设备前处理不能提供可信近端语音或打断保护资格。")
+    return AudioProcessingStatus(state, near_voice, protected, reverse_generation, error)
 
-    state: str  # state（ready/degraded/error/unavailable，设备前处理健康状态）。
-    near_end_voice: bool | None  # near_end_voice（近端语音结论；None 表示不可用）。
-    protected_interruption_available: bool  # protected_interruption_available（是否允许受保护打断）。
-    reverse_generation: int  # reverse_generation（同设备播放反向参考代次）。
-    error: str | None = None  # error（可选故障摘要）。
-
-    @classmethod
-    def unavailable(cls) -> "AudioProcessingStatus":
-        """unavailable（缺省状态）：不把缺少设备证据伪装成健康。"""
-        return cls("unavailable", None, False, 0, "设备未提供前处理状态")
-
-    @classmethod
-    def from_wire(cls, value: Any) -> "AudioProcessingStatus":
-        """from_wire（解析设备前处理对象）：字段及中文说明必须完整、精确。"""
-        if not isinstance(value, dict) or set(value) != _PROCESSING_FIELDS:
-            raise MediaProtocolError("音频帧缺少必需的 audio_processing（设备前处理状态）字段。")
-        labels = value.get("fields")
-        if (not isinstance(labels, dict) or set(labels) != set(_PROCESSING_LABELS)
-                or any(not isinstance(label, str) or not label or len(label) > 100
-                       or not any("\u4e00" <= char <= "\u9fff" for char in label)
-                       for label in labels.values())):
-            raise MediaProtocolError("设备前处理状态缺少逐字段中文说明。")
-        state = value.get("state")
-        near_voice = value.get("near_end_voice")
-        protected = value.get("protected_interruption_available")
-        reverse_generation = value.get("reverse_generation")
-        error = value.get("error")
-        if not isinstance(state, str) or state not in _PROCESSING_STATES:
-            raise MediaProtocolError("设备前处理健康状态无效。")
-        if near_voice is not None and type(near_voice) is not bool:
-            raise MediaProtocolError("设备近端语音结论必须为布尔值或 null。")
-        if type(protected) is not bool:
-            raise MediaProtocolError("受保护打断状态必须为布尔值。")
-        if type(reverse_generation) is not int or not 0 <= reverse_generation <= (1 << 53) - 1:
-            raise MediaProtocolError("设备反向参考代次不是有效安全整数。")
-        if error is not None and (not isinstance(error, str) or not error or len(error) > 300 or "\0" in error):
-            raise MediaProtocolError("设备前处理故障摘要无效。")
-        if state == "ready":
-            if near_voice is None or error is not None:
-                raise MediaProtocolError("健康的设备前处理必须提供近端语音结论且不能带故障。")
-        elif near_voice is not None or protected:
-            raise MediaProtocolError("不健康的设备前处理不能提供可信近端语音或打断保护资格。")
-        return cls(state, near_voice, protected, reverse_generation, error)
-
-    def to_wire(self) -> dict[str, Any]:
-        """to_wire（生成严格媒体元数据）：包括字段中文说明。"""
-        value = {
-            "state": self.state,
-            "near_end_voice": self.near_end_voice,
-            "protected_interruption_available": self.protected_interruption_available,
-            "reverse_generation": self.reverse_generation,
-            "error": self.error,
-            "fields": dict(_PROCESSING_LABELS),
-        }
-        self.from_wire(value)
-        return value
 
 
 @dataclass(frozen=True)
@@ -171,6 +116,7 @@ class MediaFrame:
     discontinuity_before: bool = False  # discontinuity_before（本帧前是否发生采集缺口）。
     audio_codec: str = "pcm"  # audio_codec（协商的上行负载格式，旧帧缺省兼容 PCM）。
     audio_processing: AudioProcessingStatus = field(default_factory=AudioProcessingStatus.unavailable)  # audio_processing（同帧设备前处理证据）。
+    source_pcm_all_zero: bool = False  # 当前原 PCM source span 严格全零；缺省不推断。
 
 
 @dataclass(frozen=True)
@@ -269,7 +215,7 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def create_tts_control(kind: str, identity: dict[str, Any], **extra: Any) -> dict[str, Any]:
-    """create_tts_control（创建客户端直放控制消息）：生成版本 2 且逐字段附中文说明。"""
+    """Build the control envelope; descriptive labels are not transport data."""
     if kind not in _TTS_CONTROL_FIELDS:
         raise MediaProtocolError("客户端直放控制类型不受支持。")
     if not isinstance(identity, dict) or set(identity) != _TTS_BASE_FIELDS - {"type", "protocol_version"}:
@@ -279,16 +225,23 @@ def create_tts_control(kind: str, identity: dict[str, Any], **extra: Any) -> dic
         expected.add("error")
     if kind == "media.tts.failed" and _TTS_PROGRESS_FIELDS.issubset(extra):
         expected.update(_TTS_PROGRESS_FIELDS)
+    if kind == "media.tts.finished":
+        if extra.get("success") is True or _TTS_PROGRESS_FIELDS.issubset(extra):
+            expected.update(_TTS_PROGRESS_FIELDS)
+        if extra.get("success") is False:
+            expected.add("error")
     if set(extra) != expected:
         raise MediaProtocolError("客户端直放控制字段与消息类型不匹配。")
     message = {"type": kind, "protocol_version": PROTOCOL_VERSION, **identity, **extra}
-    message["fields"] = {key: _TTS_FIELD_LABELS[key] for key in message if key != "fields"}
     validate_tts_control(message)
     return message
 
 
-def parse_tts_control(payload: str | bytes) -> dict[str, Any]:
-    """parse_tts_control（解析客户端直放控制消息）：检查 JSON 重复键、长度、身份字段和中文说明。"""
+def parse_tts_control(payload: str | bytes | dict[str, Any]) -> dict[str, Any]:
+    """Parse the external control once, including framing and field constraints."""
+    if isinstance(payload, dict):
+        validate_tts_control(payload)
+        return payload
     if isinstance(payload, bytes):
         try:
             payload = payload.decode("utf-8")
@@ -307,7 +260,7 @@ def parse_tts_control(payload: str | bytes) -> dict[str, Any]:
 
 
 def validate_tts_control(value: Any) -> None:
-    """validate_tts_control（校验媒体 v3 客户端 TTS 控制消息）：拒绝未知字段和不完整字段说明。"""
+    """Validate the external TTS envelope; legacy labels have no runtime role."""
     if not isinstance(value, dict):
         raise MediaProtocolError("客户端直放控制消息必须为 JSON 对象。")
     kind = value.get("type")
@@ -318,9 +271,14 @@ def validate_tts_control(value: Any) -> None:
         expected.add("error")
     if kind == "media.tts.failed" and _TTS_PROGRESS_FIELDS.issubset(value):
         expected.update(_TTS_PROGRESS_FIELDS)
-    if set(value) != expected | {"fields"} or type(value.get("protocol_version")) is not int \
+    if kind == "media.tts.finished":
+        if value.get("success") is True or _TTS_PROGRESS_FIELDS.issubset(value):
+            expected.update(_TTS_PROGRESS_FIELDS)
+        if value.get("success") is False:
+            expected.add("error")
+    if set(value) - {"fields"} != expected or type(value.get("protocol_version")) is not int \
             or value.get("protocol_version") != PROTOCOL_VERSION:
-        raise MediaProtocolError("客户端直放控制字段不符合设备媒体协议第 2 版。")
+        raise MediaProtocolError("客户端直放控制字段不符合当前设备媒体协议。")
     for name in ("device_id", "core_session_id", "stream_id"):
         _validate_identifier(value[name], name)
     for name in ("connection_generation", "executor_generation", "interaction_generation"):
@@ -339,7 +297,7 @@ def validate_tts_control(value: Any) -> None:
     for name in ("segment_index", "playback_start_sample", "ttl_ms", "text_chars", "start_sample",
                  "end_sample", "progress_sequence", "generated_samples", "accepted_samples", "played_samples",
                  "buffered_samples", "device_time_us", "total_samples", "playback_end_sample",
-                 "sample_cursor", "sentence_index", "sentence_start_sample"):
+                  "sample_cursor", "sentence_index", "sentence_start_sample", "segment_count"):
         if name in value:
             _bounded_int(value[name], name, positive=(name == "ttl_ms"))
     if "ttl_ms" in value and value["ttl_ms"] > 300_000:
@@ -365,11 +323,16 @@ def validate_tts_control(value: Any) -> None:
         raise MediaProtocolError("客户端直放情绪字段无效。")
     if "accepted" in value and type(value["accepted"]) is not bool:
         raise MediaProtocolError("客户端直放接纳字段必须为布尔值。")
+    if "success" in value and type(value["success"]) is not bool:
+        raise MediaProtocolError("客户端直放结束字段必须为布尔值。")
     if "accepted" in value and value["accepted"] and "error" in value:
         raise MediaProtocolError("接纳成功回执不应包含失败摘要。")
     if "error" in value and (not isinstance(value["error"], str) or not value["error"]
                              or len(value["error"]) > 300 or "\0" in value["error"]):
         raise MediaProtocolError("客户端直放错误摘要无效。")
+    if "event" in value and (not isinstance(value["event"], str) or not value["event"]
+                             or len(value["event"]) > 64 or "\0" in value["event"]):
+        raise MediaProtocolError("客户端直放事件名称无效。")
     if "reason" in value and (not isinstance(value["reason"], str) or not value["reason"]
                               or len(value["reason"]) > 64 or "\0" in value["reason"]):
         raise MediaProtocolError("客户端直放控制原因无效。")
@@ -384,17 +347,11 @@ def validate_tts_control(value: Any) -> None:
         raise MediaProtocolError("设备输出完成回执仍包含缓冲音频。")
     if "alignment" in value:
         try:
-            if len(json.dumps(value["alignment"], ensure_ascii=True, separators=(",", ":")).encode("utf-8")) > 2048:
-                raise MediaProtocolError("客户端直放字词对齐数据超过长度上限。")
+            alignment_bytes = json.dumps(value["alignment"], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         except (TypeError, ValueError) as exc:
             raise MediaProtocolError("客户端直放字词对齐数据无法编码。") from exc
-    labels = value.get("fields")
-    expected_labels = set(value) - {"fields"}
-    if not isinstance(labels, dict) or set(labels) != expected_labels \
-            or any(not isinstance(label, str) or not label or len(label) > 80
-                   or not any("\u4e00" <= char <= "\u9fff" for char in label)
-                   for label in labels.values()):
-        raise MediaProtocolError("客户端直放控制消息缺少逐字段中文说明。")
+        if len(alignment_bytes) > 2048:
+            raise MediaProtocolError("客户端直放字词对齐数据超过长度上限。")
 
 
 def _validate_identifier(value: Any, name: str) -> None:
@@ -410,7 +367,7 @@ def _bounded_int(value: Any, name: str, *, positive: bool = False) -> int:
     return value
 
 
-def _validate_header(header: Any) -> None:
+def _validate_header(header: Any) -> AudioProcessingStatus:
     required = {
         "protocol_version", "stream_id", "sequence", "start_sample", "sample_count", "device_time_us",
         "device_id", "core_session_id", "connection_generation", "executor_generation", "interaction_generation",
@@ -421,12 +378,14 @@ def _validate_header(header: Any) -> None:
     if "audio_processing" not in header:
         raise MediaProtocolError("音频帧头缺少 audio_processing（设备前处理状态）。")
     if (not required.issubset(header)
-            or set(header) not in (required, required | {"audio_codec"})):
-        raise MediaProtocolError("音频帧头字段不符合媒体协议版本 2。")
-    AudioProcessingStatus.from_wire(header["audio_processing"])
+            or set(header) - required - {"audio_codec", "source_pcm_all_zero"}):
+        raise MediaProtocolError("音频帧头字段不符合当前媒体协议版本。")
     codec = header.get("audio_codec", "pcm")
     if not isinstance(codec, str) or codec not in {"pcm", "opus"}:
         raise MediaProtocolError("上行音频帧编解码模式无效。")
+    if ("source_pcm_all_zero" in header and type(header["source_pcm_all_zero"]) is not bool
+            or header.get("source_pcm_all_zero", False) and codec != "opus"):
+        raise MediaProtocolError("严格零采样事实必须是 Opus source span 的布尔值。")
     if type(header["protocol_version"]) is not int or header["protocol_version"] != PROTOCOL_VERSION:
         raise MediaProtocolError("设备音频协议版本不受支持。")
     for key in ("stream_id", "device_id", "core_session_id"):
@@ -444,6 +403,9 @@ def _validate_header(header: Any) -> None:
         raise MediaProtocolError("音频帧必须包含有效采样。")
     if type(header["discontinuity_before"]) is not bool:
         raise MediaProtocolError("音频帧缺口标识必须为布尔值。")
+    if header["sample_count"] > 320:
+        raise MediaProtocolError("上行音频帧不得超过20毫秒。")
+    return decode_processing_status(header["audio_processing"])
 
 
 def encode_frame(frame: MediaFrame) -> bytes:
@@ -459,6 +421,8 @@ def encode_frame(frame: MediaFrame) -> bytes:
               "discontinuity_before": frame.discontinuity_before,
               "audio_codec": frame.audio_codec,
               "audio_processing": frame.audio_processing.to_wire()}
+    if frame.source_pcm_all_zero:
+        header["source_pcm_all_zero"] = frame.source_pcm_all_zero
     _validate_header(header)
     if frame.audio_codec == "pcm" and len(frame.payload) != frame.sample_count * 2:
         raise MediaProtocolError("PCM 音频负载必须与有效采样数一致。")
@@ -508,7 +472,7 @@ def _decode_audio_message(message: bytes) -> tuple[dict, bytes]:
 
 
 def _decode_capture_payload(header: dict, payload: bytes) -> MediaFrame:
-    _validate_header(header)
+    processing = _validate_header(header)
     audio_codec = header.get("audio_codec", "pcm")
     if audio_codec == "pcm" and len(payload) != header["sample_count"] * 2:
         raise MediaProtocolError("PCM 音频负载必须与有效采样数一致。")
@@ -519,4 +483,4 @@ def _decode_capture_payload(header: dict, payload: bytes) -> MediaFrame:
                       header["device_time_us"], payload, header["device_id"], header["core_session_id"],
                       header["connection_generation"], header["executor_generation"], header["interaction_generation"],
                       header["discontinuity_before"], audio_codec,
-                      AudioProcessingStatus.from_wire(header["audio_processing"]))
+                      processing, header.get("source_pcm_all_zero", False))

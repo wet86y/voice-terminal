@@ -4,7 +4,7 @@ import type { AppUpdateStatus } from '../interface/app-update'
 import type { ComponentRecovery } from '../interface/component-recovery'
 export type { AppUpdateStatus } from '../interface/app-update'
 import type { FixedModelCredentialUpdate, FixedModelCredentials } from './types'
-import type { DisplayEvent, FloatingDisplayDelivery } from '../interface/floating/floating-display'
+import type { DisplayEvent, FloatingApprovalAction, FloatingDisplayDelivery, FloatingNotificationUpdate } from '../interface/floating/floating-display'
 import type { FloatingSessionAction, FloatingWindowModel, FloatingWindowProjection } from '../interface/floating/floating-window'
 
 /** WorkspaceInfo（工作区信息）：由原生启动器返回的当前数据归属。 */
@@ -148,6 +148,7 @@ export interface DesktopPort {
   returnToWorkbench?(): Promise<void>
   /** floatingWindow（悬浮窗操作）：各正式窗口只能访问自身的布局、控制和回执。 */
   floatingWindow?<T>(action: DisplayEvent | ({ kind: 'submit' } & FloatingDisplayDelivery)
+    | FloatingApprovalAction | FloatingNotificationUpdate
     | { kind: 'mode_status' | 'invalidate_display' | 'snapshot' | 'ready' }
     | { kind: 'drag'; x: number; y: number }): Promise<T>
   /** controlFloatingSession（控制语音输入）：只允许静默或复用现有开始录制流程。 */

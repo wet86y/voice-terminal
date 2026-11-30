@@ -4,7 +4,7 @@ from dataclasses import dataclass
 @dataclass(frozen=True)
 class AgentOptions:
     enabled: bool = False
-    max_context_tokens: int = 524288
+    max_context_tokens: int = 272000  # max_context_tokens（主语音上下文软上限，令牌）。
     trace_limit: int = 200
     output_limit: int = 32
     scheduler_tick_ms: int = 400

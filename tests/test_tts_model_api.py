@@ -24,6 +24,214 @@ def test_fresh_registry_has_no_preconfigured_local_models(tmp_path):
     assert registry.models() == []
 
 
+@pytest.mark.parametrize('damaged_registry', [[], None, 1])
+def test_invalid_optional_registry_does_not_block_online_tts_startup(tmp_path, damaged_registry):
+    async def scenario():
+        runtime = SessionRuntime(AppConfig(), runtime_data_dir=tmp_path / 'data')
+        path = runtime._local_tts_registry.path
+        path.write_text(json.dumps(damaged_registry), encoding='utf-8')
+        runtime._api_key = lambda _name: 'test-key'
+        runtime._ensure_player = lambda: None  # This regression tests startup selection, not a physical device.
+        with pytest.raises(ValueError, match='登记格式无效'):
+            runtime._local_tts_registry.read()
+        assert await runtime._initialize_tts() is True
+        assert runtime.state.services['tts'] == 'READY'
+        assert runtime.tts.backend == 'minimax'
+        assert runtime.local_tts_status_payload()['models'] == []
+        await runtime.tts.shutdown()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('damaged_entry', [[], None, 1])
+def test_invalid_model_entry_is_unavailable_without_hiding_other_models(tmp_path, damaged_entry):
+    async def scenario():
+        runtime = SessionRuntime(AppConfig(), runtime_data_dir=tmp_path / 'data')
+        registry = runtime._local_tts_registry
+        value = registry.read()
+        damaged_model, healthy_model = tuple(value['models'])
+        value['models'][damaged_model] = damaged_entry
+        registry.path.write_text(json.dumps(value), encoding='utf-8')
+        await runtime.refresh_local_tts_status_view()
+        rows = {row['id']: row for row in runtime.local_tts_status_payload()['models']}
+        assert rows[damaged_model]['available'] is False
+        assert rows[damaged_model]['name'] == damaged_model
+        assert rows[healthy_model]['available'] is True
+        with pytest.raises(ValueError, match='尚未安装并验证'):
+            registry.resolve(damaged_model)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('damaged_field', [
+    'versions', 'identity', 'identity.source', 'manifest', 'receipt', 'validation', 'file_row',
+])
+def test_invalid_package_metadata_only_marks_its_model_unavailable(tmp_path, damaged_field):
+    async def scenario():
+        runtime = SessionRuntime(AppConfig(), runtime_data_dir=tmp_path / 'data')
+        registry = runtime._local_tts_registry
+        value = registry.read()
+        damaged_model, healthy_model = tuple(value['models'])
+        package, revision, _ = registry.resolve(damaged_model)
+        if damaged_field == 'versions':
+            value['models'][damaged_model]['versions'] = []
+        elif damaged_field in {'identity', 'identity.source'}:
+            if damaged_field == 'identity':
+                value['models'][damaged_model]['versions'][revision]['identity'] = []
+            else:
+                identity = value['models'][damaged_model]['versions'][revision]['identity']
+                identity['source'] = []
+                receipt_path = package / 'application-receipt.json'
+                receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
+                receipt['identity'] = identity
+                receipt_path.write_text(json.dumps(receipt), encoding='utf-8')
+        elif damaged_field == 'manifest':
+            (package / 'manifest.json').write_text('[]', encoding='utf-8')
+        else:
+            receipt_path = package / 'application-receipt.json'
+            receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
+            if damaged_field == 'receipt':
+                receipt = []
+            elif damaged_field == 'validation':
+                receipt['validation'] = []
+            else:
+                receipt['files'] = [None]
+            receipt_path.write_text(json.dumps(receipt), encoding='utf-8')
+        registry.path.write_text(json.dumps(value), encoding='utf-8')
+        await runtime.refresh_local_tts_status_view()
+        rows = {row['id']: row for row in runtime.local_tts_status_payload()['models']}
+        assert rows[damaged_model]['available'] is False
+        assert rows[healthy_model]['available'] is True
+        with pytest.raises(ValueError):
+            registry.resolve(damaged_model)
+
+    asyncio.run(scenario())
+
+
+def test_live_tts_status_uses_committed_inventory_and_voice_index_without_io(tmp_path, monkeypatch):
+    from pathlib import Path
+    from voice_terminal.providers.aniflive_server import AnifLiveTtsServer
+    from voice_terminal.providers.aniflive_tts import AnifLiveTtsClient
+
+    async def scenario():
+        runtime = SessionRuntime(AppConfig(), runtime_data_dir=tmp_path / 'data')
+        await runtime.refresh_local_tts_status_view()
+        registry = runtime._local_tts_registry
+        model = runtime.config.tts.local_model
+        library = runtime.voice_library.for_model(model)
+        voice = library.register_default(_wav_bytes(), '正式参考')
+        server = AnifLiveTtsServer(tmp_path, tmp_path, local_model=model, library_root=library.root,
+                                   registry=registry)
+        local = AnifLiveTtsClient(server=server, model_id=model, voice_library=library)
+        runtime.tts = SimpleNamespace(local=local)
+        server._process = SimpleNamespace(pid=123, returncode=None)
+        server._state = 'ready'
+        initial = runtime.local_tts_status_payload()
+        assert len(initial['models']) == 2
+        assert initial['active_voice']['voice_id'] == voice['id']
+        assert next(row for row in initial['models'] if row['id'] == model)['loaded']
+        assert not any(row['loaded'] for row in registry.models_snapshot()), 'Dynamic flags must not mutate inventory'
+
+        def forbidden_io(*_args, **_kwargs):
+            raise AssertionError('A live status snapshot must not inspect files')
+
+        with monkeypatch.context() as scoped:
+            for method in ('stat', 'read_text', 'is_file', 'is_symlink', 'is_junction'):
+                scoped.setattr(Path, method, forbidden_io)
+            for state in ('loading', 'error', 'unloaded', 'ready'):
+                server._state = state
+                server.error = '本地合成失败' if state == 'error' else None
+                status = runtime.local_tts_status_payload()
+                assert status['load_state'] == state
+                assert status['error'] == server.error
+                assert status['loaded_model'] == (model if state == 'ready' else None)
+                assert runtime.snapshot().payload['local_tts']['load_state'] == state
+            runtime._pending_tts_update = {'backend': 'aniflive', 'local_model': 'next-model'}
+            assert runtime.local_tts_status_payload()['pending_selection']['local_model'] == 'next-model'
+
+        # Removing a real asset is still rejected by its existing use boundary;
+        # the display projection does not pretend to perform that check.
+        library.asset_path(voice['reference_asset_id']).unlink()
+        assert runtime.local_tts_status_payload()['active_voice']['voice_id'] == voice['id']
+        with pytest.raises(FileNotFoundError, match='文件缺失'):
+            library.resolve('aniflive', library.active_selection)
+
+    asyncio.run(scenario())
+
+
+def test_slow_inventory_and_voice_writer_do_not_block_live_snapshot_or_input(tmp_path, monkeypatch):
+    import threading
+    from tests.test_realtime_input_concurrency import _controller, _feed, _stop
+
+    async def scenario():
+        runtime = SessionRuntime(AppConfig(), runtime_data_dir=tmp_path / 'data')
+        await runtime.refresh_local_tts_status_view()
+        before = runtime.local_tts_status_payload()['models']
+        registry = runtime._local_tts_registry
+        entered, release = threading.Event(), threading.Event()
+        read = registry._read_models
+
+        def slow_inventory():
+            with runtime.voice_library.shared._lock:
+                entered.set()
+                assert release.wait(5), 'Test must release the background inventory'
+                return read()
+
+        monkeypatch.setattr(registry, '_read_models', slow_inventory)
+        inventory = asyncio.create_task(runtime.refresh_local_tts_status_view())
+        controller, capture, events, frame = await _controller()
+        listener = None
+        try:
+            assert await asyncio.to_thread(entered.wait, 1)
+            for _ in range(3):
+                assert runtime.snapshot().payload['local_tts']['models'] == before
+            listener = await _feed(controller, capture, frame, 20)
+            assert not inventory.done()
+            assert capture.diagnostics['dropped_chunks'] == 0
+            assert not [event for event in events if event.type == 'error']
+            assert controller.workspace.audio.start_sample == 0
+            assert bytes(controller.workspace.audio.pcm) == b''.join(frame(i).payload for i in range(20))
+        finally:
+            release.set()
+            await inventory
+            await _stop(controller, *([listener] if listener is not None else []))
+
+    asyncio.run(scenario())
+
+
+def test_formal_model_rename_updates_only_the_committed_status_view(tmp_path, monkeypatch):
+    async def scenario():
+        runtime = SessionRuntime(AppConfig(), runtime_data_dir=tmp_path / 'data')
+        await runtime.refresh_local_tts_status_view()
+        before = runtime.local_tts_status_payload()['models']
+        model = runtime.config.tts.local_model
+        read_models = runtime._local_tts_registry._read_models
+
+        def no_reinventory():
+            raise AssertionError('Rename must not repeat model validation')
+
+        monkeypatch.setattr(runtime._local_tts_registry, '_read_models', no_reinventory)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(runtime)), base_url='http://test') as client:
+            changed = await client.patch(f'/api/v1/tts/aniflive/models/{model}', json={'name': '正式改名'})
+            assert changed.status_code == 200, changed.text
+        after = runtime.local_tts_status_payload()['models']
+        assert next(row for row in after if row['id'] == model)['name'] == '正式改名'
+        assert next(row for row in before if row['id'] == model)['name'] != '正式改名'
+        assert all(row['available'] for row in after)
+
+        # Explicit recovery/inventory reports removed model files; it does not
+        # retain an old available=True row or probe on every following GET.
+        monkeypatch.setattr(runtime._local_tts_registry, '_read_models', read_models)
+        package, _, _ = runtime._local_tts_registry.resolve(model)
+        (package / 'fixture.engine').unlink()
+        await runtime.refresh_local_tts_status_view()
+        refreshed = runtime.local_tts_status_payload()['models']
+        assert not next(row for row in refreshed if row['id'] == model)['available']
+        assert next(row for row in after if row['id'] == model)['available']
+
+    asyncio.run(scenario())
+
+
 @pytest.fixture(autouse=True)
 def registered_model_fixtures(tmp_path):
     import hashlib
@@ -66,12 +274,15 @@ def test_scoped_voice_api_and_settings_projection(tmp_path):
             created = (await client.post("/api/v1/tts/voices/aniflive", json=payload)).json()["voice"]
             selected = {"voice_id": created["id"], "revision": 1}
             assert (await client.put("/api/v1/tts/voices/aniflive/selection", json={"selection": selected})).status_code == 200
+            assert runtime.local_tts_status_payload()['active_voice']['name'] == '自定义'
             path = "/api/v1/tts/voices/aniflive/" + created["id"]
             assert (await client.put(path, json={**payload, "name": "新版", "expected_revision": 1})).status_code == 200
             assert (await client.put(path, json={**payload, "expected_revision": 1})).status_code == 409
             assert library.active_selection["revision"] == 2
+            assert runtime.local_tts_status_payload()['active_voice']['name'] == '新版'
             assert (await client.delete(path)).status_code == 200
             assert library.active_selection is None
+            assert runtime.local_tts_status_payload()['active_voice'] is None
             assert (await client.put("/api/v1/product/settings/tts", json={"inference_steps_by_model": {"tangyuge-v2pp-d78cf598": 22}})).status_code == 422
             response = await client.put("/api/v1/product/settings/tts", json={"aniflive_first_audio_wait_ms": 137})
             assert response.status_code == 200, response.text

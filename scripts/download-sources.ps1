@@ -88,7 +88,8 @@ function Invoke-SourceCargo {
     $env:RUSTUP_DIST_SERVER = $Policy.rust_dist; $env:RUSTUP_UPDATE_ROOT = $Policy.rust_update
     $Lines=[Collections.Generic.List[string]]::new()
     $ErrorActionPreference='Continue' # 原生标准错误作为日志读取，实际成功由退出码决定。
-    & $Executable @Arguments --config $Config 2>&1 | ForEach-Object {$Line=if ($_ -is [Management.Automation.ErrorRecord]) {$_.Exception.Message} else {[string]$_};$Lines.Add($Line);Write-Host $Line}
+    # Cargo 全局配置放在子命令前，不能越过测试参数的 -- 边界。
+    & $Executable --config $Config @Arguments 2>&1 | ForEach-Object {$Line=if ($_ -is [Management.Automation.ErrorRecord]) {$_.Exception.Message} else {[string]$_};$Lines.Add($Line);Write-Host $Line}
     $ErrorActionPreference=$SavedPreference
     [IO.File]::WriteAllLines($Log,$Lines,[Text.UTF8Encoding]::new($false))
     if ($LASTEXITCODE -in @(130,3221225786,-1073741510)) { throw '原生构建已取消。' }

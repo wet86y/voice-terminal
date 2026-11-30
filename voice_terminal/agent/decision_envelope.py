@@ -58,6 +58,7 @@ class Action:
 class DecisionEnvelope:
     speak: SpeechDecision
     actions: tuple[Action, ...]
+    observation_note: str | None = None  # observation_note（本轮值得保留的关注发现，不播报）。
     display: DisplayDecision | None = None  # display（独立图文决策），兼容没有该字段的旧响应。
 
 
@@ -103,6 +104,8 @@ def _validate_schema_subset(value: Any, schema: Any, path: str = "$") -> tuple[b
         return False, "CONST_MISMATCH", path
     expected = schema.get("type")
     if isinstance(expected, str) and not _schema_type_matches(value, expected):
+        return False, "TYPE_MISMATCH", path
+    if isinstance(expected, list) and not any(_schema_type_matches(value, kind) for kind in expected):
         return False, "TYPE_MISMATCH", path
     enum = schema.get("enum")
     if isinstance(enum, list) and not any(type(value) is type(item) and value == item for item in enum):
@@ -293,9 +296,10 @@ def _default_missing_actions(raw: str) -> str | None:
         value = json.loads(raw)
     except (TypeError, json.JSONDecodeError):
         return None
-    if not isinstance(value, dict) or set(value) != {"speak"} or not isinstance(value.get("speak"), dict):
+    if (not isinstance(value, dict) or "speak" not in value or set(value) - {"speak", "observation_note", "display"}
+            or not isinstance(value.get("speak"), dict)):
         return None
-    return json.dumps({"speak": value["speak"], "actions": []}, ensure_ascii=False, separators=(",", ":"))
+    return json.dumps({**value, "actions": []}, ensure_ascii=False, separators=(",", ":"))
 
 
 def _default_empty_emotion(raw: str) -> str | None:
@@ -305,7 +309,8 @@ def _default_empty_emotion(raw: str) -> str | None:
         value = json.loads(raw)
     except (TypeError, json.JSONDecodeError):
         return None
-    if not isinstance(value, dict) or not {"speak", "actions"} <= set(value) <= {"speak", "actions", "display"}:
+    if (not isinstance(value, dict) or not {"speak", "actions"} <= set(value)
+            or set(value) - {"speak", "actions", "observation_note", "display"}):
         return None
     speak = value.get("speak")
     if not isinstance(speak, dict) or set(speak) != {"state", "emotion", "text"} or speak.get("emotion") != "":
@@ -680,8 +685,14 @@ class SpeechDecisionEnvelopeStream:
             value = json.loads(self.raw)
         except (TypeError, json.JSONDecodeError) as exc:
             raise EnvelopeError("incomplete or invalid decision JSON") from exc
-        if not isinstance(value, dict) or not {"speak", "actions"} <= set(value) <= {"speak", "actions", "display"}:
-            raise EnvelopeError("decision envelope requires speak and actions, with optional display")
+        if (not isinstance(value, dict) or not {"speak", "actions"} <= set(value)
+                or set(value) - {"speak", "actions", "observation_note", "display"}):
+            raise EnvelopeError("decision envelope requires speak/actions and optional observation_note（关注发现）/display（图文展示）")
+        from ..screen_observation.attention import observation_note
+        try:
+            note = observation_note(value.get("observation_note"))
+        except ValueError as exc:
+            raise EnvelopeError(str(exc)) from exc
         speak = value.get("speak")
         if not isinstance(speak, dict) or set(speak) - {"state", "emotion", "controls", "text"}:
             raise EnvelopeError("invalid speak object")
@@ -714,5 +725,5 @@ class SpeechDecisionEnvelopeStream:
         controls = self._control_tuple(speak["controls"]) if "controls" in speak else None
         return DecisionEnvelope(
             SpeechDecision(state, emotion, text, controls), tuple(self._action(item) for item in actions),
-            parse_display(value["display"]) if "display" in value else None,
+            observation_note=note, display=parse_display(value["display"]) if "display" in value else None,
         )

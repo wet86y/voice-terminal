@@ -45,7 +45,7 @@ pub(super) async fn require_compatible(state: &Desktop) -> Result<(), String> {
     let (_, host) = paired_target(state)?;
     let response = state
         .ssh_device
-        .lan_version_status(&host, env!("CARGO_PKG_VERSION"))
+        .admitted_lan_version_status(&host, env!("CARGO_PKG_VERSION"))
         .await?;
     if protocol::compare_versions(env!("CARGO_PKG_VERSION"), &response.version)?
         != VersionOrder::Equal
@@ -59,6 +59,7 @@ pub(super) async fn require_compatible(state: &Desktop) -> Result<(), String> {
 pub async fn device_version_check(
     window: WebviewWindow,
     state: tauri::State<'_, Arc<Desktop>>,
+    admission: Option<bool>, // admission（普通业务准入复用当前已认证本体身份；缺省为显式真实版本检查）。
 ) -> Result<serde_json::Value, String> {
     trusted(&window, &state)?;
     #[cfg(feature = "ssh-device")]
@@ -67,10 +68,11 @@ pub async fn device_version_check(
             return Err("当前程序状态不能检查设备版本。".into());
         }
         let (context, host) = paired_target(&state)?;
-        let response = state
-            .ssh_device
-            .lan_version_status(&host, env!("CARGO_PKG_VERSION"))
-            .await?;
+        let response = if admission.unwrap_or(false) {
+            state.ssh_device.admitted_lan_version_status(&host, env!("CARGO_PKG_VERSION")).await?
+        } else {
+            state.ssh_device.lan_version_status(&host, env!("CARGO_PKG_VERSION")).await?
+        };
         let order = protocol::compare_versions(env!("CARGO_PKG_VERSION"), &response.version)?;
         let source = if order == VersionOrder::Greater {
             local_installer(&context)
@@ -92,6 +94,7 @@ pub async fn device_version_check(
     }
     #[cfg(not(feature = "ssh-device"))]
     {
+        let _ = admission;
         Err("当前构建未包含局域网设备连接。".into())
     }
 }

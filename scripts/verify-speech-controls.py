@@ -136,8 +136,8 @@ async def cases(client, directory, model, *, online=False):
     from voice_terminal.tts.controlled_session import ControlledTtsSession
     settings = [SpeechControls(), SpeechControls(speed=.8), SpeechControls(speed=1.2),
                 SpeechControls(volume=.6), SpeechControls(volume=1.4)]
-    if online or model == "voxcpm2":
-        settings.append(SpeechControls("happy" if online else "轻柔、亲近，略带笑意，像在安抚对方"))
+    if online:
+        settings.append(SpeechControls("happy"))
     rows = []
     for index, values in enumerate(settings):
         if online:
@@ -149,19 +149,11 @@ async def cases(client, directory, model, *, online=False):
             assert payload["voice_setting"]["speed"] == values.speed
             assert payload["voice_setting"]["vol"] == values.volume
             assert ("emotion" in payload["voice_setting"]) == bool(values.guidance)
-        else:
-            session = client.session()
-            session.speech_control_reader = lambda value=values: value
-            assert session._request_text(TEXT) == (f"({values.guidance}){TEXT}" if values.guidance else TEXT)
         pcm, metrics = await collect(session, TEXT)
         filename = f"{model}-{index + 1}.wav"
         save_wave(directory / filename, pcm, client.sample_rate)
         row = {"model": model, "parameters": asdict(values), "file": filename,
                "sample_rate": client.sample_rate, "duration_ms": len(pcm) * 1000 / (client.sample_rate * 2), **metrics}
-        if not online:
-            spans = session.audio_transform_spans
-            assert spans and spans[-1].output_end * 2 == len(pcm)
-            row["transform_spans"] = [asdict(span) for span in spans]
         rows.append(row)
         with (directory / "samples.jsonl").open("a", encoding="utf-8") as progress:
             progress.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -234,106 +226,10 @@ async def online_cases(directory):
     return rows
 
 
-async def measure_local_buffering(client, model):
-    """同时旁路和处理同一实际网络流，测量可归因的首次输出增量。"""
-    from voice_terminal.audio.speech_controls import PcmControlProcessor
-    from voice_terminal.tts.controls import DEFAULT_CONTROLS
-    processors = {speed: PcmControlProcessor(client.sample_rate, speed=speed) for speed in (.8, 1, 1.2)}
-    chunks = {speed: [] for speed in processors}
-    first = {}
-    session = client.session()
-    session.speech_control_reader = lambda: DEFAULT_CONTROLS
-    started = time.perf_counter()
-    async def read():
-        async for pcm in session.audio_chunks():
-            for speed, processor in processors.items():
-                output = processor.push(pcm)
-                chunks[speed].append(output)
-                if output and speed not in first:
-                    first[speed] = (time.perf_counter() - started) * 1000
-        for speed, processor in processors.items():
-            output = processor.finish()
-            chunks[speed].append(output)
-            if output and speed not in first:
-                first[speed] = (time.perf_counter() - started) * 1000
-    reader = None
-    try:
-        await session.start()
-        reader = asyncio.create_task(read())
-        await session.send_text(TEXT)
-        await session.finish()
-        await asyncio.wait_for(reader, 120)
-        receipt = await session.wait_for_segment(0)
-        assert receipt.end_received_bytes == session.received_bytes == sum(map(len, chunks[1]))
-        rows = []
-        for speed, processor in processors.items():
-            frames = sum(map(len, chunks[speed])) // 2
-            assert abs(frames - round(session.received_bytes / 2 / speed)) <= 2
-            rows.append({"model": model, "speed": speed, "first_audio_ms": first[speed],
-                         "added_startup_ms": max(0, first[speed] - first[1]), "output_frames": frames})
-        return rows
-    finally:
-        if reader is not None and not reader.done():
-            reader.cancel()
-            await asyncio.gather(reader, return_exceptions=True)
-        await session.close()
-        for processor in processors.values():
-            processor.close()
 
 
-async def local_cases(directory, *, measure_only=False):
-    from voice_terminal.providers.audio_cpp_tts import AudioCppTtsClient, AudioCppTtsServer
-    from voice_terminal.tts.voices import ModelVoiceLibraries
-    libraries = ModelVoiceLibraries(directory / "voices")
-    seed = ROOT / "config/resources/assets/tts"
-    transcript = json.loads((seed / "default.json").read_text("utf-8"))["reference_text"]
-    rows = []
-    for model in ("voxcpm1", "voxcpm2"):
-        libraries.for_model(model).register_default((seed / "default.wav").read_bytes(), transcript)
-        config_path = directory / (model + "-server.json")
-        AudioCppTtsServer.write_runtime_config(ROOT / ".local", config_path)
-        native_config = json.loads(config_path.read_text("utf-8"))
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            native_config["port"] = sock.getsockname()[1]
-        config_path.write_text(json.dumps(native_config), encoding="utf-8")
-        server = AudioCppTtsServer(ROOT / ".local", config_path, local_model=model)
-        client = AudioCppTtsClient(server, voice_library=libraries,
-                                   active_voice_provider=lambda selected: libraries.for_model(selected).active_selection,
-                                   gpu_max_performance=False)
-        try:
-            rows.extend(await measure_local_buffering(client, model) if measure_only else await cases(client, directory, model))
-        finally:
-            await client.close()
-    return rows
 
 
-def derive_local_comparisons(directory, rows):
-    """从同一份真实本地合成波形派生独立变量对比，排除再次合成的随机差异。"""
-    from voice_terminal.audio.speech_controls import PcmControlProcessor
-    from voice_terminal.tts.controls import SpeechControls
-    for model in ("voxcpm1", "voxcpm2"):
-        baseline = next((row for row in rows if row["model"] == model and row.get("parameters") == asdict(SpeechControls())), None)
-        if baseline is None:
-            continue
-        with wave.open(str(directory / baseline["file"]), "rb") as source:
-            rate = source.getframerate()
-            pcm = source.readframes(source.getnframes())
-        for label, values in (("speed-slow", SpeechControls(speed=.8)), ("speed-fast", SpeechControls(speed=1.2)),
-                              ("volume-low", SpeechControls(volume=.6)), ("volume-high", SpeechControls(volume=1.4))):
-            processor = PcmControlProcessor(rate, speed=values.speed, volume=values.volume)
-            started = time.perf_counter()
-            blocks = [processor.push(pcm[pos:pos + 2048]) for pos in range(0, len(pcm), 2048)]
-            blocks.append(processor.finish())
-            output = b"".join(blocks)
-            assert abs(len(output) / 2 - round(len(pcm) / 2 / values.speed)) <= 2
-            filename = model + "-" + label + ".wav"
-            save_wave(directory / filename, output, rate)
-            rows.append({"model": model, "parameters": asdict(values), "file": filename,
-                         "sample_rate": rate, "duration_ms": len(output) * 1000 / (rate * 2),
-                         "audio_bytes": len(output), "derived_from": baseline["file"],
-                         "processing_ms": (time.perf_counter() - started) * 1000})
-            processor.close()
 
 
 def write_listening_report(directory, report):
@@ -385,8 +281,6 @@ async def main(args):
                              "output_start": "输出开始帧", "output_end": "输出结束帧"}}
         if args.online:
             report["synthesis"].extend(await online_cases(run.path))
-        if args.local:
-            report["synthesis"].extend(await local_cases(run.path))
         for report_path in args.reuse_report:
             source = Path(report_path).resolve()
             if not source.is_relative_to((ROOT / ".local/tmp/tasks").resolve()):
@@ -401,10 +295,6 @@ async def main(args):
             report.setdefault("reused_reports", []).append(str(source))
             if "latency" in previous:
                 report.setdefault("latency", []).extend(previous["latency"])
-        if args.measure_local_buffering:
-            report["latency"] = await local_cases(run.path, measure_only=True)
-        if args.derive_local:
-            derive_local_comparisons(run.path, report["synthesis"])
         (run.path / "results.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         write_listening_report(run.path, report)
         print(json.dumps({"report": str(run.path / "results.json")}, ensure_ascii=False))
@@ -413,8 +303,5 @@ async def main(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--online", action="store_true", help="请求已配置的在线接口")
-    parser.add_argument("--local", action="store_true", help="使用已安装本地组件进行合成")
     parser.add_argument("--reuse-report", action="append", default=[], help="复用受管现场中已完成的合成报告与音频")
-    parser.add_argument("--derive-local", action="store_true", help="对真实本地默认波形派生独立语速与音量样音")
-    parser.add_argument("--measure-local-buffering", action="store_true", help="使用同一真实本地网络流测量保音高变速新增起播延迟")
     asyncio.run(main(parser.parse_args()))

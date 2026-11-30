@@ -20,6 +20,7 @@ import type {
   WakeTask,
 } from './types'
 import { validWakeTriggerCount, wakeIntervalParts, wakeIntervalSeconds } from '../interface/wake-task-interval'
+import { NOTICE_DISPLAY_MS, NOTICE_FADE_MS } from '../interface/notice'
 import { isRecord } from '../record'
 import { mergeInstructionDrafts, mergeSettingsDraft, readSettingsSync } from './settings-sync'
 import { desktopPort } from './desktop-port'
@@ -34,8 +35,6 @@ export type ProductSettingsTab = 'tts' | 'wake' | 'persona' | 'silence' | 'speak
 export type ProductPage = 'home' | 'settings'
 export type AssignmentSlot = 'voice' | 'shadow' | 'status'
 
-const NOTICE_DISPLAY_MS = 5000
-const NOTICE_FADE_MS = 420
 const hotSwitchComputeModelIds = new Set<ProductHotSwitchModelId>(['paraformer', 'emotion', 'campplus'])
 /** AudioEnhancementKey（音频增强字段编号）：和持久化设置字段一致。 */
 type AudioEnhancementKey = keyof NonNullable<ProductSettingsSnapshot['audio_enhancements']>
@@ -159,6 +158,15 @@ export function useProductAdapter(options: { webSocketUrl?: string } = {}) {
   const lastError = ref('')
   const notice = ref('')
   const noticeVisible = ref(false)
+  const systemNoticeId = ref<number | null>(null)
+  let noticeSequence = 0
+  const seenWakeTasks = new Set<string>()
+  watch(voice.wakeTaskCreated, taskId => {
+    if (seenWakeTasks.has(taskId)) return
+    seenWakeTasks.add(taskId)
+    if (seenWakeTasks.size > 64) seenWakeTasks.delete(seenWakeTasks.values().next().value!)
+    setNotice('已创建定时任务。', true)
+  }, { flush: 'sync' })
   const personaDocument = ref<keyof ProductSettingsSnapshot['persona']>('personality')
   const customInstructions = ref<CustomInstruction[]>([])
   const instructionBusy = ref<string[]>([]) // instructionBusy（正在保存、启停或删除的条目标识）。
@@ -268,9 +276,10 @@ export function useProductAdapter(options: { webSocketUrl?: string } = {}) {
     noticeFadeTimer = undefined
   }
 
-  function setNotice(value: string) {
+  function setNotice(value: string, system = false) {
     clearNoticeTimers()
     lastError.value = ''
+    systemNoticeId.value = system && value ? ++noticeSequence : null
     if (!value) {
       notice.value = ''
       noticeVisible.value = false
@@ -283,6 +292,7 @@ export function useProductAdapter(options: { webSocketUrl?: string } = {}) {
       noticeVisible.value = false
       noticeFadeTimer = setTimeout(() => {
         notice.value = ''
+        systemNoticeId.value = null
         noticeFadeTimer = undefined
       }, NOTICE_FADE_MS)
     }, NOTICE_DISPLAY_MS)
@@ -295,6 +305,7 @@ export function useProductAdapter(options: { webSocketUrl?: string } = {}) {
     lastError.value = messageFromError(error)
     notice.value = ''
     noticeVisible.value = false
+    systemNoticeId.value = null
   }
 
   function applySettingsResult(result: ProductMutationResult) {
@@ -672,7 +683,7 @@ export function useProductAdapter(options: { webSocketUrl?: string } = {}) {
       })
       addingWakeTask.value = false
       await refreshWakeTasks()
-      setNotice('任务已保存到 DSH（代理执行宿主），到期进入当时的后台主线。')
+      setNotice('任务已保存到 DSH（代理执行宿主），到期进入当时的后台主线。', true)
     } catch (error) { setError(error) }
     finally { saving.value = false }
   }
@@ -1747,7 +1758,11 @@ export function useProductAdapter(options: { webSocketUrl?: string } = {}) {
   })
 
   watch(application.businessReady, (ready, wasReady) => {
-    if (ready) connect()
+    if (ready) {
+      // 远程端点由下方单一观察器交接，避免同次快照先连接再关闭重连。
+      if (remoteMode.value) void loadSnapshot()
+      else connect()
+    }
     if (!ready) {
       if (wasReady && !remoteMode.value) voice.disconnect()
       lastError.value = ''
@@ -1758,6 +1773,7 @@ export function useProductAdapter(options: { webSocketUrl?: string } = {}) {
     () => application.snapshot.value?.remote_mode === true,
     () => application.snapshot.value?.voice_ws_url ?? '',
     () => application.snapshot.value?.endpoint_revision,
+    () => application.businessReady.value,
   ], ([remote, url, endpointRevision], [wasRemote, oldUrl, oldEndpointRevision]) => {
     if (remote) {
       if (!url) {
@@ -1915,6 +1931,7 @@ export function useProductAdapter(options: { webSocketUrl?: string } = {}) {
     lastError,
     notice,
     noticeVisible,
+    systemNoticeId,
     loadSnapshot,
     openDshConsole,
     refreshWakeTasks,

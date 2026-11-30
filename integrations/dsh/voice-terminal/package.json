@@ -1,6 +1,6 @@
 {
   "name": "@voice-terminal/dsh-plugin",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "private": true,
   "type": "module",
   "main": "lib/bridge/plugin.js",
@@ -18,6 +18,7 @@
     ".": "./lib/bridge/plugin.js",
     "./device-control": "./lib/device-control/plugin.js",
     "./wake-tasks": "./lib/wake-tasks/plugin.js",
+    "./presearch": "./lib/presearch/plugin.js",
     "./wake-tasks/locale/en.json": "./lib/wake-tasks/locale/en.json",
     "./wake-tasks/locale/zh-CN.json": "./lib/wake-tasks/locale/zh-CN.json",
     "./client": "./lib/client.js",
@@ -26,7 +27,8 @@
   "scripts": {
     "typecheck": "node typecheck.mjs",
     "build": "node build.mjs",
-    "test": "node test-runner.mjs"
+    "test": "node test-runner.mjs",
+    "test:computer:local": "node test/fixtures/computer-local-run.mjs"
   },
   "dsh": {
     "bundle": {
@@ -50,8 +52,14 @@
     "dsh": "0.2.1-rc.5"
   },
   "peerDependencies": {
+    "@deepseek-ai/dsh-llm-deepseek-api-key": "0.2.1-rc.5",
+    "@deepseek-ai/dsh-launch-environment": "0.2.1-rc.5",
+    "@deepseek-ai/dsh-anonymous-user-id": "0.2.1-rc.5",
+    "@deepseek-ai/dsh-attachment-local": "0.2.1-rc.5",
+    "@deepseek-ai/dsh-llm-deepseek": "0.2.1-rc.5",
     "@deepseek-ai/dsh-credentials": "0.2.1-rc.5",
     "@deepseek-ai/dsh-session-projection": "0.2.1-rc.5",
+    "@deepseek-ai/dsh-session-persistence": "0.2.1-rc.5",
     "@deepseek-ai/dsh-attachment": "0.2.1-rc.5",
     "@deepseek-ai/cordis": "~4.0.5",
     "@deepseek-ai/dsh-tools": "0.2.1-rc.5",
@@ -60,12 +68,18 @@
     "@deepseek-ai/dsh-session": "0.2.1-rc.5",
     "@deepseek-ai/dsh-workspace": "0.2.1-rc.5"
   },
-  "description": "Voice Terminal DSH 功能包：桥接、项目唤醒任务和影子代理预设组件。",
+  "description": "Voice Terminal DSH 功能包：桥接、项目唤醒任务、独立预搜索和影子代理预设组件。",
   "dependencies": {
     "zod": "4.4.3",
     "@deepseek-ai/schemastery": "~3.18.5"
   },
   "devDependencies": {
+    "@deepseek-ai/dsh-session-persistence": "0.2.1-rc.5",
+    "@deepseek-ai/dsh-llm-deepseek-api-key": "0.2.1-rc.5",
+    "@deepseek-ai/dsh-launch-environment": "0.2.1-rc.5",
+    "@deepseek-ai/dsh-anonymous-user-id": "0.2.1-rc.5",
+    "@deepseek-ai/dsh-attachment-local": "0.2.1-rc.5",
+    "@deepseek-ai/dsh-llm-deepseek": "0.2.1-rc.5",
     "@deepseek-ai/dsh-session-projection": "0.2.1-rc.5",
     "@deepseek-ai/dsh-attachment": "0.2.1-rc.5",
     "@deepseek-ai/cordis": "~4.0.5",
@@ -78,6 +92,8 @@
     "@deepseek-ai/dsh-settings": "0.2.1-rc.5",
     "@deepseek-ai/dsh-credentials": "0.2.1-rc.5",
     "@deepseek-ai/dsh-user-approval": "0.2.1-rc.5",
+    "@deepseek-ai/dsh-sandbox-policy": "0.2.1-rc.5",
+    "@deepseek-ai/dsh-working-directory": "0.2.1-rc.5",
     "@deepseek-ai/dsh-jobs": "0.2.1-rc.5",
     "@deepseek-ai/dsh-workspace": "0.2.1-rc.5",
     "@deepseek-ai/dsh-api-session-controller": "0.2.1-rc.5",

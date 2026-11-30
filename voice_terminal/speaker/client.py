@@ -299,7 +299,7 @@ class SpeakerWorkerClient:
     async def fingerprint(self, timeout_s: float = 5.0) -> dict[str, Any]:
         """Ask the sidecar for its frontend/model fingerprint.
 
-        The worker already holds the ONNX session, so Voice Server can verify
+        The worker already holds the native model, so Voice Server can verify
         that stored templates match the running frontend without opening a
         second session of its own.
         """

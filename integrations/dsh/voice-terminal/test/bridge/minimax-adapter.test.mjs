@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { resolve } from 'node:path'
 
 // officialRequire（官方模块解析）：复用已锁定宿主，不安装或模拟另一套适配器。
-const source = resolve(fileURLToPath(new URL('.', import.meta.url)), '../../../../../.local/build/dsh/source')
+const source = fileURLToPath(new URL('../../../../../.local/build/dsh/source/', import.meta.url))
 const officialRequire = createRequire(resolve(source, 'packages/llm/llm-pi-ai/package.json'))
 const load = name => import(pathToFileURL(officialRequire.resolve(name)).href)
 const { Context } = await load('@deepseek-ai/cordis')

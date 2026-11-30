@@ -193,12 +193,15 @@ def test_two_neutral_images_survive_provider_file_transport_and_switch():
         response.raise_for_status = Mock()
         response.json.side_effect = [{"id": "file-api-global"}, {"id": "file-api-crop"}]
         deepseek._http_client = AsyncMock(return_value=SimpleNamespace(post=AsyncMock(return_value=response)))
-        prepared = await deepseek.prepare_messages(original)
+        assert all('data' in part for part in deepseek.prepare_messages(original)[0]['content'][1:])
+        deepseek.upload_images(original[0]['content'][1:])
+        await asyncio.gather(*tuple(deepseek._image_upload_tasks.values()))
+        prepared = deepseek.prepare_messages(original)
         assert sum("file_id" in part for frame in prepared for part in frame["content"] if isinstance(frame["content"], list)) == 2
         assert ledger.context_messages("") == original
         mini = DeepSeekClient(provider="minimax", base_url="https://api.minimaxi.com/v1", model="MiniMax-M3.1-Flash", api_key="mini")
         mini.restore_image_transport(deepseek.image_transport_snapshot())
-        inline = await mini.prepare_messages(ledger.context_messages(""))
+        inline = mini.prepare_messages(ledger.context_messages(""))
         wire = mini._responses_payload(inline, model=mini.model, schema=decision_schema([]), schema_name="test", reasoning_effort="low", max_output_tokens=393216)
         images = [part for frame in wire["input"] for part in frame["content"] if part["type"] == "input_image"]
         assert len(images) == 2 and all(part["image_url"].startswith("data:image/") and "file_id" not in part for part in images)
@@ -252,7 +255,8 @@ def test_switch_waiting_retry_retains_original_turn_when_new_input_arrives():
         runtime._step = AsyncMock(return_value="completed")
         assert await runtime._start_dispatch({"LLM_RETRY", "USER_INPUT_FINALIZED"})
         assert runtime.active_request_source_turn_id == "original-turn"
-        await runtime.active_request
+        assert runtime.active_request is None, "替身没有调用供应商，不能占用模型名额"
+        await runtime._dispatch_task
         await runtime.end("test")
     asyncio.run(scenario())
 
@@ -266,6 +270,7 @@ def test_invalid_action_recovers_with_typed_field_feedback_and_bounded_budget():
             protocol_recovery_limit = 1
             async def stream_events(self, _messages, **_kwargs):
                 yield {"type": "content", "text": '{"speak":{"state":"wait","controls":[],"text":""},"actions":[{"name":"request_shadow","arguments":{"request":false}}]}'}
+                yield {"type": "usage", "usage": {"prompt_tokens": 100}}
                 yield {"type": "finish", "finish_reason": "stop"}
         runtime = _runtime(Provider())
         runtime.registry = VoiceShadowRegistry(available=True)

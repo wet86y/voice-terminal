@@ -21,6 +21,7 @@ fn remove_invalid(context: &LaunchContext, path: &Path) -> Result<(), String> {
         .to_string_lossy()
         .replace('\\', "/");
     let registered = relative == "runtimes/python"
+        || (relative == crate::node_environment::PRIVATE_ROOT && resources::load(&context.installed_program().join("release.json"))?["components"].as_array().is_some_and(|rows|rows.iter().any(|row|row["kind"]=="node"&&row["path"]==relative)))
         || resources::specs(context)?
             .iter()
             .any(|item| resources::destination(context, item).is_ok_and(|target| target == path));
@@ -220,6 +221,21 @@ fn maintain_with_settings(
                     break;
                 }
                 remove_invalid(&context, &target)?;
+                if id == "dsh" {
+                    let node = safe_path(&context.install, crate::node_environment::PRIVATE_ROOT)?;
+                    let owned = resources::load(&context.installed_program().join("release.json"))?["components"].as_array().is_some_and(|rows| rows.iter().any(|row|row["kind"]=="node"&&row["path"]==crate::node_environment::PRIVATE_ROOT));
+                    if node.exists() && owned {
+                        if let Err(error) = crate::node_environment::inspect_private(&context.installed_program(), &node, true, &cancel, progress) {
+                            if cancel.load(std::sync::atomic::Ordering::Acquire) { break; }
+                            if matches!(crate::component_recovery::classify(&error),crate::component_recovery::Event::FileBusy | crate::component_recovery::Event::Permission | crate::component_recovery::Event::Space) { return Err(error); }
+                            remove_invalid(&context, &node)?;
+                            let path = context.installed_program().join("release.json");
+                            let mut release = resources::load(&path)?;
+                            if let Some(rows) = release["components"].as_array_mut() { rows.retain(|row| row["kind"] != "node"); }
+                            atomic_json(&path, &release)?;
+                        }
+                    }
+                }
             }
         }
         // 缺少或损坏的环境由系统组件处理；分发器不为了配置检查安装依赖。

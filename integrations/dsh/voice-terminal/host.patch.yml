@@ -10,3 +10,9 @@
     - id: voice-terminal-wake-tasks
       name: '@voice-terminal/dsh-plugin/wake-tasks'
       config: {}
+    - id: voice-terminal-presearch
+      name: '@voice-terminal/dsh-plugin/presearch'
+      config:
+        enabled: false
+        baseUrl: https://api.deepseek.com
+        credentialRef: DEEPSEEK_API_KEY

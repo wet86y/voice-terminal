@@ -339,9 +339,9 @@ class ProductSettingsRuntimeMixin:
             return True
         previous = self.config
         # compute（模型运行设备）有独立的应用重启契约，不能被其他设置顺带加载。
-        live_sections = {key: pending[key] for key in ("wake", "silence", "quiet_hours", "speaker", "screen_capture") if key in pending}
+        live_sections = {key: pending[key] for key in ("wake", "silence", "quiet_hours", "speaker", "screen_capture", "screen_observation") if key in pending}
         next_config = replace(apply_settings_to_config(previous, live_sections), compute=previous.compute)
-        changed_fields = [name for name in ("wake", "quiet_hours", "speaker", "screen_capture")
+        changed_fields = [name for name in ("wake", "quiet_hours", "speaker", "screen_capture", "screen_observation")
                           if getattr(next_config, name) != getattr(previous, name)]  # changed_fields（本次实际变更的运行字段）。
         silence_changed = next_config.agent.final_silence_ms != previous.agent.final_silence_ms
 
@@ -374,6 +374,9 @@ class ProductSettingsRuntimeMixin:
                     episode.invalidate_screen_capture()
             # 模型加载期间其它设置可独立提交，只合并本入口负责的字段。
             merge_live_config(next_config)
+            observation = getattr(self.history, "screen_observation", None)
+            if observation is not None and not next_config.screen_observation.enabled:
+                observation.invalidate()
             self.quiet_policy.config = self.config.quiet_hours
             self.state.wake_always_on = bool(next_config.wake.enabled)
             self.kws = candidate

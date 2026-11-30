@@ -159,12 +159,12 @@ Start-Process "https://github.com/wet86y/voice-terminal/releases/latest"
 
 - **架构** — [架构与生命周期](docs/architecture/architecture.md) · [Bridge 2.0 桥接协议](docs/architecture/bridge-2.0-protocol.md) · [WebSocket 协议](docs/architecture/websocket-protocol.md) · [上下文与工具](docs/architecture/context-and-tools.md) · [连续性底座](docs/architecture/continuity-foundation.md)
 - **说明** — [代理调试模式与调用入口](docs/guides/agent-debug.md) · [本地目录与覆盖发布](docs/guides/local-layout.md) · [统一正式程序与分发安装器](docs/guides/unified-product-installer.md) · [组件设置](docs/guides/component-settings.md) · [声纹增强](docs/guides/speaker-enhancement.md) · [热词替换](docs/guides/asr-hotwords.md) · [本地 TTS 运行](docs/guides/tts-runtime.md) · [本地模型运行设备](docs/guides/local-model-compute.md)
-- **测试** — [测试、启动与现场验收入口](docs/testing/operations-and-quality.md) · [当前已知问题](docs/testing/known-issues.md)
+- **测试** — [测试、启动与现场验收入口](docs/testing/operations-and-quality.md) · [现场验收清单](docs/testing/desktop-acceptance.md)
 - **交付** — [当前交付](docs/releases/current-release.md) · [发行说明与历史版本](docs/README.md#交付) · [GitHub（代码托管平台）发布流程](docs/development/github-release.md)
 
 **运行环境要求**：Windows 10 / 11 x64；系统 WebView2；本地语音合成需兼容的 NVIDIA（英伟达）显卡，并预留足够的显存、内存与磁盘空间。
 
-**安全边界**：内部语音服务绑定本机回环地址，管理 API（应用编程接口）、WebSocket（实时双向连接）和模型探测接口不直接对外开放。正式局域网协作经设备配对、受限 SSH（安全外壳协议）及固定设备网关完成；不使用任意端口转发或路由器公网映射。自行直接暴露内部服务前，仍需处理[当前已知问题](docs/testing/known-issues.md)中的认证及 SSRF（服务端请求伪造）防护。
+**安全边界**：内部语音服务绑定本机回环地址，管理 API（应用编程接口）、WebSocket（实时双向连接）和模型探测接口不直接对外开放。正式局域网协作经设备配对、受限 SSH（安全外壳协议）及固定设备网关完成；不使用任意端口转发或路由器公网映射。自行直接暴露内部服务前，须满足[内部服务连接与安全边界](docs/architecture/websocket-protocol.md#连接和安全边界)中的认证、网页来源和目标地址限制。
 
 ---
 
@@ -242,9 +242,9 @@ MINIMAX_API_KEY=
 
 - `config/default.yaml`：默认运行参数、独立调试端口、模型、唤醒词、音频和后台执行配置；受管内部组件由系统分配端口，分发程序使用工作区 `app/config/default.yaml`。
 - `.local/data/config/local.yaml`：保存当前非密钥运行参数，不提交真实凭据。
-- `.local/data/persona/`：`personality.md`（人格风格）和 `user.md`（用户资料）；通过设置页保存后立即对后续请求生效。源码 `config/templates/persona/` 只用于补齐缺失资料。
+- `.local/data/persona/`：`personality.md`（人格风格）和 `user.md`（用户资料）；通过设置页保存后由新会话载入，当前会话保留原快照。自定义指令条目保存后才是对当前会话的后续请求立即生效，详见[上下文与工具规范](docs/architecture/context-and-tools.md)。源码 `config/templates/persona/` 只用于补齐缺失资料。
 - `config/shadow_agent/`：后台执行指令和工具策略。
-- `config/dsh/`：后台执行宿主基线；新分发程序锁定上游预发布版 DSH `0.2.1-rc.5`，项目插件 `@voice-terminal/dsh-plugin` 更新为 0.2.2。维护要求见[DSH 插件维护手册](docs/guides/dsh-plugin-maintenance.md)。
+- `config/dsh/`：后台执行宿主基线；目标版本以 `runtime.lock.json`（宿主锁）为准，项目插件版本以 `integrations/dsh/voice-terminal/package.json`（插件清单）为准。维护要求见[DSH 插件维护手册](docs/guides/dsh-plugin-maintenance.md)。
 - `.local/data/config/product-settings.json`：唤醒词、静默、后台执行、自定义指令和声纹设置等非密钥内容。
 - `.local/data/speaker/`：声纹注册资料、模板和特征指纹。
 

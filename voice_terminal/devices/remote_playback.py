@@ -3,13 +3,15 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from dataclasses import dataclass, replace
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, replace
 import json
 import struct
 import time
 from typing import Any
 
 from .media_protocol import MAX_HEADER_BYTES, MAX_PAYLOAD_BYTES, PROTOCOL_VERSION, MediaProtocolError
+from .playback_samples import PlaybackSampleFact, decode_playback_samples
 
 _PREFIX = struct.Struct("!I")  # _PREFIX（四字节网络字节序帧头长度）。
 _ALLOWED_RATES = frozenset({16_000, 24_000, 32_000, 48_000})  # _ALLOWED_RATES（合成输出采样率）。
@@ -39,6 +41,88 @@ class PlaybackMediaFrame:
     host_send_time_us: int  # host_send_time_us（核心单调时钟发送时刻，微秒）。
     payload: bytes  # payload（二进制小端 int16 单声道 PCM 负载）。
     audio_codec: str = "pcm"  # audio_codec（下行负载格式；当前生产下行仍为 PCM）。
+
+
+@dataclass(frozen=True)
+class PlaybackStreamEnd:
+    """PlaybackStreamEnd（整轮输入结束）：与音频共用 FIFO，不占音频序号或采样。"""
+
+    device_id: str
+    delivery_device_id: str
+    core_session_id: str
+    connection_generation: int
+    executor_generation: int
+    interaction_generation: int
+    stream_id: str
+    playback_key: str
+    end_sample: int  # end_sample（本播放键线上累计有效采样数）。
+    sample_rate: int  # sample_rate（线上采样率；Opus 固定为 48 kHz）。
+
+    def control(self) -> dict[str, Any]:
+        """control（正式结束控制）：固定身份与该播放键最终采样位置。"""
+        return {
+            "type": "media.playback.finish", "protocol_version": PROTOCOL_VERSION,
+            **asdict(self),
+        }
+
+
+@dataclass(frozen=True)
+class PlaybackProgress(Mapping):
+    """A receipt decoded once, then checked only against its live output owner."""
+
+    wire: dict[str, Any]
+    sample_fact: PlaybackSampleFact | None = None
+
+    def __getitem__(self, name):
+        return self.wire[name]
+
+    def __iter__(self):
+        return iter(self.wire)
+
+    def __len__(self):
+        return len(self.wire)
+
+    @classmethod
+    def from_wire(cls, value: dict[str, Any], *, require_samples: bool = False):
+        required = {"playback_key", "receipt_sequence", "sequence", "enqueued_ms", "played_ms", "buffered_ms",
+                    "output_estimated_ms", "started", "device_time_us", "precision"}
+        envelope = {"type", "protocol_version", "device_id", "delivery_device_id", "core_session_id",
+                    "connection_generation", "executor_generation", "interaction_generation", "stream_id"}
+        if (not isinstance(value, dict) or not required.issubset(value)
+                or set(value) - required - envelope - {"fields", "input_finished", "samples"}
+                or require_samples and not envelope.issubset(value)):
+            raise MediaProtocolError("设备播放快照字段不完整。")
+        _validate_identifier(value["playback_key"], "playback_key")
+        if envelope.intersection(value):
+            if (not envelope.issubset(value) or value["type"] != "playback.progress"
+                    or type(value["protocol_version"]) is not int or value["protocol_version"] != PROTOCOL_VERSION):
+                raise MediaProtocolError("设备播放快照类型或版本无效。")
+            for name in ("device_id", "delivery_device_id", "core_session_id", "stream_id"):
+                _validate_identifier(value[name], name)
+            for name in ("connection_generation", "executor_generation", "interaction_generation"):
+                if type(value[name]) is not int or not 1 <= value[name] <= (1 << 53) - 1:
+                    raise MediaProtocolError("设备播放快照身份代次无效。")
+        for name in ("receipt_sequence", "sequence", "enqueued_ms", "played_ms", "buffered_ms",
+                     "output_estimated_ms", "device_time_us"):
+            if type(value[name]) is not int or not 0 <= value[name] <= (1 << 53) - 1:
+                raise MediaProtocolError("设备播放快照数值无效。")
+        if (value["receipt_sequence"] == 0 or type(value["started"]) is not bool
+                or not isinstance(value["precision"], str)
+                or value["precision"] not in {"callback", "device_time", "estimated", "unknown"}
+                or "input_finished" in value and type(value["input_finished"]) is not bool):
+            raise MediaProtocolError("设备播放快照序号、状态或精度无效。")
+        wire = {name: item for name, item in value.items() if name != "fields"}
+        samples = value.get("samples")
+        if samples is not None or require_samples:
+            fact = decode_playback_samples(samples, value["playback_key"])
+            # Native samples are the only output authority. Rounded legacy
+            # milliseconds remain transport compatibility, never a second proof.
+            wire.update(fact.progress())
+        else:
+            fact = None
+            if value["played_ms"] > value["enqueued_ms"] or value["output_estimated_ms"] > value["played_ms"]:
+                raise MediaProtocolError("设备播放快照输出范围无效。")
+        return cls(wire, fact)
 
 
 def _validate_identifier(value: Any, field: str) -> None:
@@ -292,7 +376,16 @@ class RemotePlaybackOutbox:
         self.stream_id = stream_id  # stream_id（与双向媒体通道一致的编号）。
         self.downlink_codec = downlink_codec  # downlink_codec（本媒体会话固定的下行编码模式）。
         self.downlink_encoder_pre_skip_samples = downlink_encoder_pre_skip_samples  # downlink_encoder_pre_skip_samples（签名握手中的编码预延迟）。
-        self._queue: asyncio.Queue[PlaybackMediaFrame | None] = asyncio.Queue(maxsize=max_frames)
+        self._queue: asyncio.Queue[PlaybackMediaFrame | PlaybackStreamEnd | None] = asyncio.Queue(maxsize=max_frames)
+        from .media_playback import MediaPlaybackControl
+        self.controls = MediaPlaybackControl({
+            "device_id": device_id, "core_session_id": core_session_id,
+            "connection_generation": connection_generation, "executor_generation": executor_generation,
+            "interaction_generation": interaction_generation, "stream_id": stream_id,
+        }, revoke_source=self.fail)
+        self._queue_space = asyncio.Event()  # EOF 与音频共用有界队列，出队或关闭时唤醒真实队列背压。
+        self._queued_audio_frames = 0
+        self._pending_stream_ends: dict[str, PlaybackStreamEnd] = {}
         self._capacity = asyncio.Semaphore(max_frames)  # _capacity（等待设备接纳后才复用的有界发送窗口）。
         self._max_frames = max_frames  # _max_frames（未确认帧的最大数量）。
         self._pending_frames: dict[int, PlaybackMediaFrame] = {}  # _pending_frames（已发送、未收到设备接纳回执的帧）。
@@ -312,6 +405,7 @@ class RemotePlaybackOutbox:
         self._accepted_samples_by_key: dict[str, int] = {}  # _accepted_samples_by_key（设备确认接纳的可播放采样数）。
         self._rates_by_key: dict[str, int] = {}
         self._source_rates_by_key: dict[str, int] = {}  # _source_rates_by_key（同一事务固定的 TTS 输入采样率）。
+        self._pcm_buffers_by_key: dict[str, bytearray] = {}  # PCM 跨供应商分块连续组帧，常态只留不足 20 毫秒的尾部。
         self._opus_streams_by_key: dict[str, _OpusPlaybackStream] = {}  # _opus_streams_by_key（每个事务独立的编码与重采样状态）。
         self._key_locks: dict[str, asyncio.Lock] = {}  # _key_locks（防止同一播放事务的入队和结束交错）。
         self._finished_keys: set[str] = set()  # _finished_keys（核心已结束追加音频的播放键）。
@@ -349,35 +443,39 @@ class RemotePlaybackOutbox:
 
     async def _enqueue_pcm_locked(self, playback_key: str, sample_rate: int, pcm: bytes) -> None:
         self._rates_by_key.setdefault(playback_key, sample_rate)
-        frame_samples = sample_rate // 50
-        samples = len(pcm) // 2
-        offset = 0
-        while offset < samples:
-            await self._capacity.acquire()
-            if error := self.failure(playback_key):
-                self._capacity.release()
-                raise RuntimeError(error)
-            if self._closed:
-                self._capacity.release()
-                raise RuntimeError("远端播放媒体通道已经关闭。")
-            if playback_key in self._finished_keys:
-                self._capacity.release()
-                raise RuntimeError("已结束的远端播放键不能追加音频；必须使用新的播放事务编号。")
-            count = min(frame_samples, samples - offset)
-            start_sample = self._samples_by_key.get(playback_key, 0)
-            frame = PlaybackMediaFrame(
-                device_id=self.device_id, delivery_device_id=self.device_id,
-                core_session_id=self.core_session_id,
-                connection_generation=self.connection_generation,
-                executor_generation=self.executor_generation,
-                interaction_generation=self.interaction_generation,
-                stream_id=self.stream_id, playback_key=playback_key,
-                sequence=0, start_sample=start_sample, sample_count=count,
-                sample_rate=sample_rate, host_send_time_us=0,
-                payload=pcm[offset * 2:(offset + count) * 2],
-            )
-            self._publish_frame(frame)
-            offset += count
+        buffer = self._pcm_buffers_by_key.setdefault(playback_key, bytearray())
+        buffer.extend(pcm)
+        frame_bytes = sample_rate // 50 * 2
+        while len(buffer) >= frame_bytes:
+            await self._publish_pcm_locked(playback_key, sample_rate, buffer, frame_bytes)
+
+    async def _publish_pcm_locked(
+        self, playback_key: str, sample_rate: int, buffer: bytearray, count_bytes: int,
+    ) -> None:
+        await self._capacity.acquire()
+        if error := self.failure(playback_key):
+            self._capacity.release()
+            raise RuntimeError(error)
+        if self._closed:
+            self._capacity.release()
+            raise RuntimeError("远端播放媒体通道已经关闭。")
+        if playback_key in self._finished_keys:
+            self._capacity.release()
+            raise RuntimeError("已结束的远端播放键不能追加音频；必须使用新的播放事务编号。")
+        start_sample = self._samples_by_key.get(playback_key, 0)
+        frame = PlaybackMediaFrame(
+            device_id=self.device_id, delivery_device_id=self.device_id,
+            core_session_id=self.core_session_id,
+            connection_generation=self.connection_generation,
+            executor_generation=self.executor_generation,
+            interaction_generation=self.interaction_generation,
+            stream_id=self.stream_id, playback_key=playback_key,
+            sequence=0, start_sample=start_sample, sample_count=count_bytes // 2,
+            sample_rate=sample_rate, host_send_time_us=0,
+            payload=bytes(buffer[:count_bytes]),
+        )
+        del buffer[:count_bytes]
+        await self._publish_frame(frame)
 
     async def _enqueue_opus_locked(self, playback_key: str, sample_rate: int, pcm: bytes) -> None:
         self._rates_by_key.setdefault(playback_key, 48_000)
@@ -413,27 +511,44 @@ class RemotePlaybackOutbox:
                 sample_rate=48_000, host_send_time_us=0,
                 payload=packet, audio_codec="opus",
             )
-            self._publish_frame(frame)
+            await self._publish_frame(frame)
 
-    def _publish_frame(self, frame: PlaybackMediaFrame) -> None:
-        _validate_frame(frame)
+    async def _put_item(self, item: PlaybackMediaFrame | PlaybackStreamEnd) -> bool:
+        while not self._closed and not self.failure(item.playback_key):
+            try:
+                self._queue.put_nowait(item)
+                return True
+            except asyncio.QueueFull:
+                self._queue_space.clear()
+                await self._queue_space.wait()
+        return False
+
+    async def _publish_frame(self, frame: PlaybackMediaFrame) -> None:
         try:
-            self._queue.put_nowait(frame)
-        except asyncio.QueueFull as exc:
+            if not await self._put_item(frame):
+                raise RuntimeError(self.failure(frame.playback_key) or "远端播放媒体通道已经关闭。")
+        except BaseException:
             self._capacity.release()
-            raise RuntimeError("远端播放媒体队列容量与发送窗口状态不一致。") from exc
+            raise
+        self._queued_audio_frames += 1
         self._pending_samples[frame.playback_key] = (
             self._pending_samples.get(frame.playback_key, 0) + frame.sample_count
         )
         self._samples_by_key[frame.playback_key] = frame.start_sample + frame.sample_count
 
-    async def next_frame(self) -> PlaybackMediaFrame | None:
-        """next_frame（取出待发送帧）：设备储备和在途音频共用发送额度。"""
+    async def next_frame(self, *, commit: bool = True) -> PlaybackMediaFrame | PlaybackStreamEnd | None:
+        """next_frame（按序取出音频或 EOF）：只有音频使用设备储备与接纳额度。"""
         loop = asyncio.get_running_loop()
         while not self._closed:
             frame = await self._queue.get()
+            self._queue_space.set()
             if frame is None or self._closed:
                 return None
+            if isinstance(frame, PlaybackStreamEnd):
+                if self.stream_end_pending(frame):
+                    return frame
+                continue
+            self._queued_audio_frames -= 1
             duration_us = (frame.sample_count * 1_000_000 + frame.sample_rate - 1) // frame.sample_rate
             wait_started = loop.time()
             while (not self._closed and not self.failure(frame.playback_key)
@@ -455,14 +570,24 @@ class RemotePlaybackOutbox:
             if self.failure(frame.playback_key):
                 self._release_frame(frame)
                 continue
-            sequence = self._next_wire_sequence
-            self._next_wire_sequence += 1
-            frame = replace(frame, sequence=sequence, host_send_time_us=time.monotonic_ns() // 1_000)
-            self._pending_frames[sequence] = frame
-            self._unreported_frames.append((sequence, duration_us))
-            self._inflight_us += duration_us
-            return frame
+            return self.commit_frame(frame) if commit else frame
         return None
+
+    def commit_frame(self, frame: PlaybackMediaFrame) -> PlaybackMediaFrame | None:
+        """Assign the wire sequence only when the single writer sends the frame."""
+        if self._closed:
+            return None  # close already retired the queue's complete budget.
+        if self.failure(frame.playback_key):
+            self._release_frame(frame)
+            return None
+        sequence = self._next_wire_sequence
+        self._next_wire_sequence += 1
+        frame = replace(frame, sequence=sequence, host_send_time_us=time.monotonic_ns() // 1_000)
+        duration_us = (frame.sample_count * 1_000_000 + frame.sample_rate - 1) // frame.sample_rate
+        self._pending_frames[sequence] = frame
+        self._unreported_frames.append((sequence, duration_us))
+        self._inflight_us += duration_us
+        return frame
 
     def record_buffer(self, next_sequence: int, buffered_ms: int, paused: bool = False) -> bool:
         """record_buffer（更新设备储备）：报告序号之前的帧已经反映在端点快照中。"""
@@ -485,7 +610,29 @@ class RemotePlaybackOutbox:
         """fail（结束单轮播放）：已失败的键不再分配发送序号。"""
         if playback_key in self._source_rates_by_key:
             self._failed_keys.setdefault(playback_key, reason)
+            if buffer := self._pcm_buffers_by_key.pop(playback_key, None):
+                buffer.clear()
+            self._pending_stream_ends.pop(playback_key, None)
+            self._discard_queued_stream_ends(playback_key)
             self._buffer_changed.set()
+            self._queue_space.set()
+
+    def _discard_queued_stream_ends(self, playback_key: str) -> None:
+        retained = []
+        while not self._queue.empty():
+            item = self._queue.get_nowait()
+            if not isinstance(item, PlaybackStreamEnd) or item.playback_key != playback_key:
+                retained.append(item)
+        for item in retained:
+            self._queue.put_nowait(item)
+
+    def stream_end_pending(self, stream_end: PlaybackStreamEnd) -> bool:
+        return self._pending_stream_ends.get(stream_end.playback_key) == stream_end
+
+    def mark_stream_end_sent(self, stream_end: PlaybackStreamEnd) -> None:
+        """mark_stream_end_sent（同一媒体发送任务交接）：不构成设备已完成输出的证明。"""
+        if self.stream_end_pending(stream_end):
+            self._pending_stream_ends.pop(stream_end.playback_key)
 
     def failure(self, playback_key: str) -> str | None:
         return self._failed_keys.get(playback_key)
@@ -517,7 +664,7 @@ class RemotePlaybackOutbox:
 
     def pending_frames(self) -> int:
         """pending_frames（下行待发送帧数）：提供不含音频内容的诊断值。"""
-        return self._queue.qsize()
+        return self._queued_audio_frames
 
     @property
     def closed(self) -> bool:
@@ -530,53 +677,74 @@ class RemotePlaybackOutbox:
         samples = self._accepted_samples_by_key.get(playback_key, 0)
         return samples * 1_000 // rate if rate else 0
 
+    def enqueued_samples_for_key(self, playback_key: str) -> int:
+        return self._accepted_samples_by_key.get(playback_key, 0)
+
+    def notify_output_progress(self) -> None:
+        self._buffer_changed.set()
+
+    async def wait_output_progress(self, timeout: float) -> bool:
+        self._buffer_changed.clear()
+        try:
+            await asyncio.wait_for(self._buffer_changed.wait(), timeout)
+            return True
+        except TimeoutError:
+            return False
+
     def has_audio_for_key(self, playback_key: str) -> bool:
         """has_audio_for_key（查询是否给设备分配过 PCM 样本）：避免毫秒取整隐藏短帧。"""
-        return self._samples_by_key.get(playback_key, 0) > 0
+        return self._samples_by_key.get(playback_key, 0) > 0 or bool(self._pcm_buffers_by_key.get(playback_key))
 
     def pending_ms_for_key(self, playback_key: str) -> int:
         """pending_ms_for_key（读取网络未接纳时长）：不把发送当成设备入队。"""
         rate = self._rates_by_key.get(playback_key)
         if not rate:
             return 0
-        samples = self._pending_samples.get(playback_key, 0)
+        # Full frames still waiting for the bounded window belong to the
+        # producer's blocked enqueue, as before. Count only the short framing
+        # tail in addition to frames already admitted to that window.
+        tail_samples = (len(self._pcm_buffers_by_key.get(playback_key, b"")) // 2) % (rate // 50)
+        samples = self._pending_samples.get(playback_key, 0) + tail_samples
         return samples * 1_000 // rate
 
     def has_pending_audio(self, playback_key: str) -> bool:
-        return self._pending_samples.get(playback_key, 0) > 0
+        return self._pending_samples.get(playback_key, 0) > 0 or bool(self._pcm_buffers_by_key.get(playback_key))
 
-    def record_progress(self, receipt: dict[str, Any]) -> bool:
+    def record_progress(self, receipt: PlaybackProgress | dict[str, Any]) -> bool:
         """record_progress（保存实际输出快照）：只接纳已发送帧后的单调设备时钟事实。"""
-        if not isinstance(receipt, dict):
-            return False
+        if not isinstance(receipt, PlaybackProgress):
+            try:
+                receipt = PlaybackProgress.from_wire(receipt)
+            except (MediaProtocolError, TypeError):
+                return False
         key = receipt.get("playback_key")
-        if not isinstance(key, str) or key not in self._rates_by_key:
+        if key not in self._rates_by_key:
             return False
         sequence = receipt.get("sequence")
         receipt_sequence = receipt.get("receipt_sequence")
-        if (type(sequence) is not int or not 0 <= sequence <= self._last_acknowledged
-                or type(receipt_sequence) is not int or receipt_sequence < 1):
+        if sequence > self._last_acknowledged:
             return False
-        counters = [receipt.get(name) for name in (
-            "enqueued_ms", "played_ms", "buffered_ms", "output_estimated_ms", "device_time_us",
-        )]
-        if any(type(value) is not int or value < 0 or value > (1 << 53) - 1 for value in counters):
+        if receipt.get("input_finished") is True and key not in self._finished_keys:
             return False
-        enqueued_ms, played_ms, buffered_ms, output_estimated_ms, _device_time_us = counters
-        if played_ms > enqueued_ms or output_estimated_ms > played_ms:
-            return False
-        if type(receipt.get("started")) is not bool or receipt.get("precision") not in {
-            "callback", "device_time", "estimated", "unknown",
-        }:
+        fact = receipt.sample_fact
+        if fact is not None and (fact.source_sample_rate != self._rates_by_key[key]
+                or fact.accepted_samples > self.enqueued_samples_for_key(key)):
             return False
         previous = self._progress_by_key.get(key)
         if previous is not None:
             if (receipt_sequence <= previous["receipt_sequence"] or sequence < previous["sequence"]
-                    or enqueued_ms < previous["enqueued_ms"] or played_ms < previous["played_ms"]
-                    or output_estimated_ms < previous["output_estimated_ms"]
-                    or counters[4] < previous["device_time_us"]):
+                    or receipt["enqueued_ms"] < previous["enqueued_ms"] or receipt["played_ms"] < previous["played_ms"]
+                    or receipt["output_estimated_ms"] < previous["output_estimated_ms"]
+                    or receipt["device_time_us"] < previous["device_time_us"]
+                    or previous.get("input_finished") is True and receipt.get("input_finished") is not True):
                 return False
+            if fact is not None and "samples" in previous:
+                prior = previous["samples"]
+                if (fact.accepted_samples < prior["accepted_samples"] or fact.played_samples < prior["played_samples"]
+                        or prior["output_complete"] and not fact.output_complete):
+                    return False
         self._progress_by_key[key] = dict(receipt)
+        self.notify_output_progress()
         return True
 
     def progress(self, playback_key: str) -> dict[str, Any] | None:
@@ -585,7 +753,7 @@ class RemotePlaybackOutbox:
         return dict(value) if value is not None else None
 
     async def finish_key(self, playback_key: str) -> bool:
-        """finish_key（冻结播放键）：冲刷重采样尾部并结清 Opus 预延迟映射。"""
+        """finish_key（冻结播放键）：冲刷不足整帧的 PCM 尾部及 Opus 预延迟映射。"""
         if self._closed or playback_key not in self._source_rates_by_key:
             return False
         async with self._key_lock(playback_key):
@@ -593,12 +761,16 @@ class RemotePlaybackOutbox:
                 return False
             if playback_key in self._finished_keys:
                 return True
+            buffer = self._pcm_buffers_by_key.get(playback_key)
+            if buffer and not self.failure(playback_key):
+                await self._publish_pcm_locked(
+                    playback_key, self._rates_by_key[playback_key], buffer, len(buffer),
+                )
             self._finished_keys.add(playback_key)
             stream = self._opus_streams_by_key.get(playback_key)
-            if stream is None:
-                return True
-            stream.finish_input()
-            while stream.output_cursor < stream.total_samples:
+            if stream is not None and not self.failure(playback_key):
+                stream.finish_input()
+            while stream is not None and not self.failure(playback_key) and stream.output_cursor < stream.total_samples:
                 await self._capacity.acquire()
                 if self.failure(playback_key):
                     self._capacity.release()
@@ -622,8 +794,25 @@ class RemotePlaybackOutbox:
                     sample_rate=48_000, host_send_time_us=0,
                     payload=packet, audio_codec="opus",
                 )
-                self._publish_frame(frame)
-            stream.close()
+                await self._publish_frame(frame)
+            if stream is not None:
+                stream.close()
+            if not self.failure(playback_key) and self._samples_by_key.get(playback_key, 0):
+                stream_end = PlaybackStreamEnd(
+                    device_id=self.device_id, delivery_device_id=self.device_id,
+                    core_session_id=self.core_session_id, connection_generation=self.connection_generation,
+                    executor_generation=self.executor_generation, interaction_generation=self.interaction_generation,
+                    stream_id=self.stream_id, playback_key=playback_key,
+                    end_sample=self._samples_by_key[playback_key], sample_rate=self._rates_by_key[playback_key],
+                )
+                self._pending_stream_ends[playback_key] = stream_end
+                try:
+                    if not await self._put_item(stream_end):
+                        self._pending_stream_ends.pop(playback_key, None)
+                        return not self._closed
+                except BaseException:
+                    self._pending_stream_ends.pop(playback_key, None)
+                    raise
             return True
 
     def forget_settled_key(self, playback_key: str) -> bool:
@@ -635,13 +824,21 @@ class RemotePlaybackOutbox:
             return False
         if self.has_pending_audio(playback_key):
             return False
+        if not self.failure(playback_key) and (playback_key in self._pending_stream_ends
+                or self.has_audio_for_key(playback_key)
+                and (self._progress_by_key.get(playback_key, {}).get("input_finished") is not True
+                     or self._progress_by_key.get(playback_key, {}).get("output_complete") is not True)):
+            return False
         self._pending_samples.pop(playback_key, None)
         self._failed_keys.pop(playback_key, None)
         self._samples_by_key.pop(playback_key, None)
         self._accepted_samples_by_key.pop(playback_key, None)
         self._rates_by_key.pop(playback_key, None)
         self._source_rates_by_key.pop(playback_key, None)
+        self._pcm_buffers_by_key.pop(playback_key, None)
         self._progress_by_key.pop(playback_key, None)
+        self._pending_stream_ends.pop(playback_key, None)
+        self._discard_queued_stream_ends(playback_key)
         stream = self._opus_streams_by_key.pop(playback_key, None)
         if stream is not None:
             stream.close()
@@ -654,6 +851,10 @@ class RemotePlaybackOutbox:
         if self._closed:
             return
         self._closed = True
+        self.controls.close()
+        self._queue_space.set()
+        self._queued_audio_frames = 0
+        self._pending_stream_ends.clear()
         self._pending_frames.clear()
         self._pending_samples.clear()
         self._failed_keys.clear()
@@ -664,6 +865,7 @@ class RemotePlaybackOutbox:
         self._accepted_samples_by_key.clear()
         self._rates_by_key.clear()
         self._source_rates_by_key.clear()
+        self._pcm_buffers_by_key.clear()
         for stream in self._opus_streams_by_key.values():
             stream.close()
         self._opus_streams_by_key.clear()

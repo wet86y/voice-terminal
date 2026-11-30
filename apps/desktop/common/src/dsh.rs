@@ -187,7 +187,7 @@ impl InstallProgress {
         Ok(())
     }
 }
-fn node_candidates() -> Vec<PathBuf> {
+pub(crate) fn node_candidates() -> Vec<PathBuf> {
     let mut paths = vec![];
     for directory in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
         paths.push(directory.join(if cfg!(windows) { "node.exe" } else { "node" }));
@@ -254,7 +254,7 @@ pub fn node_installed() -> bool {
     node_candidates().iter().any(|path| path.is_file())
 }
 
-fn discover_candidates(
+pub(crate) fn discover_candidates(
     spec: &Value,
     require_npm: bool,
     candidates: Vec<PathBuf>,
@@ -383,17 +383,17 @@ pub fn inspect(program: &Path, root: &Path) -> Result<Value, String> {
 pub fn install(
     context: &LaunchContext,
     root: &Path,
-    cancel: &AtomicBool,
+    cancel: &std::sync::Arc<AtomicBool>,
     progress: &mut Progress,
 ) -> Result<(), String> {
     let program = context.installed_program();
     let spec = target(&program)?;
     check_plugin(&program, &spec)?;
-    let (node, npm) = discover(&spec, true)?;
+    let (node, npm, selected) = crate::node_environment::prepare(context, root, &spec, cancel, progress)?;
     check_cancel(cancel)?;
     let proof = root.with_extension("verified.json");
     if root.join("manifest.json").is_file()
-        && inspect(&program, root).is_ok_and(|metadata| current(&metadata, &spec))
+        && inspect(&program, root).is_ok_and(|metadata| current(&metadata, &spec) && metadata["node_environment"] == selected)
     {
         progress("检查上次中断后保留的完整候选组件", 0, 0);
         let reusable = crate::workspace::verify_cached_tree_with_progress(
@@ -438,7 +438,7 @@ pub fn install(
         .arg("install")
         .arg(&program)
         .arg(root)
-        .arg(npm.ok_or("npm 入口缺失")?)
+        .arg(npm)
         .arg(&context.install)
         .stdin(Stdio::null())
         .stdout(Stdio::from(file.try_clone().map_err(|e| e.to_string())?))
@@ -480,6 +480,10 @@ pub fn install(
         }
         std::thread::sleep(Duration::from_millis(80));
     }
+    let mut metadata = load(&root.join("runtime.json"))?;
+    metadata["node_environment"] = selected;
+    metadata["fields"]["node_environment"] = json!("配置时选择的系统或私有脚本环境，安装与运行使用同一选择");
+    atomic_json(&root.join("runtime.json"), &metadata)?;
     inspect(&program, root)?;
     check_cancel(cancel)?;
     progress("校验新 DSH（代理宿主）组件文件", 0, 0);
@@ -737,18 +741,27 @@ mod tests {
         assert!(check_plugin(&root, &spec).is_err());
         fs::remove_dir_all(root).unwrap();
     }
-    #[test]
-    #[ignore = "手动验收：仅在明确指定的独立测试工作区安装目标 DSH（代理宿主）"]
-    fn install_test_workspace() {
-        let root =
-            PathBuf::from(std::env::var_os("VOICE_DSH_TEST_ROOT").expect("需要独立测试工作区"));
+    fn manual_test_workspace(prefix: &str) -> PathBuf {
+        let root = PathBuf::from(
+            std::env::var_os("VOICE_DSH_TEST_ROOT").expect("需要独立测试工作区"),
+        );
         let root = crate::canonical_path(&root).unwrap();
-        assert!(root.starts_with(Path::new(r"D:\ExampleWorkspace\测试")));
+        let sandbox =
+            crate::canonical_path(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../测试"))
+                .unwrap();
+        assert!(root.starts_with(&sandbox));
         assert!(root
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("dsh-npm-"));
+            .starts_with(prefix));
+        root
+    }
+
+    #[test]
+    #[ignore = "手动验收：仅在明确指定的独立测试工作区安装目标 DSH（代理宿主）"]
+    fn install_test_workspace() {
+        let root = manual_test_workspace("dsh-npm-");
         let context = LaunchContext::portable(&root).unwrap();
         let result = crate::resources::download_resource(
             &context,
@@ -761,21 +774,11 @@ mod tests {
     #[test]
     #[ignore = "手动验收：在独立工作区取消 npm（包管理器）安装进程，确认现用组件不变"]
     fn cancel_test_workspace() {
-        let root =
-            PathBuf::from(std::env::var_os("VOICE_DSH_TEST_ROOT").expect("需要独立测试工作区"));
-        let root = crate::canonical_path(&root).unwrap();
-        assert!(
-            root.starts_with(Path::new(r"D:\ExampleWorkspace\测试"))
-                && root
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("dsh-npm-")
-        );
+        let root = manual_test_workspace("dsh-npm-");
         let context = LaunchContext::portable(&root).unwrap();
         let installed = file_hash(&root.join("runtimes/dsh/manifest.json")).unwrap();
         let candidate = root.join("tmp/npm-cancellation-test");
-        let cancel = AtomicBool::new(false);
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
         let result = install(&context, &candidate, &cancel, &mut |phase, _, _| {
             if phase.starts_with("正在通过 npm") {
                 cancel.store(true, Ordering::Release);
@@ -792,25 +795,14 @@ mod tests {
     #[test]
     #[ignore = "手动验收：独立工作区验证离线缓存取消重试、完整候选复用、损坏修复和启用缓存交接"]
     fn retry_interrupted_install_workspace() {
-        let root = crate::canonical_path(&PathBuf::from(
-            std::env::var_os("VOICE_DSH_TEST_ROOT").expect("需要独立测试工作区"),
-        ))
-        .unwrap();
-        assert!(
-            root.starts_with(Path::new(r"D:\ExampleWorkspace\测试"))
-                && root
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("dsh-npm-retry-")
-        );
+        let root = manual_test_workspace("dsh-npm-retry-");
         let context = LaunchContext::portable(&root).unwrap();
         let spec = target(&context.installed_program()).unwrap();
         let candidate = root
             .join("tmp/resource-downloads/dsh")
             .join(candidate_name(&spec).unwrap());
         let old_hash = file_hash(&root.join("runtimes/dsh/manifest.json")).unwrap();
-        let cancel = AtomicBool::new(false);
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
         let started = Instant::now();
         let result = install(&context, &candidate, &cancel, &mut |phase, _, _| {
             if phase.contains("归档缓存（已处理") {
@@ -827,7 +819,7 @@ mod tests {
             old_hash
         );
         let started = Instant::now();
-        let cancel = AtomicBool::new(false);
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
         let mut last_print = Instant::now();
         install(&context, &candidate, &cancel, &mut |phase, _, _| {
             if last_print.elapsed().as_secs() >= 2 {

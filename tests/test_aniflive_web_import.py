@@ -159,7 +159,8 @@ def test_preflight_checks_manifest_write_permission_before_download(tmp_path, mo
     assert not list(tmp_path.rglob('.aniflive-write-*'))
 
 
-def test_registration_receipt_permission_failure_is_reported_and_retryable(tmp_path, monkeypatch):
+@pytest.mark.parametrize('inventory_fails', [False, True])
+def test_registration_receipt_permission_failure_is_reported_and_retryable(tmp_path, monkeypatch, inventory_fails):
     from types import SimpleNamespace
     from voice_terminal.tts.aniflive_models import AnifLiveModelRegistry
     from voice_terminal.tts import aniflive_reference_registration
@@ -175,6 +176,15 @@ def test_registration_receipt_permission_failure_is_reported_and_retryable(tmp_p
     monkeypatch.setattr(AnifLiveModelRegistry, 'resolve', lambda *args, **kwargs: (tmp_path, 'revision', {}))
     result = {'ready': 1, 'pending': 0, 'voice_id': 'voice', 'revision': 1}
     monkeypatch.setattr(aniflive_reference_registration, 'register_reference_bundle', lambda *args: result)
+    inventories = []
+
+    def refresh_inventory():
+        inventories.append(True)
+        if inventory_fails:
+            raise OSError('可选展示盘点失败')
+        return []
+
+    monkeypatch.setattr(service.model_registry, 'models', refresh_inventory)
     write = importer._atomic_json
     def denied(path, value):
         if path == receipt:
@@ -185,11 +195,15 @@ def test_registration_receipt_permission_failure_is_reported_and_retryable(tmp_p
     assert failed['status'] == 'reference_failed'
     assert 'reference_registration' not in failed
     assert not receipt.exists()
+    assert inventories == []
     monkeypatch.setattr(importer, '_atomic_json', write)
     retried = service._merge_desktop_status(failed)
     assert retried['status'] == 'registering_references'
     assert retried['reference_registration'] == result
     assert receipt.is_file()
+    assert inventories == [True], 'Only the completed formal registration refreshes status'
+    assert service._merge_desktop_status(retried)['reference_registration'] == result
+    assert inventories == [True], 'Status reads must not repeat the inventory'
 
 
 @pytest.mark.parametrize('status,receipt_valid,successful', [

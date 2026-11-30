@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { nativeDeviceApi, type DeviceConfigStatus } from './native-device-api'
-import { ensureRemoteClientRuntime } from './remote-client-runtime'
+import { ensureRemoteClientRuntime, refreshRemoteConnection, remoteConnectionSnapshot, startRemoteClientRuntimeSupervisor } from './remote-client-runtime'
 import { deviceState, type DeviceState } from './device-state'
 
 const connectionGeneration = 4
@@ -100,6 +100,8 @@ describe('remote-client-runtime（远程客户端运行监督）', () => {
     await expect(ensureRemoteClientRuntime()).resolves.toEqual({ state: 'waiting', reason: 'pairing_required' })
     await expect(ensureRemoteClientRuntime()).resolves.toEqual({ state: 'waiting', reason: 'reconnect_suspended' })
     expect(connect).not.toHaveBeenCalled()
+    expect(remoteConnectionSnapshot.value?.local.device_config?.reconnect_suspended_reason).toBe('user_disconnected')
+    expect(remoteConnectionSnapshot.value?.management).toBeNull()
   })
 
   it('任务通道运行时也读取已认证管理状态，服务端暂停通知不会被绕过', async () => {
@@ -141,7 +143,7 @@ describe('remote-client-runtime（远程客户端运行监督）', () => {
     const tasks = vi.spyOn(nativeDeviceApi, 'remoteTaskChannel').mockResolvedValue({ state: 'stopped', fields: {} })
     const media = vi.spyOn(nativeDeviceApi, 'remoteMediaChannel')
 
-    await expect(ensureRemoteClientRuntime()).rejects.toThrow('服务端原生管理服务尚未就绪')
+    await expect(ensureRemoteClientRuntime()).rejects.toThrow('服务端管理回执的目标主机或连接代次无效')
     expect(tasks).not.toHaveBeenCalledWith('start')
     expect(media).not.toHaveBeenCalled()
   })
@@ -169,5 +171,55 @@ describe('remote-client-runtime（远程客户端运行监督）', () => {
     await expect(ensureRemoteClientRuntime()).resolves.toMatchObject({ state: 'ready', media: { state: 'running' } })
     expect(media.mock.calls.filter(([action]) => action === 'start')).toHaveLength(2)
     deviceState.value = null
+  })
+
+  it('监督查询与多个手动刷新共用一次管理、任务和媒体读取并发布同一快照', async () => {
+    mockReadyManager()
+    vi.spyOn(nativeDeviceApi, 'remoteTaskChannel').mockResolvedValue(runningTask('device-a'))
+    vi.spyOn(nativeDeviceApi, 'remoteMediaChannel').mockResolvedValue(runningMedia('device-a', 1))
+    vi.spyOn(nativeDeviceApi, 'remoteVoiceForwarder').mockResolvedValue({ state: 'running', url: 'ws://127.0.0.1:43127/token/ws', fields: {} })
+    let entered!: () => void
+    let release!: (value: Awaited<ReturnType<typeof nativeDeviceApi.remoteManagementRequest>>) => void
+    const reading = new Promise<void>(resolve => { entered = resolve })
+    const manager = { request_id: 'a'.repeat(32), target_host_id: 'server-a', session_generation: 4,
+      operation: 'management.status' as const, status: 200, body: { core_state: 'ready' }, fields: {} }
+    vi.mocked(nativeDeviceApi.remoteManagementRequest).mockImplementation(() => {
+      entered()
+      return new Promise(resolve => { release = resolve })
+    })
+    const startup = ensureRemoteClientRuntime()
+    await reading
+    const first = refreshRemoteConnection()
+    expect(refreshRemoteConnection()).toBe(first)
+    release(manager)
+    await startup
+    const sample = await first
+    expect(nativeDeviceApi.remoteManagementRequest).toHaveBeenCalledTimes(1)
+    expect(nativeDeviceApi.remoteTaskChannel).toHaveBeenCalledExactlyOnceWith('status')
+    expect(nativeDeviceApi.remoteMediaChannel).toHaveBeenCalledExactlyOnceWith('status')
+    expect(remoteConnectionSnapshot.value).toMatchObject({ management: sample.management, task: sample.task, media: sample.media })
+  })
+
+  it('监督停止后丢弃迟到管理结果，不启动旧任务、不覆盖新生命周期', async () => {
+    mockReadyManager()
+    const tasks = vi.spyOn(nativeDeviceApi, 'remoteTaskChannel')
+    let entered!: () => void
+    let release!: () => void
+    const reading = new Promise<void>(resolve => { entered = resolve })
+    const manager = await vi.mocked(nativeDeviceApi.remoteManagementRequest)('management.status', {})
+    vi.mocked(nativeDeviceApi.remoteManagementRequest).mockImplementation(async () => {
+      entered()
+      await new Promise<void>(resolve => { release = resolve })
+      return manager
+    })
+    const stop = startRemoteClientRuntimeSupervisor()
+    const startup = ensureRemoteClientRuntime()
+    const retired = expect(startup).rejects.toThrow('连接监督已切换')
+    await reading
+    stop()
+    release()
+    await retired
+    expect(tasks).not.toHaveBeenCalled()
+    expect(remoteConnectionSnapshot.value).toBeNull()
   })
 })

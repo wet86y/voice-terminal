@@ -50,6 +50,17 @@ async def _shadow_progress(runtime, text: str, event_id: str, *, source="agent",
     ))
 
 
+class ResearchPort:
+    def __init__(self):
+        from voice_terminal.session.reference_materials import ReferenceMaterials
+        self.reference_materials = ReferenceMaterials()
+        self.research_catalog = {"enabled": False, "cards": []}
+
+    async def start_reference_materials(self):
+        from voice_terminal.dsh.bridge import DshShadowAgentSession
+        DshShadowAgentSession.accept_research_catalog(self, await self.research("catalog"))
+
+
 class _BlockingProvider:
     transport = "responses"
     protocol_recovery_limit = 1
@@ -115,6 +126,62 @@ async def _finish_blocking_request(runtime, provider):
     await asyncio.wait_for(request, timeout=1)
     await runtime._finish_active_request(request)
     provider.release.clear()
+
+
+@pytest.mark.asyncio
+async def test_research_read_dispatches_once_after_result_on_next_ordinary_heartbeat():
+    from voice_terminal.agent.shadow_registry import VoiceShadowRegistry
+
+    class CapturingProvider(_BlockingProvider):
+        def stream_events(self, messages, *, json_mode=False):
+            self.messages = messages
+            return super().stream_events(messages, json_mode=json_mode)
+
+    ready, started = asyncio.Event(), asyncio.Event()
+
+    class Port(ResearchPort):
+        async def research(self, operation, **values):
+            if operation == "catalog":
+                return {"enabled": True, "cards": [{"id": "card", "title": "资料", "summary": "可复用摘要",
+                                                     "revision": 1, "has_body": True}]}
+            if operation == "operation":
+                started.set()
+                await ready.wait()
+                return {"id": "card", "body": "额外详细正文", "revision": 1}
+            return {}
+
+    provider = CapturingProvider()
+    runtime = _speaking_runtime(provider)
+    runtime.registry = VoiceShadowRegistry(available=True, research_port=Port())
+    runtime._ensure_runner = lambda: None  # 由本用例显式推进同一个正式心跳。
+    runtime.scheduler.start_heartbeat(0.0)
+    runtime.scheduler.arm(0.0, turn_id="turn-a")
+    try:
+        await runtime.registry.research_port.start_reference_materials()
+        await runtime._on_heartbeat(0.4)
+        assert provider.calls == 0, "摘要入槽不主动推理"
+        read = asyncio.create_task(runtime._read_research_card((runtime.episode_id, "read-request"), "turn-a",
+                                   {"id": "card", "revision": 1, "offset": 0, "limit": 2000}))
+        await started.wait()
+        await runtime._on_heartbeat(0.8)
+        assert provider.calls == 0, "正文未就绪不能提前消耗后续机会"
+        ready.set()
+        await read
+        assert provider.calls == 0, "读取完成只登记，仍由心跳派发"
+        await runtime._on_heartbeat(1.2)
+        await asyncio.sleep(0)
+        assert provider.calls == 1, "无需等待四秒检查点"
+        assert "额外详细正文" in json.dumps(provider.messages, ensure_ascii=False)
+        assert _request_snapshot(provider.messages)["reference_materials"]["items"][0]["summary"] == "可复用摘要"
+        await _finish_blocking_request(runtime, provider)
+        await runtime._on_heartbeat(1.6)
+        assert provider.calls == 1, "工具结果不重复唤醒"
+        assert runtime.registry.reference_materials.snapshot()["items"][0]["summary"] == "可复用摘要"
+        assert runtime.listening.snapshot() == {"remaining": 0, "pending": False}
+    finally:
+        ready.set()
+        provider.release.set()
+        await runtime.stop()
 
 
 def test_late_heartbeat_is_rebased_to_real_time_without_catch_up():
@@ -638,7 +705,7 @@ def test_kws_wake_system_check_is_immediate_and_does_not_create_user_input():
 
 
 def test_final_system_check_settlement_is_exactly_once_and_generation_guarded():
-    async def run_one(*, supersede: bool):
+    async def run_one(*, supersede: str | None):
         provider = _BlockingProvider()
         settled = []
         runtime = _speaking_runtime(provider)
@@ -649,14 +716,19 @@ def test_final_system_check_settlement_is_exactly_once_and_generation_guarded():
         assert candidate["prompt_kind"] == "final_silence"
         assert await runtime._start_dispatch({"SYSTEM_CHECK"}, candidate=candidate)
         await asyncio.sleep(0)
-        if supersede:
+        if supersede == "manual_resume":
+            runtime.close_input_scope()
+            runtime.prepare_manual_silence_window()
+            runtime.open_input_scope()
+        elif supersede == "user_input":
             runtime.scheduler.arm(30.1, turn_id="turn-new")
         await _finish_blocking_request(runtime, provider)
         await runtime._finish_active_request(None)
         return settled
 
-    assert len(asyncio.run(run_one(supersede=False))) == 1
-    assert asyncio.run(run_one(supersede=True)) == []
+    assert len(asyncio.run(run_one(supersede=None))) == 1
+    assert asyncio.run(run_one(supersede="user_input")) == []
+    assert asyncio.run(run_one(supersede="manual_resume")) == []
 
 
 def test_final_speak_settles_only_when_output_transaction_completes():
@@ -1225,6 +1297,7 @@ def test_thread_heartbeat_coalesces_while_event_loop_is_blocked():
         pulses = []
         clock = EpisodeHeartbeatClock(
             interval=0.01,
+            first_deadline=time.monotonic() + .01,
             episode_generation=7,
             loop=loop,
             callback=pulses.append,
@@ -1233,7 +1306,6 @@ def test_thread_heartbeat_coalesces_while_event_loop_is_blocked():
         try:
             # Intentionally block only this test loop.  The heartbeat thread
             # must continue advancing its absolute sequence meanwhile.
-            import time
             time.sleep(0.065)
             await asyncio.sleep(0.02)
         finally:
@@ -1248,8 +1320,21 @@ def test_thread_heartbeat_coalesces_while_event_loop_is_blocked():
     asyncio.run(scenario())
 
 
+def test_late_thread_start_keeps_the_existing_heartbeat_deadline(monkeypatch):
+    from voice_terminal.agent import runtime_events
+
+    waits = []
+    monkeypatch.setattr(runtime_events.time, "monotonic", lambda: 100.24)
+    clock = EpisodeHeartbeatClock(interval=.4, first_deadline=100.4,
+        episode_generation=1, loop=None, callback=None)
+    clock._stop = SimpleNamespace(wait=lambda remaining: waits.append(remaining) or True)
+    clock._run()
+    assert waits == pytest.approx([.16])
+
+
 @pytest.mark.parametrize("prompt_kind", ["secondary_mailbox", "final_silence"])
-def test_new_scheduler_generation_discards_late_system_check_speech(prompt_kind):
+@pytest.mark.parametrize("new_scope", ["user_input", "manual_resume"])
+def test_new_scheduler_generation_discards_late_system_check_speech(prompt_kind, new_scope):
     async def scenario():
         class Provider:
             transport = "responses"
@@ -1310,7 +1395,13 @@ def test_new_scheduler_generation_discards_late_system_check_speech(prompt_kind)
         assert await runtime._start_dispatch({"SYSTEM_CHECK"}, candidate=candidate)
         request = runtime.active_request
         await asyncio.wait_for(provider.started.wait(), timeout=1)
-        runtime.scheduler.arm(2.0, turn_id="turn-a")
+        if new_scope == "manual_resume":
+            runtime.close_input_scope()
+            assert runtime.prepare_manual_silence_window() is not None
+            runtime.open_input_scope()
+            assert runtime.active_request is request and not request.done()
+        else:
+            runtime.scheduler.arm(2.0, turn_id="turn-a")
         provider.release.set()
         assert await asyncio.wait_for(request, timeout=1) == "system_check_stale"
         await runtime._finish_active_request(request)
@@ -1592,3 +1683,204 @@ def test_arm_silence_window_leaves_a_user_ladder_alone():
         await runtime.stop()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old_ladder", ["armed", "deferred"])
+@pytest.mark.parametrize("start_result", [
+    "success", "health_failure", "health_cancelled", "capture_failure", "capture_cancelled",
+])
+async def test_manual_resume_retires_old_silence_before_asr_start_and_keeps_live_output(
+    old_ladder, start_result,
+):
+    from unittest.mock import patch
+    from voice_terminal.controller.episode_controller import EpisodeController
+    from voice_terminal.controller.realtime_controller import RealtimeController
+    from voice_terminal.controller.turn_controller import InputController
+    from voice_terminal.core.state import RuntimeState
+
+    runtime = _speaking_runtime(_BlockingProvider(), defer_silence_until_output=True)
+    runtime._ensure_runner = lambda: None  # Explicitly inspect the existing scheduler without a real timer.
+    runtime.scheduler = AgentDecisionScheduler(AgentOptions(final_silence_ms=180000))
+    runtime.scheduler.arm(time.monotonic() - 181, turn_id="old-user", anchor_source="user_silence")
+    runtime.scheduler.advance(time.monotonic())
+    assert runtime.scheduler.final_pending
+    if old_ladder == "deferred":
+        runtime.scheduler.defer(now=0)
+    old_generation = runtime.scheduler.generation
+    old_context = {
+        "owner_scope": "system_check", "system_check_id": "old-final",
+        "generation": old_generation,
+    }
+    original_output = runtime.output
+    original_output.active = True
+    old_request_release = asyncio.Event()
+    old_request = asyncio.create_task(old_request_release.wait())
+    runtime.active_request = old_request
+    runtime.close_input_scope()
+    assert runtime.active_request is old_request and not old_request.done()
+    assert runtime.output is original_output and original_output.active
+
+    controller = object.__new__(EpisodeController)
+    controller.state = RuntimeState()
+    controller.wake_always_on = True
+    controller.quiet_policy = None
+    controller.llm = SimpleNamespace()
+    controller.episode = runtime
+    controller.state.services.update(audio="READY", kws="READY", asr="READY", llm="READY", tts="READY")
+    controller.wake_enabled = True
+    controller.kws = SimpleNamespace(running=True, error=None)
+    controller.vad = SimpleNamespace(reset=lambda: None)
+    controller.audio_processor = None
+    controller._clear_remote_audio_processing = lambda: None
+    controller._listen_task = None
+    errors = []
+
+    async def state_event(state, *, listening):
+        controller.state.set_state(state, listening=listening)
+
+    async def error(code, _message, *, recoverable):
+        errors.append(code)
+
+    async def listen_loop():
+        await asyncio.Event().wait()
+
+    controller._state_event = state_event
+    controller._error = error
+    controller._listen_loop = listen_loop
+    health_entered, health_release = asyncio.Event(), asyncio.Event()
+    health_calls = 0
+
+    async def wait_at_start_boundary(stage):
+        if health_calls == 1 and (
+            (stage == "health" and not start_result.startswith("capture"))
+            or (stage == "capture" and start_result.startswith("capture"))
+        ):
+            health_entered.set()
+            await health_release.wait()
+            if start_result.endswith("failure"):
+                raise RuntimeError(f"{stage} startup failed")
+
+    class Asr:
+        connected = True
+
+        async def health(self):
+            nonlocal health_calls
+            health_calls += 1
+            await wait_at_start_boundary("health")
+
+    class Capture:
+        async def start(self):
+            await wait_at_start_boundary("capture")
+
+    controller.asr, controller.capture = Asr(), Capture()
+
+    start = None
+    try:
+        # Keep the real ASR health/capture failure paths; only skip unrelated
+        # analysis/sender setup in the RealtimeController mixins.
+        with patch.object(RealtimeController, "start_listening", InputController.start_listening):
+            start = asyncio.create_task(controller.start_listening())
+            await health_entered.wait()
+            # The old FINAL must already be obsolete while health/open is still awaiting.
+            assert runtime.scheduler.generation > old_generation
+            assert runtime.scheduler.is_deferred()
+            assert runtime.scheduler.forced_due(now=time.monotonic()) is None
+            assert runtime._system_check_stale_reason(old_context) == "scheduler_generation_changed"
+            assert runtime.active_request is old_request and not old_request.done()
+            assert runtime.output is original_output and original_output.active
+            if start_result.endswith("cancelled"):
+                start.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await start
+            else:
+                health_release.set()
+                await start
+            if start_result != "success":
+                assert controller.state.listening is False
+                assert runtime.scheduler.forced_due(now=time.monotonic()) is None
+                assert runtime._system_check_stale_reason(old_context) == "scheduler_generation_changed"
+                if start_result.endswith("failure"):
+                    assert errors == [
+                        "SESSION_START_FAILED" if start_result.startswith("capture") else "ASR_WORKER_NOT_READY",
+                    ]
+                # Audio service recovery remains the existing start prerequisite.
+                controller.state.set_service("audio", "READY")
+                await controller.start_listening()
+            assert controller.state.input_owner == "asr"
+            assert runtime.scheduler.armed and not runtime.scheduler.final_pending
+            assert runtime.scheduler.anchor_source == "manual_start"
+            assert runtime.scheduler.anchor_turn_id.startswith("manual-start-")
+            anchor, generation = runtime.scheduler.anchor_monotonic, runtime.scheduler.generation
+            assert time.monotonic() - anchor < 1
+            await controller.start_listening()
+            assert runtime.scheduler.anchor_monotonic == anchor, "Repeated start must not extend silence"
+            assert runtime.scheduler.generation == generation
+            assert runtime.active_request is old_request and not old_request.done()
+            assert runtime.output is original_output and original_output.active
+            runtime.scheduler.advance(anchor + 179.9)
+            assert not runtime.scheduler.final_pending
+            runtime.scheduler.advance(anchor + 180.1)
+            assert runtime.scheduler.final_pending
+            old_request_release.set()
+            assert await old_request is True
+            assert runtime.active_request is old_request and not old_request.cancelled()
+            assert runtime.output is original_output and original_output.active
+    finally:
+        if start is not None and not start.done():
+            start.cancel()
+            await asyncio.gather(start, return_exceptions=True)
+        runtime.active_request = None
+        old_request.cancel()
+        await asyncio.gather(old_request, return_exceptions=True)
+        if controller._listen_task is not None:
+            controller._listen_task.cancel()
+            await asyncio.gather(controller._listen_task, return_exceptions=True)
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_assembles_before_model_slot_and_never_calls_auxiliary_preparation():
+    provider = _BlockingProvider()
+    runtime = _speaking_runtime(provider)
+    runtime._ensure_runner = lambda: None
+    async def forbidden(*_args, **_kwargs):
+        pytest.fail("模型派发不能等待辅助准备")
+    runtime.registry.refresh_research = forbidden
+    runtime.output.prepare_speech_capabilities = forbidden
+    runtime.instruction_matcher = SimpleNamespace(snapshot=lambda *_: (), match=forbidden)
+    messages = runtime.messages
+    def capture(*args, **kwargs):
+        assert runtime.active_request is None
+        return messages(*args, **kwargs)
+    runtime.messages = capture
+    runtime.scheduler.start_heartbeat(0.0)
+    runtime.pending.add('USER_INPUT_FINALIZED')
+    await runtime._on_heartbeat(.4)
+    assert provider.calls == 1 and runtime.active_request is runtime._dispatch_task
+    assert runtime.active_request_count == runtime.max_request_concurrency == 1
+    await _finish_blocking_request(runtime, provider)
+    assert runtime.active_request is None and runtime._dispatch_task is None
+    await runtime.end("test_completed")
+
+
+@pytest.mark.asyncio
+async def test_deferred_normalization_still_owns_the_single_model_slot():
+    provider = _BlockingProvider()
+    runtime = _speaking_runtime(provider)
+    runtime._ensure_runner = lambda: None
+    saved = []
+    runtime.deferred_append = lambda *values: saved.append(values)
+    runtime._deferred_outputs.append(('unplayed', '尚未播放的原文'))
+    runtime.scheduler.start_heartbeat(0.0)
+    assert await runtime._start_dispatch({'DEFERRED_OUTPUT'})
+    assert provider.calls == 1 and runtime.active_request is runtime._dispatch_task
+    runtime.pending.add('USER_INPUT_FINALIZED')
+    await runtime._on_heartbeat(.4)
+    assert provider.calls == 1 and 'USER_INPUT_FINALIZED' in runtime.pending
+    await _finish_blocking_request(runtime, provider)
+    assert saved == [('unplayed', '尚未播放的原文', True)]
+    await runtime._on_heartbeat(.8)
+    assert provider.calls == 2 and runtime.max_request_concurrency == 1
+    await _finish_blocking_request(runtime, provider)
+    await runtime.end("test_completed")

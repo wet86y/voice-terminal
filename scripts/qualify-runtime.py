@@ -27,7 +27,7 @@ except ImportError:  # noqa: BLE001 - 输出仅报告依赖缺失，不输出异
     psutil = None
 
 
-TEST_ROOT = Path(r"D:\ExampleWorkspace\测试")  # TEST_ROOT（测试根目录）：禁止使用工作区外路径。
+TEST_ROOT = Path(__file__).resolve().parents[2] / "测试"  # TEST_ROOT（测试根目录）：禁止使用工作区外路径。
 DEFAULT_WORKSPACE = TEST_ROOT / "资源验收" / "工作区 中文和空格"
 ENDPOINT_PATHS = {
     "host": "", "web": "", "voice": "", "asr": "/asr",
@@ -1217,9 +1217,9 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Qualification runner（运行时验收器）：占用首选端口，启动分发版受管 Python，并校验端点表与重连。")
     parser.add_argument("--workspace", type=Path, default=DEFAULT_WORKSPACE,
-                        help="测试工作区（必定位于 D:\\ExampleWorkspace\\测试 的独立子目录；含 app/（程序）、runtimes/python（运行环境）、data/（数据））。")
+                        help="测试工作区（位于源码仓库同级测试目录的独立子目录；含 app/（程序）、runtimes/python（运行环境）、data/（数据））。")
     parser.add_argument("--offline-model-bundle", type=Path,
-                        help="可选离线模型资源包（只执行 import（导入），无下载路径；省略时复用已完整导入的 QA（质量验收）工作区）。文件须位于 D:\\ExampleWorkspace\\测试 内。")
+                        help="可选离线模型资源包（只执行 import（导入），无下载路径；省略时复用已完整导入的 QA（质量验收）工作区）。文件须位于源码仓库同级测试目录内。")
     parser.add_argument("--report", type=Path,
                         help="验收结果 JSON（结构化数据）路径，必须位于 --workspace（测试工作区）内。")
     parser.add_argument("--startup-timeout", type=int, default=2400,

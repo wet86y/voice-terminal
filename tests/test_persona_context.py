@@ -138,8 +138,6 @@ def test_persona_documents_are_static_and_projected_into_responses_in_order(tmp_
         assert "# 人格新版本" not in "\n".join(second_static)
         assert runtime._canonical_digest(second_static) == digest_before
 
-        if runtime._tokenizer_prewarm_task is not None:
-            await runtime._tokenizer_prewarm_task
 
     asyncio.run(scenario())
 
@@ -172,8 +170,6 @@ def test_new_episode_reads_changed_persona_documents(tmp_path):
             persona_config=PersonaConfig(directory=tmp_path),
         )
         await runtime.ensure_episode(turn_id="turn", text="你好")
-        if runtime._tokenizer_prewarm_task is not None:
-            await runtime._tokenizer_prewarm_task
         return runtime
 
     async def scenario():
@@ -184,5 +180,36 @@ def test_new_episode_reads_changed_persona_documents(tmp_path):
         (tmp_path / "personality.md").write_bytes("# 人格二\n".encode("utf-8"))
         second = await make_runtime(conversation)
         assert "# 人格二" in second.persona_documents.personality
+
+    asyncio.run(scenario())
+
+
+def test_input_preparation_freezes_static_context_without_starting_episode(tmp_path, monkeypatch):
+    _write_documents(tmp_path)
+
+    async def scenario():
+        async def emit(*_args):
+            pass
+
+        registry = SimpleNamespace(action_definitions=lambda: [], begin_turn=lambda _: None)
+        runtime = AgentEpisodeRuntime(None, registry, SimpleNamespace(status="IDLE"), emit,
+            conversation=ConversationRuntime(), ledger=SessionLedger(),
+            persona_config=PersonaConfig(directory=tmp_path))
+        await runtime.prepare_context()
+        schema = runtime._decision_schema()
+        assert "# 人格" in runtime.persona_documents.personality
+        assert runtime.episode_id is None and runtime._heartbeat_clock is None
+
+        def unexpected():
+            raise AssertionError("请求或重复激活不应重新读取人格文件")
+
+        monkeypatch.setattr(runtime.persona_loader, "load", unexpected)
+        await runtime.prepare_context()
+        await runtime.ensure_episode(turn_id="turn", text="你好")
+        try:
+            runtime.messages({"USER_INPUT_FINALIZED"})
+            assert runtime._decision_schema() is schema
+        finally:
+            await runtime._stop_heartbeat_clock()
 
     asyncio.run(scenario())

@@ -20,6 +20,7 @@ from voice_terminal.devices.media_protocol import (
 )
 from voice_terminal.devices.pcm_stream import PcmInputStream
 from voice_terminal.devices.registry import DeviceRegistry
+from voice_terminal.vad.barge_in import BargeInGate
 
 
 def _status(
@@ -123,6 +124,31 @@ def _wire_with_header(frame: MediaFrame, mutate) -> bytes:
     mutate(header)
     encoded = json.dumps(header, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
     return struct.pack("!I", len(encoded)) + encoded + message[4 + header_length:]
+
+
+def test_media_evidence_is_parsed_once_before_stream_and_voice_consumption(monkeypatch):
+    from voice_terminal.devices import media_protocol
+    import json
+    import struct
+
+    wire = encode_frame(_frame(status=_status(near_end_voice=True)))
+    header_size = struct.unpack_from("!I", wire)[0]
+    assert "fields" not in json.loads(wire[4:4 + header_size])["audio_processing"]
+    original = media_protocol.decode_processing_status
+    calls = []
+    def count(value):
+        calls.append(value)
+        return original(value)
+    monkeypatch.setattr(media_protocol, "decode_processing_status", count)
+    decoded = decode_frame(wire)
+    _, _, stream = _input_stream()
+    audio = stream.accept(decoded)
+    controller, processor = _processing_controller()
+    result = controller._process_audio(audio.pcm, audio_processing=audio.audio_processing,
+                                      processing_identity=audio.processing_identity)
+    assert result == audio.pcm and processor.calls == 0
+    assert controller._near_voice_activity() is True
+    assert len(calls) == 1
 
 
 def test_media_v2_requires_complete_health_and_near_voice_metadata() -> None:
@@ -239,8 +265,93 @@ def test_remote_pcm_bypasses_host_processor_and_uses_frame_barge_in_evidence() -
     assert controller._near_voice_activity() is False
 
 
+def test_episode_remote_intermittent_voice_confirms_only_after_valid_accumulation() -> None:
+    async def scenario():
+        base, processor = _processing_controller()
+        controller = object.__new__(EpisodeController)
+        controller.__dict__.update(base.__dict__)
+        controller.state.listening = True
+        calls, logs = [], []
+
+        async def speech_activity(active, **values):
+            calls.append((active, values))
+
+        async def log(kind, **values):
+            logs.append((kind, values))
+
+        controller.episode = SimpleNamespace(closed=False, speech_activity=speech_activity, log=log)
+        handle = SimpleNamespace(identity="identity", turn_id="turn", speech_id="speech",
+            workspace=SimpleNamespace(playback_started=True, playback_key="speech", generation=1))
+        controller.output = SimpleNamespace(active=True, handle=handle)
+        controller.player.progress = lambda _key: {"output_estimated_ms": 1000}
+        controller._playback_progress = lambda _handle: {"remaining_ms": 2000, "played_ms": 1000}
+        controller.barge_in_gate = BargeInGate()
+        controller.owner_only_barge_in = False
+        controller._barge_trace_state = None
+        activity = SimpleNamespace(is_speech=True, speech_started=False, speech_ended=False)
+        for index, (now, voice) in enumerate(((0., True), (.2, True), (.3, False),
+                                             (1., False), (1.1, True), (1.41, True))):
+            frame = AudioFrame(bytes(640), index * 320, now, audio_processing=_status(near_end_voice=voice),
+                processing_identity=("device-a", 1, 1, 4, "stream-a"))
+            controller._process_audio(frame.pcm, audio_processing=frame.audio_processing,
+                processing_identity=frame.processing_identity)
+            result = await controller._observe_activity(activity, frame)
+            if index < 5:
+                assert result is None and not calls
+        assert result is activity
+        assert calls == [(True, {"interrupt_reason": "user_interrupted"})]
+        assert [kind for kind, _values in logs].count("BARGE_IN_CONFIRMED") == 1
+        assert "BARGE_IN_CANDIDATE_CLEARED" not in [kind for kind, _values in logs]
+        assert processor.calls == 0
+
+    asyncio.run(scenario())
+
+
+def test_delayed_remote_vad_onset_uses_same_frame_evidence_and_sample_origin() -> None:
+    async def scenario():
+        base, processor = _processing_controller()
+        controller = object.__new__(EpisodeController)
+        controller.__dict__.update(base.__dict__)
+        controller.state.listening = True
+        calls = []
+
+        async def speech_activity(active, **values):
+            calls.append((active, values))
+
+        async def log(_kind, **_values):
+            pass
+
+        controller.episode = SimpleNamespace(closed=False, speech_activity=speech_activity, log=log)
+        handle = SimpleNamespace(identity="identity", turn_id="turn", speech_id="speech",
+            workspace=SimpleNamespace(playback_started=True, playback_key="speech", generation=1))
+        controller.output = SimpleNamespace(active=True, handle=handle)
+        controller.player.progress = lambda _key: {"output_estimated_ms": 1000}
+        controller._playback_progress = lambda _handle: {"remaining_ms": 2000, "played_ms": 1000}
+        controller.barge_in_gate = BargeInGate()
+        controller.owner_only_barge_in = False
+        controller._barge_trace_state = None
+        controller._vad_origin = 16000
+        for index in range(32):
+            frame = AudioFrame(bytes(640), 16000 + index * 320, (index + 1) * .02,
+                audio_processing=_status(near_end_voice=True),
+                processing_identity=("device-a", 1, 1, 4, "stream-a"))
+            controller._process_audio(frame.pcm, audio_processing=frame.audio_processing,
+                processing_identity=frame.processing_identity)
+            activity = SimpleNamespace(is_speech=index == 31, speech_started=index == 31,
+                speech_ended=False, speech_start_sample=0 if index == 31 else None)
+            result = await controller._observe_activity(activity, frame)
+            if index < 31:
+                assert result is None and not calls
+        assert result is activity
+        assert calls == [(True, {"interrupt_reason": "user_interrupted"})]
+        assert processor.calls == 0
+
+    asyncio.run(scenario())
+
+
 def test_realtime_handle_frame_does_not_dispatch_remote_pcm_to_host_processor() -> None:
     controller = object.__new__(RealtimeController)
+    controller.barge_in_gate = BargeInGate()
     processor = _CountingProcessor()
     controller.audio_processor = processor
     controller.state = SimpleNamespace(listening=True, input_owner="asr", current={})

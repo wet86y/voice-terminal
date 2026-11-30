@@ -135,16 +135,16 @@ def test_actual_model_requires_cuda_nodes_even_if_session_advertises_gpu(monkeyp
             self.profile = Path(sess_options.profile_file_prefix + '.json')
         def disable_fallback(self): pass
         def get_providers(self): return ['CUDAExecutionProvider', 'CPUExecutionProvider']
-        def get_inputs(self): return [SimpleNamespace(name='feats', type='tensor(float)', shape=['B', 'T', 80])]
+        def get_inputs(self): return [SimpleNamespace(name='feats', type='tensor(float)', shape=['B', 80, 'T'])]
         def run(self, _, inputs):
-            assert inputs['feats'].shape == (1, 160, 80)
-            return [np.ones((1, 256), dtype=np.float32)]
+            assert inputs['feats'].shape == (1, 80, 800)
+            return [np.ones((1, 1), dtype=np.float32)]
         def end_profiling(self):
             self.profile.write_text(json.dumps([{'args': {'provider': provider, 'op_name': 'Conv'}}]), encoding='utf-8')
             return str(self.profile)
     backend = SimpleNamespace(preload_dlls=Mock(), SessionOptions=SimpleNamespace, InferenceSession=Session)
     monkeypatch.setitem(__import__('sys').modules, 'onnxruntime', backend)
-    assert compute.onnx_model_cuda_probe('wespeaker', tmp_path / 'model.onnx')['ready'] is (provider == 'CUDAExecutionProvider')
+    assert compute.onnx_model_cuda_probe('smart_turn', tmp_path / 'model.onnx')['ready'] is (provider == 'CUDAExecutionProvider')
     backend.preload_dlls.assert_called_once()
 
 

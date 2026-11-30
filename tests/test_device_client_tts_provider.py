@@ -144,6 +144,26 @@ def test_client_local_credentials_cannot_replace_missing_service_credential() ->
         adaptive.bind_speech_client()
 
 
+def test_bound_client_can_create_more_than_one_session_without_consuming_its_server_credential():
+    lease = _lease()
+    outbox = RemoteClientTtsOutbox(lease=lease, core_session_id="core-a", stream_id="media-a")
+    runtime = SimpleNamespace(active_remote_client_tts_outbox=lambda: (lease, outbox),
+        _api_key=lambda _env: "service-secret-for-test")
+    config = SimpleNamespace(online_sample_rate=32_000, sample_rate=32_000, model="speech-2.8-hd",
+        voice_id="voice-a", default_emotion="calm", api_key_env="MINIMAX_API_KEY",
+        sentence_prefetch_ms=2600, sentence_tick_ms=25, sentence_min_effective_chars=13,
+        first_clause_timeout_ms=600)
+    client = ClientAwareMiniMaxTtsClient(runtime=runtime, fallback=None, config=config).bind_speech_client()
+    assert client.scheduling == client.effective_scheduling == "sentence_window"
+    assert (client.sentence_prefetch_ms, client.sentence_tick_ms,
+            client.sentence_min_effective_chars, client.first_clause_timeout_ms) == (2600, 25, 13, 600)
+    first = client.session(playback_key="speech-a:1")
+    second = client.session(playback_key="speech-b:1", fresh=True)
+    assert first._credential == second._credential == "service-secret-for-test"
+    assert first.lease == second.lease == lease
+    assert first.outbox is second.outbox is outbox
+
+
 def test_router_keeps_local_backend_when_no_remote_client_tts_lease_is_active() -> None:
     host = _HostTts()
     adaptive = ClientAwareMiniMaxTtsClient(

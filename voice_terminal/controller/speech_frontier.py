@@ -64,7 +64,7 @@ class SpeechFrontierMixin:
         # never *resumed*: it may only serve as a repeat baseline, never as a
         # continuation target that could suppress new content.
         interrupted = (delivery is not None
-                       and delivery.get("status") == "partial"
+                       and delivery.get("status") in {"partial", "unknown"}
                        and delivery.get("termination") in {"interrupted", "replaced"})
         if text and isinstance(turn_id, str) and turn_id:
             value["delivered_text"] = text
@@ -84,11 +84,12 @@ class SpeechFrontierMixin:
         if not item:
             return None
         heard = str(item.get("heard_text") or "")
-        if not heard:
+        if not heard and item.get("status") != "unknown":
             return None
-        return {"heard_text": heard,
-                "status": item.get("status"),
-                "termination": item.get("termination")}
+        fact = {"heard_text": heard, "status": item.get("status"), "termination": item.get("termination")}
+        if item.get("status") == "unknown":
+            fact["uncertain_text"] = str(item.get("uncertain_text") or "")
+        return fact
 
     def _accumulated_text(self, h):
         """Return ``(text, locked_chars)`` for the model-visible transaction.

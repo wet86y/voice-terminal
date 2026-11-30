@@ -10,7 +10,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from voice_terminal.config import AppConfig, PersonaConfig
 from voice_terminal.devices.capture_router import SelectableCapturePort
-from voice_terminal.devices.media_protocol import MediaFrame, encode_frame
+from voice_terminal.devices.media_protocol import PROTOCOL_VERSION, MediaFrame, encode_frame
 from voice_terminal.devices.trust import device_request_proof_message
 from voice_terminal.server.product import ProductSettingsStore
 from voice_terminal.server.websocket import SessionRuntime, create_app
@@ -47,7 +47,7 @@ def test_authenticated_media_survives_ten_minutes_and_ten_input_restarts(tmp_pat
         connection = await runtime.open_remote_device_session(device_id, ["audio_stream"])
         lease = await runtime.prepare_interaction_switch(device_id, runtime.device_registry.generation)
         app = create_app(runtime, product_settings=settings)
-        handshake = {"protocol_version": 4, "stream_id": "media-continuity",
+        handshake = {"protocol_version": PROTOCOL_VERSION, "stream_id": "media-continuity",
                      "connection_generation": connection.connection_generation,
                      "executor_generation": connection.executor_generation,
                      "interaction_generation": lease.interaction_generation}
@@ -73,7 +73,7 @@ def test_authenticated_media_survives_ten_minutes_and_ten_input_restarts(tmp_pat
 
         async def ping(sequence):
             await incoming.put({"type": "websocket.receive", "text": json.dumps({
-                "type": "media.ping", "protocol_version": 4, "sequence": sequence})})
+                "type": "media.ping", "protocol_version": PROTOCOL_VERSION, "sequence": sequence})})
             assert await asyncio.wait_for(pong.get(), 2) == sequence
 
         async def drive():
@@ -108,7 +108,7 @@ def test_authenticated_media_survives_ten_minutes_and_ten_input_restarts(tmp_pat
                 measurements.append(clock[0])
                 device_time = int((clock[0] - 90) * 1_000_000)
                 await incoming.put({"type": "websocket.receive", "text": json.dumps({
-                    "type": "clock.sync.response", "protocol_version": 4, "sync_id": body["sync_id"],
+                    "type": "clock.sync.response", "protocol_version": PROTOCOL_VERSION, "sync_id": body["sync_id"],
                     "device_receive_us": device_time, "device_send_us": device_time})})
             elif body["type"] == "media.ready":
                 assert len(measurements) == 1

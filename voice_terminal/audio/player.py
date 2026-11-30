@@ -10,6 +10,7 @@ from typing import Any, Callable
 from uuid import uuid4
 
 from .devices import resolve_device
+from .reference import CallbackClock
 from .replacement import ReplacementTransition
 from ..devices.contracts import PlaybackOutcomeUnknown, PlaybackReplacementResult, PlaybackReplacementTicket
 
@@ -69,6 +70,7 @@ class PcmPlayer:
         on_playback_started: Callable[[str], None] | None = None,
         device_latency_ms: int = 0,
         on_audio_rendered: Callable[[bytes], None] | None = None,
+        on_render_reference: Callable[[bytes, float], None] | None = None,
         on_audio_frame: Callable[[bytes], None] | None = None,  # on_audio_frame（实际输出采样），独立于回声消除。
         playback_permission: Callable[[], bool] | None = None,
         on_policy_blocked: Callable[[str], None] | None = None,
@@ -78,12 +80,15 @@ class PcmPlayer:
         self.output_device = output_device
         self.on_playback_started = on_playback_started
         self.on_audio_rendered = on_audio_rendered
+        self.on_render_reference = on_render_reference
+        self._dac_clock = CallbackClock()
         self.on_audio_frame = on_audio_frame
         self.playback_permission = playback_permission  # playback_permission（播放器出口策略）。
         self.on_policy_blocked = on_policy_blocked  # on_policy_blocked（被策略阻止时通知事务所有者）。
         self._policy_blocked_key: str | None = None
         self._user_initiated_key: str | None = None  # user_initiated_key（用户主动播放键）：仅豁免对应的单次试听/样音播放。
         self.device_latency_ms = max(0, int(device_latency_ms))
+        self._dac_latency = self.device_latency_ms / 1000
         # The callback can consume only part of a TTS chunk.  A queue.Queue
         # cannot put that remainder at the front, so using it directly would
         # reorder audio as ``chunk-1 prefix, chunk-2, chunk-1 remainder``.
@@ -126,9 +131,11 @@ class PcmPlayer:
         self._remote_buffered_reader: Callable[[str], int] | None = None  # _remote_buffered_reader（远端未接纳与设备缓冲时长）。
         self._remote_output_waiter: Callable[[str, float], Any] | None = None  # _remote_output_waiter（等待实际设备输出结算）。
         self._remote_finish_stream: Callable[[str], Any] | None = None  # _remote_finish_stream（标记远端流结束）。
+        self._remote_abort_stream: Callable[[str], Any] | None = None  # _remote_abort_stream（撤销源并丢弃尾部，不等待设备停播）。
         self._remote_transactions: Callable[[str], Any] | None = None  # _remote_transactions（按固定设备取得播放事务接口）。
         self._remote_ticket_transactions: dict[str, Any] = {}  # _remote_ticket_transactions（替换票据固定的远端接口）。
         self._remote_active_key: str | None = None  # _remote_active_key（最近一次走远端输出的播放键）。
+        self._control_requests: dict[tuple, asyncio.Task] = {}
         self._remote_started_keys: set[str] = set()  # _remote_started_keys（已通知控制器的远端起播键）。
         self._underrun_callbacks = 0  # underrun_callbacks（已起播后的欠载回调数）。
         self._underrun_ms = 0.0  # underrun_ms（已起播后因欠载静音的总毫秒）。
@@ -177,6 +184,7 @@ class PcmPlayer:
         is_bound: Callable[[str], bool], progress: Callable[[str], dict[str, Any] | None],
         buffered_ms: Callable[[str], int], wait_until_complete: Callable[[str, float], Any],
         finish_stream: Callable[[str], Any], transactions: Callable[[str], Any],
+        abort_stream: Callable[[str], Any] | None = None,
     ) -> None:
         """configure_remote_output（安装远端输出路由）：路由按播放键固定，不改变本机实现。"""
         self._remote_enqueue_audio = enqueue
@@ -185,6 +193,7 @@ class PcmPlayer:
         self._remote_buffered_reader = buffered_ms
         self._remote_output_waiter = wait_until_complete
         self._remote_finish_stream = finish_stream
+        self._remote_abort_stream = abort_stream
         self._remote_transactions = transactions
 
     async def enqueue_async(self, turn_id: str, pcm: bytes) -> None:
@@ -203,8 +212,12 @@ class PcmPlayer:
         if route is not None:
             handled = await route(turn_id, self.sample_rate, bytes(pcm))
             if handled:
-                self._remote_active_key = turn_id
                 with self._queue_lock:
+                    # The fixed device may have stopped or a successor may
+                    # have been authorized while the route awaited credit.
+                    if self._gated and turn_id != self._allowed_key:
+                        return
+                    self._remote_active_key = turn_id
                     if self._active_turn != turn_id:
                         self._clear_unlocked()
                         self._active_turn = turn_id
@@ -220,6 +233,12 @@ class PcmPlayer:
             await self._remote_finish_stream(key)
             return
         self.finish_stream(key)
+
+    async def abort_stream_async(self, key: str) -> None:
+        """abort_stream_async（终止音频源）：丢弃远端待发片段，停播证据由输出事务独立结算。"""
+        if (self._remote_is_bound is not None and self._remote_is_bound(key)
+                and self._remote_abort_stream is not None):
+            await self._remote_abort_stream(key)
 
     def notify_remote_playback_started(self, key: str) -> None:
         """notify_remote_playback_started（发布远端起播边界）：仅凭设备输出快照触发一次。"""
@@ -251,6 +270,12 @@ class PcmPlayer:
     def prepare_replacement(self, key: str | None, *, max_ms: int = 600):
         """prepare_replacement（同步撤销）：仅保留有限收尾，拒收旧键迟到采样。"""
         with self._queue_lock:
+            if key is not None and any(
+                owner is not None and owner != key
+                for owner in (self._active_turn, self._allowed_key)
+            ):
+                raise PlaybackOutcomeUnknown("原播放键已不是当前输出所有者，不能替换后继音频。",
+                                             operation="prepare_replacement")
             snapshot = (self._snapshot_unlocked() if self._active_turn == key
                         else self._empty_snapshot_unlocked(key))
             transition = self._replacement
@@ -304,7 +329,10 @@ class PcmPlayer:
                 if not transition.done and now >= transition.expires_at:
                     transition.finish("deadline" if now >= transition.deadline else "envelope_complete", now)
                 if transition.done:
-                    return transition.snapshot(device_latency_ms=self.device_latency_ms, now=now)
+                    snapshot = transition.snapshot(device_latency_ms=self.device_latency_ms, now=now)
+                    drain_at = (transition.last_rendered_at or transition.started_at) + self.device_latency_ms / 1000
+                    if now >= drain_at and snapshot.output_estimated_ms >= snapshot.played_ms:
+                        return snapshot
             await asyncio.sleep(.01)
 
     def hold(self, key: str) -> bool:
@@ -392,12 +420,18 @@ class PcmPlayer:
         """Release a held playback generation without resetting its queue."""
         if not key:
             return False
-        if self._remote_is_bound is not None and self._remote_is_bound(key):
-            return False
+        # A local pre-playback hold may precede the fixed remote binding.
+        # Releasing that reservation does not resume a remote physical stream.
         with self._queue_lock:
             if self._held_key == key:
                 self._held_key = None
-            elif self._paused_key == key:
+                self._gated = True
+                self._allowed_key = key
+                return True
+        if self._remote_is_bound is not None and self._remote_is_bound(key):
+            return False
+        with self._queue_lock:
+            if self._paused_key == key:
                 self._paused_key = None
             else:
                 return False
@@ -442,7 +476,10 @@ class PcmPlayer:
             if key is not None and transition is not None and key == transition.old_key:
                 transition.finish("stopped", time.monotonic())
                 return transition.snapshot(device_latency_ms=self.device_latency_ms)
-            if key is not None and self._active_turn not in (None, key):
+            if key is not None and any(
+                owner is not None and owner != key
+                for owner in (self._active_turn, self._allowed_key)
+            ):
                 if self._held_key == key:
                     self._held_key = None
                 snapshot = self._empty_snapshot_unlocked(key)
@@ -458,6 +495,76 @@ class PcmPlayer:
             self._last_stop_snapshot = snapshot
             return snapshot
 
+    def request_stop_and_snapshot(self, key: str, *, fade_ms: int = 0) -> asyncio.Task:
+        """Revoke a captured owner now; observe its actual terminal separately."""
+        identity = ("stop", key, fade_ms)
+        previous = self._control_requests.get(identity)
+        if previous is not None:
+            return previous
+        loop = asyncio.get_running_loop()
+        if self._remote_is_bound is not None and self._remote_is_bound(key):
+            transactions = self._remote_transactions(key) if self._remote_transactions else None
+            if transactions is None:
+                async def unknown():
+                    raise PlaybackOutcomeUnknown("原媒体连接不可用，停止结果未知。", operation="stop")
+                task = loop.create_task(unknown())
+            else:
+                task = transactions.request_stop_and_snapshot(key, fade_ms=fade_ms)
+            def retire(completed):
+                if not completed.cancelled() and completed.exception() is None:
+                    self._retire_remote_playback_owner(key)
+            task.add_done_callback(retire)
+        elif fade_ms and self.has_started(key):
+            transition, _ = self.prepare_replacement(key, max_ms=fade_ms)
+            task = loop.create_task(self.wait_replacement(transition), name=f"local-stop-{key[:24]}")
+        else:
+            snapshot = self.stop_and_snapshot(key)
+            async def stopped():
+                return snapshot
+            task = loop.create_task(stopped(), name=f"local-stop-{key[:24]}")
+        self._remember_control_request(identity, task)
+        return task
+
+    def request_replacement(self, old_key: str, new_key: str, *, max_ms: int = 600) -> asyncio.Task:
+        """Bind the successor locally or enqueue one media command, without I/O."""
+        identity = ("replace", old_key, new_key)
+        previous = self._control_requests.get(identity)
+        if previous is not None:
+            return previous
+        loop = asyncio.get_running_loop()
+        if self._remote_is_bound is not None and self._remote_is_bound(old_key):
+            transactions = self._remote_transactions(old_key) if self._remote_transactions else None
+            if transactions is None:
+                async def unknown():
+                    raise PlaybackOutcomeUnknown("原媒体连接不可用，替换结果未知。", operation="replace")
+                task = loop.create_task(unknown())
+            else:
+                task = transactions.request_replacement(old_key, new_key, max_ms=max_ms)
+            def retire(completed):
+                if not completed.cancelled() and completed.exception() is None:
+                    self._retire_remote_playback_owner(old_key)
+            task.add_done_callback(retire)
+        else:
+            transition, snapshot = self.prepare_replacement(old_key, max_ms=max_ms)
+            ticket = PlaybackReplacementTicket(uuid4().hex, transition.old_key, snapshot,
+                                               round(transition.started_at * 1_000_000))
+            self.bind_replacement(transition, new_key)
+            async def finish():
+                final = await self.wait_replacement(transition)
+                return self._replacement_result(ticket, transition, final)
+            task = loop.create_task(finish(), name=f"local-replace-{old_key[:24]}")
+        self._remember_control_request(identity, task)
+        return task
+
+    def _remember_control_request(self, identity, task):
+        self._control_requests[identity] = task
+        # Match the existing bounded recent-result cache, retaining live owners.
+        for key, pending in tuple(self._control_requests.items()):
+            if len(self._control_requests) <= 64:
+                break
+            if pending.done():
+                self._control_requests.pop(key, None)
+
     async def stop_and_snapshot_confirmed(self, key: str | None = None) -> PlaybackSnapshot:
         """stop_and_snapshot_confirmed（等待设备停止回执）：本机即时执行，远端实现等待原设备回执。"""
         with self._queue_lock:
@@ -469,12 +576,7 @@ class PcmPlayer:
                 raise PlaybackOutcomeUnknown("固定远端设备没有可用的播放事务通道。",
                                              operation="stop_and_snapshot")
             snapshot = await transactions.stop_and_snapshot_confirmed(remote_key)
-            with self._queue_lock:
-                if self._remote_active_key == remote_key:
-                    self._remote_active_key = None
-                if self._active_turn == remote_key:
-                    self._gated = True
-                    self._allowed_key = None
+            self._retire_remote_playback_owner(remote_key)
             return snapshot
         return self.stop_and_snapshot(key)
 
@@ -521,10 +623,15 @@ class PcmPlayer:
     @staticmethod
     def _replacement_result(ticket, transition, snapshot) -> PlaybackReplacementResult:
         """Create a wire-safe receipt using only the source device clock."""
+        events = {key: round(value * 1_000_000) for key, value in transition.events.items()}
+        envelope_finished = events.get("old_audio_silenced")
+        if envelope_finished is not None:
+            events["old_audio_envelope_complete"] = envelope_finished
+        events["old_audio_silenced"] = snapshot.device_time_us
         return PlaybackReplacementResult(
             ticket.replacement_id, snapshot, transition.reason,
-            round(transition.started_at * 1_000_000), round((transition.finished_at or time.monotonic()) * 1_000_000),
-            {key: round(value * 1_000_000) for key, value in transition.events.items()},
+            round(transition.started_at * 1_000_000), snapshot.device_time_us,
+            events,
             transition.attenuated_range_ms,
         )
 
@@ -544,7 +651,9 @@ class PcmPlayer:
         transactions = self._remote_ticket_transactions.get(ticket.replacement_id)
         if transactions is not None:
             try:
-                return await transactions.abort_replacement_transaction(ticket, reason)
+                result = await transactions.abort_replacement_transaction(ticket, reason)
+                self._retire_remote_playback_owner(ticket.old_key)
+                return result
             finally:
                 self._remote_ticket_transactions.pop(ticket.replacement_id, None)
         with self._queue_lock:
@@ -563,12 +672,33 @@ class PcmPlayer:
             self._replacement_tickets.pop(ticket.replacement_id, None)
         return result
 
+    def _retire_remote_playback_owner(self, key: str | None) -> None:
+        """Retire a confirmed owner while keeping its fixed binding and history."""
+        with self._queue_lock:
+            if self._remote_active_key == key:
+                self._remote_active_key = None
+            if self._active_turn == key:
+                self._active_turn = None
+                if self._allowed_key is None:
+                    self._gated = True
+            if self._allowed_key == key:
+                self._gated = True
+                self._allowed_key = None
+            if self._held_key == key:
+                self._held_key = None
+            if self._paused_key == key:
+                self._paused_key = None
+            if self._user_initiated_key == key:
+                self._user_initiated_key = None
+
     async def wait_replacement_transaction(self, ticket: PlaybackReplacementTicket) -> PlaybackReplacementResult:
         """wait_replacement_transaction（等待替换结算）：回执始终关联原事务编号。"""
         transactions = self._remote_ticket_transactions.get(ticket.replacement_id)
         if transactions is not None:
             try:
-                return await transactions.wait_replacement_transaction(ticket)
+                result = await transactions.wait_replacement_transaction(ticket)
+                self._retire_remote_playback_owner(ticket.old_key)
+                return result
             finally:
                 self._remote_ticket_transactions.pop(ticket.replacement_id, None)
         with self._queue_lock:
@@ -765,6 +895,12 @@ class PcmPlayer:
         return self._stream is not None
 
     def _callback(self, outdata: Any, frames: int, _time: Any, _status: Any) -> None:
+        reference_callback = self.on_render_reference
+        if reference_callback:
+            dac_at = self._dac_clock.start_of_block(
+                _time, "outputBufferDacTime", time.perf_counter(), frames / self.sample_rate,
+                self._dac_latency, bool(_status),
+            )
         target = memoryview(outdata).cast("B")
         target[:] = b"\x00" * len(target)
         remaining = len(target)
@@ -873,14 +1009,18 @@ class PcmPlayer:
         if self.on_audio_frame:
             self.on_audio_frame(bytes(target))
 
-        if self.on_audio_rendered and len(target) > 0:
+        if (reference_callback or self.on_audio_rendered) and len(target) > 0:
             # The callback receives the complete buffer submitted to the
             # device, including zero-filled underrun samples.  AEC needs
             # those real silence positions to keep its reverse stream aligned
             # with the microphone clock; feeding only non-zero PCM would
             # compress time whenever the player underruns.
             try:
-                self.on_audio_rendered(bytes(target))
+                rendered = bytes(target)
+                if reference_callback:
+                    reference_callback(rendered, dac_at)
+                if self.on_audio_rendered:
+                    self.on_audio_rendered(rendered)
             except Exception:
                 logger.exception("audio.player_render_reference_failed")
         if playback_turn and self.on_playback_started:
@@ -904,6 +1044,7 @@ class PcmPlayer:
 
             device = resolve_device(self.output_device, input_device=False)
             self._resolved_device = device
+            self._dac_clock = CallbackClock()
             self._stream = sd.RawOutputStream(
                 samplerate=self.sample_rate,
                 channels=self.channels,
@@ -912,6 +1053,9 @@ class PcmPlayer:
                 callback=self._callback,
                 blocksize=max(1, self.sample_rate // 50),
             )
+            latency = getattr(self._stream, "latency", None)
+            if isinstance(latency, (int, float)) and latency >= 0:
+                self._dac_latency = latency
             self._stream.start()
             logger.info(
                 "audio.player_started device=%s resolved_device=%s sample_rate=%d channels=%d",

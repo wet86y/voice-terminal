@@ -13,10 +13,8 @@ import pytest
 from voice_terminal.audio.player import PcmPlayer
 from voice_terminal.audio.processing import AudioPreprocessor
 from voice_terminal.config import AppConfig
-from voice_terminal.providers.audio_cpp_tts import AudioCppDegenerateError, AudioCppTtsServer
 from voice_terminal.server.websocket import SessionRuntime
 from voice_terminal.tts.voices import VoiceLibrary
-from tests.test_audio_cpp_tts import _audio_event, _event, _fake_client, _response
 from tests.test_tts_voices import _wav_bytes
 from tests.test_sentence_scheduling import _sentence_output_harness
 
@@ -100,74 +98,8 @@ def test_local_model_sync_keeps_player_and_reverse_clock_at_aniflive_rate(previo
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("response_key", ["audio", "named_audio_outputs"])
-def test_reference_preview_uses_prompt_audio_task_and_native_pcm(tmp_path, response_key):
-    async def scenario():
-        reference = tmp_path / "reference.wav"
-        reference.write_bytes(_wav_bytes(sample_rate=16000, channels=1))
-        wav = _wav_bytes(seconds=1, sample_rate=48000, channels=1)
-        encoded = base64.b64encode(wav).decode("ascii")
-        requests = []
-        async def handler(request):
-            requests.append(request)
-            result = ({"audio": encoded} if response_key == "audio"
-                      else {"named_audio_outputs": [{"name": "speech", "audio": encoded}]})
-            return httpx.Response(200, json=result)
-        client = _fake_client(handler, native_sample_rate=48000)
-        voice = replace(client.resolve_voice(None), reference_path=reference, is_preview=True)
-        session = client.session(voice_snapshot=voice, preview=True)
-        await session.start()
-        await session.send_text("测试最高还原度配方。")
-        await session.finish()
-        chunks = [pcm async for pcm in session.audio_chunks()]
-        await session.close()
-        assert requests[0].url.path == "/v1/tasks/run"
-        body = json.loads(requests[0].content)["request"]
-        assert base64.b64decode(body["audio_base64"]) == reference.read_bytes()
-        assert body["reference_text"] == voice.reference_text
-        assert body["voice_ref"] == str(reference)
-        assert "continuation_id" not in body
-        assert len(b"".join(chunks)) == 48000 * 2
-        assert session.completed_segments == 1
-        await client.close()
-    asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("native_rate", [16000, 48000])
-def test_overlong_stream_is_rejected_and_cleared_without_replay(native_rate, caplog):
-    async def scenario():
-        submitted, released = [], []
-        async def handler(request):
-            body = json.loads(request.content)
-            if request.url.path.endswith("/release"):
-                released.append(body["continuation_id"])
-                return httpx.Response(200, json={"released": True})
-            submitted.append(body)
-            return _response(_audio_event(b"\x01\x00" * native_rate),
-                             _audio_event(b"\x02\x00" * native_rate * 14),
-                             _event("speech.audio.done"), "data: [DONE]\n\n")
-        client = _fake_client(handler, native_sample_rate=native_rate)
-        client.server.capabilities = {"acoustic_continuation": True}
-        session = client.session()
-        rejected = session.audio_rejected_callback = Mock()
-        await session.start()
-        with pytest.raises(AudioCppDegenerateError):
-            await session.send_text("我是七三，你的语音助手。")
-        assert session.audio_rejected and session._buffered_bytes == 0
-        assert session.completed_segments == 0 and session.request_metrics == []
-        rejected.assert_called_once()
-        assert len(submitted) == 1 and released == []
-        assert "continuation_id" not in submitted[0]
-        assert 0 < submitted[0]["options"]["max_tokens"] < 1024
-        with pytest.raises(AudioCppDegenerateError):
-            _ = [pcm async for pcm in session.audio_chunks()]
-        with pytest.raises(AudioCppDegenerateError):
-            await session.send_text("坏段之后不能继续沿用上下文。")
-        assert len(submitted) == 1
-        assert "audio_cpp_tts.degenerate_segment" in caplog.text
-        await session.close()
-        await client.close()
-    asyncio.run(scenario())
 
 
 def test_high_fidelity_garbage_collection_removes_pair_and_legacy_orphans(tmp_path):
@@ -183,19 +115,15 @@ def test_high_fidelity_garbage_collection_removes_pair_and_legacy_orphans(tmp_pa
 
 def test_degenerate_audio_stops_pipeline_and_reports_failure_without_replay():
     async def scenario():
+        output, handle, session, _ = _sentence_output_harness()
         requests = []
-        async def handler(request):
-            if request.url.path.endswith("/release"):
-                return httpx.Response(200, json={"released": True})
-            requests.append(request)
-            return _response(_audio_event(b"\x01\x00" * 16000 * 14),
-                             _event("speech.audio.done"), "data: [DONE]\n\n")
-        client = _fake_client(handler)
-        output, handle, _, _ = _sentence_output_harness()
+        async def fail(text):
+            requests.append(text)
+            raise RuntimeError('本地合成时长预算故障')
+        session.send_text = fail
         player = output.player = PcmPlayer(sample_rate=16000, channels=1, output_device=None)
-        handle.tts_client = client
-        handle.tts_backend = "voxcpm1"
-        handle.text = "我是七三，你的语音助手。"
+        handle.tts_backend = 'aniflive'
+        handle.text = '我是七三，你的语音助手。'
         details = output._detail = AsyncMock()
         async def deltas():
             yield handle.text
@@ -204,11 +132,11 @@ def test_degenerate_audio_stops_pipeline_and_reports_failure_without_replay():
             handle.workspace, handle.workspace.token, deltas(), handle=handle,
             speech_id=handle.speech_id), 3)
         assert player.buffered_ms == 0 and len(requests) == 1
-        assert output.state.current["tts_status"] == "DEGRADED"
-        assert any(call.kwargs.get("status") == "DEGRADED" and "时长预算" in call.kwargs.get("error", "")
+        assert output.state.current['tts_status'] == 'DEGRADED'
+        assert any(call.kwargs.get('status') == 'DEGRADED' and '时长预算' in call.kwargs.get('error', '')
                    for call in details.call_args_list)
-        await client.close()
     asyncio.run(scenario())
+
 
 
 def test_failed_device_reclock_restores_previous_output_clocks():
@@ -305,8 +233,8 @@ def test_startup_selection_and_first_player_share_backend_reverse_rate(tmp_path,
 
 
 @pytest.mark.parametrize("method,args", [
-    ("switch_local_tts_model", ("voxcpm2",)),
-    ("switch_tts_selection", ("voxcpm1", "voxcpm2")),
+    ("switch_local_tts_model", ("next-model",)),
+    ("switch_tts_selection", ("aniflive", "next-model")),
 ])
 def test_queued_audio_rejects_switch_before_native_or_router_mutation(method, args):
     async def scenario():

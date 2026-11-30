@@ -13,6 +13,9 @@ from ..gpu_performance import GpuSnapshot
 from .speech_admission import ADMISSION_STAGING_CHARS, AdmissionState, SubmittedClause
 from .stream_buffer import FLUSH_DUE, buffered_stream
 from ..tts.call_options import call_tts_hook
+from .. import request_audit
+import unicodedata
+from uuid import uuid4
 
 logger = logging.getLogger(__name__)
 
@@ -135,6 +138,10 @@ class SpeechPipeline:
 
     async def _wait_for_playback_permission(self, ws, token):
         """Hook for output owners that defer pre-playback TTS."""
+        return
+
+    async def _before_tts_session_close(self, ws, session):
+        """Let the output owner settle a retained device tail before teardown."""
         return
 
     async def _play_stream(self, ws, token, deltas, *, speech_id: str | None = None,
@@ -329,6 +336,7 @@ class SpeechPipeline:
                 current = session.playback_progress()
                 sample_rate = int(getattr(session, "sample_rate", getattr(tts_client, "sample_rate", 32000)))
                 accepted_samples = int(current.get("accepted_samples", 0) or 0)
+                generated_samples = max(accepted_samples, int(getattr(session, "received_bytes", 0) or 0) // 2)
                 played_samples = int(current.get("played_samples", 0) or 0)
                 buffered_samples = int(current.get("buffered_samples", 0) or 0)
                 if played_samples > 0:
@@ -336,10 +344,10 @@ class SpeechPipeline:
                     if callable(playback_started):
                         playback_started(playback_key)
                 return {
-                    "returned_ms": accepted_samples * 1000 // sample_rate,
+                    "returned_ms": generated_samples * 1000 // sample_rate,
                     "played_ms": played_samples * 1000 // sample_rate,
                     "output_estimated_ms": played_samples * 1000 // sample_rate,
-                    "remaining_ms": max(0, accepted_samples - played_samples) * 1000 // sample_rate,
+                    "remaining_ms": max(0, generated_samples - played_samples) * 1000 // sample_rate,
                     "queued_ms": buffered_samples * 1000 // sample_rate,
                     "started": bool(current.get("played_samples", 0)),
                 }
@@ -613,6 +621,7 @@ class SpeechPipeline:
 
             audio_iterator = None
             first_enqueued = False
+            stream_completed = False
             try:
                 audio_iterator = active_session.audio_chunks().__aiter__()
                 while True:
@@ -625,6 +634,7 @@ class SpeechPipeline:
                     try:
                         pcm = await audio_iterator.__anext__()
                     except StopAsyncIteration:
+                        stream_completed = True
                         break
                     # The user may have become active while the provider
                     # yielded this chunk. Re-check before admitting it to the
@@ -697,18 +707,29 @@ class SpeechPipeline:
                     await emit_progress(status="STREAMING", trigger="audio_received")
                     await self._latency(ws)
             finally:
-                finish_stream_async = getattr(self.player, "finish_stream_async", None)
-                finish_stream = getattr(self.player, "finish_stream", None)
-                if callable(finish_stream_async):
-                    await finish_stream_async(playback_key)
-                elif callable(finish_stream):
-                    finish_stream(playback_key)
-                close = getattr(audio_iterator, "aclose", None) if audio_iterator is not None else None
-                if close is not None:
-                    await close()
-                # Wake a sender waiting for the first PCM even when the
-                # provider ends or fails without returning audio.
-                audio_signal.set()
+                try:
+                    # Only a normal source end may flush a partial PCM/Opus
+                    # frame. Cancellation and failure must not emit old tails
+                    # or wait for playback credit on their cleanup path.
+                    if stream_completed:
+                        finish_stream_async = getattr(self.player, "finish_stream_async", None)
+                        finish_stream = getattr(self.player, "finish_stream", None)
+                        if callable(finish_stream_async):
+                            await finish_stream_async(playback_key)
+                        elif callable(finish_stream):
+                            finish_stream(playback_key)
+                    else:
+                        abort_stream = getattr(self.player, "abort_stream_async", None)
+                        if callable(abort_stream):
+                            await abort_stream(playback_key)
+                finally:
+                    try:
+                        close = getattr(audio_iterator, "aclose", None) if audio_iterator is not None else None
+                        if close is not None:
+                            await close()
+                    finally:
+                        # Wake a sender even when the provider or cleanup fails.
+                        audio_signal.set()
 
         async def monitor_progress() -> None:
             try:
@@ -849,9 +870,6 @@ class SpeechPipeline:
                     await asyncio.sleep(sentence_tick_seconds)
                     continue
                 remaining_ms = max(0, current_end_ms - output_ms)
-                if (inference_boundary is not None and inference_boundary.prefilling(handle)
-                        and len(active) == 1):
-                    return
                 if len(active) == 1 and remaining_ms <= sentence_prefetch_ms:
                     return
                 await emit_progress(
@@ -1081,16 +1099,29 @@ class SpeechPipeline:
                         ws.timings.setdefault("first_tts_text", time.monotonic())
                         ws.timings.setdefault("first_task_continue", time.monotonic())
                         self.state.current["tts_text"] = segment
-                        state.sending = True  # sending（提交中，禁止修订）。
+                        state.sending = True  # 回执在途；该块已锁定，其他尾部仍可修订。
                         ws.timings.setdefault("synthesis_submitted", time.monotonic())
                         resolver.add_text(segment, int(playback_progress()["returned_ms"]))
+                        submission_started = time.monotonic()
+                        submission_status = "unconfirmed"
                         try:
-                            await session.send_text(segment)
                             state.commit_segment(segment, receipt_index=before_segments)
-                            if inference_boundary is not None:
-                                inference_boundary.committed(handle)
+                            await session.send_text(segment)
+                            submission_status = "submitted"
                         finally:
                             state.sending = False
+                            metadata = dict(getattr(handle, "request_metadata", {}))
+                            identity = getattr(handle, "identity", (None, None))
+                            backend = getattr(handle, "tts_backend", getattr(self.tts, "backend", "minimax"))
+                            han_chars = sum(unicodedata.name(char, "").startswith(
+                                ("CJK UNIFIED IDEOGRAPH", "CJK COMPATIBILITY IDEOGRAPH")) for char in segment)
+                            request_audit.write_record("tts_submission", **metadata,
+                                conversation_id=identity[0], request_id=identity[1], turn_id=ws.turn_id,
+                                speech_id=speech_id, submission_id=uuid4().hex, provider=backend,
+                                model=getattr(getattr(session, "client", None), "model", None),
+                                status=submission_status, unicode_chars=len(segment), han_chars=han_chars,
+                                billing_characters_estimate=len(segment) + han_chars if backend == "minimax" else None,
+                                elapsed_ms=request_audit.interval(submission_started, time.monotonic()))
                     tts_text_sent = True
                     await emit_progress(
                         status="QUEUED",
@@ -1120,6 +1151,8 @@ class SpeechPipeline:
                         if receipt.text_chars != len(segment) or end_sample * 2 != receipt.end_received_bytes \
                                 or receipt.end_received_bytes < minimum_samples * 2:
                             raise RuntimeError("客户端设备实际输出少于最小有效 PCM 时长")
+                        if sentence_window_enabled:
+                            state.complete_segment(receipt)
                         if "first_audio" not in ws.timings:
                             ready_at = getattr(session, "first_audio_ready_at", None) or time.monotonic()
                             ws.timings["first_audio"] = ready_at
@@ -1419,6 +1452,7 @@ class SpeechPipeline:
                 and not getattr(session, "_isolated_transaction", False)
             )
             if session and not retain_session:
+                await self._before_tts_session_close(ws, session)
                 await session.close()
             self._release_tts_session(
                 ws,

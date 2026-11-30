@@ -321,6 +321,38 @@ describe('V0.6 session protocol', () => {
     }
   })
 
+  it('主动观察复用用户轮次时不覆盖首音计时或分段指标', () => {
+    vi.useFakeTimers()
+    try {
+      let clock = 1000
+      const { socket, terminal } = openTerminal(() => clock)
+      socket.push('input.started', 1, {}, { turn_id: 'input_a' })
+      socket.push('session.state', 2, { state: 'FINALIZING', listening: true, can_start: false }, { turn_id: 'input_a' })
+      clock = 1400
+      socket.push('agent.trace', 3, {
+        trace_seq: 1, kind: 'SPEAK_STATE_CHANGED', state: 'wait', conversation_id: 'conversation_a',
+        request_id: 'observation-request', turn_id: 'input_a', user_response: false, response_scope: 'observation',
+      }, { turn_id: 'input_a' })
+      socket.push('metrics.snapshot', 4, { user_response: false,
+        latency: { llm_first_token_ms: 35000 } }, { turn_id: 'input_a' })
+      clock = 1700
+      socket.push('speech.started', 5, {
+        speech_id: 'observation-speech', conversation_id: 'conversation_a', turn_id: 'input_a',
+        request_id: 'observation-request', text: '主动观察播报', status: 'playing', user_response: false,
+      }, { turn_id: 'input_a', speech_id: 'observation-speech' })
+      expect(terminal.perceptualLatencyRunning.value).toBe(true)
+      expect(terminal.currentLatency.llm_first_token_ms).toBeNull()
+      clock = 1810
+      socket.push('speech.started', 6, {
+        speech_id: 'user-speech', conversation_id: 'conversation_a', turn_id: 'input_a',
+        request_id: 'user-request', text: '正常用户回复', status: 'playing', user_response: true,
+      }, { turn_id: 'input_a', speech_id: 'user-speech' })
+      expect(terminal.perceptualLatencyRunning.value).toBe(false)
+      expect(terminal.perceptualLatencyMs.value).toBe(810)
+      terminal.dispose()
+    } finally { vi.useRealTimers() }
+  })
+
   it('freezes perceptual latency on a same-turn wait decision', () => {
     vi.useFakeTimers()
     try {
@@ -698,6 +730,35 @@ describe('V0.6 session protocol', () => {
     expect(terminal.activeSpeech.value).toMatchObject({ speech_id: 'speech_b', text: '新内容' })
   })
 
+  it('updates a late original delivery without duplicating speech or changing the successful input or successor', () => {
+    const { socket, terminal } = openTerminal()
+    const ids = { speech_id: 'old', conversation_id: 'episode_a', turn_id: 'input_a', request_id: 'request_a' }
+    socket.push('conversation.append', 1, { seq: 1, kind: 'user_turn', conversation_id: 'episode_a',
+      turn_id: 'input_a', text: '后继问题', status: 'completed' })
+    socket.push('speech.completed', 2, { ...ids, text: '旧回答', status: 'interrupted',
+      delivery: { status: 'unknown', heard_text: '', uncertain_text: '旧回答' } })
+    socket.push('speech.started', 3, { speech_id: 'new', conversation_id: 'episode_a', turn_id: 'input_b',
+      output_generation: 2, text: '后继回答', status: 'playing' })
+    const confirmed = { ...ids, text: '旧回答', status: 'interrupted', late_delivery: true,
+      occurred_at: '2026-11-28T20:00:01+08:00',
+      delivery: { status: 'partial', heard_text: '旧', uncertain_text: '回答' } }
+    socket.push('speech.completed', 4, confirmed)
+    expect(terminal.speechOutputs.value.filter(item => item.speech_id === 'old')).toHaveLength(1)
+    expect(terminal.speechOutputs.value.find(item => item.speech_id === 'old')?.delivery?.heard_text).toBe('旧')
+    expect(terminal.activeSpeech.value).toMatchObject({ speech_id: 'new', text: '后继回答', state: 'playing' })
+    expect(terminal.conversationEntries.value[0]).toMatchObject({ turn_id: 'input_a', text: '后继问题', status: 'completed' })
+    socket.push('runtime.snapshot', 5, { state: 'LISTENING', listening: true, can_start: false,
+      agent: { conversation_id: 'episode_a', outputs: [confirmed], active_speech: {
+        speech_id: 'new', conversation_id: 'episode_a', turn_id: 'input_b', output_generation: 2,
+        text: '后继回答', status: 'SPEAKING',
+      }, speech_queue: [] } })
+    expect(terminal.speechOutputs.value).toHaveLength(1)
+    expect(terminal.speechOutputs.value[0].delivery?.heard_text).toBe('旧')
+    expect(terminal.activeSpeech.value).toMatchObject({ speech_id: 'new', text: '后继回答' })
+    expect(terminal.conversationEntries.value[0].status).toBe('completed')
+    terminal.dispose()
+  })
+
   it('restores only active and pending speech from an authoritative runtime snapshot', () => {
     const { socket, terminal } = openTerminal()
     socket.push('runtime.snapshot', 1, {
@@ -908,13 +969,14 @@ describe('V0.6 session protocol', () => {
         timeline: [{ state: 'active', label: '后台处理中', text: '正在分析', timestamp: '2026-09-07T10:00:00.000Z' }],
         activities: [{ run_seq: 8, item_id: 'thinking-8', stream: 'thinking', phase: 'started', text: '正在', timestamp: '2026-09-07T10:00:00.000Z' }],
         context: { used_tokens: 86000, limit_tokens: 256000, usage_percent: 34 },
-        provider: { input_tokens: 86000, cached_tokens: 81700, cache_hit_ratio: 0.95 },
+        provider: { input_tokens: 86000, cached_tokens: 81700, cache_hit_ratio: 0.95, output_tokens: 600, usage_scope: 'session' },
       },
     })
     expect(terminal.shadowProduct.value).toMatchObject({
       available: true, active: true, phase: 'working', focus: '整理当前会话',
     })
     expect(terminal.shadowProduct.value.context?.used_tokens).toBe(86000)
+    expect(terminal.shadowProduct.value.provider).toMatchObject({ output_tokens: 600, usage_scope: 'session' })
 
     socket.push('shadow.product', 2, {
       available: true, active: false, phase: 'idle', user_input_required: false,

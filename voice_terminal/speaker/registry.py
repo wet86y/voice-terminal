@@ -69,7 +69,7 @@ class SpeakerProfileStore:
 
     SCHEMA_VERSION = 2
 
-    def __init__(self, root: Path, *, model_id: str = "wespeaker-cnceleb-resnet34") -> None:
+    def __init__(self, root: Path, *, model_id: str = "campplus-zh-cn-common") -> None:
         self.root = root.resolve()
         self.path = self.root / "registry.json"
         self.templates_dir = self.root / "templates"
@@ -93,7 +93,7 @@ class SpeakerProfileStore:
                                 probe: Sequence[float] | None = None) -> None:
         """Declare which feature frontend/model the running process uses.
 
-        Called by Voice Server once the ONNX session is available.  Profiles
+        Called by Voice Server once the native model is available.  Profiles
         recorded by a different frontend are marked stale instead of being
         silently compared in the wrong coordinate system: that failure mode
         looks like "everyone is rejected" and is impossible to diagnose from

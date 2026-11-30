@@ -28,7 +28,7 @@ class StreamedSpeechAdmissionState:
 
 def output_busy(output, snapshot) -> bool:
     """output_busy（输出忙碌）：覆盖排队、播放及播放结束后的事务结算。"""
-    return bool(getattr(output, "busy", False) or (
+    return bool(getattr(output, "speech_busy", getattr(output, "busy", False)) or (
         isinstance(snapshot, dict) and (
             snapshot.get("_output_busy", False)
             or snapshot.get("queue_status", "empty") != "empty"

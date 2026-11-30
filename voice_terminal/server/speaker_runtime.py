@@ -23,7 +23,8 @@ from ..speaker.enrollment import ENROLLMENT_REQUIRED_SEGMENTS, EnrollmentRejecte
 from ..speaker.enrollment_capture import MAX_SEGMENT_SECONDS, MIN_SEGMENT_SECONDS, CaptureControl, EnrollmentCaptureError, capture_segment, speech_ms_for_pcm, voiced_ranges_for_windows
 from ..speaker.quality import base_window_quality
 from ..speaker.registry import ENROLLMENT_MAX_CLIPPED_RATIO
-from ..speaker.engine import WeSpeakerOnnxEngine
+from ..speaker.engine import cosine_similarity
+from ..speaker.native import SpeakerEngine
 from ..speaker.factory import create_speaker_engine
 from ..speaker.recording import decode_audio_bytes
 from ..speaker.windows import speaker_window_ranges
@@ -49,7 +50,7 @@ class SpeakerRuntimeMixin:
     async def _sync_speaker_fingerprint(self, client: SpeakerWorkerClient) -> None:
         """Verify that stored templates belong to the running frontend.
 
-        The sidecar already holds the ONNX session, so ask it for the probe
+        The sidecar already holds the native model, so ask it for the probe
         embedding instead of loading a second session here. A mismatch marks
         the profile stale and makes ``available`` false; filter（拦截模式）
         closes input admission while observe（仅标记模式）keeps input available.
@@ -731,7 +732,7 @@ class SpeakerRuntimeMixin:
             return {"index": index, "duration_ms": captured.duration_ms, "quality": quality,
                     "received": len(session["segments"])}
 
-    def _get_speaker_engine(self) -> WeSpeakerOnnxEngine:
+    def _get_speaker_engine(self) -> SpeakerEngine:
         with getattr(self, "_speaker_engine_lock", nullcontext()):
             engine = self._speaker_engine
             if engine is None or engine.model_path != self.config.speaker_model_path:
@@ -787,7 +788,7 @@ class SpeakerRuntimeMixin:
         """Fingerprint to store alongside a new enrollment.
 
         Prefer the sidecar (it already holds the session) so enrollment does
-        not force a second ONNX load; fall back to the local engine that
+        not force a second model load; fall back to the local engine that
         produced the embeddings.
         """
         client = self.speaker
@@ -840,7 +841,7 @@ class SpeakerRuntimeMixin:
             detail = check_segments(quality, embeddings, config=enrollment_config)
             for index, item in enumerate(quality):
                 item["cosine_to_centroid"] = round(
-                    WeSpeakerOnnxEngine.similarity(embeddings[index], centroid_of(embeddings)), 4
+                    cosine_similarity(embeddings[index], centroid_of(embeddings)), 4
                 )
             fingerprint, probe = await self._speaker_fingerprint()
             if self._speaker_enrollment.get(enrollment_id) is not session:

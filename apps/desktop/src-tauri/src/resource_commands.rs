@@ -1320,17 +1320,6 @@ impl ResourceManager {
                         manager.set_phase(&id, phase, true, done, Some(total));
                     }
                 };
-                let _shared = if resource_id == "tts-audiocpp-runtime" {
-                    Some(
-                        acquire_environment_lock(&manager.tts_runtime, &cancel, &mut progress)
-                            .map_err(|message| JobError::Failed {
-                                message,
-                                installed: vec![],
-                            })?,
-                    )
-                } else {
-                    None
-                };
                 manager.retry_download(&id, || {
                     voice_desktop_common::resources::upgrade_bundled_with_activation(
                         &manager.context,
@@ -2721,10 +2710,7 @@ impl ResourceManager {
             }
             return Ok(installed);
         }
-        if let Some(shared) = item["runtime_resource"]
-            .as_str()
-            .filter(|_| !matches!(resource_id, "tts-voxcpm1" | "tts-voxcpm2"))
-        {
+        if let Some(shared) = item["runtime_resource"].as_str() {
             let _shared = acquire_environment_lock(&self.tts_runtime, &cancel, &mut progress)
                 .map_err(|message| JobError::Failed {
                     message,
@@ -2743,18 +2729,6 @@ impl ResourceManager {
             })?;
             installed.extend(result);
         }
-        let _shared = if resource_id == "tts-audiocpp-runtime" {
-            Some(
-                acquire_environment_lock(&self.tts_runtime, &cancel, &mut progress).map_err(
-                    |message| JobError::Failed {
-                        message,
-                        installed: installed.clone(),
-                    },
-                )?,
-            )
-        } else {
-            None
-        };
         let result = voice_desktop_common::resources::download_resource_with_activation(
             &self.context,
             resource_id,
@@ -3034,32 +3008,6 @@ impl ResourceManager {
             .insert(job_id.into(), true);
         Ok(())
     }
-    fn cli_args(&self, command: &str, args: &[OsString]) -> Vec<OsString> {
-        let mut tail = vec![OsString::from(command)];
-        tail.extend([
-            OsString::from("--root"),
-            self.context.install.clone().into_os_string(),
-            OsString::from("--program"),
-            self.context.program.clone().into_os_string(),
-        ]);
-        tail.extend(args.iter().cloned());
-        tail
-    }
-
-    fn run_stream_cli<F>(
-        &self,
-        job_id: Option<&str>,
-        script_name: &str,
-        args: &[OsString],
-        on_progress: F,
-    ) -> Result<Value, ProcessError>
-    where
-        F: FnMut(&str, u64, u64) -> Result<(), String>,
-    {
-        let script = self.context.program.join("scripts").join(script_name);
-        self.run_stream_script(job_id.unwrap_or(""), &script, args, on_progress)
-    }
-
     fn run_stream_script<F>(
         &self,
         job_id: &str,
@@ -4818,19 +4766,6 @@ fn collect_remote_import_files(
         }
     }
     Ok(())
-}
-
-fn localized_phase(value: &str) -> &'static str {
-    match value {
-        "starting" => "正在启动下载",
-        "downloading" => "正在下载资源",
-        "verifying" | "verifying_installer" => "正在校验下载文件",
-        "installing" => "正在原子安装资源",
-        "extracting_nsis" | "extracting_payload" => "正在展开 DSH 安装器",
-        "swapping_runtime" => "正在切换 DSH 运行目录",
-        "complete" => "资源处理完成",
-        _ => "正在处理资源",
-    }
 }
 
 fn command_allowed(

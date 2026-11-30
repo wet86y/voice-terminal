@@ -37,6 +37,7 @@ from ..paths import AppPaths
 from ..custom_instructions import shadow_projection
 from ..controller.episode_controller import EpisodeController
 from ..speaker.audit import audit as speaker_audit, parameter_snapshot, parameter_effects
+from ..dsh.approvals import ApprovalBatch, VoiceApprovalEvidence
 from ..dsh import (
     DshBridgeError,
     DshMappingStore,
@@ -76,7 +77,7 @@ from ..session.runtime import ConversationRuntime
 from ..speaker.client import SpeakerWorkerClient
 from ..speaker.registry import SpeakerProfileStore
 from ..speaker.router import SpeakerRouter
-from ..speaker.engine import WeSpeakerOnnxEngine
+from ..speaker.native import SpeakerEngine
 from ..vad.detector import FsmnVadDetector
 from ..compute import device_candidates, hardware_status
 from ..analysis.client import AnalysisClient
@@ -212,7 +213,8 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
                 self.device_registry, self.device_task_journal, run_id=self.core_session_id,
             )
             self.device_remote_sessions = RemoteDeviceSessionHub(self.device_router)
-            self._local_desktop_transport = LocalDesktopHelperTransport(self.request_local_desktop_operation)
+            self._local_desktop_transport = LocalDesktopHelperTransport(self.request_local_desktop_operation,
+                                                                      file_store=self.device_file_transfer_store)
         self.dsh = DshRuntimeManager(
             config.dsh,
             callback_origin=f"http://127.0.0.1:{config.server.port}",
@@ -235,7 +237,11 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
         self.history = SessionLedger(limit=10)
         self.history.screen_capture = ScreenCaptureRouter(
             self.history.screen_capture, self.device_registry, self.device_router, self.device_file_transfer_store,
+            execute=self.execute_device_task,
         )
+        from ..screen_observation.service import ScreenObservationService
+        observation_root = (self._runtime_data_dir or project_root / ".local" / "data") / "observations"
+        self.history.screen_observation = ScreenObservationService(self, observation_root)
         self._conversation_tasks: set[asyncio.Task] = set()
         # The conversation log is written from synchronous commit paths, so the
         # runtime owns the publication that follows every append.
@@ -269,8 +275,9 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
         else:
             self._runtime_local_root = project_root / ".local"
         self._tts_voice_root = (Path(runtime_data_dir).resolve() / "tts"
-                                if runtime_data_dir is not None and not self.paths.separated
+                                if runtime_data_dir is not None
                                 else self.paths.tts_voices.parent)
+        self._local_tts_registry = AnifLiveModelRegistry(self._runtime_local_root, self._tts_voice_root.parent)
         try:
             self.voice_library = ModelVoiceLibraries(self._tts_voice_root)
             self._local_tts_voice_error: str | None = None
@@ -349,7 +356,7 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
             min_turn_speech_ms=config.speaker.min_turn_speech_ms,
         )
         self.speaker: SpeakerWorkerClient | None = None
-        self._speaker_engine: WeSpeakerOnnxEngine | None = None
+        self._speaker_engine: SpeakerEngine | None = None
         self._speaker_engine_lock = threading.RLock()  # 本地声纹实例的构造与缓存释放锁。
         self._speaker_enrollment: dict[str, dict[str, Any]] = {}
         self._speaker_test_result: dict[str, Any] | None = None
@@ -517,13 +524,12 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
         return connection
 
     async def poll_remote_device_task(self, device_id: str, connection_generation: int,
-                                      executor_generation: int, wait_ms: int = 1000,
-                                      *, lane: str | None = None) -> RemoteDeviceTask | None:
+                                      executor_generation: int, wait_ms: int = 1000) -> RemoteDeviceTask | None:
         """poll_remote_device_task（客户端拉取任务）：固定当前连接和执行器代次。"""
         if self.device_remote_sessions is None:
             raise RuntimeError("远端设备任务通道不可用。")
         return await self.device_remote_sessions.poll(
-            device_id, connection_generation, executor_generation, wait_ms, lane=lane,
+            device_id, connection_generation, executor_generation, wait_ms,
         )
 
     async def heartbeat_remote_device_session(self, device_id: str, connection_generation: int,
@@ -636,6 +642,8 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
                     self._remote_playback_progress.pop(key, None)
                     self._remote_client_tts_progress.pop(key, None)
                     self._remote_playback_finished.discard(key)
+        outbox.controls.journal = self.device_task_journal
+        outbox.controls.run_id = self.device_router.run_id if self.device_router is not None else self.core_session_id
         if previous is not None and previous is not outbox:
             await previous.close()
 
@@ -742,6 +750,7 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
             settled = key in self._remote_playback_finished and (
                 not outbox.has_audio_for_key(key)
                 or progress.get("precision") in {"device_time", "estimated"}
+                and progress.get("input_finished") is True
                 and progress.get("buffered_ms") == 0
                 and progress.get("output_estimated_ms", 0) >= progress.get("enqueued_ms", 1)
             )
@@ -824,15 +833,16 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
                         or self._remote_playback_progress.get(playback_key) is not None):
                     return False
             self._remote_playback_finished.add(playback_key)
+            outbox.notify_output_progress()
             return True
 
     async def terminate_remote_playback(self, playback_key: str) -> bool:
-        """terminate_remote_playback（停止确认后的流终结）：丢弃待发片段，不冲刷编码尾音；保留固定目标防迟到改投。"""
+        """terminate_remote_playback（终止音频源）：丢弃待发片段，不冲刷尾音；真实停播由原设备事务结算。"""
         async with self._remote_playback_lock:
             binding = self._remote_playback_bindings.get(playback_key)
             if binding is None:
                 return False
-            binding[1].fail(playback_key, '试听播放已经停止，后续音频已丢弃。')
+            binding[1].fail(playback_key, '本轮音频源已经停止生成，后续音频已丢弃。')
             self._remote_playback_finished.add(playback_key)
             return True
 
@@ -869,11 +879,11 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
             return True
 
     async def record_remote_playback_progress(
-        self, lease: InteractionLease, stream_id: str, receipt: dict[str, Any],
+        self, lease: InteractionLease, stream_id: str, receipt: Mapping[str, Any],
     ) -> bool:
         """record_remote_playback_progress（保存设备输出回执）：仅接受当前流的单调快照。"""
         if (not isinstance(lease, InteractionLease) or not isinstance(stream_id, str)
-                or not isinstance(receipt, dict)):
+                or not isinstance(receipt, Mapping)):
             raise TypeError("远端播放进度必须包含媒体租约和纯数据回执。")
         playback_key = receipt.get("playback_key")
         notify_started = False
@@ -905,18 +915,14 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
         if (not isinstance(lease, InteractionLease) or not isinstance(stream_id, str)
                 or not isinstance(playback_key, str) or not isinstance(receipt, dict)):
             raise TypeError("客户端直放进度必须包含语音租约、媒体流、播放键和结构化回执。")
-        rate = receipt.get("sample_rate")
-        accepted = receipt.get("accepted_samples")
-        played = receipt.get("played_samples")
-        buffered = receipt.get("buffered_samples")
-        complete = receipt.get("output_complete")
-        device_time = receipt.get("device_time_us")
-        if (type(rate) is not int or rate not in {16_000, 24_000, 32_000, 48_000}
-                or any(type(value) is not int or not 0 <= value <= (1 << 53) - 1
-                       for value in (accepted, played, buffered, device_time))
-                or type(complete) is not bool or played > accepted or buffered > accepted - played
-                or complete and (buffered != 0 or played != accepted)):
-            raise ValueError("客户端直放进度样本、采样率或输出状态无效。")
+        # The media boundary and RemoteClientTtsOutbox already decoded these
+        # scalars. This owner only checks its current lease and monotonic state.
+        rate = receipt["sample_rate"]
+        accepted = receipt["accepted_samples"]
+        played = receipt["played_samples"]
+        buffered = receipt["buffered_samples"]
+        complete = receipt["output_complete"]
+        device_time = receipt["device_time_us"]
         notify_started = False
         async with self._remote_playback_lock:
             outbox = self._remote_playback_outboxes.get(lease.device_id)
@@ -966,6 +972,7 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
                 "clock_uncertainty_us": receipt.get("clock_uncertainty_us"),
             }
             self._remote_client_tts_progress[playback_key] = snapshot
+            outbox.notify_output_progress()
             notify_started = snapshot["started"] is True
         if notify_started and self.player is not None:
             notify = getattr(self.player, "notify_remote_playback_started", None)
@@ -1009,8 +1016,7 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
                 or connection.connection_generation != outbox.connection_generation
                 or connection.executor_generation != outbox.executor_generation):
             return None
-        from ..devices.playback import RemotePlaybackTransactions
-        return RemotePlaybackTransactions(self.device_router, device_id)
+        return outbox.controls
 
     async def wait_remote_playback_output(self, playback_key: str, timeout_seconds: float) -> None:
         """wait_remote_playback_output（等待设备输出）：只依据设备快照及固定播放长度结算。"""
@@ -1024,7 +1030,7 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
         device_id, outbox = binding
         loop = asyncio.get_running_loop()
         deadline = loop.time() + float(timeout_seconds)
-        last_played_ms = -1
+        last_played_samples = -1
         stall_deadline = loop.time() + PLAYBACK_OUTPUT_STALL_SECONDS
         while True:
             if outbox.closed:
@@ -1038,22 +1044,23 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
                          or self.device_registry.connection(device_id).executor_generation != outbox.executor_generation)):
                 raise PlaybackOutcomeUnknown("固定播放设备执行器已变化，播放输出结果未知。",
                                              device_id=device_id, operation="wait_until_output_complete")
-            expected_ms = outbox.enqueued_ms_for_key(playback_key)
+            expected_samples = outbox.enqueued_samples_for_key(playback_key)
             client_tts_snapshot = self._remote_client_tts_progress.get(playback_key)
             if client_tts_snapshot is not None:
-                if (client_tts_snapshot.get("output_complete") is True
+                if (playback_key in self._remote_playback_finished
+                        and client_tts_snapshot.get("output_complete") is True
                         and client_tts_snapshot.get("buffered_samples") == 0
                         and client_tts_snapshot.get("played_samples", 0)
-                        >= client_tts_snapshot.get("accepted_samples", 1)):
+                        == client_tts_snapshot.get("accepted_samples", 1)):
                     return
                 remaining = deadline - asyncio.get_running_loop().time()
                 if remaining <= 0:
                     raise PlaybackOutcomeUnknown("客户端设备没有在期限内确认完整输出，播放结果未知。",
                                                  device_id=device_id, operation="wait_until_output_complete")
-                await asyncio.sleep(min(0.025, remaining))
+                await outbox.wait_output_progress(remaining)
                 continue
             snapshot = self._remote_playback_progress.get(playback_key)
-            if (playback_key in self._remote_playback_finished and expected_ms == 0
+            if (playback_key in self._remote_playback_finished and expected_samples == 0
                     and not outbox.has_audio_for_key(playback_key)
                     and not outbox.has_pending_audio(playback_key)
                     and (snapshot is None or (snapshot.get("started") is not True
@@ -1061,26 +1068,27 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
                          and snapshot.get("output_estimated_ms", 0) == 0))):
                 return
             if (playback_key in self._remote_playback_finished and snapshot is not None
-                    and snapshot.get("enqueued_ms", 0) >= expected_ms
-                    and snapshot.get("started") is True
+                    and snapshot.get("input_finished") is True
+                    and snapshot.get("output_complete") is True
+                    and snapshot.get("accepted_samples") == expected_samples
+                    and snapshot.get("played_samples") == expected_samples
                     and not outbox.has_pending_audio(playback_key)
-                    and snapshot.get("buffered_ms") == 0
-                    and snapshot.get("output_estimated_ms", 0) >= expected_ms):
-                if snapshot.get("precision") not in {"device_time", "estimated"}:
-                    raise PlaybackOutcomeUnknown("远端输出快照精度不足，播放结算结果未知。",
-                                                 device_id=device_id, operation="wait_until_output_complete")
+                    and snapshot.get("buffered_ms") == 0):
                 return
-            played_ms = snapshot.get("output_estimated_ms", 0) if snapshot is not None else 0
-            if played_ms > last_played_ms or outbox.paused:
-                last_played_ms = played_ms
+            played_samples = snapshot.get("played_samples", 0) if snapshot is not None else 0
+            if played_samples > last_played_samples or outbox.paused:
+                last_played_samples = played_samples
                 stall_deadline = loop.time() + PLAYBACK_OUTPUT_STALL_SECONDS
             remaining = min(deadline, stall_deadline) - loop.time()
             if remaining <= 0:
                 raise PlaybackOutcomeUnknown("远端设备未在期限内确认完整输出，播放结果未知。",
                                              device_id=device_id, operation="wait_until_output_complete")
-            await asyncio.sleep(min(0.025, remaining))
+            await outbox.wait_output_progress(remaining)
 
     def device_state_changed(self) -> None:
+        observation = getattr(getattr(self, "history", None), "screen_observation", None)
+        if observation is not None:
+            observation.check_target()
         for waiter in self.device_state_waiters:
             waiter.set()
 
@@ -1520,6 +1528,8 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
 
     async def initialize_local(self) -> None:
         """initialize_local（本地模型初始化）：无需识别或分析进程已就绪。"""
+        if self.history.screen_capture.config.enabled:
+            self.history.screen_capture.prepare_codecs()
         from ..audio.levels import AudioLevelMeter
         self.audio_meter = AudioLevelMeter(self.state, self.bus,
             playback_active=lambda: self.state.listening and
@@ -1566,12 +1576,13 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
                 enable_aec=self.config.audio.echo_cancellation,
                 enable_ns=self.config.audio.noise_suppression,
                 enable_agc=self.config.audio.automatic_gain_control,
+                timed_reference=True,
             )
             self.audio_processor = processor
             if self.controller is not None:
                 self.controller.audio_processor = processor
-            if self.player is not None and hasattr(self.player, "on_audio_rendered"):
-                self.player.on_audio_rendered = processor.push_reverse
+            if self.player is not None and hasattr(self.player, "on_render_reference"):
+                self.player.on_render_reference = processor.push_rendered
             if previous_processor is not None and previous_processor is not processor:
                 previous_processor.close()
             if self.audio_processor.enabled and self.audio_processor.status in {"ERROR", "DEGRADED"}:
@@ -1698,6 +1709,9 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
                 protocol_recovery_limit=self.config.llm.protocol_recovery_limit,
                 transport_retry_limit=self.config.llm.transport_retry_limit,
             )
+            configure_files = getattr(self.llm, "configure_observation_files", None)
+            if callable(configure_files):
+                configure_files((self._runtime_data_dir or self.paths.program_root / ".local" / "data") / "observations")
             self.state.set_service("llm", "READY")
             self._clear_service_error("llm")
         else:
@@ -1789,6 +1803,7 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
         返回本次是否就绪；失败必须落到明确的 ERROR（而不是留下 OFFLINE/STARTING），
         否则宿主与界面无法区分"仍在加载"和"已经失败"，重试页也不会自愈。
         """
+        await self.refresh_local_tts_status_view()
         try:
             self.state.set_service("tts", "STARTING")
             await asyncio.to_thread(self._select_available_tts)
@@ -1864,7 +1879,7 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
                 channels=1,
                 output_device=self.config.audio.output_device,
                 device_latency_ms=self.config.audio.device_latency_ms,
-                on_audio_rendered=(self.audio_processor.push_reverse if self.audio_processor else None),
+                on_render_reference=(self.audio_processor.push_rendered if self.audio_processor else None),
                 on_audio_frame=lambda pcm: self.audio_meter.feed("playback", pcm, self.config.tts.sample_rate),
             )
         elif self.player.sample_rate != desired and self._player_is_idle():
@@ -1883,6 +1898,7 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
                 buffered_ms=self.remote_playback_buffered_ms,
                 wait_until_complete=self.wait_remote_playback_output,
                 finish_stream=self.finish_remote_playback,
+                abort_stream=self.terminate_remote_playback,
                 transactions=self.remote_playback_transactions,
             )
         self.state.current["playback_diagnostics"] = self.player.diagnostics
@@ -1986,6 +2002,7 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
             deferred_append=self._append_deferred,
             shadow_waker=self._wake_shadow if self.shadow_session else None,
             shadow_available=self.shadow_session is not None,
+            research_port=self.shadow_session,
             state=self.state,
             bus=self.bus,
             history=self.history,
@@ -2155,23 +2172,21 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
         return value
 
     def local_tts_status_payload(self) -> dict[str, Any]:
-        """返回实际托管模型及已验证候选，不暴露本机路径。"""
+        """最近正式盘点/音色索引视图加当前加载状态；快照只读内存。"""
         client = getattr(getattr(self, "tts", None), "local", None)
         config = self.config.tts
         status = client.model_status() if callable(getattr(client, "model_status", None)) else {
-            "models": AnifLiveModelRegistry(self._runtime_local_root, self._tts_voice_root.parent).models(),
+            "models": self._local_tts_registry.models_snapshot(),
             "loaded_model": None, "load_state": "unloaded",
         }
-        selection = self._active_voice_selection("aniflive")
         active, voice_error = None, None
-        if selection and self.voice_library:
+        if self.voice_library:
             try:
-                library = self.voice_library.for_model(config.local_model)
-                voice = library.get_voice(selection["voice_id"], selection["revision"])
-                if voice.get('default_reference_registered') is False:
+                voice = self.voice_library.selected_voice(config.local_model)
+                if voice is not None and voice.get('default_reference_registered') is False:
                     raise VoiceLibraryError('模型默认合成参考未登记，请在参考音频中选择一段已就绪录音并设为默认。')
-                library.asset_path(voice["reference_asset_id"])
-                active = {"voice_id": voice["id"], "revision": voice["revision"], "name": voice["name"]}
+                if voice is not None:
+                    active = {"voice_id": voice["id"], "revision": voice["revision"], "name": voice["name"]}
             except (VoiceLibraryError, FileNotFoundError) as exc:
                 voice_error = safe_voice_diagnostic(exc)
         pending = getattr(self, "_pending_tts_update", None) or getattr(self, "_applying_tts_selection", None)
@@ -2188,13 +2203,22 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
             "operation": self.tts_voice_operations.current_payload() if getattr(self, "tts_voice_operations", None) else None,
         }
 
+    async def refresh_local_tts_status_view(self) -> None:
+        """Move the existing inventory to explicit startup/recovery work."""
+        try:
+            await asyncio.to_thread(self._local_tts_registry.models)
+        except (ValueError, KeyError, OSError, TypeError):
+            # An optional local inventory must not block the online backend.
+            # Actual model loading retains its own resolve/check boundary.
+            logger.warning("tts.local_model_inventory_failed", exc_info=True)
+
     def _active_voices_by_model(self) -> dict[str, Any]:
         libraries = getattr(self, "voice_library", None)
         return libraries.selections() if libraries else {"aniflive": None}
 
     def _active_voice_selection(self, model: str) -> Mapping[str, Any] | None:
         libraries = getattr(self, "voice_library", None)
-        selected = libraries.for_model(self.config.tts.local_model).active_selection if libraries else None
+        selected = libraries.selections().get(self.config.tts.local_model) if libraries else None
         return selected if isinstance(selected, Mapping) else None
 
     def _active_voice_snapshot(self, model: str, *, emotion: str | None = "calm"):
@@ -2516,7 +2540,8 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
             local_tts = AnifLiveTtsClient(
                 server=AnifLiveTtsServer(self._runtime_local_root, self.paths.program_root,
                     local_model=self.config.tts.local_model, revision=self.config.tts.local_model_revision,
-                    library_root=library.root, data=self._tts_voice_root.parent),
+                    library_root=library.root, data=self._tts_voice_root.parent,
+                    registry=self._local_tts_registry),
                 model_id=self.config.tts.local_model, language=self.config.tts.aniflive_language,
                 sentence_min_effective_chars=self.config.tts.sentence_min_effective_chars,
                 sentence_prefetch_ms=self.config.tts.sentence_prefetch_ms,
@@ -2993,8 +3018,11 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
 
     async def _rotate_session(self, *, _lock_held: bool = False, _strict_shadow: bool = False,
                               target_voice_session_id: str | None = None,
-                              target_dsh_session_id: str | None = None) -> None:
+                              target_dsh_session_id: str | None = None,
+                              reuse_dsh_session: bool = True, target_context_epoch: int | None = None) -> None:
         async with (self._session_lock if not _lock_held else _no_session_lock()):
+            target_voice_session_id = target_voice_session_id or f"conversation-{uuid4().hex}"
+            next_epoch = target_context_epoch or self.history.shadow_context_epoch + 1
             continuity = getattr(self, "continuity", None)
             capture_snapshot = getattr(continuity, "capture_before_reset", None)
             if callable(capture_snapshot):
@@ -3004,15 +3032,20 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
             shadow_session = getattr(self, "shadow_session", None)
             if shadow_session is not None:
                 if isinstance(shadow_session, DshShadowAgentSession):
-                    await shadow_session.reset(strict=_strict_shadow)
-                    if target_dsh_session_id:
+                    await shadow_session.reset(strict=_strict_shadow,
+                        target_voice_session_id=target_voice_session_id, target_epoch=next_epoch,
+                        retire=not reuse_dsh_session)
+                    if target_dsh_session_id and not reuse_dsh_session:
                         shadow_session.dsh_session_id = target_dsh_session_id
                 else:
                     await shadow_session.reset()
             pending_buffer = getattr(self, "_shadow_pending", None)
             if pending_buffer is not None:
                 pending_buffer.drain()
-            self.history.reset()
+            if self.history.shadow_context_epoch < next_epoch:
+                self.history.reset()
+            if self.history.shadow_context_epoch != next_epoch:
+                raise RuntimeError("会话上下文代次与交接目标不一致，保留恢复事务。")
             # The ordered conversation starts over with the session; clients
             # adopt this snapshot instead of merging across the boundary.
             await self.publish_conversation_snapshot()
@@ -3078,6 +3111,9 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
                 await bus.publish(self.snapshot())
 
     async def close(self, *, preserve_tts_updates: bool = False) -> None:
+        observation = getattr(self.history, "screen_observation", None)
+        if observation is not None:
+            await observation.close()
         runtime_operations(self).intent(False)
         self._enhancement_resume_requested = False
         self._closed = True
@@ -3179,14 +3215,10 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
         if not await asyncio.to_thread(self.history.close_storage):
             logger.error("会话记录尚未完整落盘，保留待写材料：%s", self.history.journal.error)
 
-    async def _wake_shadow(self, *, turn_id: str | None = None) -> str:
+    async def _wake_shadow(self) -> str:
         if self.shadow_session is None or not self.shadow_session.available:
             return "unavailable"
         try:
-            if isinstance(self.shadow_session, DshShadowAgentSession):
-                current_turn, user_text = self._approval_user_input()
-                if turn_id and turn_id == current_turn:
-                    await self.shadow_session.respond_to_voice_approval(turn_id, user_text)
             return await self.shadow_session.request_wake()
         except DshBridgeError as exc:
             revision = int(getattr(self.shadow_context, "shadow_input_revision", 0))
@@ -3200,41 +3232,68 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
             self.state.set_service("shadow_agent", "ERROR")
             return "unavailable"
 
-    def _approval_user_input(self) -> tuple[str, str]:
-        """只取主模型权威用户轮次；旧回合、草稿和旁路转写不能代替授权答复。"""
-        episode = getattr(self.controller, "episode", None)
-        turn_id = str(getattr(episode, "last_turn_id", "") or "")
-        current = getattr(episode, "inputs", {}).get(turn_id, {})
-        return turn_id, (str(current.get("refined_text") or current.get("text") or "") if current.get("final") else "")
-
     def _approval_window(self) -> tuple | None:
         """approval window（授权窗口）：停止、关键词回归或会话旋转后身份立即失效。"""
         controller = self.controller
-        if controller is None or not self.state.listening or self.state.input_owner != "asr":
+        if (controller is None or not self.state.listening or self.state.input_owner != "asr"
+                or self.quiet_policy.passive()):
             return None
         return (self.conversation.conversation_id, id(getattr(controller, "episode", None)),
                 getattr(controller, "_activation_generation", 0),
-                getattr(self, "_approval_listen_generation", 0))
+                getattr(self, "_approval_listen_generation", 0), self.device_registry.generation)
 
-    def _approval_spoken_context(self, turn_id: str | None = None) -> tuple[int, str]:
-        # 只允许已在当前用户作答前入账的播报；同轮刚生成的问句不能反向授权。
+    @staticmethod
+    def _approval_heard_text(entry: dict) -> str:
+        delivery = entry.get("delivery") or {}
+        return str(delivery.get("heard_text") or (entry.get("text") if delivery.get("status") == "full" else "") or "")
+
+    def _approval_batch_delivered(self, batch: ApprovalBatch) -> bool:
+        question = " ".join(batch.question.split())
+        for entry in reversed(self.history.conversation.entries):
+            if int(entry["seq"]) <= batch.history_watermark:
+                break
+            if entry.get("kind") == "assistant_speech" and question in " ".join(self._approval_heard_text(entry).split()):
+                return True
+        return False
+
+    def _approval_evidence(self, batch: ApprovalBatch, turn_id: str) -> VoiceApprovalEvidence | None:
+        """按原用户发言编号读取证据，允许判定期间收到其他用户输入。"""
+        if batch.window != self._approval_window() or not turn_id:
+            return None
+        episode = getattr(self.controller, "episode", None)
+        current = getattr(episode, "inputs", {}).get(turn_id, {})
+        text = str(current.get("refined_text") or current.get("text") or "").strip()
+        if not current.get("final") or not text:
+            return None
         entries = self.history.conversation.entries
-        before_seq = next((int(item["seq"]) for item in entries
-                           if item.get("kind") == "user_turn" and item.get("turn_id") == turn_id), None) if turn_id else None
-        if turn_id and before_seq is None:
-            return 0, ""
+        reply_seq = next((int(item["seq"]) for item in entries
+                          if item.get("kind") == "user_turn" and item.get("turn_id") == turn_id), 0)
+        if reply_seq <= batch.history_watermark:
+            return None
+        question = " ".join(batch.question.split())
+        intervening = []
         for item in reversed(entries):
-            if item.get("kind") != "assistant_speech":
+            seq = int(item["seq"])
+            if seq >= reply_seq:
                 continue
-            if turn_id and (int(item["seq"]) >= before_seq or item.get("turn_id") == turn_id):
-                continue
-            delivery = item.get("delivery") or {}
-            text = str(delivery.get("heard_text") or "")
-            if not text and delivery.get("status") == "full":
-                text = str(item.get("text") or "")
-            if text:
-                return int(item["seq"]), text[-2000:]
-        return 0, ""
+            if seq <= batch.history_watermark:
+                break
+            if item.get("kind") == "assistant_speech" and item.get("turn_id") != turn_id:
+                heard = self._approval_heard_text(item)
+                if question in " ".join(heard.split()):
+                    return VoiceApprovalEvidence(reply_seq, text, seq, tuple(reversed(intervening[:8])))
+                if heard:
+                    intervening.append(("assistant", heard[:600]))
+            elif item.get("kind") == "user_turn":
+                intervening.append(("user", str(item.get("text") or "")[:600]))
+        return None
+
+    def _queue_voice_approval(self) -> bool:
+        episode = getattr(self.controller, "episode", None)
+        if episode is None or episode.closed or episode.input_scope_closed or self._approval_window() is None:
+            return False
+        episode._wake("APPROVAL_PENDING")
+        return True
 
     def configure_dsh_approvals(self) -> None:
         session = self.shadow_session
@@ -3242,12 +3301,18 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
             return
         preferences = self.product_settings.settings_only().get("approvals", {}) if self.product_settings is not None else {}
         session.approvals.window_provider = self._approval_window
-        session.approvals.input_provider = self._approval_user_input
-        session.approvals.dialogue_provider = self._approval_spoken_context
+        session.approvals.history_watermark = lambda: int(self.history.conversation.entries[-1]["seq"]) if self.history.conversation.entries else 0
+        session.approvals.delivered_provider = self._approval_batch_delivered
+        session.approvals.evidence_provider = self._approval_evidence
+        session.approval_sink = self._queue_voice_approval
         session.approvals.configure(preferences.get("voice_confirmation_enabled") is True,
                                     preferences.get("continuous_enabled") is True)
         if self.controller is not None:
             self.controller.approval_scope_changed = self._approval_scope_changed
+            registry = getattr(self.controller, "registry", None)
+            if registry is not None:
+                registry.approval_context = session.approvals.voice_context
+                registry.approval_resolver = session.submit_voice_approvals
 
     async def _approval_scope_changed(self) -> None:
         session = self.shadow_session
@@ -3257,6 +3322,7 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
         if window == getattr(session, "_observed_approval_window", None):
             return
         session._observed_approval_window = window
+        session.approvals.prompt_scheduled = False
         session.approvals.continuous_active  # 读取权威边界并立即撤销过期窗口。
         await session.notify_voice_approval()
         await self.publish_shadow_product()
@@ -3363,7 +3429,9 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
             self.startup_errors = [item for item in self.startup_errors if not str(item).startswith("speaker:")]
             if self.controller is not None:
                 self.controller.speaker_client = None
-        elif self.speaker is None and self.speaker_profile.available:
+        elif self.speaker is None and (mode == "observe" or self.speaker_profile.available):
+            # Observation runs real embeddings before owner enrollment; only
+            # owner admission and owner-only interruption require a profile.
             await self._initialize_speaker()
             if self.controller is not None:
                 self.controller.speaker_client = self.speaker
@@ -3413,6 +3481,12 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
             # 在清除或重置结束后重新核对，阻止等待锁的旧 DSH（后台代理）事件进入新会话。
             current = getattr(self.shadow_session, "dsh_session_id", "")
             if source.startswith("voice-shadow-") and source != current:
+                return "stale"
+            if source.startswith("voice-shadow-") and (
+                payload.get("voice_session_id") != getattr(self.shadow_session, "voice_session_id", "")
+                or payload.get("epoch") != getattr(self.shadow_session, "epoch", None)
+                or type(payload.get("epoch")) is not int
+            ):
                 return "stale"
             code = await self._voice_mailbox.publish(voice_event)
             if code == "accepted":

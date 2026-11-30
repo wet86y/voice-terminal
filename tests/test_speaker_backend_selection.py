@@ -8,9 +8,8 @@ import pytest
 
 from voice_terminal.config import AppConfig, SpeakerConfig
 from voice_terminal.server.speaker_runtime import SpeakerRuntimeMixin
-from voice_terminal.speaker.engine import WeSpeakerOnnxEngine
 from voice_terminal.speaker.native import CamPlusPlusFunAsrEngine
-from voice_terminal.speaker.features import CAMPLUS_FRONTEND_VERSION, FRONTEND_VERSION
+from voice_terminal.speaker.features import CAMPLUS_FRONTEND_VERSION
 from voice_terminal.speaker.registry import SpeakerProfileStore
 from voice_terminal.speaker.worker import SpeakerWorkerEngine
 
@@ -48,7 +47,6 @@ def test_worker_entry_reads_device_override_before_model_load(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize("model_id,engine_type,frontend", [
-    ("wespeaker-cnceleb-resnet34", WeSpeakerOnnxEngine, FRONTEND_VERSION),
     ("campplus-zh-cn-common", CamPlusPlusFunAsrEngine, CAMPLUS_FRONTEND_VERSION),
 ])
 def test_worker_selects_configured_backend(model_id, engine_type, frontend):
@@ -58,7 +56,6 @@ def test_worker_selects_configured_backend(model_id, engine_type, frontend):
 
 
 @pytest.mark.parametrize("model_id,engine_type,frontend,dimension", [
-    ("wespeaker-cnceleb-resnet34", WeSpeakerOnnxEngine, FRONTEND_VERSION, 256),
     ("campplus-zh-cn-common", CamPlusPlusFunAsrEngine, CAMPLUS_FRONTEND_VERSION, 192),
 ])
 def test_local_fallback_fingerprint_comes_from_selected_engine(
@@ -84,7 +81,7 @@ def test_model_switch_does_not_reuse_or_overwrite_existing_profile(tmp_path):
     profile = SpeakerProfileStore(tmp_path, model_id="wespeaker-cnceleb-resnet34")
     profile.replace_templates(
         [("原注册", (1.0, 0.0), {"speech_ms": 5000})],
-        fingerprint={"model_id": "wespeaker-cnceleb-resnet34", "frontend_version": FRONTEND_VERSION},
+        fingerprint={"model_id": "wespeaker-cnceleb-resnet34", "frontend_version": "kaldi-fbank-hamming-cmn-v2"},
         probe=(1.0, 0.0),
     )
     original = profile.path.read_bytes()

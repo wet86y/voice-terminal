@@ -124,6 +124,7 @@ _APPLICATION_ROUTES = {
     },
     "POST": {
         "/api/v1/application/exit": "exit",
+        "/api/v1/application/approval": "approval",
         "/api/v1/application/dsh-approval": "approval",
         "/api/v1/application/device-pairing": "pairing",
         "/api/v1/application/wake-tasks": "wakeup",

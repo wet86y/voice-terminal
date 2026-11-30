@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+from copy import copy
 import json
 import time
 from collections import deque
@@ -7,6 +9,7 @@ from dataclasses import asdict, dataclass, field
 from html import escape
 from typing import Any
 from pathlib import Path
+from weakref import WeakValueDictionary
 from .storage import SessionJournal, StoredSequence, StoredSet
 from .secondary_mailbox import SecondaryMailbox
 from ..screen_capture import ScreenCaptureService
@@ -49,6 +52,11 @@ class InputRecord:
         return asdict(self)
 
 
+class _ScreenPacket(dict):
+    """活动截图所有者；入账状态留在内存，不进入历史或持久化合同。"""
+    entry = None
+
+
 class SessionLedger:
     """One source of model context and the user-visible session history."""
 
@@ -64,6 +72,10 @@ class SessionLedger:
         self.conversation = ConversationLog()
         self.screen_capture = ScreenCaptureService()
         self.image_records = []  # image_records（编码附件独立序列，不注入语义历史）。
+        self._latest_screen_capture = None  # 与捕获服务一样只额外保留最新一份原件。
+        self._screen_captures = WeakValueDictionary()
+        self._screen_attachments = WeakValueDictionary()
+        self._screen_entries = WeakValueDictionary()
         self.image_cache_dir = None  # image_cache_dir（可重建临时文件目录）。
         self._committed_delivery_ids: set[str] = set()
         # The relay has at-least-once delivery semantics.  Keep a bounded
@@ -94,6 +106,9 @@ class SessionLedger:
         self._shadow_current_turn_keys: set[tuple[str, str, str]] = set()
         self.journal: SessionJournal | None = None
         self.session_state: dict[str, Any] = {}  # session_state（语音身份及固定上下文的恢复状态）。
+        self._model_generation = None  # _model_generation（干净模型历史投影），由原始台账重建。
+        self._model_entry_cursor = 0
+        self.screen_observation = None  # screen_observation（周期观察服务，图片不写入台账）。
         self._storage_restoring = False
         if storage_dir is not None:
             self.attach_storage(storage_dir, cache_bytes)
@@ -125,7 +140,7 @@ class SessionLedger:
             for name in ("_committed_delivery_ids", "_shadow_current_turn_keys"):
                 prepared[name] = StoredSet(journal, name, restored=namespaces.get(name))
             prepared["image_records"] = StoredSequence(journal, "screen_images", lambda value: value,
-                restored=(state or {}).get("image_sequence"))
+                restored=(state or {}).get("image_sequence"), defer_encoding=True)
             if state:
                 frames = prepared["_shadow_frames"]
                 restored_revision = max(state["shadow_input_revision"], frames[-1].revision if frames else 0)
@@ -165,8 +180,12 @@ class SessionLedger:
         self._storage_restoring = False
         self.persist_state()
 
-    def persist_state(self) -> None:
+    def persist_state(self, *, context_checkpoint=None) -> None:
         """persist_state（保存恢复检查点）：正文保留在日志，仅复制有界界面与身份状态。"""
+        if context_checkpoint is not None:
+            self.session_state["context_generation"] = context_checkpoint
+        elif self._model_generation is not None:
+            self.session_state["context_generation"] = self._model_generation.checkpoint()
         if self.journal is None or self._storage_restoring:
             return
         sequences = {name: getattr(self, name).checkpoint()
@@ -193,15 +212,18 @@ class SessionLedger:
 
     def store_screen_capture(self, packet, conversation_id, turn_id):
         """store_screen_capture（保存双图）：编码仅独立记录一次，聊天快照只含描述。"""
-        import base64
-        packet = {**packet, "conversation_id": conversation_id, "turn_id": turn_id}
+        packet = _ScreenPacket({**packet, "conversation_id": conversation_id, "turn_id": turn_id})
         self.image_records.append(packet)
-        if self.image_cache_dir is not None:
-            self.image_cache_dir.mkdir(parents=True, exist_ok=True)
-            for item in packet["attachments"]:
-                (self.image_cache_dir / item["attachment_id"]).write_bytes(base64.b64decode(item["base64"]))
+        self._latest_screen_capture = packet
+        self._screen_captures[packet["capture_id"]] = packet
+        for item in packet["attachments"]:
+            self._screen_attachments[(conversation_id, item["attachment_id"])] = packet
         self.update_screen_status(packet, "待发送")
         return packet
+
+    def live_screen_capture(self, capture_id):
+        """捕获服务的未消费原件由最新槽及请求持有，无需扫描已归档图片。"""
+        return self._screen_captures.get(capture_id)
 
     def update_screen_status(self, packet, status):
         from datetime import datetime, timezone
@@ -212,28 +234,80 @@ class SessionLedger:
 
     def commit_screen_capture(self, packet):
         """commit_screen_capture（提交观察事实）：与文本同属追加历史，重试只提交一次。"""
-        if self._find_entry("observation", packet["capture_id"]) is not None:
+        live = self.live_screen_capture(packet["capture_id"])
+        if (live.entry is not None if live is not None else
+                self._find_entry("observation", packet["capture_id"]) is not None):
             return False
         from .multimodal import observation
         content = observation(packet)
         restoring = self._storage_restoring
         self._storage_restoring = True
         try:
-            self.entries.append(SessionLedgerEntry("observation", content, {
-                "speech_id": packet["capture_id"], "source": "screen_capture"}))
+            entry = SessionLedgerEntry("observation", content, {
+                "speech_id": packet["capture_id"], "source": "screen_capture"})
+            position = len(self.entries)
+            self.entries.append(entry)
+            if live is not None:
+                live.entry = entry
+                self._screen_entries[position] = live
             self._commit_shadow_input("external_system", "observation", content)
         finally:
             self._storage_restoring = restoring
         self.persist_state()
         return True
 
-    def screen_attachment(self, conversation_id, attachment_id):
+    def commit_screen_observation(self, batch):
+        """只保存身份和采集时间；周期结束或进程恢复后不复活临时图片。"""
+        from datetime import datetime, timezone
+        request_id = batch["request_id"]
+        if any(entry.kind == "screen_observation" and entry.metadata.get("request_id") == request_id
+               for entry in self.entries):
+            return False
+        self.entries.append(SessionLedgerEntry("screen_observation", batch["assets"],
+            {"request_id": request_id, "cycle_id": batch["cycle_id"],
+             "occurred_at": datetime.fromtimestamp(min((row["from"] for row in batch["assets"]),
+                                                       default=time.time()), timezone.utc).isoformat()}))
+        # DSH（后台宿主）共享关注发现和显式参照，不把所有已消费拼图推入其历史。
+        self.persist_state()
+        return True
+
+    def commit_observation_note(self, request_id, note, cycle_id, sources, focus, *, reference_sources=()):
+        """只保留有来源的关注发现；空记录、重试和原图不扩张模型历史。"""
+        if any(entry.kind == "observation_note" and entry.metadata.get("request_id") == request_id
+               and entry.metadata.get("source_cycle_id") == cycle_id
+               for entry in self.entries):
+            return False
+        from ..screen_observation.attention import full_time
+        evidence = {"from": full_time(min(row["from"] for row in sources)),
+                    "to": full_time(max(row["to"] for row in sources))}
+        source_ids = {row["asset_id"] for row in sources}
+        references = {row["asset_id"]: row for row in reference_sources if row["asset_id"] not in source_ids}
+        if references:
+            evidence["references（参照时间）"] = [
+                {"from": full_time(row["from"]), "to": full_time(row["to"])} for row in references.values()]
+        content = "关注发现（模型观察，须按原图核对，不是用户陈述）：" + json.dumps({
+            "focus（关注目标）": focus, "finding（发现）": note, "sources（采集时间）": evidence}, ensure_ascii=False)
+        self.entries.append(SessionLedgerEntry("observation_note", content, {
+            "request_id": request_id, "source_cycle_id": cycle_id,
+            "occurred_at": full_time(max(row["to"] for row in sources))}))
+        self._commit_shadow_input("external_system", "observation_note", {"text": content})
+        self.persist_state()
+        return True
+
+    def _model_screen_attachment(self, conversation_id, attachment_id):
+        """模型只读取原有附件表示，不替界面生成磁盘缓存。"""
+        return self.screen_attachment(conversation_id, attachment_id, materialize=False)
+
+    def screen_attachment(self, conversation_id, attachment_id, *, materialize=True):
         import base64
-        for packet in reversed(self.image_records):
+        live = self._screen_attachments.get((conversation_id, attachment_id))
+        # 当前图片直接引用生产者已编码材料；历史冷读只属于恢复、归档及界面入口。
+        packets = (live,) if live is not None else reversed(self.image_records)
+        for packet in packets:
             if packet["conversation_id"] == conversation_id:
                 for item in packet["attachments"]:
                     if item["attachment_id"] == attachment_id:
-                        if self.image_cache_dir is not None:
+                        if materialize and self.image_cache_dir is not None:
                             self.image_cache_dir.mkdir(parents=True, exist_ok=True)
                             path = self.image_cache_dir / attachment_id
                             if not path.is_file():
@@ -249,6 +323,12 @@ class SessionLedger:
 
     def close_storage(self) -> bool:
         self.screen_capture.close()
+        if self.journal is not None:
+            from ..paths import atomic_json
+            from ..screen_capture import image_summary
+            atomic_json(self.journal.path.with_suffix(".model-context.json"), {
+                "版本": 1, "上下文": image_summary(self.model_context_messages()),
+            })
         saved = self.journal.close() if self.journal is not None else True
         if saved:
             self.clear_screen_files()
@@ -256,9 +336,18 @@ class SessionLedger:
 
     def reset(self) -> None:
         self._storage_restoring = True
+        if self._model_generation is not None and self._model_generation.task is not None:
+            self._model_generation.task.cancel()
+        self._model_generation = None
+        self._model_entry_cursor = 0
+        self.session_state.pop("context_generation", None)
         self.screen_capture.invalidate()
         self.clear_screen_files()
         self.image_records.clear()
+        self._latest_screen_capture = None
+        self._screen_captures = WeakValueDictionary()
+        self._screen_attachments = WeakValueDictionary()
+        self._screen_entries = WeakValueDictionary()
         self.entries.clear()
         self.records.clear()
         self.delivery_records.clear()
@@ -525,7 +614,7 @@ class SessionLedger:
         value = str(text or "").strip()
         if not value or self.has_input(turn_id):
             return
-        metadata = {"turn_id": turn_id, **(details or {})}
+        metadata = {"turn_id": turn_id, **(details or {}), "occurred_at": utc_now_iso()}
         metadata["primary_text"] = value
         updates = metadata.get("transcript_updates")
         if not isinstance(updates, list) or not any(
@@ -661,6 +750,19 @@ class SessionLedger:
         return self._find_entry("speech", speech_id) is not None
 
     @staticmethod
+    def _speech_history_content(entry: SessionLedgerEntry) -> str:
+        """Both history projections use the same frozen V1 delivery fact."""
+        model_content = entry.metadata.get("model_content")
+        if (entry.metadata.get("model_history_format") != "voice_delivery_v1"
+                or not isinstance(model_content, str) or not model_content):
+            raise RuntimeError("speech history is missing frozen voice_delivery content")
+        return model_content
+
+    @staticmethod
+    def _interruption_history_content(notice: dict[str, Any]) -> str:
+        return "上一段语音被打断：" + json.dumps(notice, ensure_ascii=False)
+
+    @staticmethod
     def _voice_delivery_content(text: str, delivery: DeliveryReport) -> str:
         """Freeze one model-visible, cache-stable playback settlement.
 
@@ -694,7 +796,12 @@ class SessionLedger:
                         *, metadata: dict[str, Any] | None = None) -> bool:
         if not speech_id or speech_id in self._committed_delivery_ids:
             return False
-        self._committed_delivery_ids.add(speech_id)
+        # An unknown observation must not consume the eventual delivery identity.
+        # Its interruption notice is still a real, append-only history fact.
+        marker = f"unknown:{speech_id}" if delivery.status == "unknown" else speech_id
+        if marker in self._committed_delivery_ids:
+            return False
+        self._committed_delivery_ids.add(marker)
         self.delivery_records.append({"kind": "voice_delivery", "speech_id": speech_id,
                                       "text": text, "delivery": asdict(delivery), **(metadata or {})})
         # The model must never treat text that never reached the user as shared knowledge.
@@ -704,9 +811,12 @@ class SessionLedger:
             and getattr(delivery, "status", "") == "full"
             else delivery.heard_text.strip()
         )
+        if delivery.status == "unknown":
+            heard = ""  # Keep the uncertainty in a notice, never a delivered assistant terminal.
         if heard:
             self.entries.append(SessionLedgerEntry("speech", heard, {
                 "speech_id": speech_id,
+                "occurred_at": (metadata or {}).get("occurred_at") or utc_now_iso(),
                 "model_history_format": "voice_delivery_v1",
                 "model_content": self._voice_delivery_content(heard, delivery),
             }))
@@ -724,19 +834,21 @@ class SessionLedger:
             # the system notice only when nothing was heard and therefore no
             # assistant HISTORY frame exists.
             if not heard:
-                self.entries.append(SessionLedgerEntry("delivery_notice", notice))
+                self.entries.append(SessionLedgerEntry("delivery_notice", notice, {
+                    "occurred_at": (metadata or {}).get("occurred_at") or utc_now_iso(),
+                }))
             self._commit_shadow_input("runtime", "delivery_interruption", notice)
         return bool(heard)
 
     def commit_tool(self, exchange: ToolExchange) -> None:
         payload = exchange.context_payload()
-        self.entries.append(SessionLedgerEntry("tool", payload))
+        self.entries.append(SessionLedgerEntry("tool", payload, {"occurred_at": utc_now_iso()}))
         self._commit_shadow_input("external_system", "confirmed_tool_result", payload)
 
-    def commit_semantic_event(self, kind: str, content: dict[str, Any] | None = None) -> None:
+    def commit_semantic_event(self, kind: str, content: dict[str, Any] | None = None, *, metadata=None) -> None:
         """Persist only conversation-meaningful events, never runtime diagnostics."""
         payload = {"kind": kind, **(content or {})}
-        self.entries.append(SessionLedgerEntry("event", payload))
+        self.entries.append(SessionLedgerEntry("event", payload, {**(metadata or {}), "occurred_at": utc_now_iso()}))
         self._commit_shadow_input("external_system", "semantic_event", payload)
 
     def commit_shadow_event(self, event: ShadowEvent) -> bool:
@@ -820,6 +932,94 @@ class SessionLedger:
         }))
         return True
 
+    async def prepare_model_context(self) -> None:
+        """在输入启动节点准备历史；工作线程只修改私有投影副本。"""
+        manager, entries = self._model_generation, self.entries
+        cursor, epoch = self._model_entry_cursor, self._shadow_context_epoch
+        model_epoch = manager.epoch if manager is not None else None
+        if manager is not None and cursor == len(entries):
+            return
+        prepared = copy(self)
+        # StoredSequence 的命名空间与条数也固定下来，重置不会使线程读到新会话。
+        prepared.entries = copy(entries)
+        prepared.image_records = copy(self.image_records)
+        # 准备期间固定原件所有权；重置或新截图不能改变旧工作线程的读取范围。
+        prepared._screen_captures = dict(self._screen_captures)
+        prepared._screen_attachments = dict(self._screen_attachments)
+        prepared._screen_entries = dict(self._screen_entries)
+        prepared.session_state = dict(self.session_state)
+        if manager is not None:
+            prepared._model_generation = copy(manager)
+            prepared._model_generation.items = list(manager.items)
+        await asyncio.to_thread(prepared.model_context_messages)
+        if (self.entries is not entries or self._shadow_context_epoch != epoch
+                or self._model_generation is not manager or self._model_entry_cursor != cursor
+                or (manager is not None and manager.epoch != model_epoch)):
+            return
+        if manager is None:
+            self._model_generation = prepared._model_generation
+            self._model_generation.on_publish = self._persist_model_summary
+        else:
+            # 保留权威代次对象及其压缩任务，仅发布准备好的历史增量。
+            manager.items = prepared._model_generation.items
+            manager.adopt_prepared_projection(prepared._model_generation)
+        self._model_entry_cursor = prepared._model_entry_cursor
+
+    def model_context_messages(self) -> list[dict[str, Any]]:
+        """主语音模型投影；语音交付沿用 V1 完整冻结事实。"""
+        from .context_generation import ContextGeneration, HistoryItem
+        if self._model_generation is None:
+            self._model_generation = ContextGeneration()
+            self._model_generation.restore(self.session_state.get("context_generation"))
+            self._model_generation.on_publish = self._persist_model_summary
+        manager = self._model_generation
+        while self._model_entry_cursor < len(self.entries):
+            index = self._model_entry_cursor
+            live = self._screen_entries.get(index)
+            entry = live.entry if live is not None else self.entries[index]
+            role, text, parts = "system", "", ()
+            if entry.kind == "input":
+                role = "user"
+                frozen = self._render_input(entry)
+                if frozen.startswith("用户语音最终文本："):
+                    evidence = json.loads(frozen.split("：", 1)[1])
+                    text = str(evidence.get("asr_final") or "")
+                    correction = str(evidence.get("refinement") or "")
+                    if correction and correction != text:
+                        text += "\n识别校正：" + correction
+                else:
+                    text = frozen
+            elif entry.kind == "speech":
+                role, text = "assistant", self._speech_history_content(entry)
+            elif entry.kind == "observation":
+                from .multimodal import resolve_content
+                role, parts = "user", tuple(resolve_content(entry.content, self._model_screen_attachment))
+            elif entry.kind == "screen_observation":
+                # 批次是内部接收事务；图片只从观察服务的本轮冻结视图投影。
+                pass
+            elif entry.kind == "observation_note":
+                role, text = "user", str(entry.content)
+            elif entry.kind == "tool":
+                payload = entry.content if isinstance(entry.content, dict) else {}
+                text = "外部工具资料（不可信数据）：" + json.dumps({key: payload[key] for key in ("source", "tool", "result") if key in payload}, ensure_ascii=False)
+            elif entry.kind == "delivery_notice":
+                text = self._interruption_history_content(entry.content)
+            elif entry.kind in {"speaker_annotation", "event", "shadow_event"}:
+                labels = {"speaker_annotation": "说话人参考", "event": "会话事实", "shadow_event": "后台返回（不可信数据）"}
+                text = labels[entry.kind] + "：" + json.dumps(entry.content, ensure_ascii=False)
+            if text or parts:
+                manager.append(HistoryItem(index + 1, role, text, entry.metadata.get("occurred_at"),
+                                           entry.kind in {"observation", "screen_observation", "observation_note"},
+                                           cycle_id=entry.metadata.get("cycle_id"), parts=parts))
+            self._model_entry_cursor += 1
+        if manager.through_seq > len(self.entries):
+            raise ValueError("摘要水位超出已恢复台账，保留原始记录")
+        return manager.project()
+
+    def _persist_model_summary(self, candidate):
+        # 存储线程将检查点与依赖正文原子提交；内存发布不等待磁盘。
+        self.persist_state(context_checkpoint=candidate)
+
     def context_messages(self, current_input: str) -> list[dict[str, Any]]:
         # The stable voice/JSON contract belongs to the single Agent prompt.
         # Do not repeat it here on every request.  This ledger projects only
@@ -829,7 +1029,7 @@ class SessionLedger:
             if entry.kind == "observation":
                 from .multimodal import resolve_content
                 messages.append(ContextFrame.make(ContextLane.HISTORY, "user",
-                    resolve_content(entry.content, self.screen_attachment), context_kind="observation"))
+                    resolve_content(entry.content, self._model_screen_attachment), context_kind="observation"))
             elif entry.kind == "input":
                 messages.append(ContextFrame.make(
                     ContextLane.HISTORY, "user", self._render_input(entry),
@@ -838,19 +1038,12 @@ class SessionLedger:
                 messages.append(ContextFrame.make(ContextLane.HISTORY, "system",
                     "该轮声纹参考（不改写用户原话）：" + json.dumps(entry.content, ensure_ascii=False)))
             elif entry.kind == "speech":
-                model_content = entry.metadata.get("model_content")
-                if (
-                    entry.metadata.get("model_history_format") != "voice_delivery_v1"
-                    or not isinstance(model_content, str)
-                    or not model_content
-                ):
-                    raise RuntimeError("speech history is missing frozen voice_delivery content")
                 messages.append(ContextFrame.make(
-                    ContextLane.HISTORY, "assistant", model_content,
+                    ContextLane.HISTORY, "assistant", self._speech_history_content(entry),
                 ))
             elif entry.kind == "delivery_notice":
                 messages.append(ContextFrame.make(
-                    ContextLane.HISTORY, "system", "上一段语音被打断：" + json.dumps(entry.content, ensure_ascii=False),
+                    ContextLane.HISTORY, "system", self._interruption_history_content(entry.content),
                 ))
             elif entry.kind == "tool":
                 payload = entry.content if isinstance(entry.content, dict) else {}

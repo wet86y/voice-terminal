@@ -23,7 +23,7 @@ import time
 import uuid
 
 
-TEST_ROOT = Path("D:/ExampleWorkspace/测试").resolve(strict=False)
+TEST_ROOT = (Path(__file__).resolve().parents[2] / "测试").resolve()
 DESKTOP_EXE = "VoiceTerminalDesktop.exe"
 LAUNCHER_EXE = "VoiceTerminal.exe"
 UNMANAGED_LINK_NAME = "qualification-unmanaged-junction"
@@ -34,9 +34,9 @@ class QualificationError(RuntimeError):
 
 
 def _parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="在 D 盘隔离目录验收工作区事务迁移")
+    parser = argparse.ArgumentParser(description="在隔离测试目录验收工作区事务迁移")
     parser.add_argument("--source-workspace", type=Path, required=True,
-                        help="已安装完整分发程序的旧测试工作区，必须位于 D:/ExampleWorkspace/测试 内")
+                        help="已安装完整分发程序的旧测试工作区，必须位于源码仓库同级测试目录内")
     parser.add_argument("--run-root", type=Path,
                         help="本轮新建的隔离验收目录；省略时在测试根下自动创建中文和空格目录")
     parser.add_argument("--copy-timeout-seconds", type=int, default=7200,
@@ -65,7 +65,7 @@ def _bounded(path: Path, label: str, *, must_exist: bool = False) -> Path:
     resolved = candidate.resolve(strict=must_exist)
     root = TEST_ROOT.resolve(strict=False)
     if resolved == root or not resolved.is_relative_to(root):
-        raise QualificationError(f"{label} 必须位于 D:/ExampleWorkspace/测试 的独立子目录内。")
+        raise QualificationError(f"{label} 必须位于源码仓库同级测试目录的独立子目录内。")
     cursor = candidate
     while cursor != root and root in cursor.parents:
         if _reparse(cursor):
@@ -700,7 +700,7 @@ def _create_junction(link: Path, target: Path) -> None:
                             env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False)
     if result.returncode != 0 or not link.is_junction() or link.resolve() != target.resolve():
-        raise QualificationError("未能创建指向 D 盘测试目录的 Junction（目录联接）。")
+        raise QualificationError("未能创建指向测试目录的 Junction（目录联接）。")
 
 
 def _remove_own_junction(link: Path, target: Path) -> None:
@@ -769,12 +769,12 @@ def _run(args: argparse.Namespace) -> tuple[dict, int]:
         raise QualificationError("超时秒数必须是正整数。")
     python_exe = _bounded(Path(sys.executable), "qualification Python（验收解释器）", must_exist=True)
     if not python_exe.is_file():
-        raise QualificationError("验收 Python（解释器）必须是 D 盘测试目录中的普通文件。")
+        raise QualificationError("验收 Python（解释器）必须是测试目录中的普通文件。")
     _validate_source_inputs(args.source_workspace)
     source = args.source_workspace.resolve(strict=True)
     launcher, program = _preflight(source)
     if not program.is_relative_to(TEST_ROOT):
-        raise QualificationError("app（程序目录）必须位于 D:/ExampleWorkspace/测试 子目录内。")
+        raise QualificationError("app（程序目录）必须位于源码仓库同级测试目录的子目录内。")
     if args.run_root:
         run_root = _bounded(args.run_root, "run-root（本轮验收目录）")
     else:
@@ -992,7 +992,7 @@ def _report(run_root: Path, source: Path, program: Path, python_exe: Path, confi
             "run_root": "本轮独立测试数据目录",
             "source_workspace": "只用于本轮验收的旧工作区",
             "program_root": "测试工作区内的 app 程序目录",
-            "qualification_python": "位于 D 盘测试目录内的验收 Python（解释器）",
+            "qualification_python": "位于 测试目录内的验收 Python（解释器）",
             "qualification_config": "仅本轮使用的无界面原生验收配置",
             "locator_path": "位于测试目录内的独立工作区定位记录",
             "summary": "通过、失败和待验收步骤计数",

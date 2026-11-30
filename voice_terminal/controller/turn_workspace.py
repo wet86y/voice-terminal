@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import time
 
-from ..devices.media_protocol import AudioProcessingStatus
+from ..audio.processing_status import AudioProcessingStatus
 
 
 AudioProcessingIdentity = tuple[str, int, int, int, str]
@@ -17,6 +17,7 @@ class AudioFrame:
     audio_processing: AudioProcessingStatus | None = None  # audio_processing（远端设备对同帧 PCM 的处理健康快照）。
     processing_identity: AudioProcessingIdentity | None = None  # processing_identity（设备、连接、执行器、交互代次及媒体流编号）。
     discontinuity_before: bool = False  # discontinuity_before（帧前需要重新建立识别连续性）。
+    adc_at: float | None = None  # First local ADC sample on the same clock as rendered reference blocks.
 
     @property
     def end_sample(self) -> int:
@@ -125,6 +126,9 @@ class TurnWorkspace:
     # take effect on the next speech segment without rewriting a turn that is
     # already being finalized.
     speaker_mode: str = "off"
+    # Output transactions reuse their existing speech identity independently of
+    # the optional source turn; input workspaces keep their turn-owned key.
+    playback_id: str | None = None
 
     @property
     def token(self) -> tuple[str, int]:
@@ -132,7 +136,8 @@ class TurnWorkspace:
 
     @property
     def playback_key(self) -> str:
-        return f"{self.turn_id}:{self.generation}"
+        identity = self.playback_id if self.playback_id is not None else self.turn_id
+        return f"{identity}:{self.generation}"
 
     def freeze(self) -> tuple[str, int]:
         self.committed = False

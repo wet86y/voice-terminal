@@ -11,16 +11,19 @@ import '../interface/floating/floating-window.css'
 const model = ref<FloatingWindowModel>({ ...EMPTY_FLOATING_WINDOW_MODEL })
 const port = desktopPort()
 const frame = ref<FloatingOrbFrame | null>(null)
+const nativeDragging = ref(false)
 let layoutRevision = 0
 const unlisteners: Array<() => void> = []
 interface OrbLayout {
+  dragging: boolean
   revision: number // revision（布局版本）。
-  orb_frame: FloatingOrbFrame | null // orb_frame（菱形与识别框布局）。
+  orb_frame: FloatingOrbFrame | null // orb_frame（菱形的贴边布局）。
 }
 function acceptLayout(value: OrbLayout) {
   if (!disposed && value.revision >= layoutRevision) {
     layoutRevision = value.revision
     frame.value = value.orb_frame
+    nativeDragging.value = value.dragging
   }
 }
 let disposed = false
@@ -77,7 +80,7 @@ onBeforeUnmount(() => { disposed = true; unlisteners.forEach(unlisten => unliste
 </script>
 
 <template>
-  <FloatingWindowShell :model="model" :frame="frame" @return-to-workbench="returnToWorkbench" @drag="drag" @toggle-silence="toggleSilence">
+  <FloatingWindowShell :model="model" :frame="frame" :native-dragging="nativeDragging" @return-to-workbench="returnToWorkbench" @drag="drag" @toggle-silence="toggleSilence">
     <template #content="{ model: orbModel }">
       <VoiceOrb :model="orbModel" />
     </template>

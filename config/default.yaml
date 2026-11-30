@@ -1,6 +1,8 @@
 model_dir: .local/models # model_dir（模型目录）：启动上下文统一传入实际位置。
 debug_audio_capture: false
 
+screen_observation: # screen_observation（持续屏幕观察，仅当前运行周期保留图片）。
+  enabled: false # enabled（允许模型按需开启当前客户端的屏幕陪伴，不自动启动采集）。
 screen_capture: # screen_capture（按需屏幕输入）。
   enabled: true # enabled（启用开关）。
   crop_width: 960 # crop_width（局部宽度，物理像素）。
@@ -259,6 +261,6 @@ speaker_worker:
 
 agent:
   enabled: true
-  max_context_tokens: 524288
+  max_context_tokens: 272000 # max_context_tokens（主语音上下文软上限，令牌）。
   trace_limit: 200
   output_limit: 32

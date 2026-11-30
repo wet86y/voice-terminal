@@ -253,9 +253,9 @@ describe('Product API（产品接口）地址', () => {
             session_generation: 7, operation: 'management.status', status: 200, body: { core_state: 'ready' }, fields: {},
           }
         }
-        if (args?.operation === 'dsh.approval.decide') {
+        if (args?.operation === 'approval.decide') {
           expect(args).toEqual({
-            operation: 'dsh.approval.decide',
+            operation: 'approval.decide',
             arguments: {
               approval_id: 'approval-1',
               decision: expect.stringMatching(/^(allowed-once|allowed-until-silence|rejected)$/),
@@ -266,7 +266,7 @@ describe('Product API（产品接口）地址', () => {
           return {
             request_id: String(args.request_id), target_host_id: wrongTarget ? 'another-server' : 'dsh-server',
             session_kind: 'task', session_generation: 12, connection_generation: 12,
-            operation: 'dsh.approval.decide', status: 200, body: { result: 'accepted' }, fields: {},
+            operation: 'approval.decide', status: 200, body: { result: 'accepted' }, fields: {},
           }
         }
       }
@@ -280,12 +280,12 @@ describe('Product API（产品接口）地址', () => {
       approval_id: 'approval-1', decision: 'allowed-until-silence', run_seq: 3,
     })).resolves.toEqual({ result: 'accepted' })
     const operationCalls = invoke.mock.calls.filter(([command, args]) => command === 'device_ssh_management_request'
-      && (args as Record<string, unknown> | undefined)?.operation === 'dsh.approval.decide').length
+      && (args as Record<string, unknown> | undefined)?.operation === 'approval.decide').length
     await expect(productApi.decideDshApproval({
       approval_id: 'approval-1', decision: 'rejected', run_seq: -1,
     })).rejects.toMatchObject({ status: 400 })
     expect(invoke.mock.calls.filter(([command, args]) => command === 'device_ssh_management_request'
-      && (args as Record<string, unknown> | undefined)?.operation === 'dsh.approval.decide')).toHaveLength(operationCalls)
+      && (args as Record<string, unknown> | undefined)?.operation === 'approval.decide')).toHaveLength(operationCalls)
 
     wrongTarget = true
     await expect(productApi.decideDshApproval({

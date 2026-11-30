@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from voice_terminal.vad.detector import FsmnVadDetector
+from voice_terminal.vad.detector import FsmnVadDetector, VadActivity, VadBoundary
 from voice_terminal.resources import ResourcePolicy
 
 
@@ -61,6 +61,97 @@ class VadTests(unittest.TestCase):
         self.assertFalse(ongoing.speech_ended)
         self.assertFalse(ended.is_speech)
         self.assertTrue(ended.speech_ended)
+        self.assertEqual(started.boundaries, (VadBoundary("start", 0),))
+        self.assertEqual(ongoing.boundaries, ())
+        self.assertEqual(ended.boundaries, (VadBoundary("end", 9600),))
+
+    def test_mixed_close_then_open_preserves_order_and_final_active_state(self) -> None:
+        model = _FakeVadModel([
+            [{"value": [[980, -1]]}],
+            [{"value": [[-1, 2170], [2170, -1]]}],
+            [{"value": []}],
+            [{"value": [[-1, 3910]]}],
+        ])
+        detector = self._detector(model)
+        detector.feed(bytes(640))
+
+        mixed = detector.feed(bytes(640))
+        ongoing = detector.feed(bytes(640))
+        ended = detector.feed(bytes(640))
+
+        self.assertEqual(mixed.boundaries, (VadBoundary("end", 34720), VadBoundary("start", 34720)))
+        self.assertTrue(mixed.is_speech)
+        self.assertTrue(mixed.speech_started)
+        self.assertTrue(mixed.speech_ended)
+        self.assertEqual(mixed.speech_start_sample, 34720)
+        self.assertEqual(mixed.speech_end_sample, 34720)
+        self.assertTrue(ongoing.is_speech)
+        self.assertEqual(ongoing.boundaries, ())
+        self.assertEqual(ended.boundaries, (VadBoundary("end", 62560),))
+        self.assertFalse(ended.is_speech)
+        self.assertFalse(ended.speech_started)
+        self.assertTrue(ended.speech_ended)
+
+    def test_complete_segment_and_multiple_segments_retain_all_edges(self) -> None:
+        detector = self._detector(_FakeVadModel([
+            [{"value": [[100, 300], [400, 600], [700, -1]]}],
+            [{"value": [[-1, 900]]}],
+        ]))
+
+        multiple = detector.feed(bytes(640))
+        ended = detector.feed(bytes(640))
+
+        self.assertEqual(multiple.boundaries, (
+            VadBoundary("start", 1600), VadBoundary("end", 4800),
+            VadBoundary("start", 6400), VadBoundary("end", 9600), VadBoundary("start", 11200),
+        ))
+        self.assertTrue(multiple.is_speech)
+        self.assertEqual(multiple.speech_start_sample, 1600)
+        self.assertEqual(multiple.speech_end_sample, 9600)
+        self.assertEqual(ended.boundaries, (VadBoundary("end", 14400),))
+        self.assertFalse(ended.speech_started)
+
+    def test_complete_segment_finishes_closed(self) -> None:
+        detector = self._detector(_FakeVadModel([[{"value": [[100, 600]]}]]))
+
+        activity = detector.feed(bytes(640))
+
+        self.assertEqual(activity.boundaries, (VadBoundary("start", 1600), VadBoundary("end", 9600)))
+        self.assertFalse(activity.is_speech)
+        self.assertTrue(activity.speech_started)
+        self.assertTrue(activity.speech_ended)
+
+    def test_close_only_on_inactive_detector_does_not_invent_start(self) -> None:
+        detector = self._detector(_FakeVadModel([[{"value": [[-1, 600]]}]]))
+
+        activity = detector.feed(bytes(640))
+
+        self.assertEqual(activity.boundaries, (VadBoundary("end", 9600),))
+        self.assertFalse(activity.is_speech)
+        self.assertFalse(activity.speech_started)
+        self.assertTrue(activity.speech_ended)
+        self.assertIsNone(activity.speech_start_sample)
+
+    def test_final_closes_active_speech_at_last_sample_without_model_end(self) -> None:
+        detector = self._detector(_FakeVadModel([[{"value": [[0, -1]]}], [{"value": []}]]))
+        detector.feed(bytes(640))
+
+        activity = detector.feed(bytes(640), is_final=True)
+        repeated = detector.feed(b"", is_final=True)
+
+        self.assertEqual(activity.boundaries, (VadBoundary("end", 640),))
+        self.assertEqual(activity.speech_end_sample, 640)
+        self.assertFalse(activity.is_speech)
+        self.assertFalse(activity.speech_started)
+        self.assertTrue(activity.speech_ended)
+        self.assertEqual(repeated.boundaries, ())
+        self.assertFalse(repeated.speech_ended)
+
+    def test_activity_existing_positional_constructor_remains_valid(self) -> None:
+        activity = VadActivity(True, True, False, None, 160)
+
+        self.assertEqual(activity.boundaries, ())
+        self.assertEqual(activity.speech_start_sample, 160)
 
     def test_auto_uses_onnx_when_cpu_asset_and_backend_are_available(self) -> None:
         with patch("voice_terminal.resources.ResourcePolicy.load",

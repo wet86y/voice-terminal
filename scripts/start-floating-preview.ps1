@@ -16,7 +16,7 @@ try {
   $env:CARGO_HOME=Join-Path $FloatingRepo '.local/tools/rust/cargo'
   $env:RUSTUP_HOME=Join-Path $FloatingRepo '.local/tools/rust/rustup'
   $env:CARGO_TARGET_DIR=$FloatingTarget
-  $env:RUSTFLAGS=($SavedFloatingEnv['RUSTFLAGS']+' -C target-feature=+crt-static').Trim()
+  $env:RUSTFLAGS=Get-DesktopRustFlags $SavedFloatingEnv['RUSTFLAGS']
   $env:CARGO_ENCODED_RUSTFLAGS=$null
   Push-Location $FloatingRepo
   try {

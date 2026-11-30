@@ -373,7 +373,7 @@ def test_system_output_supersede_waits_for_confirmed_device_stop():
     asyncio.run(scenario())
 
 
-def test_recovery_supersede_barrier_waits_for_stop_receipt_before_dispatch():
+def test_recovery_supersede_starts_next_dispatch_while_original_stop_is_pending():
     async def scenario():
         stop_started = asyncio.Event()
         release_stop = asyncio.Event()
@@ -381,11 +381,13 @@ def test_recovery_supersede_barrier_waits_for_stop_receipt_before_dispatch():
         dispatch_started = asyncio.Event()
 
         class Output:
-            async def cancel_all_confirmed(self, reason):
+            def request_cancel_all(self, reason):
                 assert reason == "superseded_recovery"
                 stop_started.set()
-                await release_stop.wait()
-                stop_finished.set()
+                async def terminal():
+                    await release_stop.wait()
+                    stop_finished.set()
+                return asyncio.create_task(terminal())
 
         runtime = object.__new__(AgentEpisodeRuntime)
         runtime.output = Output()
@@ -410,10 +412,14 @@ def test_recovery_supersede_barrier_waits_for_stop_receipt_before_dispatch():
         await stop_started.wait()
         dispatch = asyncio.create_task(runtime._start_dispatch(set()))
         await asyncio.sleep(0)
-        assert not dispatch_started.is_set()
-        release_stop.set()
+        assert dispatch_started.is_set()
         assert await dispatch is True
+        assert not stop_finished.is_set()
+        assert len(runtime._pending_output_cancellations) == 1
+        release_stop.set()
+        await runtime._await_pending_output_cancellations()
         assert stop_finished.is_set()
+        assert not runtime._pending_output_cancellations
         await asyncio.sleep(0)
 
     asyncio.run(scenario())

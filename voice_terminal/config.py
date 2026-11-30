@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from .screen_capture import ScreenCaptureConfig
+from .screen_observation.settings import ScreenObservationConfig
 from .tts.settings import DEFAULT_LOCAL_MODEL, migrate_choice, valid_local_model, validate_options
 
 import os
@@ -244,12 +245,6 @@ class LlmConfig:
             raise ValueError("llm.transport_retry_limit cannot be negative")
 
 
-LOCAL_TTS_DEFAULT_STEPS = {"voxcpm1": 10, "voxcpm2": 20}  # 各本地模型默认推理步数。
-
-# LOCAL_TTS_NATIVE_RATE（本地模型原生输出采样率）：播放器必须按它取时钟。
-# 此前本地后端的下行率固定 16000，VoxCPM2 的 48 kHz 原生输出被砍到 8 kHz 带宽，
-# 齿音、气声和音色细节全部丢失（现场日志 32 kHz→16 kHz 阶跃即此）。
-LOCAL_TTS_NATIVE_RATE = {"voxcpm1": 16000, "voxcpm2": 48000}
 LOCAL_TTS_PLAYER_RATES = frozenset({16000, 24000, 32000, 48000})
 
 
@@ -268,16 +263,6 @@ def resolve_tts_sample_rate(backend: str, local_model: str, configured: Any) -> 
     if backend == "aniflive":
         return 32000
     return int(configured)
-
-
-def validate_tts_inference_steps(value: Any, defaults: Mapping[str, int] | None = None) -> dict[str, int]:
-    """inference_steps_by_model（逐模型推理步数）：允许部分更新，范围 1–30。"""
-    if not isinstance(value, Mapping) or set(value) - set(LOCAL_TTS_DEFAULT_STEPS):
-        raise ValueError("inference_steps_by_model（逐模型推理步数）仅接受 voxcpm1、voxcpm2。")
-    result = {**LOCAL_TTS_DEFAULT_STEPS, **(defaults or {}), **value}
-    if any(type(step) is not int or not 1 <= step <= 30 for step in result.values()):
-        raise ValueError("本地推理步数必须为 1–30 的整数。")
-    return result
 
 
 @dataclass(frozen=True)
@@ -645,6 +630,7 @@ class AppConfig:
     continuity: ContinuityConfig = field(default_factory=ContinuityConfig)  # continuity（交接整理配置）。
     smart_turn: InputOptions = field(default_factory=InputOptions)
     screen_capture: ScreenCaptureConfig = field(default_factory=ScreenCaptureConfig)  # screen_capture（屏幕输入设置）。
+    screen_observation: ScreenObservationConfig = field(default_factory=ScreenObservationConfig)  # screen_observation（持续屏幕观察）。
     agent: AgentOptions = field(default_factory=AgentOptions)
     shadow_agent: ShadowAgentConfig = field(default_factory=ShadowAgentConfig)
     dsh: DshConfig = field(default_factory=DshConfig)
@@ -698,12 +684,7 @@ class AppConfig:
 
     @property
     def speaker_model_path(self) -> Path:
-        # model_id（模型编号）映射到各自导出文件；WeSpeaker 的既有路径保持不变。
-        model_file = {
-            "wespeaker-cnceleb-resnet34": "cnceleb_resnet34.onnx",
-            "campplus-zh-cn-common": "campplus_cn_common.bin",
-        }.get(self.speaker.model_id, "model.onnx")
-        return self.model_dir / "speaker" / self.speaker.model_id / model_file
+        return self.model_dir / "speaker" / self.speaker.model_id / "campplus_cn_common.bin"
 
     @property
     def speaker_worker_url(self) -> str:
@@ -746,6 +727,7 @@ class AppConfig:
         configured_online_tts_sample_rate = int(_number(tts.get("sample_rate"), 32000))  # configured_online_tts_sample_rate（配置文件中的在线采样率）。
         bridge = _section(data, "text_bridge")
         screen_capture = ScreenCaptureConfig(**_section(data, "screen_capture"))
+        screen_observation = ScreenObservationConfig(**_section(data, "screen_observation"))
         server = _section(data, "server")
         worker = _section(data, "asr_worker")
         speaker = _section(data, "speaker")
@@ -876,6 +858,7 @@ class AppConfig:
             audio_enhancements=AudioEnhancements.from_mapping(data.get("audio_enhancements"),
                 legacy=smart_turn_data.get("sensevoice", True)),
             screen_capture=screen_capture,
+            screen_observation=screen_observation,
             agent=AgentOptions.from_mapping(_section(data, "agent")),
             shadow_agent=ShadowAgentConfig(
                 enabled=_bool(shadow.get("enabled"), True),

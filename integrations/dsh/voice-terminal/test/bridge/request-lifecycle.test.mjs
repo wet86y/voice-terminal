@@ -7,6 +7,7 @@ const build = '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib'
 const { createBridgeRoute } = await import(`${build}/bridge/http.js`)
 const { TOKEN } = await import(`${build}/shared/protocol.js`)
 const { taskDeliveryProjection } = await import(`${build}/bridge/task-delivery.js`)
+const { ApprovalJobs } = await import(`${build}/bridge/approval-jobs.js`)
 
 function deferred() {
   let resolve, reject
@@ -35,7 +36,7 @@ function fixture() {
   }
   const route = createBridgeRoute(ctx, { routePrefix: '/bridge', maxBodyBytes: 1000000 }, bindings,
     Promise.resolve({ settings: { get: () => ({}), update: async () => {} } }), () => undefined, retired)
-  const envelope = extra => ({ protocol_version: '2.0', request_id: randomUUID(),
+  const envelope = extra => ({ protocol_version: '2.0', control_generation: 0, request_id: randomUUID(),
     voice_session_id: 'voice', dsh_session_id: 'dsh', epoch: 1, ...extra })
   async function call(path, body = envelope()) {
     const request = { method: 'POST', url: `/bridge/${path}`, headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
@@ -44,9 +45,75 @@ function fixture() {
     await route.handler(request, response)
     return response
   }
-  return { bindings, retired, followups, events, handle, envelope, call,
+  async function approvalFixture() {
+    assert.equal((await call('session.open')).body.result, 'accepted')
+    const binding = bindings.get('dsh')
+    const runs = new Map(), executed = []
+    const registry = { start(spec) {
+      const id = String(runs.size + 1)
+      runs.set(id, spec.run({ id, updateProgress() {} }))
+      return id
+    } }
+    ctx.get = name => name === 'jobs' ? registry : name === 'approval' ? { config: {}, overrideOf() {} } : undefined
+    binding.activationId = 'test-activation'
+    binding.callbacks = { signal: new AbortController().signal, async send() { return { result: 'accepted' } } }
+    const jobs = new ApprovalJobs(ctx, binding)
+    return {
+      binding, runs, executed,
+      submit: operation => jobs.submit({ agent: handle.agent, callId: operation, signal: new AbortController().signal },
+        { operation, toolName: 'test', reason: operation, async execute() { executed.push(operation); return { operation } } }),
+      decide: async (row, decision) => (await call('approval.decide', envelope({
+        activation_id: binding.activationId, approval_id: row.approval_id, decision,
+      }))).body.result,
+    }
+  }
+  return { bindings, retired, followups, events, handle, envelope, call, approvalFixture,
     createGate(value) { createGate = value }, flushGate(value) { flushGate = value }, creates: () => creates }
 }
+
+test('并发相反审批只结算一次，超时后的同意不能执行', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const f = await fixture().approvalFixture()
+  for (const [first, second] of [['allowed-once', 'rejected'], ['rejected', 'allowed-once']]) {
+    const row = f.submit('race-' + first)
+    await Promise.resolve()
+    const results = await Promise.all([f.decide(row, first), f.decide(row, second)])
+    assert.deepEqual(results, ['accepted', 'stale'])
+    assert.equal(await f.decide(row, first), 'duplicate')
+    assert.equal((await f.runs.get(row.job_id).done).status, first === 'allowed-once' ? 'completed' : 'failed')
+  }
+  const row = f.submit('expired')
+  await Promise.resolve()
+  t.mock.timers.tick(119_999)
+  assert.ok(f.binding.pendingApprovals.has(row.approval_id))
+  t.mock.timers.tick(1)
+  assert.equal(await f.decide(row, 'allowed-once'), 'stale')
+  assert.equal((await f.runs.get(row.job_id).done).status, 'killed')
+  assert.equal(f.executed.length, 1)
+  assert.ok(!f.executed.includes('expired'))
+  await f.binding.actionQueue
+})
+
+test('8 笔待批和 40 笔总作业达到上限时保留已有作业及回执', async () => {
+  const f = await fixture().approvalFixture()
+  for (let batch = 0; batch < 5; batch++) {
+    const rows = Array.from({ length: 8 }, (_, index) => f.submit(`batch-${batch}-${index}`))
+    await Promise.resolve()
+    assert.equal(f.binding.pendingApprovals.size, 8)
+    assert.deepEqual(f.submit(`batch-${batch}-0`), rows[0])
+    assert.throws(() => f.submit('over-limit'), /达到上限/u)
+    const decisions = await Promise.all(rows.map(row => f.decide(row, 'allowed-once')))
+    assert.deepEqual(decisions, Array(8).fill('accepted'))
+    const outcomes = await Promise.all(rows.map(row => f.runs.get(row.job_id).done))
+    assert.ok(outcomes.every(row => row.status === 'completed'))
+    assert.equal(f.binding.pendingApprovals.size, 0)
+  }
+  assert.equal(f.runs.size, 40)
+  assert.equal(new Set(f.executed).size, 40)
+  assert.throws(() => f.submit('over-limit-after-settlement'), /达到上限/u)
+  assert.equal(f.submit('batch-0-0').status, 'completed')
+  await f.binding.actionQueue
+})
 
 test('只读快照不累积响应，导出分页仍以同一导出编号冻结', async () => {
   const f = fixture()
@@ -196,4 +263,24 @@ test('退役只留下身份回执，保留官方历史并拒绝旧会话活动',
   assert.equal((await f.call('session.retire', { ...body, context_revision: 99 })).body.result, 'conflict')
   assert.equal((await f.call('session.state')).body.result, 'stale')
   assert.equal((await f.call('session.export', f.envelope({ export_id: 'archive' }))).body.result, 'stale')
+})
+
+
+test('取消先到或在上下文队列等待时到达，旧 wake 都不能复活任务', async () => {
+  const f = fixture()
+  assert.equal((await f.call('session.open')).body.result, 'accepted')
+  const binding = f.bindings.get('dsh')
+  const oldWake = f.envelope({ activation_id: 'cancelled-wake', context_revision: 0 })
+  const gate = deferred()
+  binding.contextOperation = gate.promise
+  const waiting = f.call('wake', oldWake)
+  for (let tick = 0; tick < 16; tick++) await Promise.resolve()
+  assert.equal((await f.call('session.cancel', f.envelope({ control_generation: 1 }))).body.result, 'accepted')
+  gate.resolve()
+  assert.equal((await waiting).body.result, 'stale')
+  assert.equal((await f.call('wake', { ...oldWake, request_id: randomUUID() })).body.result, 'stale')
+  assert.equal((await f.call('context.snapshot', f.envelope({ context_revision: 1, frames: [] }))).body.result, 'stale')
+  assert.equal(f.followups.length, 0)
+  assert.equal(binding.activationId, undefined)
+  assert.equal((await f.call('session.state')).body.control_generation, 1)
 })

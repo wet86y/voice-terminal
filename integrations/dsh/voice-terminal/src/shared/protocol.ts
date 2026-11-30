@@ -25,6 +25,8 @@ export interface Envelope {
   dsh_session_id: string
   /** 会话代次：阻止旧会话事件进入新上下文。 */
   epoch: number
+  /** 控制撤销水位：取消前推进，不代替语义上下文修订。 */
+  control_generation?: number
   /** 上下文修订号：事件所依据的权威上下文版本。 */
   context_revision?: number
   /** 激活标识：仅标记当前有效的影子任务激活。 */

@@ -362,6 +362,20 @@ pub struct DeviceFileTransferReceipt {
     pub transfer_id: String, // transfer_id（原 DSH 文件传输编号）。
 }
 
+/// A chunk whose bounded payload digest was checked at the FILE receive boundary.
+pub struct ValidatedFileChunk<'a> { bytes: &'a [u8], sha256: &'a str }
+impl<'a> ValidatedFileChunk<'a> {
+    pub fn new(bytes: &'a [u8], sha256: &'a str) -> Result<Self, String> {
+        if bytes.is_empty() || bytes.len() > MAX_FILE_CHUNK_BYTES
+            || !valid_sha256(sha256) || sha256_hex(bytes) != sha256 {
+            return Err("文件分块为空、超限或 SHA-256 摘要不匹配。".into());
+        }
+        Ok(Self { bytes, sha256 })
+    }
+    pub fn bytes(&self) -> &[u8] { self.bytes }
+    pub fn sha256(&self) -> &str { self.sha256 }
+}
+
 /// FileReceiver（原生文件接收器）：协调器持有票据并负责文件落盘与导入提交。
 pub trait FileReceiver: Send + Sync + 'static {
     /// application_update（打开独立版本同步会话）：不经过组件导入或核心文件任务。
@@ -385,6 +399,11 @@ pub trait FileReceiver: Send + Sync + 'static {
         chunk_sha256: &str,
         bytes: &[u8],
     ) -> Result<u64, String>;
+
+    fn append_validated_chunk(&self, peer: &FileChannelPeer, source_id: &str, file_index: usize,
+        offset: u64, chunk: &ValidatedFileChunk<'_>) -> Result<u64, String> {
+        self.append_chunk(peer, source_id, file_index, offset, chunk.sha256(), chunk.bytes())
+    }
 
     /// finish（完成上传）：只在全部文件通过复核后调用既有 ResourceManager 提交。
     fn finish(&self, peer: &FileChannelPeer, source_id: &str) -> Result<Value, String>;
@@ -699,20 +718,16 @@ where
                     let _ = write_error(&mut stream, error, "byte_length");
                     return Err(error.into());
                 }
-                if sha256_hex(&bytes) != chunk_sha256 {
+                let validated = ValidatedFileChunk::new(&bytes, &chunk_sha256);
+                if validated.is_err() {
                     let error = "文件分块 SHA-256 摘要不匹配。";
                     let _ = receiver.abort(&peer, source_id);
                     active_source = None;
                     let _ = write_error(&mut stream, error, "chunk_sha256");
                     return Err(error.into());
                 }
-                let next_offset = match receiver.append_chunk(
-                    &peer,
-                    source_id,
-                    file_index,
-                    offset,
-                    &chunk_sha256,
-                    &bytes,
+                let next_offset = match receiver.append_validated_chunk(
+                    &peer, source_id, file_index, offset, &validated?,
                 ) {
                     Ok(next_offset) => next_offset,
                     Err(error) => {

@@ -12,9 +12,10 @@ describe('lan-version-sync（局域网版本同步）', () => {
   afterEach(() => vi.restoreAllMocks())
 
   it('正式版本号相同就继续连接，不要求构建信息或分发器', async () => {
-    vi.spyOn(nativeDeviceApi, 'versionCheck').mockResolvedValue(check('same'))
+    const status = vi.spyOn(nativeDeviceApi, 'versionCheck').mockResolvedValue(check('same'))
     expect(await ensureLanVersion()).toBe(true)
     expect(lanVersionSync.open).toBe(false)
+    expect(status).toHaveBeenCalledWith(true)
   })
   it('异版先弹窗，取消后自动重连不重复提醒，设备页可重新打开', async () => {
     vi.spyOn(nativeDeviceApi, 'versionCheck').mockResolvedValue(check())

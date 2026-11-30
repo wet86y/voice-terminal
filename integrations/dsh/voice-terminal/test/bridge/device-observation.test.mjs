@@ -62,3 +62,37 @@ test('观察记录和设备目标不可通过调用方修改', () => {
   assert.throws(() => { record.target.deviceId = 'C' }, TypeError)
   assert.throws(() => { record.rect.x = 100 }, TypeError)
 })
+
+test('参考图片映射与原图引用随观察冻结，重新观察和淘汰不会复用旧映射', () => {
+  const store = new ObservationStore(config)
+  const image = { mapping: { attachmentId: 'annotated', contentRect: { x: 64, y: 40, width: 400, height: 300 },
+    screenRect: { x: 8, y: 0, width: 784, height: 592 } },
+    value: { attachment: { attachmentId: 'annotated', width: 464, height: 340 }, original_attachment: { attachmentId: 'original' } } }
+  const record = store.record(snapshot, target, { maxElements: 100, maxDepth: 16 }, true, image)
+  image.mapping.screenRect.x = 500
+  image.value.original_attachment.attachmentId = 'replaced'
+  assert.equal(record.image.mapping.screenRect.x, 8)
+  assert.equal(record.image.value.original_attachment.attachmentId, 'original')
+  assert.throws(() => { record.image.mapping.contentRect.width = 800 }, TypeError)
+  const second = store.record(snapshot, target)
+  assert.equal(second.image, null)
+  store.record(snapshot, target)
+  assert.equal(store.get(record.id), undefined)
+})
+
+test('缺少图像摘要不能作为坐标复核通过，纯窗口身份复核仍可使用', () => {
+  const store = new ObservationStore(config)
+  const noImage = { ...snapshot, shotHash: '' }
+  const record = store.record(noImage, target, { maxElements: 100, maxDepth: 16 }, true)
+  assert.equal(record.visualOnly, true)
+  assert.equal(store.verify(record, noImage, target).code, 'STALE_PIXELS')
+  assert.equal(store.verify(record, noImage, target, Date.now(), false, false).ok, true)
+})
+
+test('纯视觉观察不比较空结构摘要的编码差异，仍严格比较窗口图像', () => {
+  const store = new ObservationStore(config)
+  const record = store.record({ ...snapshot, treeHash: 'sha256-of-empty-tree' }, target,
+    { maxElements: 100, maxDepth: 16 }, true)
+  assert.equal(store.verify(record, { ...snapshot, treeHash: '' }, target).ok, true)
+  assert.equal(store.verify(record, { ...snapshot, treeHash: '', shotHash: 'changed' }, target).code, 'STALE_PIXELS')
+})

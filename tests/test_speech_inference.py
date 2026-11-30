@@ -75,7 +75,7 @@ async def start_pipeline():
     return output, handle, session, player, task
 
 
-def test_low_buffer_prefills_one_block_before_context_and_freezes_until_revision():
+def test_low_buffer_never_prefills_before_context_and_freezes_until_revision():
     async def scenario():
         output, handle, session, player, pipeline = await start_pipeline()
         player.played_ms = 200  # 剩余 2800 毫秒，尚未达到原调度的 2000 毫秒阈值。
@@ -86,7 +86,7 @@ def test_low_buffer_prefills_one_block_before_context_and_freezes_until_revision
 
             def stream_events(self, _messages, **_kwargs):
                 async def stream():
-                    assert session.sent == [FIRST, SECOND]
+                    assert session.sent == [FIRST]
                     self.snapshot = output.speak_snapshot
                     entered.set()
                     await release.wait()
@@ -103,20 +103,20 @@ def test_low_buffer_prefills_one_block_before_context_and_freezes_until_revision
         step = asyncio.create_task(runtime._step(identity, {"USER_INPUT_REFINED"}))
         try:
             await asyncio.wait_for(entered.wait(), 2)
-            locked = len(FIRST + SECOND)
+            locked = len(FIRST)
             assert handle.sent_chars == locked
             assert provider.snapshot["sent_chars"] == locked
-            assert runtime._last_model_speak_state["text_parts"]["revisable_tail"] == OLD_TAIL
+            assert runtime._last_model_speak_state["text_parts"]["revisable_tail"] == SECOND + OLD_TAIL
             player.played_ms = 6000  # 模拟已锁定音频全部播放完。
             await asyncio.sleep(0.08)
             assert handle.sent_chars == locked
-            assert session.sent == [FIRST, SECOND]
+            assert session.sent == [FIRST]
             release.set()
             assert await asyncio.wait_for(step, 2) == "completed"
-            assert handle.text == FIRST + SECOND + NEW_TAIL
+            assert handle.text == FIRST + NEW_TAIL
             assert not output.inference_boundary.frozen
-            await until(lambda: len(session.sent) == 3)
-            assert session.sent == [FIRST, SECOND, NEW_TAIL]
+            await until(lambda: len(session.sent) == 2)
+            assert session.sent == [FIRST, NEW_TAIL]
             await asyncio.wait_for(pipeline, 2)
         finally:
             step.cancel()
@@ -213,33 +213,25 @@ def test_busy_speak_cannot_change_or_append_tail_during_inference_freeze(proposa
     asyncio.run(scenario())
 
 
-def test_request_waits_for_send_and_character_commit_to_finish():
+def test_request_observes_locked_send_without_waiting_for_receipt():
     async def scenario():
-        handle = SimpleNamespace(sent_chars=0, speech_id="speech")
-        boundary = SpeechInferenceBoundary(SimpleNamespace(handle=handle, player=None), buffer_ms=0)
-        sending, settle, frozen = asyncio.Event(), asyncio.Event(), asyncio.Event()
-
+        handle = SimpleNamespace(sent_chars=0, speech_id='speech')
+        boundary = SpeechInferenceBoundary(SimpleNamespace(handle=handle, player=None))
+        sending, settle = asyncio.Event(), asyncio.Event()
         async def sender():
             async with boundary.submission(handle, lambda: True) as allowed:
                 assert allowed
+                handle.sent_chars = 10
                 sending.set()
                 await settle.wait()
-                handle.sent_chars = 10
-
-        async def request():
-            async with boundary.request(("episode", "request")):
-                assert handle.sent_chars == 10
-                frozen.set()
-
-        send_task = asyncio.create_task(sender())
+        task = asyncio.create_task(sender())
         await sending.wait()
-        request_task = asyncio.create_task(request())
-        await asyncio.sleep(0.02)
-        assert not frozen.is_set()
+        async with boundary.request(('episode', 'request')):
+            assert handle.sent_chars == 10
+            assert not task.done() and boundary.frozen
         settle.set()
-        await asyncio.wait_for(asyncio.gather(send_task, request_task), 1)
+        await task
         assert not boundary.frozen
-
     asyncio.run(scenario())
 
 
@@ -272,20 +264,17 @@ def test_model_failure_and_cancellation_release_submission(failure):
     asyncio.run(scenario())
 
 
-def test_prefill_timeout_with_no_sender_does_not_leave_a_permit_or_freeze():
+def test_no_sender_request_enters_immediately_and_preserves_unsent_text():
     async def scenario():
-        output, handle, session, _player = _sentence_output_harness(min_effective_chars=10)
+        output, handle, session, _ = _sentence_output_harness(min_effective_chars=10)
         handle.text = FIRST + SECOND
-        handle.finished = True
-        handle.tts_session = session
-        handle.admission = SimpleNamespace(rewritable=True, sent_chars=len(FIRST), sentence_window=False)
-        boundary = SpeechInferenceBoundary(output, prefill_timeout=0.01)
-        async with boundary.request(("episode", "request")):
-            assert boundary.frozen
-            assert not boundary.prefilling(handle)
+        handle.admission = AdmissionState(lead_ms=0)
+        handle.admission.sent_chars = len(FIRST)
+        async with output.inference_boundary.request(('episode', 'request')):
+            assert output.inference_boundary.frozen
             assert handle.sent_chars == len(FIRST)
-        assert not boundary.frozen
-
+            assert session.sent == []
+        assert not output.inference_boundary.frozen
     asyncio.run(scenario())
 
 
@@ -435,42 +424,25 @@ def test_popped_old_block_is_discarded_after_the_model_rewrites_it():
     asyncio.run(scenario())
 
 
-def test_audio_arriving_during_preparation_cancels_unnecessary_prefill():
+def test_audio_arrival_during_inference_does_not_open_old_submission():
     async def scenario():
-        output, handle, session, _player = _sentence_output_harness(min_effective_chars=10)
-        handle.text = FIRST + SECOND
-        handle.finished = True
-        handle.tts_session = session
-        handle.admission = AdmissionState(lead_ms=0)
-        handle.admission.sent_chars = len(FIRST)
-        entered, release, sent = asyncio.Event(), asyncio.Event(), asyncio.Event()
-        boundary = output.inference_boundary
-
-        async def request():
-            async with boundary.request(("episode", "request")):
-                entered.set()
-                await release.wait()
-
+        output, handle, session, _ = _sentence_output_harness(min_effective_chars=10)
+        sent = asyncio.Event()
         async def sender():
-            async with boundary.submission(handle, lambda: True) as allowed:
+            async with output.inference_boundary.submission(handle, lambda: True) as allowed:
                 assert allowed
                 sent.set()
-
-        request_task = asyncio.create_task(request())
-        await until(lambda: boundary.prefilling(handle))
-        session.received_bytes = 6000  # 等待期间已有 3000 毫秒音频返回。
-        sender_task = asyncio.create_task(sender())
-        await asyncio.wait_for(entered.wait(), 1)
-        assert not boundary.prefilling(handle)
-        assert not sent.is_set()
-        release.set()
-        await asyncio.wait_for(asyncio.gather(request_task, sender_task), 1)
+        async with output.inference_boundary.request(('episode', 'request')):
+            task = asyncio.create_task(sender())
+            session.received_bytes = 6000
+            await asyncio.sleep(0)
+            assert not sent.is_set()
+        await task
         assert sent.is_set()
-
     asyncio.run(scenario())
 
 
-def test_prefill_preserves_current_and_prefetched_two_block_limit():
+def test_inference_preserves_current_and_prefetched_two_block_limit():
     async def scenario():
         output, handle, session, _player = _sentence_output_harness(min_effective_chars=10)
         handle.text = FIRST + SECOND + OLD_TAIL
@@ -485,35 +457,30 @@ def test_prefill_preserves_current_and_prefetched_two_block_limit():
         session.received_bytes = 2000
         handle.admission = state
         async with output.inference_boundary.request(("episode", "request")):
-            assert not output.inference_boundary.prefilling(handle)
+            assert output.inference_boundary.frozen
             assert state.sent_chars == len(FIRST + SECOND)
             assert list(state.staged) == [OLD_TAIL]
 
     asyncio.run(scenario())
 
 
-def test_cancellation_during_prefill_preparation_releases_its_permit():
+def test_cancellation_releases_frozen_boundary_without_changing_locked_text():
     async def scenario():
-        output, handle, session, _player = _sentence_output_harness(min_effective_chars=10)
-        handle.text = FIRST + SECOND
-        handle.finished = True
-        handle.tts_session = session
+        output, handle, _, _ = _sentence_output_harness(min_effective_chars=10)
         handle.admission = AdmissionState(lead_ms=0)
         handle.admission.sent_chars = len(FIRST)
-        boundary = output.inference_boundary
-
+        entered = asyncio.Event()
         async def request():
-            async with boundary.request(("episode", "request")):
-                pytest.fail("取消的准备操作不能开始模型请求")
-
+            async with output.inference_boundary.request(('episode', 'request')):
+                entered.set()
+                await asyncio.Event().wait()
         task = asyncio.create_task(request())
-        await until(lambda: boundary.prefilling(handle))
+        await entered.wait()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert not boundary.frozen
-        assert not boundary.prefilling(handle)
-
+        assert not output.inference_boundary.frozen
+        assert handle.sent_chars == len(FIRST)
     asyncio.run(scenario())
 
 
@@ -527,4 +494,49 @@ def test_stopped_transaction_does_not_wait_for_inference_release():
             assert await asyncio.wait_for(task, 0.5) is False
             assert boundary.frozen
 
+    asyncio.run(scenario())
+
+
+def test_real_sender_locks_before_receipt_and_llm_can_rewrite_only_unsent_tail():
+    async def scenario():
+        output, handle, session, player = _sentence_output_harness(min_effective_chars=10)
+        handle.text = FIRST + SECOND
+        handle.finished = True
+        sending, receipt = asyncio.Event(), asyncio.Event()
+        send = session.send_text
+        async def delayed(text):
+            sending.set()
+            await receipt.wait()
+            await send(text)
+        session.send_text = delayed
+        async def deltas():
+            yield handle.text
+            yield None
+        pipeline = asyncio.create_task(output._play_stream(handle.workspace, handle.workspace.token,
+            deltas(), speech_id=handle.speech_id, handle=handle))
+        class Provider:
+            transport = 'responses'
+            async def stream_events(self, _messages, **_kwargs):
+                assert not receipt.is_set()
+                assert handle.sent_chars == len(FIRST)
+                yield {'type': 'content', 'text': json.dumps({'speak': {'state': 'revision', 'emotion': 'calm', 'text': NEW_TAIL}, 'actions': []})}
+                yield {'type': 'finish', 'reason': 'stop'}
+        runtime, identity = runtime_for(output, Provider())
+        handle.identity = (identity[0], 'old-request')
+        try:
+            await asyncio.wait_for(sending.wait(), 1)
+            # 原文分段独立完成；整个等待期间发送回执仍被悬置。
+            await until(lambda: handle.admission.producer_done)
+            assert session.completed_segments == 0 and handle.sent_chars == len(FIRST)
+            assert await asyncio.wait_for(runtime._step(identity, {'USER_INPUT_REFINED'}), 1) == 'completed'
+            assert handle.text == FIRST + NEW_TAIL
+            assert not receipt.is_set() and not pipeline.done()
+            receipt.set()
+            player.played_ms = 9000
+            await asyncio.wait_for(pipeline, 2)
+            assert session.sent == [FIRST, NEW_TAIL]
+        finally:
+            receipt.set()
+            pipeline.cancel()
+            await asyncio.gather(pipeline, return_exceptions=True)
     asyncio.run(scenario())

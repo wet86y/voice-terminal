@@ -178,24 +178,32 @@ async def test_acoustic_mailbox_is_consumed_without_shadow_and_emotion_never_wak
     await _finish_blocking_request(runtime, provider)
 
 
-@async_test
-async def test_acoustic_audit_failure_and_retry_snapshot_preserve_new_observations():
+@pytest.mark.asyncio
+async def test_acoustic_audit_failure_and_retry_snapshot_preserve_new_observations(audit_writer):
     from tests.test_scheduler_staircase import _speaking_runtime, _BlockingProvider
-    runtime = _speaking_runtime(_BlockingProvider())
+    from tests.test_secondary_mailbox import wait_for_calls
+    from voice_terminal.logging_setup import flush_audit_logs
+    provider = _BlockingProvider()
+    runtime = _speaking_runtime(provider)
     mailbox = AcousticMailbox()
     runtime.perception = {"voice_emotion": None, "acoustic": mailbox, "scope": 0}
     mailbox.append(["Dog"], 0, 15600)
-    with patch("voice_terminal.agent.episode.capture_context_snapshot", side_effect=RuntimeError("audit failed")):
-        with pytest.raises(RuntimeError, match="audit failed"):
-            await runtime._step((runtime.episode_id, "request"), {"USER_INPUT_FINALIZED"})
-    captured = runtime._secondary_snapshot()
-    assert mailbox.snapshot()
-    mailbox.append(["Bell"], 7680, 23280)
-    runtime._retry_secondary_by_turn["turn-a"] = captured
-    retry = runtime._request_secondary_context("turn-a", {"LLM_RETRY"})
-    assert runtime._acoustic_context(retry)[0]["labels"] == ["Dog"]
-    runtime._consume_secondary(retry, prompt_kind="normal")
-    assert [row["labels"] for row in mailbox.snapshot()] == [["Bell"]]
+    with patch("voice_terminal.agent.context_audit.capture_context_snapshot", side_effect=RuntimeError("audit failed")):
+        task = asyncio.create_task(runtime._step((runtime.episode_id, "request"), {"USER_INPUT_FINALIZED"}))
+        try:
+            await wait_for_calls(provider, 1)
+            assert not mailbox.snapshot()
+            mailbox.append(["Bell"], 7680, 23280)
+            retry = runtime._request_secondary_context("turn-a", {"LLM_RETRY"})
+            assert runtime._acoustic_context(retry)[0]["labels"] == ["Dog"]
+            runtime._consume_secondary(retry, prompt_kind="normal")
+            await asyncio.to_thread(flush_audit_logs)
+            assert [row["labels"] for row in mailbox.snapshot()] == [["Bell"]]
+        finally:
+            provider.release.set()
+            await task
+            await runtime.end("test_completed")
+            await asyncio.to_thread(flush_audit_logs)
 
 
 @pytest.mark.asyncio

@@ -569,6 +569,37 @@ def test_a_reply_can_never_be_ordered_above_the_utterance_it_answers():
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("output_status", ["failed", "interrupted", "replaced"])
+def test_playback_terminal_does_not_relabel_successful_user_recognition(output_status):
+    async def scenario():
+        controller, ledger, published = rail_controller()
+        await controller._commit_input_workspace(RailWorkspace("input_1", "停一下。"))
+        await controller._agent_event("speech.completed", {
+            "speech_id": "speech_1", "conversation_id": "conversation_a", "turn_id": "input_1",
+            "text": "旧回答。", "status": output_status,
+            "delivery": {"status": "unknown", "termination": output_status}, "latency": {},
+        })
+        user, speech = ledger.conversation.entries
+        assert user["kind"] == USER_TURN and user["status"] == "completed"
+        assert user["text"] == "停一下。"
+        assert speech["kind"] == ASSISTANT_SPEECH and speech["status"] == output_status
+        completed = next(item.payload for item in published if item.type == "turn.completed")
+        assert completed["status"] == "completed"
+        assert completed["output_status"] == output_status
+        settled_events = len([item for item in published if item.type == "turn.completed"])
+        await controller._agent_event("speech.completed", {
+            "speech_id": "speech_1", "conversation_id": "conversation_a", "turn_id": "input_1",
+            "text": "旧回答。", "status": output_status, "late_delivery": True,
+            "occurred_at": "2026-11-28T20:00:01+08:00",
+            "delivery": {"status": "partial", "termination": output_status, "heard_text": "旧回答"},
+        })
+        assert len(ledger.conversation.entries) == 2
+        assert ledger.conversation.entries[0]["status"] == "completed"
+        assert ledger.conversation.entries[1]["delivery"]["heard_text"] == "旧回答"
+        assert len([item for item in published if item.type == "turn.completed"]) == settled_events
+    asyncio.run(scenario())
+
+
 def test_cancelled_and_empty_turns_still_get_exactly_one_ordered_line():
     """A turn that never committed a transcript keeps one line, at its own place."""
 
@@ -671,32 +702,53 @@ def test_explicit_barge_in_cancels_after_passive_onset_even_if_state_is_unchange
     asyncio.run(scenario())
 
 
-def test_first_token_estimate_uses_fallback_while_tokenizer_warms_in_background(monkeypatch):
-    """A cold tokenizer cache must never block the realtime event loop."""
+def test_post_request_token_count_does_not_block_the_realtime_event_loop(monkeypatch):
+    from threading import Event, get_ident
+    from voice_terminal.agent import context_budget
 
     async def scenario():
-        calls = []
-        monkeypatch.setattr(episode_module, "_O200K_ENCODING", None)
-        monkeypatch.setattr(episode_module, "_O200K_STATE", "uninitialized")
-        monkeypatch.setattr(episode_module, "_load_o200k_encoding", lambda: calls.append("loaded"))
+        entered, release = Event(), Event()
+        loop_thread = get_ident()
 
-        class Registry:
-            def begin_turn(self, _): pass
-            def action_definitions(self): return []
+        def estimate(*_args):
+            assert get_ident() != loop_thread
+            entered.set()
+            assert release.wait(5)
+            return 321
 
-        async def emit(*_): pass
-
-        runtime = AgentEpisodeRuntime(None, Registry(), SimpleNamespace(active=False, status="IDLE"), emit,
+        monkeypatch.setattr(context_budget, "estimate_context", estimate)
+        runtime = AgentEpisodeRuntime(None, object(), object(), lambda *_: None,
                                       conversation=ConversationRuntime(), ledger=SessionLedger())
-        await runtime.ensure_episode(turn_id="turn_a", text="你好")
-
-        # The exact encoder is intentionally unavailable until its worker has
-        # finished; estimating still returns immediately and deterministically.
-        assert runtime._estimate_tokens("中文 hello") == episode_module._fallback_token_estimate("中文 hello")
-        await runtime._tokenizer_prewarm_task
-        assert calls == ["loaded"]
+        runtime.episode_id = runtime.conversation.conversation_id
+        owner = (runtime.episode_id, "request-a", 1)
+        runtime._context_budget_owner = owner
+        runtime._start_context_budget_fallback(None, [], {}, owner, None)
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            assert runtime.context_token_estimate == 0
+            assert runtime.active_request is None
+            # 计数线程尚未完成时，事件循环仍可运行下一项工作。
+            reached = asyncio.Event()
+            asyncio.get_running_loop().call_soon(reached.set)
+            await asyncio.wait_for(reached.wait(), 1)
+        finally:
+            release.set()
+            await asyncio.gather(*tuple(runtime._background_tools))
+        assert runtime.context_token_estimate == 321
 
     asyncio.run(scenario())
+
+
+def test_post_request_budget_falls_back_when_tokenizer_is_unavailable(monkeypatch):
+    from voice_terminal.agent import context_budget
+    from voice_terminal.session.context_frames import ContextFrame, ContextLane
+
+    monkeypatch.setattr(context_budget, "_encoding", lambda: None)
+    messages = [ContextFrame.make(ContextLane.HISTORY, "user", "中文 hello")]
+    before = json.dumps(messages, ensure_ascii=False)
+    tokens = context_budget.estimate_context(None, messages, {})
+    assert tokens > 0
+    assert json.dumps(messages, ensure_ascii=False) == before
 
 
 def test_debug_events_are_public_protocol_events():
@@ -1780,9 +1832,9 @@ def test_streamed_cross_turn_completed_prefix_is_stripped_before_tts():
         assistant_history = [
             item["content"] for item in context if item["role"] == "assistant"
         ]
-        assert assistant_history == [
-            '<voice_delivery status="full">能听到，你说吧，我在。</voice_delivery>'
-        ]
+        assert len(assistant_history) == 1
+        assert assistant_history[0].startswith("[") and assistant_history[0].endswith(
+            '] <voice_delivery status="full">能听到，你说吧，我在。</voice_delivery>')
         packet = request_snapshot(context)
         speech_context = json.dumps(packet["speech"], ensure_ascii=False)
         assert packet["speech"]["state"] == "empty"
@@ -2013,6 +2065,7 @@ def test_streamed_full_text_cannot_append_to_active_speech():
 def test_speak_cancel_stops_playing_output_instead_of_ignoring_it():
     async def scenario():
         seen = []
+        receipt = asyncio.Event()
 
         class Registry:
             def begin_turn(self, _): pass
@@ -2022,9 +2075,11 @@ def test_speak_cancel_stops_playing_output_instead_of_ignoring_it():
             active = True
             status = "SPEAKING"
             speak_snapshot = {"queue_status": "speaking", "speech_id": "old_speech"}
-            async def cancel_all_confirmed(self, reason):
-                await asyncio.sleep(0)
+            def request_cancel_all(self, reason):
                 seen.append(reason)
+                return asyncio.create_task(receipt.wait())
+            async def cancel_all_confirmed(self, reason):
+                raise AssertionError("model decisions must not wait for a device stop receipt")
             def cancel_all(self, _reason):
                 raise AssertionError("a production output must await its stop receipt")
 
@@ -2037,6 +2092,10 @@ def test_speak_cancel_stops_playing_output_instead_of_ignoring_it():
                                           DecisionEnvelope(SpeechDecision("cancel"), ()))
         assert seen == ["cancelled"]
         assert runtime.current_action == "wait"
+        assert not receipt.is_set()
+        assert runtime._pending_output_cancellations
+        receipt.set()
+        await runtime._await_pending_output_cancellations()
     asyncio.run(scenario())
 
 

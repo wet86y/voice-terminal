@@ -5,6 +5,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from .file_transfer import DeviceFileTransferError, DeviceFileTransferStore, device_file_transfer_id
 from .router import DeviceOutcomeUnknown, DeviceRequest, DeviceResponse, DeviceUnavailable
 
 HelperRequest = Callable[[str, str, dict[str, Any], int, int, int], Awaitable[dict[str, Any]]]
@@ -13,12 +14,14 @@ HelperRequest = Callable[[str, str, dict[str, Any], int, int, int], Awaitable[di
 class LocalDesktopHelperTransport:
     """LocalDesktopHelperTransport（本机桌面传输）：不读取凭据或回退到其他设备。"""
 
-    def __init__(self, send: HelperRequest, *, device_id: str = "local", timeout_ms: int = 30_000) -> None:
+    def __init__(self, send: HelperRequest, *, device_id: str = "local", timeout_ms: int = 30_000,
+                 file_store: DeviceFileTransferStore | None = None) -> None:
         if not callable(send) or not isinstance(device_id, str) or not device_id or device_id != device_id.strip():
             raise ValueError("本机桌面传输入口或设备编号无效。")
         if type(timeout_ms) is not int or not 1 <= timeout_ms <= 600_000:
             raise ValueError("本机桌面操作时限必须为 1 至 600000 毫秒。")
         self._send = send
+        self._file_store = file_store
         self.device_id = device_id
         self.timeout_ms = timeout_ms
 
@@ -100,6 +103,20 @@ class LocalDesktopHelperTransport:
             raise DeviceUnavailable("本机桌面传输拒绝其他设备目标。")
         if not isinstance(request.arguments, dict):
             raise DeviceUnavailable("本机桌面操作参数必须是对象。")
+        if request.operation == "file.write":
+            args = request.arguments
+            if (self._file_store is None or request.device_id != "local"
+                    or set(args) != {"transfer_id", "path", "bytes", "sha256"}
+                    or args["transfer_id"] != device_file_transfer_id(request, request.request_id)):
+                raise DeviceUnavailable("缺少与本机原任务匹配的文件票据。")
+            try:
+                result = await asyncio.to_thread(self._file_store.commit_local_file,
+                    transfer_id=args["transfer_id"], device_id=request.device_id,
+                    connection_generation=request.connection_generation, executor_generation=request.executor_generation,
+                    target_path=args["path"], expected_bytes=args["bytes"], expected_sha256=args["sha256"])
+            except DeviceFileTransferError as exc:
+                return self._response(request, succeeded=False, result={"error": str(exc)})
+            return self._response(request, succeeded=True, result=result)
         if request.operation == "multi_action":
             return await self._execute_batch(request)
         response = await self._send_step(request, request.task_id, request.operation, request.arguments)

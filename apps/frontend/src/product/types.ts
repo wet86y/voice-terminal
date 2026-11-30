@@ -185,12 +185,19 @@ export interface SettingsSyncState {
   instance_id: string // instance_id（服务端设置存储实例编号）。
   revision: number // revision（该实例已成功保存的设置修订）。
 }
+export interface ScreenObservationSettings {
+  enabled: boolean // enabled（模型使用持续观察的授权）。
+  memory_window_seconds?: number // memory_window_seconds（近期成品驻留秒数）。
+  memory_limit_mib?: number // memory_limit_mib（拼图和字幕内存上限）。
+  archive_limit_mib?: number // archive_limit_mib（回合成品总容量）。
+}
 export interface ProductSettingsSnapshot {
   sync?: SettingsSyncState // sync（服务端设置依据），兼容旧回执省略。
   inference?: { backend: InferenceBackend } // inference（已保存的推理选择）。
   /** audio_enhancements（音频增强）：三个独立开关，兼容旧快照省略。 */
   audio_enhancements?: { dual_pass: boolean; emotion: boolean; acoustic_events: boolean }
   screen_capture?: ScreenCaptureSettings // screen_capture（兼容旧版本可省略）。
+  screen_observation?: ScreenObservationSettings // screen_observation（观察授权及存储配置）。
   /** quiet_hours（每日被动静默）：enabled（启用）、start（开始时间）、end（结束时间）。 */
   quiet_hours?: { enabled: boolean; start: string; end: string }
   schema_version: number
@@ -382,6 +389,29 @@ export interface WakeTask {
 }
 
 export interface ProductSnapshot {
+  /** screen_observation（持续观察状态）：周期内确认、接收和消费水位彼此独立。 */
+  screen_observation?: {
+    window?: { window_id: number; process_id: number; class_name: string } // 窗口句柄、进程编号及类名。
+    state: string // state（运行、暂停或停止）。
+    enabled?: boolean // enabled（设置授予的功能使用权限）。
+    requested?: boolean // requested（主语音模型已在本次语音周期请求持续观察）。
+    cycle_id?: string // cycle_id（当前运行周期标识）。
+    device_id?: string // device_id（实际观察客户端）。
+    monitor_bounds?: number[] // monitor_bounds（所选显示器物理坐标）。
+    confirmed_sequence?: number // confirmed_sequence（已确认帧序号）。
+    received_through?: number // received_through（服务端已接收水位）。
+    consumed_through?: number // consumed_through（模型已消费水位）。
+    gaps?: number // gaps（采集缺口次数）。
+    archive?: { memory_bytes: number; disk_bytes: number; memory_limit_bytes: number; memory_window_seconds: number } // archive（成品分层存储用量）。
+    attention_points?: Array<{ // attention_points（多个当前关注目标与时间参照）。
+      point_key: string // point_key（稳定记录点名称）。
+      focus: string // focus（关注目标）。
+      at: string // at（模型选择的完整时间，未设置图片时为空）。
+      matched_from?: string // matched_from（实际参照拼图起点）。
+      matched_to?: string // matched_to（实际参照拼图终点）。
+    }>
+    error?: string | null // error（最近错误原因）。
+  }
   screen_capture_available?: boolean // screen_capture_available（实际可用状态）。
   schema_version: number
   runtime: ProductRuntimeSnapshot

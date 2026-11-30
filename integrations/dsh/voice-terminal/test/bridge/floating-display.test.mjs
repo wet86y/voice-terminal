@@ -49,15 +49,26 @@ test('图文工具校验正文、时间、额外字段和根代理身份后才�
   assert.equal(f.calls.length, 0)
 })
 
-test('等待定时激活登记时运行更换，图文请求不会借用新激活', async () => {
+test('活动旁路未完成时图文请求直接发送，回执仍绑定发起时的激活', async () => {
   const f = fixture()
-  let ready
-  f.binding.activationReady = new Promise(resolve => { ready = resolve })
+  f.binding.actionQueue = new Promise(() => {})
+  f.binding.activationOrigin = 'schedule'
+  let release
+  const send = f.binding.callbacks.send
+  f.binding.callbacks.send = async (...args) => {
+    const receipt = await send(...args)
+    await new Promise(resolve => { release = resolve })
+    return receipt
+  }
   const pending = f.tools.get('show_floating_display').execute({ content: '正文', duration_seconds: 5 }, f.exec)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(f.calls.length, 1)
+  assert.equal(f.calls[0].payload.run_origin, 'schedule')
+  assert.equal(f.calls[0].payload.activation_id, 'activation')
   f.binding.activationId = 'new-activation'
-  ready()
-  await assert.rejects(pending, /激活已更换/)
-  assert.equal(f.calls.length, 0)
+  release()
+  await assert.rejects(pending, /激活已结束/)
+  assert.equal(f.calls.length, 1)
 })
 
 test('后台图文返回期间激活结束时报告失效，保留实际回执归属', async () => {

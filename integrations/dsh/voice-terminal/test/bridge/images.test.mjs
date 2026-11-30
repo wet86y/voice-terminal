@@ -26,7 +26,7 @@ function fixture() {
   const frame = (revision, capture) => ({ revision, origin: 'external_system', kind: 'observation',
     content: { message_id: capture, conversation_id: 'voice', parts: [{ type: 'text', text: `观察 ${capture}` },
       ...['global', 'local'].map(role => ({ type: 'image', role, attachment_id: `${capture}-${role}`, mime_type: 'image/png', bytes: 3, sha256: hash }))] } })
-  const body = (revision, frames, from_revision = 0) => ({ protocol_version: '2.0', request_id: `request-${revision}`, voice_session_id: 'voice', dsh_session_id: 'dsh', epoch: 1, context_revision: revision, from_revision, frames })
+  const body = (revision, frames, from_revision = 0) => ({ protocol_version: '2.0', control_generation: 0, request_id: `request-${revision}`, voice_session_id: 'voice', dsh_session_id: 'dsh', epoch: 1, context_revision: revision, from_revision, frames })
   return { binding, queue, history, reads, saved, frame, body }
 }
 

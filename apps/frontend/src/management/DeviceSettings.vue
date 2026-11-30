@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { matchesRemoteManagementEnvelope, nativeDeviceApi, parseRemoteSshSystemFeatureSnapshot, type DeviceConfig, type DeviceConfigStatus, type DiscoveredDevice, type ManagedResourceJob, type OpenSshServerStatus, type RemoteSshSystemFeatureSnapshot } from '../product/native-device-api'
-import { ensureRemoteClientRuntime } from '../product/remote-client-runtime'
+import { ensureRemoteClientRuntime, refreshRemoteConnection, remoteConnectionSnapshot, type RemoteConnectionSnapshot } from '../product/remote-client-runtime'
 import { deviceSettingsOperation, recordDeviceSettingsError, runDeviceSettingsOperation, setDeviceSettingsPhase } from '../product/device-settings-operation'
 import { productApi, type ProductDeviceSnapshot } from '../product/api'
 import { deviceState } from '../product/device-state'
@@ -67,7 +67,6 @@ const pairedAvailability = ref<'unknown' | 'available' | 'starting' | 'incompati
 const pairedHostDiscovery = ref<Pick<DiscoveredDevice, 'host_id' | 'display_name'> | null>(null) // pairedHostDiscovery（按稳定服务端编号绑定的最新公告名称，仅用于显示）。
 let pairedDiscoveryGeneration = 0 // pairedDiscoveryGeneration（配对显示范围代次，拒绝切换目标或模式后迟到的发现结果）。
 let pairedDiscoveryRequest: Promise<void> | null = null // pairedDiscoveryRequest（自动发现的单次请求，避免与手动搜索重叠）。
-let connectionPolling = false // connectionPolling（连接状态轻量补查互斥，不触发系统功能检查）。
 const taskChannel = ref<'running' | 'stopped' | 'error'>('stopped')
 const taskChannelError = ref('')
 const taskDesktopControl = ref<{ available: boolean; error: string } | null>(null)
@@ -274,11 +273,35 @@ function applyTaskChannel(result: Awaited<ReturnType<typeof nativeDeviceApi.remo
     : null
 }
 
+function applyRemoteConnection(value: RemoteConnectionSnapshot) {
+  const management = value.management
+  const managementReady = value.sshConnected && management?.status === 200
+  connection.value = value.sshConnected ? managementReady ? 'connected' : 'disconnected' : value.sshState
+  remoteCoreState.value = managementReady ? management.body.core_state === 'ready' ? 'ready'
+    : management.body.core_state === 'starting' ? 'starting' : 'unavailable' : 'unknown'
+  if (value.task) applyTaskChannel(value.task)
+  else { taskChannel.value = 'stopped'; taskDesktopControl.value = null }
+  taskChannelError.value = value.error || value.voiceError || value.task?.error || ''
+  mediaChannel.value = value.media?.state ?? 'stopped'
+  mediaChannelError.value = value.mediaError || value.media?.error || ''
+  mediaCaptureActive.value = value.media?.capture_active ?? null
+  if (!managementReady) clearRemoteOpenSshSnapshot()
+}
+
+watch(remoteConnectionSnapshot, value => {
+  if (!value || disposed || busy.value || loading.value || deviceOperationPending.value || !isRemote.value) return
+  const hostId = status.value?.device_config?.paired_host?.host_id
+  if (value.local.runtime.mode === 'remote' && value.local.device_config?.paired_host?.host_id === hostId) {
+    applyRemoteConnection(value)
+  }
+})
+
 async function refresh() {
   loading.value = true
   error.value = ''
   try {
-    const next = await nativeDeviceApi.deviceConfigStatus()
+    const connectionState = await refreshRemoteConnection()
+    const next = connectionState.local
     const keepModeDraft = modeDraft.value !== mode.value
     const keepServerNameDraft = renameOpen.value
     status.value = next
@@ -319,50 +342,7 @@ async function refresh() {
     } else {
       inboundDevices.value = null
       inboundPresence.value = null
-      const ssh = await nativeDeviceApi.sshHostStatus()
-      if (!ssh.connected) connection.value = ssh.state
-      if (ssh.connected) {
-        let managementReady = false
-        try {
-          const management = await nativeDeviceApi.remoteManagementRequest('management.status', {})
-          const hostId = status.value?.device_config?.paired_host?.host_id
-          managementReady = management.status === 200
-            && matchesRemoteManagementEnvelope(management, hostId, 'management.status')
-          connection.value = managementReady ? 'connected' : 'disconnected'
-          if (managementReady) {
-            const coreState = management.body?.core_state
-            remoteCoreState.value = coreState === 'ready' || coreState === 'starting' ? coreState : 'unavailable'
-          } else {
-            remoteCoreState.value = management.status === 200 ? 'unknown' : 'unavailable'
-            const detail = typeof management.body?.detail === 'string' ? management.body.detail : ''
-            taskChannelError.value = detail || (management.status === 200
-              ? '服务端管理回执的目标主机或连接代次无效，已丢弃该状态。' : '')
-          }
-        } catch (failure) {
-          remoteCoreState.value = 'unknown'
-          taskChannelError.value = failure instanceof Error ? failure.message : '无法读取服务端管理状态。'
-        }
-        if (managementReady) {
-          const [tasks, media] = await Promise.all([
-            nativeDeviceApi.remoteTaskChannel('status'),
-            nativeDeviceApi.remoteMediaChannel('status'),
-          ])
-          applyTaskChannel(tasks)
-          mediaChannel.value = media.state
-          mediaChannelError.value = media.error || ''
-          mediaCaptureActive.value = media.capture_active ?? null
-        } else if (connection.value !== 'connected') {
-          clearRemoteOpenSshSnapshot()
-        }
-      } else {
-        clearRemoteOpenSshSnapshot()
-        remoteCoreState.value = 'unknown'
-        taskChannel.value = 'stopped'
-        taskChannelError.value = ''
-        mediaChannel.value = 'stopped'
-        mediaChannelError.value = ''
-        mediaCaptureActive.value = null
-      }
+      applyRemoteConnection(connectionState)
       void refreshPairedAvailability()
     }
   } catch (failure) {
@@ -399,39 +379,6 @@ async function refreshPairedAvailability() {
     } catch { /* 多播暂不可用不能证明服务端离线；保留最近发现状态，仍允许按已保存资料连接。 */ }
   })().finally(() => { pairedDiscoveryRequest = null })
   await pairedDiscoveryRequest
-}
-
-/** pollRemoteConnection（后台连接状态）：检测断开和恢复，不显示前台进度，不发起自动连接。 */
-async function pollRemoteConnection() {
-  const hostId = status.value?.device_config?.paired_host?.host_id
-  if (connectionPolling || disposed || !isRemote.value || !hostId) return
-  connectionPolling = true
-  const current = () => !disposed && !busy.value && !deviceOperationPending.value
-    && isRemote.value && status.value?.device_config?.paired_host?.host_id === hostId
-  try {
-    const ssh = await nativeDeviceApi.sshHostStatus()
-    if (!current()) return
-    if (!ssh.connected) {
-      connection.value = ssh.state
-      remoteCoreState.value = 'unknown'; taskChannel.value = 'stopped'; mediaChannel.value = 'stopped'
-      mediaCaptureActive.value = null
-      clearRemoteOpenSshSnapshot()
-    } else if (connection.value !== 'connected') {
-      const management = await nativeDeviceApi.remoteManagementRequest('management.status', {})
-      if (!current() || management.status !== 200 || !matchesRemoteManagementEnvelope(management, hostId, 'management.status')) return
-      connection.value = 'connected'
-      remoteCoreState.value = management.body?.core_state === 'ready' ? 'ready'
-        : management.body?.core_state === 'starting' ? 'starting' : 'unavailable'
-      const [tasks, media] = await Promise.all([nativeDeviceApi.remoteTaskChannel('status'), nativeDeviceApi.remoteMediaChannel('status')])
-      if (!current()) return
-      applyTaskChannel(tasks); mediaChannel.value = media.state; mediaChannelError.value = media.error || ''
-      mediaCaptureActive.value = media.capture_active ?? null
-    }
-  } catch { /* 暂时无法读取时保留最近状态，下一轮补查。 */ }
-  finally {
-    if (current()) await refreshPairedAvailability()
-    connectionPolling = false
-  }
 }
 
 async function refreshDeviceChannels() {
@@ -913,90 +860,43 @@ async function onRemotePreferenceChanged() {
   if (!saved || saved.mode !== 'remote') return
 
   const nextAudioMode: DeviceConfig['audio_mode'] = audioCompression.value ? 'opus_experimental' : 'pcm'
-  const ttsChanged = clientOnlineTtsLocal.value !== saved.client_online_tts_local
-  const compressionChanged = audioCompression.value !== saved.audio_compression || nextAudioMode !== saved.audio_mode
-  if (!ttsChanged && !compressionChanged) return
+  if (clientOnlineTtsLocal.value === saved.client_online_tts_local
+      && audioCompression.value === saved.audio_compression && nextAudioMode === saved.audio_mode) return
 
-  const wasTaskRunning = connection.value === 'connected' && taskChannel.value === 'running'
-  const wasMediaRunning = connection.value === 'connected' && mediaChannel.value === 'running'
-  let configSaved = false
   busy.value = true
-  activityPhase.value = '正在调整远程连接通道并保存设置…'
+  activityPhase.value = '正在应用远程语音设置…'
   error.value = ''
   notify('')
+  let configSaved = false
   try {
-    // 媒体必须先停；在线语音能力是在任务会话握手时协商的，因此其开关变化要重建任务会话。
-    if (wasMediaRunning && (ttsChanged || compressionChanged)) {
-      await nativeDeviceApi.remoteMediaChannel('stop')
-      mediaChannel.value = 'stopped'
-      mediaCaptureActive.value = null
-    }
-    if (wasTaskRunning && ttsChanged) {
-      await nativeDeviceApi.remoteTaskChannel('stop')
-      taskChannel.value = 'stopped'
-    }
-
-    const next: DeviceConfig = {
+    // 通道交接由正式保存入口按原生实际状态执行，页面不维护另一套停启流程。
+    await nativeDeviceApi.saveDeviceConfig({
       ...saved,
       client_online_tts_local: clientOnlineTtsLocal.value,
       audio_compression: audioCompression.value,
       audio_mode: nextAudioMode,
-    }
-    await nativeDeviceApi.saveDeviceConfig(next)
+    })
     configSaved = true
-    activityPhase.value = '正在按新设置恢复任务与语音通道…'
-
-    if (connection.value === 'connected' && wasTaskRunning && ttsChanged) {
-      const tasks = await nativeDeviceApi.remoteTaskChannel('start')
-      applyTaskChannel(tasks)
-      if (tasks.state !== 'running') throw new Error(tasks.error || '设置已保存，但远程任务通道重建失败。')
-      if (wasMediaRunning) {
-        const media = await nativeDeviceApi.remoteMediaChannel('start')
-        mediaChannel.value = media.state
-        mediaChannelError.value = media.error || ''
-        mediaCaptureActive.value = media.capture_active ?? null
-        if (media.state !== 'running') throw new Error(media.error || '设置已保存，但远程语音通道重建失败。')
-      }
-    } else if (connection.value === 'connected' && wasMediaRunning && compressionChanged) {
-      const media = await nativeDeviceApi.remoteMediaChannel('start')
-      mediaChannel.value = media.state
-      mediaChannelError.value = media.error || ''
-      mediaCaptureActive.value = media.capture_active ?? null
-      if (media.state !== 'running') throw new Error(media.error || '设置已保存，但远程语音通道重建失败。')
-    }
-
-    status.value = await nativeDeviceApi.deviceConfigStatus()
-    notify('本设备连接设置已保存。')
   } catch (failure) {
-    if (!configSaved) {
-      clientOnlineTtsLocal.value = saved.client_online_tts_local
-      audioCompression.value = saved.audio_compression
-      if (wasTaskRunning && ttsChanged && connection.value === 'connected') {
-        try {
-          const tasks = await nativeDeviceApi.remoteTaskChannel('start')
-          applyTaskChannel(tasks)
-          if (tasks.state === 'running' && wasMediaRunning) {
-            const media = await nativeDeviceApi.remoteMediaChannel('start')
-            mediaChannel.value = media.state
-            mediaChannelError.value = media.error || ''
-            mediaCaptureActive.value = media.capture_active ?? null
-          }
-        } catch { /* 原始保存错误优先展示；通道状态会由刷新按钮重新读取。 */ }
-      } else if (wasMediaRunning && compressionChanged && connection.value === 'connected') {
-        try {
-          const media = await nativeDeviceApi.remoteMediaChannel('start')
-          mediaChannel.value = media.state
-          mediaChannelError.value = media.error || ''
-          mediaCaptureActive.value = media.capture_active ?? null
-        } catch { /* 原始保存错误优先展示；通道状态会由刷新按钮重新读取。 */ }
-      }
-    }
     error.value = failure instanceof Error ? failure.message : String(failure)
   } finally {
+    // 保存后的交接失败仍可能已经持久化新设置，始终读取权威状态。
+    try {
+      const connectionState = await refreshRemoteConnection()
+      const next = connectionState.local
+      status.value = next
+      if (next.device_config) {
+        clientOnlineTtsLocal.value = next.device_config.client_online_tts_local
+        audioCompression.value = next.device_config.audio_compression
+      }
+      applyRemoteConnection(connectionState)
+    } catch (failure) {
+      if (!error.value) error.value = failure instanceof Error ? failure.message : String(failure)
+    }
     busy.value = false
     activityPhase.value = ''
-    if (!configSaved) await refresh()
   }
+  if (configSaved && !error.value) notify('本设备连接设置已保存。')
 }
 
 async function onModeChanged() {
@@ -1274,7 +1174,7 @@ onMounted(async () => {
     if (busy.value || loading.value) return
     if (!deviceState.value) void refreshDeviceChannels()
     if (mode.value === 'local') void refreshInboundPresence()
-    void pollRemoteConnection()
+    if (isRemote.value) void refreshPairedAvailability()
   }, 10000)
   await refresh()
   scheduleRuntimeStatusWatch()

@@ -35,8 +35,7 @@
   ],
   "models": [
     {"origin_prefix": "https://huggingface.co/emotion2vec/emotion2vec_plus_base/resolve/b318240bfe67db81a8c572ecb37ce9c3759b81c9/", "repo_id": "iic/emotion2vec_plus_base", "revision": "a4a780d91424116a2d46330c045336a6f62a66a1"},
-    {"origin_prefix": "https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/f766f81d3cfdf7737ac64aad813d91bbfd56bf93/", "repo_id": "pipecat-ai/smart-turn-v3", "revision": "dd6b4b37fa45d30a8d0d56735a1727c96c11711e"},
-    {"origin_prefix": "https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/1b5981b2b89a1af578ebba5c8cf34226810e1f55/", "repo_id": "HereIsMark/audio.cpp-gguf", "revision": "710b2d85fa66ecd0e9cc4eee6413b9595171f502"}
+    {"origin_prefix": "https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/f766f81d3cfdf7737ac64aad813d91bbfd56bf93/", "repo_id": "pipecat-ai/smart-turn-v3", "revision": "dd6b4b37fa45d30a8d0d56735a1727c96c11711e"}
   ],
   "npm_registries": ["https://registry.npmmirror.com", "https://registry.npmjs.org"],
   "pypi_indexes": ["https://pypi.tuna.tsinghua.edu.cn/simple", "https://pypi.org/simple"],
@@ -64,8 +63,8 @@
     "npm_registries": "公开脚本包注册表，按顺序回退；私有注册表不参与",
     "pypi_indexes": "构建时使用的 Python（后端语言）包索引，按顺序回退",
     "pytorch_indexes": "张量框架安装包索引根地址，后接计算组合",
-    "node_dist": "脚本运行环境头文件的国内镜像根地址",
-    "node_dist_official": "脚本运行环境头文件的原站备用根地址",
+    "node_dist": "Node.js（脚本运行环境）完整归档与头文件的默认国内镜像根地址",
+    "node_dist_official": "Node.js（脚本运行环境）完整归档与头文件的官方原站回退根地址",
     "node_download_page": "缺少脚本运行环境时的国内下载页面",
     "rust_dist": "Rust（原生编程语言）工具链镜像",
     "rust_update": "Rust（原生编程语言）工具链管理器更新镜像",

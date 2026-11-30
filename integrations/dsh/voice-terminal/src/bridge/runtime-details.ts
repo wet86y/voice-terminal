@@ -1,5 +1,4 @@
 /** Runtime details（运行详情）：当前 Voice 根代理及所属子代理的输出和权限。 */
-import { randomUUID } from 'node:crypto'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { JobId, JobEvent, JobView } from '@deepseek-ai/dsh-jobs'
@@ -9,13 +8,16 @@ import { record } from '../shared/json-record.js'
 import { redactSensitive } from '../shared/protocol.js'
 import { LeadingSignatureFilter } from '../shared/signature-filter.js'
 import { sendRuntimeActivity } from './events.js'
+import type { NativeApprovalTools } from './native-approval-tools.js'
+import { isPrivateResearchAgent } from '../shared/voice-session-context.js'
 
 /** ownedBinding（运行归属）：逐层验证实时所有权，排除其他独立会话和会话分叉。 */
-function ownedBinding(ctx: Context, bindings: Map<string, Binding>, agent: Agent): Binding | undefined {
+export function ownedBinding(ctx: Context, bindings: Map<string, Binding>, agent: Agent): Binding | undefined {
   if (!ctx.agents.list().includes(agent)) return undefined
   const seen = new Set<string>()
   let current: Agent | undefined = agent
   while (current && !seen.has(String(current.id))) {
+    if (isPrivateResearchAgent(current)) return undefined
     seen.add(String(current.id))
     const binding = bindings.get(String(current.id))
     if (binding?.state === 'active' && binding.handle?.agent === current) return binding
@@ -27,11 +29,24 @@ function ownedBinding(ctx: Context, bindings: Map<string, Binding>, agent: Agent
   return undefined
 }
 
+/** hasRunningOwnedWork（所属后台工作仍活跃）：静默交接等待子代理与命令作业结算。 */
+export function hasRunningOwnedWork(ctx: Context, bindings: Map<string, Binding>, binding: Binding): boolean {
+  const owners = new Set<SessionId>([binding.handle!.agent.session.id])
+  for (const agent of ctx.agents.list?.() ?? []) {
+    if (ownedBinding(ctx, bindings, agent) !== binding) continue
+    owners.add(agent.id)
+    if (agent.status === 'running') return true
+  }
+  const jobs = ctx.get('jobs')
+  return [...owners].some(owner => jobs?.list(owner).some(job => job.owner === owner
+    && (job.status === 'running' || job.status === 'stopping')))
+}
+
 function display(value: unknown): string {
   return redactSensitive(typeof value === 'string' ? value : JSON.stringify(value ?? {}, null, 2)).slice(-12000)
 }
 
-export function registerExtendedActivity(ctx: Context, bindings: Map<string, Binding>): void {
+export function registerExtendedActivity(ctx: Context, bindings: Map<string, Binding>, nativeTools?: NativeApprovalTools): void {
   ctx.on('session/event', (session, event) => {
     const agent = ctx.agents.list().find(value => value.session === session)
     const binding = agent && ownedBinding(ctx, bindings, agent)
@@ -127,29 +142,10 @@ export function registerExtendedActivity(ctx: Context, bindings: Map<string, Bin
   })
 
   ctx.on('approval/request', (request, next) => {
-    const binding = ownedBinding(ctx, bindings, request.agent)
-    const activationId = binding?.activationId
-    if (!binding || !activationId) return next()
-    if (request.signal?.aborted) return Promise.resolve('cancelled' as const)
-    const approvalId = randomUUID() // approvalId（本次待决权限标识）：按钮只能决定该请求。
-    const callId = String(request.callId ?? '')
-    const key = binding.handle?.agent === request.agent ? callId : `${request.agent.id}:${callId}`
-    const text = display([request.displayReason?.['zh-CN'] ?? request.reason ?? '此操作需要授权', binding.toolArguments?.get(key) ?? '', `工具：${request.toolName}`].filter(Boolean).join('\n\n'))
-    binding.pendingApprovals ??= new Map()
-    return new Promise<'allowed-once' | 'rejected' | 'cancelled'>(resolve => {
-      const settle = (outcome: 'allowed-once' | 'rejected' | 'cancelled') => {
-        if (!binding.pendingApprovals?.delete(approvalId)) return
-        request.signal?.removeEventListener('abort', abort)
-        const result = outcome === 'allowed-once' ? '已同意本次操作' : outcome === 'rejected' ? '已拒绝本次操作' : '权限请求已取消'
-        sendRuntimeActivity(binding, activationId, { stream: 'approval', phase: outcome === 'allowed-once' ? 'completed' : 'failed', item_id: `approval-${approvalId}`, approval_id: approvalId, tool_name: display(request.toolName).slice(0, 160), text: `${text}\n\n${result}`.slice(-12000) })
-        resolve(outcome)
-      }
-      const abort = () => settle('cancelled')
-      binding.pendingApprovals!.set(approvalId, { activationId, settle })
-      request.signal?.addEventListener('abort', abort, { once: true })
-      sendRuntimeActivity(binding, activationId, { stream: 'approval', phase: 'started', item_id: `approval-${approvalId}`, approval_id: approvalId, tool_name: display(request.toolName).slice(0, 160), text })
-      if (request.signal?.aborted) abort()
-    })
+    const resumed = nativeTools?.decideNative(request.agent, String(request.callId ?? ''), request.toolName, request.reason)
+    if (resumed) return Promise.resolve(resumed)
+    // 受管执行中的工具必须在副作用前登记作业；意外进入同步原生审批时立即结算。
+    return ownedBinding(ctx, bindings, request.agent) ? Promise.resolve('unavailable') : next()
   }, { prepend: true })
 
   const offsets = new Map<JobId, number>() // offsets（作业输出游标）：独立于模型消费游标。

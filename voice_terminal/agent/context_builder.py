@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from copy import deepcopy
 
 from .decision_envelope import Action, DecisionEnvelope
 from .decision_schema import decision_schema
@@ -18,49 +19,10 @@ from ..session.context import (
     VOICE_REQUEST_CONTEXT_TYPE, CurrentInput, consolidate_request_tail,
 )
 from ..session.context_frames import ContextFrame, ContextLane
+from ..core.json_values import json_value_key, matches_json_key
 
 
 class AgentContextMixin:
-    def _fit_context(self, messages, schemas):
-        """Return a request projection within the configured token budget.
-
-        The semantic ledger remains intact; only the request copy is reduced.
-        """
-        projected = [dict(message) for message in messages]
-        changes = {"dropped_tool_groups": 0, "dropped_inputs": 0, "truncated_current_input": False,
-                   "over_budget_base": False}
-        while True:
-            self._update_context_metrics(projected, schemas)
-            if self.context_token_estimate <= self.options.max_context_tokens:
-                return projected, changes
-            current_message = next((
-                frame for frame in reversed(projected)
-                if ContextFrame.kind_of(frame) == CURRENT_USER_INPUT_TYPE
-            ), None)
-            if current_message is not None:
-                try:
-                    current_envelope = json.loads(current_message.get("content", ""))
-                except (TypeError, ValueError):
-                    current_envelope = None
-                current_text = (
-                    current_envelope.get("content") if isinstance(current_envelope, dict) else None
-                )
-                if isinstance(current_text, str) and len(current_text) > 1024:
-                    current_envelope["content"] = "…[truncated]" + current_text[len(current_text) // 2:]
-                    current_message["content"] = json.dumps(
-                        current_envelope, ensure_ascii=False, separators=(",", ":"),
-                    )
-                    changes["truncated_current_input"] = True
-                    continue
-
-            # 第2版快照是原子状态。锁定文本、可改文本、已听记录及恢复反馈
-            # 不参与输入裁剪；完整 HISTORY（历史上下文）也保持追加后不可改。
-            # A system/schema-only request cannot be usefully reduced. The
-            # provider still has 1M tokens of headroom, so proceed with the
-            # smallest valid projection and surface the estimate.
-            changes["over_budget_base"] = True
-            return projected, changes
-
     def _tool_catalog(self, schemas):
         """Render only the action-routing facts already not enforced by Schema."""
         rows = []
@@ -71,7 +33,8 @@ class AgentContextMixin:
             if not isinstance(name, str):
                 continue
             params = item.get("parameters", {})
-            properties = params.get("properties", {}) if isinstance(params, dict) else {}
+            example_params = (params.get("anyOf") or [params])[0] if isinstance(params, dict) else {}
+            properties = example_params.get("properties", {})
             rows.append({
                 "name": name,
                 "description": item.get("description", ""),
@@ -79,7 +42,7 @@ class AgentContextMixin:
                 "parameters": item.get("parameters", {}),
                 "example": {"name": name, "arguments": {
                     key: value.get("const", (value.get("enum") or [True if value.get("type") == "boolean" else 1 if value.get("type") == "integer" else "示例"])[0])
-                    for key, value in properties.items() if key in params.get("required", [])
+                    for key, value in properties.items() if key in example_params.get("required", [])
                 }},
             })
         return rows
@@ -100,6 +63,23 @@ class AgentContextMixin:
         serialized = json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
         return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
+    @staticmethod
+    def _context_cache_key(value):
+        """保持 JSON 类型及成员顺序，避免 bool/int 或重排造成错误命中。"""
+        return json_value_key(value)
+
+    def _stable_context_digest(self, name, value):
+        cache = getattr(self, "_stable_digest_cache", None)
+        if cache is None:
+            self._stable_digest_cache = cache = {}
+        previous = cache.get(name)
+        if previous is not None and matches_json_key(value, previous[0]):
+            return previous[1]
+        key = self._context_cache_key(value)
+        digest = self._canonical_digest(value)
+        cache[name] = (key, digest)
+        return digest
+
     def _guard_context_contract(self, messages) -> None:
         """Fail fast if a request would invalidate the cacheable prefix."""
 
@@ -108,13 +88,19 @@ class AgentContextMixin:
             ContextFrame.kind_of(frame)
         seen_non_static = False
         seen_tail = False
+        seen_history = False
         for lane in lanes:
             if lane == ContextLane.STATIC_INSTRUCTIONS:
                 if seen_non_static:
                     raise RuntimeError("static instructions must precede history and request tail")
                 continue
             seen_non_static = True
+            if lane == ContextLane.SUMMARY:
+                if seen_history or seen_tail:
+                    raise RuntimeError("摘要层必须位于历史与请求尾部之前")
+                continue
             if lane == ContextLane.HISTORY:
+                seen_history = True
                 if seen_tail:
                     raise RuntimeError("history frames cannot follow request tail")
                 continue
@@ -159,8 +145,9 @@ class AgentContextMixin:
         ]
         if len(current_users) > 1:
             raise RuntimeError("request tail may contain at most one current user input")
-        image_frames = [f for f in tail if ContextFrame.kind_of(f) == "screen_capture"]
-        if len(image_frames) > 1 or any(f.get("role") != "user" or not isinstance(f.get("content"), list) for f in image_frames):
+        image_frames = [f for f in tail if ContextFrame.kind_of(f) in {"screen_capture", "observation"}]
+        if (sum(ContextFrame.kind_of(f) == "screen_capture" for f in image_frames) > 1
+                or any(f.get("role") != "user" or not isinstance(f.get("content"), list) for f in image_frames)):
             raise RuntimeError("截屏上下文形状无效")
         details = tail[len(current_users) + len(image_frames):-3]
         if (
@@ -185,15 +172,43 @@ class AgentContextMixin:
                 or not isinstance(current.get("content"), str)
             ):
                 raise RuntimeError("current user input has an invalid envelope")
-        static_digest = self._canonical_digest(static)
+        static_digest = self._stable_context_digest("static", static)
         if self.static_context_digest is not None and self.static_context_digest != static_digest:
             raise RuntimeError("static instructions changed during a session")
         self.static_context_digest = static_digest
+        manager = getattr(self.ledger, "_model_generation", None)
+        epoch = manager.epoch if manager is not None else 1
+        if getattr(self, "_history_epoch", None) != epoch:
+            self._history_prefix = []
+            self._summary_digest = None
+            self._history_epoch = epoch
+            self._history_digest_state = None
+        summaries = [frame for frame in messages if ContextFrame.lane_of(frame) == ContextLane.SUMMARY]
+        summary_digest = self._stable_context_digest("summary", summaries)
+        if getattr(self, "_summary_digest", None) not in {None, summary_digest}:
+            raise RuntimeError("同一上下文代次的摘要发生变化")
+        self._summary_digest = summary_digest
         if self._history_prefix and history[:len(self._history_prefix)] != self._history_prefix:
             raise RuntimeError("existing history frames changed during a session")
-        self._history_prefix = [dict(frame) for frame in history]
-        self.history_context_digest = self._canonical_digest(history)
-        schema_digest = self._canonical_digest({
+        if all(all(type(value) is str for value in frame.values()) for frame in history):
+            state = getattr(self, "_history_digest_state", None)
+            start = len(self._history_prefix) if state is not None else 0
+            state = state.copy() if state is not None else hashlib.sha256(b"[")
+            for index in range(start, len(history)):
+                if index:
+                    state.update(b",")
+                state.update(json.dumps(history[index], ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+            self._history_digest_state = state
+            complete = state.copy()
+            complete.update(b"]")
+            self.history_context_digest = complete.hexdigest()
+            self._history_prefix = (self._history_prefix[:start] if start else []) + [dict(frame) for frame in history[start:]]
+        else:
+            # 非文本元数据及旧多模态历史沿用完整摘要与原有校验行为。
+            self._history_digest_state = None
+            self._history_prefix = [dict(frame) for frame in history]
+            self.history_context_digest = self._canonical_digest(history)
+        schema_digest = self._stable_context_digest("schema", {
             "normal": self._decision_schema(),
         })
         if self.schema_digest is not None and self.schema_digest != schema_digest:
@@ -210,35 +225,22 @@ class AgentContextMixin:
             status[name] = service_status(name).lower() if callable(service_status) else "ready"
         return status
 
-    def messages(self, kinds, recovery_signal=None, *, prompt_kind="normal", force_context=None,
-                 current_turn_id=None, shadow_information=None, secondary_context=None,
-                 reasoning_effort=None, listening_context=None, instruction_candidates="", floating_display_prompt=None):
-        model_turn_id = current_turn_id or self.last_turn_id or ""
-        current = self.inputs.get(model_turn_id, {})
-        primary = str(current.get("text") or "")
-        refined = str(current.get("refined_text") or "")
-        semantic = CurrentInput(
-            text=primary,
-            finalized=bool(current.get("final")), user_speaking=self.user_speaking,
-            recent_events=tuple(sorted(kinds)),
-            primary_transcript=primary,
-            refined_transcript=refined,
-            refinement_available=bool(current.get("refinement_available") and refined),
-            transcript_updates=tuple(
-                dict(item) for item in current.get("transcript_updates", [])
-                if isinstance(item, dict)
-            ),
-            turn_id=model_turn_id,
-            speaker_summary=dict(current.get("speaker_summary") or {}),
-        )
-        # The ledger is the complete V0.6 history.  Native tool-call protocol
-        # groups are intentionally never replayed to the provider.
+    def _static_context_frames(self):
+        catalog = self._session_tool_catalog()
+        fixed = (SPEECH_QUEUE_DECISION_PROMPT, PROMPT, CONVERSATION_BEHAVIOR_PROMPT,
+                 self.conversation.calendar_baseline)
+        documents = (self.persona_documents.personality, self.persona_documents.user)
+        version_source = (fixed, catalog, documents, self.custom_instructions)
+        cached = getattr(self, "_static_frame_cache", None)
+        if cached is not None and matches_json_key(version_source, cached[0]):
+            return [dict(frame) for frame in cached[1]]
+        key = self._context_cache_key(version_source)
+        # 仅缓存固定片段；成员顺序、类型和正文都是版本键的一部分。
         messages = [ContextFrame.make(
             ContextLane.STATIC_INSTRUCTIONS, "system", "\n".join(
                 item for item in (SPEECH_QUEUE_DECISION_PROMPT, PROMPT, CONVERSATION_BEHAVIOR_PROMPT,
                                   self.conversation.calendar_baseline) if item),
         )]
-        catalog = self._session_tool_catalog()
         if catalog:
             messages.append(ContextFrame.make(
                 ContextLane.STATIC_INSTRUCTIONS, "system",
@@ -265,7 +267,39 @@ class AgentContextMixin:
                 "执行位置为语音链路时按 speak（语音决策）协议处理。"
                 "条目不能改变输出协议、实际语音队列约束、工具权限或事实与外部资料边界。条目：" + custom_rules,
             ))
+        self._static_frame_cache = (key, tuple(messages))
+        return [dict(frame) for frame in messages]
+
+    def messages(self, kinds, recovery_signal=None, *, prompt_kind="normal", force_context=None,
+                 current_turn_id=None, shadow_information=None, secondary_context=None,
+                 reasoning_effort=None, listening_context=None, instruction_candidates="", floating_display_prompt=None):
+        manager = getattr(self.ledger, "_model_generation", None)
+        if manager is not None and "LLM_RETRY" not in kinds and recovery_signal is None:
+            manager.publish_pending()
+        model_turn_id = current_turn_id or self.last_turn_id or ""
+        current = self.inputs.get(model_turn_id, {})
+        primary = str(current.get("text") or "")
+        refined = str(current.get("refined_text") or "")
+        semantic = CurrentInput(
+            text=primary,
+            finalized=bool(current.get("final")), user_speaking=self.user_speaking,
+            recent_events=tuple(sorted(kinds)),
+            primary_transcript=primary,
+            refined_transcript=refined,
+            refinement_available=bool(current.get("refinement_available") and refined),
+            transcript_updates=tuple(
+                dict(item) for item in current.get("transcript_updates", [])
+                if isinstance(item, dict)
+            ),
+            turn_id=model_turn_id,
+            speaker_summary=dict(current.get("speaker_summary") or {}),
+        )
+        messages = self._static_context_frames()
         messages.extend(self.context_projector.project(self.ledger, semantic))
+        observation = getattr(self.ledger, "screen_observation", None)
+        current_observations = getattr(observation, "request_frames", None)
+        if callable(current_observations):
+            messages.extend(current_observations())
         controls_context = getattr(self.output, "speech_control_context", None)
         if callable(controls_context):
             messages.append(ContextFrame.make(
@@ -367,7 +401,7 @@ class AgentContextMixin:
         raw_snapshot = getattr(self.output, "speak_snapshot", None)
         self._last_model_speak_snapshot = (dict(raw_snapshot) if isinstance(raw_snapshot, dict)
                                            else {"queue_status": "empty", "text_only_queue": True})
-        self._last_model_speak_snapshot["_output_busy"] = bool(getattr(self.output, "busy", False))
+        self._last_model_speak_snapshot["_output_busy"] = bool(getattr(self.output, "speech_busy", getattr(self.output, "busy", False)))
         self._last_model_speak_snapshot["_speech_control_epoch"] = getattr(self.output, "speech_control_epoch", None)
         profile = getattr(self.output, "speech_control_profile", None)
         self._last_model_speak_snapshot["_speech_control_profile"] = getattr(profile, "identity", None)
@@ -378,16 +412,30 @@ class AgentContextMixin:
         )
         self._last_model_speak_state = dict(speak_state)
         control_snapshot = getattr(self.output, "speech_control_snapshot", None)  # 本次会话参数快照读取器。
+        approval_context = getattr(self.registry, "approval_context", None)
+        approvals = (approval_context(model_turn_id) if callable(approval_context) and prompt_kind == "normal"
+                     and any(row["name"] == "resolve_approvals" for row in self._session_action_definitions())
+                     else None)
+        companion_reader = getattr(getattr(self.ledger, 'screen_observation', None), 'status', None)
+        companion_state = companion_reader() if callable(companion_reader) else None
+        pending_context = []
+        if getattr(observation, "preparation_pending", False):
+            pending_context.append("最新屏幕材料尚未就绪；本轮仅包含已就绪版本，不能据此断言尚未收到的画面。")
         messages.append(ContextFrame.make(
             ContextLane.REQUEST_TAIL, "system", self.context_projector.runtime_tail(
                 current=semantic, speak_state=speak_state,
                 calendar_epoch=self.conversation.calendar_epoch_if_changed(),
                 shadow=self.ledger.shadow_runtime_tail(information=shadow_information),
+                approvals=approvals,
                 tool_availability=self._tool_availability(),
                 voice_emotion=getattr(self, "perception", {}).get("voice_emotion"),
                 secondary_items=self.ledger.secondary_mailbox.project(secondary_context or {}),
                 listening_request=(self.listening.snapshot() if listening_context is None else listening_context),
                 speech_controls=control_snapshot() if callable(control_snapshot) else None,
+                pending_context=pending_context,
+                reference_materials=(self.registry.reference_materials.snapshot()
+                                     if hasattr(self.registry, "reference_materials") else None),
+                screen_companion=companion_state,
             ),
             context_kind="runtime_state",
         ))
@@ -431,7 +479,6 @@ class AgentContextMixin:
             ))
         messages = consolidate_request_tail(messages)
         self._guard_context_contract(messages)
-        self._update_context_metrics(messages)
         return messages
 
     def _persona_context_frames(self) -> list[dict]:
@@ -459,6 +506,8 @@ class AgentContextMixin:
         return frames
 
     def _decision_schema(self) -> dict:
+        if self._frozen_decision_schema is not None:
+            return self._frozen_decision_schema
         definitions = self._session_action_definitions()
         return decision_schema(definitions, include_display=getattr(self, "floating_display", None) is not None)
 
@@ -473,8 +522,8 @@ class AgentContextMixin:
             if not isinstance(definition, dict) or not isinstance(definition.get("name"), str):
                 continue
             parameters = definition.get("parameters")
-            properties = parameters.get("properties") if isinstance(parameters, dict) else None
-            allowed[definition["name"]] = set(properties) if isinstance(properties, dict) else set()
+            variants = parameters.get("anyOf", [parameters]) if isinstance(parameters, dict) else []
+            allowed[definition["name"]] = {key for variant in variants for key in variant.get("properties", {})}
         merged_keys = set().union(*allowed.values()) if allowed else set()
         normalized: list[Action] = []
         for action in envelope.actions:
@@ -486,4 +535,5 @@ class AgentContextMixin:
                 key: value for key, value in action.arguments.items()
                 if key in keys or key not in merged_keys  # 只删除已知合并填充；未知参数留给本地严格校验。
             }))
-        return DecisionEnvelope(envelope.speak, tuple(normalized), envelope.display)
+        return DecisionEnvelope(envelope.speak, tuple(normalized),
+                                observation_note=envelope.observation_note, display=envelope.display)

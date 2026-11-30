@@ -133,3 +133,64 @@ def test_voice_delivery_content_is_frozen_and_xml_escaped():
         '<voice_delivery status="full">A &lt; B &amp; C 说“好”</voice_delivery>'
     )
     assert ledger.context_messages("")[0]["content"] == frozen
+
+
+def test_late_delivery_appends_original_playback_time_without_rewriting_new_input():
+    ledger = SessionLedger()
+    ledger.commit_input("new-turn", "现在停一下")
+    ledger.entries[-1].metadata["occurred_at"] = "2026-11-28T20:00:02+08:00"
+    before = ledger.model_context_messages()
+    report = DeliveryReport(status="partial", termination="interrupted", heard_text="之前已经听到。")
+    metadata = {"occurred_at": "2026-11-28T20:00:01+08:00", "turn_id": "old-turn"}
+
+    assert ledger.commit_delivery("old-speech", "之前已经听到。其余未知。", report, metadata=metadata)
+    assert not ledger.commit_delivery("old-speech", "重复回执", report, metadata=metadata)
+    after = ledger.model_context_messages()
+
+    assert after[:len(before)] == before
+    assert len(after) == len(before) + 1
+    assert after[-1]["role"] == "assistant"
+    assert "[2026-11-28T20:00:01+08:00]" in after[-1]["content"]
+    assert "之前已经听到。" in after[-1]["content"]
+    assert "其余未知。" not in after[-1]["content"]
+
+
+def test_unknown_observation_keeps_interruption_notice_and_final_speech_identity(tmp_path):
+    path = tmp_path / "session"
+    ledger = SessionLedger()
+    ledger.attach_storage(path, resume=True)
+    ledger.commit_input("new-turn", "继续当前问题")
+    before = ledger.model_context_messages()
+    unknown = DeliveryReport(status="unknown", termination="interrupted", uncertain_text="旧输出正文")
+    assert not ledger.commit_delivery("old", "旧输出正文", unknown)
+    assert not ledger.commit_delivery("old", "旧输出正文", unknown)
+    unknown_history = ledger.model_context_messages()
+    assert unknown_history[:len(before)] == before
+    assert len(unknown_history) == len(before) + 1
+    assert unknown_history[-1]["role"] == "system"
+    assert "上一段语音被打断" in unknown_history[-1]["content"]
+    assert '"uncertain": "旧输出正文"' in unknown_history[-1]["content"]
+    assert not ledger.has_speech("old"), "未知观察不能冒充已听到的 assistant 终态"
+    assert len([frame for frame in ledger.shadow_context_snapshot().frames
+                if frame.kind == "delivery_interruption"]) == 1
+    before = unknown_history
+    assert len(ledger.delivery_records) == 1
+    actual = DeliveryReport(status="partial", termination="interrupted", heard_text="旧输出")
+    assert ledger.commit_delivery("old", "旧输出正文", actual,
+                                  metadata={"occurred_at": "2026-11-28T20:00:01+08:00"})
+    assert not ledger.commit_delivery("old", "旧输出正文", actual)
+    after = ledger.model_context_messages()
+    assert after[:len(before)] == before and len(after) == len(before) + 1
+    assert "旧输出" in after[-1]["content"] and "20:00:01" in after[-1]["content"]
+    assert len(ledger.delivery_records) == 2
+    ledger.persist_state()
+    assert ledger.close_storage()
+    restored = SessionLedger()
+    restored.attach_storage(path, resume=True)
+    try:
+        assert restored.model_context_messages() == after
+        assert not restored.commit_delivery("old", "重复回执", actual)
+        assert len([entry for entry in restored.entries if entry.kind == "delivery_notice"]) == 1
+        assert len([entry for entry in restored.entries if entry.kind == "speech"]) == 1
+    finally:
+        restored.close_storage()

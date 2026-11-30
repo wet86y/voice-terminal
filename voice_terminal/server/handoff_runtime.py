@@ -134,11 +134,15 @@ class HandoffRuntimeMixin:
         self.pending_transfer.recover_captures()
         await self._prepare_archive_session()
         session = self.shadow_session
-        dsh_id, rows = "", []
+        dsh_id, rows, record_start = "", [], 0
         cwd = str(getattr(session, "workspace", self._project_root))
-        if session is not None and getattr(session, "_opened", False):
+        unavailable = getattr(self, "_dsh_archive_unavailable", None)
+        if unavailable:
+            dsh_id = unavailable["dsh_session_id"]
+            rows = [{"type": "voice-terminal/session-unavailable", "data": unavailable}]
+        elif session is not None and getattr(session, "_opened", False):
             if not self._cleanup_in_progress:
-                state = await session.client.call("session.state", session._envelope(request_id=str(uuid4())))
+                state = await session.client.call("session.state", session._envelope(request_id=str(uuid4()), archive_only=True))
                 if state.get("result") != "accepted" or state.get("ready_for_handoff") is not True:
                     raise RuntimeError("DSH（后台代理）尚未共同静默，保留原材料等待重新整理。")
             dsh_id = session.dsh_session_id
@@ -150,6 +154,10 @@ class HandoffRuntimeMixin:
                 if response.get("result") != "accepted" or not isinstance(response.get("records"), list):
                     raise RuntimeError("DSH（后台代理）完整会话导出失败，保留原会话。")
                 rows.extend(response["records"])
+                received_start = response.get("record_start", 0)
+                if type(received_start) is not int or received_start < 0 or (total is not None and record_start != received_start):
+                    raise RuntimeError("DSH（后台代理）分段归档起始水位不一致。")
+                record_start = received_start
                 received_total = response.get("total")
                 if (type(received_total) is not int or received_total < len(rows)
                         or (total is not None and total != received_total)):
@@ -183,7 +191,7 @@ class HandoffRuntimeMixin:
         archive = self.paired_archives.save(
             voice_session_id=self.conversation.conversation_id, dsh_session_id=dsh_id, cwd=cwd,
             voice_records=records, dsh_records=rows,
-            captures=self.pending_transfer.captures(self.conversation.conversation_id))
+            captures=self.pending_transfer.captures(self.conversation.conversation_id), dsh_record_start=record_start)
         self.paired_archives.require_complete(archive.directory)
         self.history.clear_screen_files()
         if archive.archive_id not in self._archive_backlog:
@@ -195,23 +203,33 @@ class HandoffRuntimeMixin:
     async def _prepare_archive_session(self) -> None:
         """恢复既有 DSH 记录用于导出，不创建空会话或启动旧任务。"""
         session = self.shadow_session
-        if not isinstance(session, DshShadowAgentSession) or session._opened:
+        self._dsh_archive_unavailable = None
+        if not isinstance(session, DshShadowAgentSession):
             return
-        mapping = await session.mapping_store.load(self.conversation.conversation_id)
-        if mapping is None or mapping.state == "retired":
-            return
-        envelope = {"voice_session_id": mapping.voice_session_id, "dsh_session_id": mapping.dsh_session_id,
-                    "epoch": mapping.epoch, "request_id": str(uuid4())}
+        if session._opened:
+            envelope = session._envelope(request_id=str(uuid4()))
+        else:
+            mapping = await session.mapping_store.load(self.conversation.conversation_id)
+            if mapping is None or mapping.state == "retired" or not mapping.session_created:
+                return
+            envelope = {"voice_session_id": mapping.voice_session_id, "dsh_session_id": mapping.dsh_session_id,
+                        "epoch": mapping.epoch, "request_id": str(uuid4())}
+        envelope["archive_only"] = True
         response = await session.client.call("session.state", envelope)
-        if response.get("result") == "not_found":
+        if response.get("result") == "not_found" and not session._is_unavailable(response):
             response = await session.client.call("session.resume", {**envelope, "request_id": str(uuid4()),
                 "cwd": str(session.workspace), "archive_only": True})
+        if session._is_unavailable(response):
+            self._dsh_archive_unavailable = {"dsh_session_id": envelope["dsh_session_id"],
+                "reason": response["reason"], "message": "原后台记录已不可用；本归档保留现有语音材料，不将缺失记录视为空会话。"}
+            return
         if response.get("result") not in {"accepted", "duplicate"}:
             raise RuntimeError("DSH（后台代理）既有会话恢复失败，不能将其视为空会话。")
         self.dsh.bridge_hub.unregister(session)
-        session.dsh_session_id, session.epoch = mapping.dsh_session_id, mapping.epoch
+        session.dsh_session_id, session.epoch = envelope["dsh_session_id"], envelope["epoch"]
         session._opened, session._mapping_checked = True, True
-        self.history._shadow_context_epoch = mapping.epoch
+        session._session_created = True
+        self.history._shadow_context_epoch = envelope["epoch"]
         self.dsh.bridge_hub.register(session)
 
     async def _organize_archive(self, archive: PairedArchive, previous: str, entries: list[dict]) -> OrganizedHandoff:
@@ -284,7 +302,10 @@ class HandoffRuntimeMixin:
             if isinstance(session, DshShadowAgentSession) and session._opened and not self._handoff_marker.exists():
                 state = await session.client.call("session.state", session._envelope(request_id=str(uuid4())))
                 manifest = json.loads((result.archive.directory / "manifest.json").read_text(encoding="utf-8"))
-                if (state.get("result") != "accepted" or state.get("ready_for_handoff") is not True
+                missing = getattr(self, "_dsh_archive_unavailable", None)
+                unavailable_unchanged = (missing and session._is_unavailable(state)
+                    and missing["dsh_session_id"] == session.dsh_session_id and missing["reason"] == state.get("reason"))
+                if not unavailable_unchanged and (state.get("result") != "accepted" or state.get("ready_for_handoff") is not True
                         or state.get("record_count") != manifest["dsh_record_count"]):
                     self.continuity.arm(time.time(), self._continuity_snapshot)
                     return False
@@ -309,7 +330,9 @@ class HandoffRuntimeMixin:
     async def _commit_handoff(self, result: OrganizedHandoff, *, cleared_voice_event_ids: list[str] | None = None) -> None:
         marker = {"schema_version": 2, "phase": "prepared",
                   "target_voice_session_id": f"conversation-{uuid4().hex}",
-                  "target_dsh_session_id": f"voice-shadow-{uuid4()}",
+                  "target_dsh_session_id": getattr(self.shadow_session, "dsh_session_id", ""),
+                  "reuse_dsh_session": True,  # reuse_dsh_session（保留后台会话）：旧事务缺省仍按原退役语义恢复。
+                  "target_context_epoch": self.history.shadow_context_epoch + 1,  # target_context_epoch（提交目标代次）。
                   "voice_session_id": self.conversation.conversation_id,
                   "dsh_session_id": (getattr(self.shadow_session, "dsh_session_id", "")
                                      if getattr(self.shadow_session, "_opened", False) else ""),
@@ -363,13 +386,25 @@ class HandoffRuntimeMixin:
                     await self._voice_mailbox.acknowledge(event_id)
             if self.conversation.conversation_id == marker["voice_session_id"]:
                 session = self.shadow_session
-                if isinstance(session, DshShadowAgentSession) and not session._opened and marker.get("dsh_session_id"):
-                    # 归档已提交：即使进程重启丢失内存绑定，也按原标识幂等退役旧会话。
+                target_mapping = (await session.mapping_store.load(marker["target_voice_session_id"])
+                    if isinstance(session, DshShadowAgentSession) and marker.get("reuse_dsh_session") else None)
+                if (target_mapping and target_mapping.epoch == marker.get("target_context_epoch")
+                        and target_mapping.state != "retired"):
+                    # 远端边界和新映射已提交、本地历史或身份尚未完成：接续同一候选而不再重置。
+                    session.dsh_session_id, session.epoch = target_mapping.dsh_session_id, target_mapping.epoch
+                    session.voice_session_id = target_mapping.voice_session_id
+                    session._session_created = session._resume_existing = target_mapping.session_created
+                    session._candidate_saved = session._binding_restore_checked = session._mapping_checked = True
+                    session._replacement_pending = bool(marker.get("dsh_session_id")) and not target_mapping.session_created
+                elif isinstance(session, DshShadowAgentSession) and not session._opened and marker.get("dsh_session_id"):
+                    # 归档已提交：重启后按原身份幂等确认上下文边界，旧事务继续执行原退役。
                     session.dsh_session_id, session.epoch = marker["dsh_session_id"], marker.get("dsh_epoch", 1)
                     session._opened = True
                 await self._rotate_session(_lock_held=True, _strict_shadow=True,
                     target_voice_session_id=marker.get("target_voice_session_id"),
-                    target_dsh_session_id=marker.get("target_dsh_session_id"))
+                    target_dsh_session_id=marker.get("target_dsh_session_id"),
+                    reuse_dsh_session=marker.get("reuse_dsh_session", False),
+                    target_context_epoch=marker.get("target_context_epoch"))
             elif marker.get("schema_version") == 2:
                 if self.conversation.conversation_id != marker["target_voice_session_id"]:
                     raise RuntimeError("交接恢复标识与当前会话不匹配，保留事务。")
@@ -377,7 +412,8 @@ class HandoffRuntimeMixin:
                 session = self.shadow_session
                 if session is not None and hasattr(session, "rotate_voice_session_id"):
                     if not session._opened:
-                        session.dsh_session_id = marker["target_dsh_session_id"]
+                        mapping = await session.mapping_store.load(self.conversation.conversation_id)
+                        session.dsh_session_id = mapping.dsh_session_id if mapping else marker["target_dsh_session_id"]
                     self.dsh.bridge_hub.unregister(session)
                     session.rotate_voice_session_id(self.conversation.conversation_id)
                     self.dsh.bridge_hub.register(session)
@@ -420,10 +456,13 @@ class HandoffRuntimeMixin:
             await self.controller.stop_listening()
             await self.controller.reset_session()
         await self._prepare_archive_session()
-        if self.shadow_session is not None:
+        if self.shadow_session is not None and not getattr(self, "_dsh_archive_unavailable", None):
             cancel = getattr(self.shadow_session, "cancel", None)
             if cancel is not None:
-                await cancel(strict=True)
+                if isinstance(self.shadow_session, DshShadowAgentSession):
+                    await cancel(strict=True, release_runtime=True)
+                else:
+                    await cancel(strict=True)
             else:
                 runtime = self.shadow_session.runtime
                 tasks = [task for task in (runtime.runner, runtime.observer_task) if task is not None]

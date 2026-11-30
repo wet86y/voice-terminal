@@ -3127,9 +3127,7 @@ time {
   color: #f2b6c3;
   bottom: 92px;
 }
-.save-notice.is-fading {
-  opacity: 0;
-}
+.operation-notice.is-fading { opacity: 0; }
 .notification-stack {
   position: fixed;
   right: 28px;

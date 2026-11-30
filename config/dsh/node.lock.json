@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "version": "24.22.3",
+  "platform": "win32",
+  "arch": "x64",
+  "archive_root": "node-v24.22.3-win-x64",
+  "artifact": {
+    "url": "https://nodejs.org/download/release/v24.22.3/node-v24.22.3-win-x64.zip",
+    "path": "node-v24.22.3-win-x64.zip",
+    "size": 37762649,
+    "sha256": "e612af99f626ab415ea225af6bce5c971feb448cb5cae250bb1c3fa50c5f7d9f"
+  },
+  "fields": {
+    "schema": "私有脚本环境锁格式",
+    "version": "无可用系统环境时安装的精确 Node.js（脚本运行环境）版本",
+    "platform": "目标操作系统",
+    "arch": "目标处理器架构",
+    "archive_root": "官方压缩包内唯一根目录",
+    "artifact": "官方完整压缩包，包含 npm（包管理器）",
+    "url": "固定官方来源",
+    "path": "下载缓存文件名",
+    "size": "预期归档字节数",
+    "sha256": "官方 SHASUMS256.txt（摘要列表）中的内容摘要"
+  }
+}

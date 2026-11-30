@@ -139,7 +139,7 @@ class StartupResourceReadinessTests(unittest.TestCase):
         self.assertEqual(requirements["asr"], ["paraformer-streaming", "streaming-punctuation"])
         self.assertEqual(requirements["voice"], ["fsmn-vad", "kws-sherpa-onnx"])
         self.assertEqual(requirements["analysis"], ["smart-turn"])
-        self.assertEqual(requirements["speaker"], ["wespeaker-cnceleb-resnet34"])
+        self.assertEqual(requirements["speaker"], ["campplus-zh-cn-common"])
 
     def test_speaker_readiness_uses_selected_optional_model(self) -> None:
         config = SimpleNamespace(

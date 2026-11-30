@@ -79,7 +79,7 @@ def inventory(root: Path, paths: list[str]) -> dict[str, str]:
 
 
 def paths_for(stage: str, optimization='release', components='desktop,bootstrap', qualification=False):
-    native = ['apps/desktop/Cargo.toml', 'apps/desktop/Cargo.lock', 'apps/desktop/common',
+    native = ['apps/desktop/Cargo.toml', 'apps/desktop/Cargo.lock', 'apps/desktop/common', 'modules/screen-observation/vendor',
               'apps/desktop/boot', 'integrations/downloader', 'config/update-kit.lock.json',
               '.local/build/update-kit/native',
               'config/native-audio-sources.lock.json',
@@ -122,11 +122,11 @@ def paths_for(stage: str, optimization='release', components='desktop,bootstrap'
         return (native + ['apps/desktop/installer', '.local/build/program-package/program.zip'],
                 [f'.local/build/desktop/{cache}/{optimization}/VoiceTerminalSetup.exe'])
     if stage == 'package':
-        return (['voice_terminal', 'apps/server', 'apps/frontend', 'apps/desktop/common',
+        return (['voice_terminal', 'apps/server', 'apps/frontend', 'apps/desktop/common', 'modules/screen-observation/vendor',
                  'apps/desktop/bootstrap', 'apps/desktop/src-tauri', 'apps/desktop/Cargo.toml',
                  'apps/desktop/Cargo.lock', 'integrations/dsh/voice-terminal',
                  '.local/build/update-kit/native',
-                 'config', 'assets/smart-turn', 'scripts', 'LICENSE', 'LICENSING.md', 'licenses/native-audio',
+                 'config', 'assets/smart-turn', 'scripts', 'LICENSE', 'LICENSING.md', 'licenses/native-audio', 'licenses/screen-observation',
                  'package.json', 'pyproject.toml', 'docs/guides/模型运行环境配置指南.md',
                  'apps/desktop/boot', '.local/build/frontend', '.local/build/dsh/bundles/voice-terminal',
                  '.local/build/desktop/product/release/VoiceTerminal.exe',

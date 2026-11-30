@@ -1,4 +1,4 @@
-"""InstructionMatcher（指令候选检索）：音素匹配、预热与有界等待，不改写转写。"""
+"""InstructionMatcher（指令候选检索）：随流式文本后台匹配、预热与快照读取，不改写转写。"""
 from __future__ import annotations
 
 import asyncio
@@ -7,12 +7,10 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass
 import logging
-import time
 
 from .asr.hotwords import _BOUNDARIES
 
 logger = logging.getLogger(__name__)
-MATCH_TIMEOUT = 0.020  # MATCH_TIMEOUT（单次候选检索等待预算，秒）。
 
 
 @dataclass(frozen=True)
@@ -36,6 +34,9 @@ class InstructionMatcher:
         self._ready = False  # 当前设置的索引准备是否已经完成。
         self._lock = asyncio.Lock()
         self._turns = OrderedDict()  # 与热词服务一致：最多 64 轮，每轮 256 份缓存。
+        self._updates = OrderedDict()
+        self._latest = OrderedDict()
+        self._worker = None
         self._closed = False
         self.last_status = "empty"  # last_status（最近检索状态）。
 
@@ -103,6 +104,8 @@ class InstructionMatcher:
                     if not self._closed and generation == self.generation:
                         self.bank = bank
                         self._ready = True
+                        self._updates.update(self._latest)
+                        self._start_matching()
                 except asyncio.CancelledError:
                     pass
                 except Exception:
@@ -135,40 +138,42 @@ class InstructionMatcher:
                         scores[identifier] = max(scores.get(identifier, 0), score)
         return tuple(sorted(scores, key=lambda key: (-scores[key], bank.order.index(key))))
 
+    def update(self, turn_id: str, texts: tuple[str, ...]) -> None:
+        if self._closed or self._latest.get(turn_id) == texts:
+            return
+        self._latest[turn_id] = texts
+        self._latest.move_to_end(turn_id)
+        while len(self._latest) > 64:
+            expired, _ = self._latest.popitem(last=False)
+            self._updates.pop(expired, None)
+            self._turns.pop(expired, None)
+        self._updates[turn_id] = texts
+        self._start_matching()
+
+    def _start_matching(self):
+        if self.bank is not None and (self._worker is None or self._worker.done()):
+            self._worker = asyncio.create_task(self._match_updates(), name="instruction-match")
+
+    async def _match_updates(self):
+        while self._updates and not self._closed and self.bank is not None:
+            turn_id, texts = self._updates.popitem(last=False)
+            await self.match(turn_id, texts)
+
+    def snapshot(self, turn_id: str, texts: tuple[str, ...]) -> tuple[str, ...]:
+        return self._turns.get(turn_id, {}).get(texts, ())
+
     async def match(self, turn_id: str, texts: tuple[str, ...]) -> tuple[str, ...]:
+        """仅后台工作者调用；请求入口同步读取 snapshot。"""
         bank, generation = self.bank, self.generation
         if self._closed or bank is None or not texts:
-            self.last_status = "unavailable" if self._closed else "empty"
+            self.last_status = "empty"
             return ()
         cache = self._turns.setdefault(turn_id, OrderedDict())
-        self._turns.move_to_end(turn_id)
-        while len(self._turns) > 64:
-            self._turns.popitem(last=False)
         if texts in cache:
-            cache.move_to_end(texts)
             self.last_status = "cached"
             return cache[texts]
-        if self._pending is not None and not self._pending.done():
-            self.last_status = "busy"
-            return ()
-        started = time.perf_counter()
         try:
-            future = self._submit(self.run, bank, texts)
-            deadline = started + MATCH_TIMEOUT
-            while True:
-                remaining = deadline - time.perf_counter()
-                if remaining <= 0:
-                    raise asyncio.TimeoutError
-                try:
-                    result = await asyncio.wait_for(asyncio.shield(future), remaining)
-                    break
-                except asyncio.TimeoutError:
-                    # Windows（视窗系统）的事件循环时钟可能比高精度计时器更粗，
-                    # 定时器可提前到期；仍仅使用原有预算，不重新提交匹配任务。
-                    if time.perf_counter() >= deadline:
-                        raise
-            if time.perf_counter() > deadline:
-                raise asyncio.TimeoutError
+            result = await asyncio.shield(self._submit(self.run, bank, texts))
             if self._closed or generation != self.generation:
                 self.last_status = "stale"
                 return ()
@@ -177,19 +182,17 @@ class InstructionMatcher:
                 cache.popitem(last=False)
             self.last_status = "matched" if result else "unmatched"
             return result
-        except asyncio.TimeoutError:
-            self.last_status = "timeout"
-            return ()
         except Exception:
             self.last_status = "error"
             logger.exception("指令音素检索失败，继续使用触发语义")
             return ()
-        finally:
-            logger.debug("指令候选检索 状态=%s 耗时毫秒=%.3f", self.last_status,
-                         (time.perf_counter() - started) * 1000)
 
     def close(self) -> None:
         self._closed = True
+        if self._worker is not None:
+            self._worker.cancel()
+        self._updates.clear()
+        self._latest.clear()
         self.bank = None
         self._settings = None
         self._ready = False

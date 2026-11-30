@@ -14,15 +14,21 @@ import { BUNDLE_VERSION } from '../shared/version.js'
 import { CallbackScope } from '../shared/callback.js'
 import { BRIDGE_NAME as name, MAX_OBSERVER_RECORDS } from '../shared/identity.js'
 import { createAttachedVoiceSession } from './settings.js'
-import { installRootTools, installScreenCaptureTool } from './tools.js'
+import { installRootTools } from './tools.js'
 import { createUserMessage, createBridgeUserMessage } from './messages.js'
 import { enqueueAuthoritativeContext, holdAuthoritativeContext, releaseHeldContext, enqueueDeferredActivation, armRuntimeReminder, stopRuntimeReminder, discardResumedAuthoritativeContext } from './context.js'
 import { exportSessionPage, readSessionTelemetry } from './observer.js'
 import type { Binding, Config, RetiredBinding } from './contracts.js'
 import { stopRuntimeActivity } from './events.js'
 import { prepareContextImages, installImageCapabilityGuard } from './images.js'
+import { sessionUnavailable, releaseVoiceBinding, resetSessionContext, sessionBoundary, reopenVoiceRuntime } from './session-lifecycle.js'
+import { registerVoiceScope } from '../shared/voice-scope.js'
+import { hasRunningOwnedWork } from './runtime-details.js'
+import { ApprovalJobs } from './approval-jobs.js'
+import type { NativeApprovalTools } from './native-approval-tools.js'
+import type { VoiceObservationRuntime } from './observation-runtime.js'
 
-export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<string, Binding>, settingsReady: ReturnType<typeof import('./settings.js').initializeVoiceTerminalSettings>, startupError: () => unknown, retiredBindings = new Map<string, RetiredBinding>()) {
+export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<string, Binding>, settingsReady: ReturnType<typeof import('./settings.js').initializeVoiceTerminalSettings>, startupError: () => unknown, retiredBindings = new Map<string, RetiredBinding>(), nativeTools?: NativeApprovalTools, observations?: VoiceObservationRuntime) {
   // 只读结果随查询重新读取；导出分页仍由 export_id（导出编号）冻结的单份快照保证。
   const reads = new Set(['session.state', 'session.context', 'session.export', 'observer.snapshot', 'observer.update'])
   const inFlight = new Map<string, { digest: string; done: Promise<Json | undefined> }>() // inFlight（执行中写请求）：成功和失败均合并，避免未知结果被并发重做。
@@ -33,7 +39,8 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
       if (!authorized(req)) { json(res, 401, result('unauthorized')); return }
       const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname.slice(config.routePrefix.length).replace(/^\//, '')
       if (req.method === 'GET' && path === 'health') {
-        json(res, 200, { protocol_version: BRIDGE_PROTOCOL_VERSION, status: 'ok', bundle_version: BUNDLE_VERSION }); return
+        json(res, 200, { protocol_version: BRIDGE_PROTOCOL_VERSION, status: 'ok', bundle_version: BUNDLE_VERSION,
+          capabilities: ['persistent_session_context'] }); return
       }
       if (req.method !== 'POST') { json(res, 404, result('not_found')); return }
       let releaseContext: (() => void) | undefined
@@ -54,7 +61,17 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
           }
           return
         }
+        if (path === 'host.observation.retire') {
+          if (Object.keys(body).some(key => !['cycle_id'].includes(key)) || typeof body.cycle_id !== 'string'
+            || !body.cycle_id || body.cycle_id.length > 128) { json(res, 422, result('conflict')); return }
+          observations?.retire(body.cycle_id)
+          json(res, 200, result('accepted')); return
+        }
         assertEnvelope(body)
+        const controls = path.startsWith('context.') || ['wake', 'session.cancel', 'session.retire', 'session.open', 'session.resume'].includes(path)
+        if (controls && (!Number.isSafeInteger(body.control_generation) || Number(body.control_generation) < 0)) {
+          json(res, 422, result('conflict')); return
+        }
         const readOnly = reads.has(path)
         const bodyDigest = digest({ path, body })
         if (!readOnly) {
@@ -86,6 +103,37 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
           json(res, 409, result('stale')); return
         }
         const existing = bindings.get(body.dsh_session_id)
+        const archiveRead = body.archive_only === true && ['session.state', 'session.resume'].includes(path)
+        if (path !== 'session.open' && !['session.export', 'session.cancel', 'session.retire'].includes(path)) {
+          const unavailable = await sessionUnavailable(ctx, body.dsh_session_id)
+          if (unavailable && (!archiveRead || unavailable === 'session_missing')) {
+            if (existing) {
+              await releaseVoiceBinding(existing)
+              bindings.delete(body.dsh_session_id)
+            }
+            json(res, 404, result('not_found', { reason: unavailable })); return
+          }
+        }
+        if (path === 'session.reset' && existing) {
+          // 重置回执从完整历史投影恢复，跨进程重试仍用原请求和旧身份确认同一边界。
+          const previous = existing.contextOperation ?? Promise.resolve()
+          existing.contextOperation = new Promise<void>(resolve => { releaseContext = resolve })
+          await previous
+          let reset: Record<string, Json>
+          try {
+            reset = await resetSessionContext(ctx, existing, body, bodyDigest)
+          } catch (error) {
+            const unavailable = await sessionUnavailable(ctx, body.dsh_session_id)
+            if (!unavailable) throw error
+            reset = { result: 'not_found', reason: unavailable }
+          }
+          if (reset.result === 'not_found') {
+            await releaseVoiceBinding(existing)
+            bindings.delete(body.dsh_session_id)
+            json(res, 404, result('not_found', reset)); return
+          }
+          json(res, 200, result(reset.result === 'duplicate' ? 'duplicate' : 'accepted', reset)); return
+        }
         const prior = existing?.requests.get(body.request_id)
         if (prior) {
           if (prior.digest !== bodyDigest) { json(res, 200, result('conflict')); return }
@@ -103,23 +151,37 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
           // every N ms. A missing or non-integral value keeps the disabled default.
           const reminderIntervalMs = Number.isSafeInteger(requestedReminderMs) && requestedReminderMs > 0
             ? requestedReminderMs : 0
-          const binding: Binding = { voiceSessionId: body.voice_session_id, dshSessionId: body.dsh_session_id, epoch: body.epoch, revision: 0, state: 'active', protocolRecoveryAttempted: false, protocolRecoveryPending: false, handle: undefined, requests: new Map(), records: [], traceRevision: 0, agentState: 'idle', committedSteps: 0, pendingTools: new Map(), pendingToolActivations: new Map(), actionSeq: 0, actionQueue: Promise.resolve(), assistantStreamRevision: 0, pendingThinkingDelta: '', queuedMessages: new Map(), reminderIntervalMs, nextReminderMs: reminderIntervalMs, queuedRevision: 0, claimedRevision: 0 }
+          const binding: Binding = { voiceSessionId: body.voice_session_id, dshSessionId: body.dsh_session_id, epoch: body.epoch, controlGeneration: Number(body.control_generation), revision: 0, state: 'active', protocolRecoveryAttempted: false, protocolRecoveryPending: false, handle: undefined, requests: new Map(), records: [], traceRevision: 0, agentState: 'idle', committedSteps: 0, pendingTools: new Map(), pendingToolActivations: new Map(), actionSeq: 0, actionQueue: Promise.resolve(), assistantStreamRevision: 0, pendingThinkingDelta: '', queuedMessages: new Map(), reminderIntervalMs, nextReminderMs: reminderIntervalMs, queuedRevision: 0, claimedRevision: 0 }
+          binding.voiceApprovalBatches = body.voice_approval_batches === true
           const preset = await ctx.agentPresets.resolve('shadow-agent')
           const modelSelection = ctx.agentDefaultModel.currentSelection()
           const setup = async (agentCtx: Context) => {
             await ctx.agentPresets.mount(agentCtx, preset.id)
             installRootTools(agentCtx, binding)
-            installScreenCaptureTool(agentCtx, binding)
+            const approvalJobs = binding.approvalJobs ??= new ApprovalJobs(ctx, binding)
+            approvalJobs.installResultTool(agentCtx)
             ctx.deviceControl.installAgentTools(agentCtx, binding,
               (callbackPath, payload, signal) => bindingCallback(binding, callbackPath, payload, signal),
-              (callbackPath, payload, consume, signal) => bindingAttachment(binding, callbackPath, payload, consume, signal))
+              (callbackPath, payload, consume, signal) => bindingAttachment(binding, callbackPath, payload, consume, signal),
+              approvalJobs.submit)
             installImageCapabilityGuard(agentCtx, binding)
+            if (nativeTools) agentCtx.on('agent/created', ({ agent }) => {
+              if (agent.id === binding.dshSessionId) nativeTools.install(agent, binding)
+              return undefined
+            })
           }
           let handle: AgentHandle
           if (path === 'session.resume') {
             // A resumed voice session keeps its persisted Session settings; plugin defaults
             // are resolved only for a newly opened session.
-            handle = await ctx.agents.resume({ resumeSessionId: SessionId(body.dsh_session_id), agentOptions: modelSelection, setup })
+            try {
+              handle = await ctx.agents.resume({ resumeSessionId: SessionId(body.dsh_session_id), agentOptions: observations?.selection(modelSelection) ?? modelSelection, setup })
+            } catch (error) {
+              // 首次检查后发生手动删除时仍只依据权威盘点分类；损坏、权限及占用错误继续上报。
+              const unavailable = await sessionUnavailable(ctx, body.dsh_session_id)
+              if (unavailable) { json(res, 404, result('not_found', { reason: unavailable })); return }
+              throw error
+            }
           } else {
             try {
               const initialized = await settingsReady
@@ -129,6 +191,7 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
                 sessionId: body.dsh_session_id,
                 presetId: preset.id,
                 globalSelection: modelSelection,
+                ...observations === undefined ? {} : { mapModelSelection: selection => observations.selection(selection) },
                 setup,
               })
               handle = opened.handle
@@ -144,12 +207,39 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
             }
           }
           binding.handle = handle
+          binding.reopenHandle = () => ctx.agents.resume({ resumeSessionId: SessionId(binding.dshSessionId),
+            agentOptions: binding.handle!.agent.options, setup })
           binding.restoreContextFrames = () => restoreVoiceContextFrames(ctx, binding)
           binding.attachments = ctx.get('attachments')
           binding.callbacks = new CallbackScope()
+          binding.runtimePrepared = body.archive_only === true
+          const boundary = sessionBoundary(ctx, binding)
+          if (boundary) {
+            if (body.archive_only !== true && (boundary.voice_session_id !== body.voice_session_id || boundary.epoch !== body.epoch)) {
+              json(res, 409, result('stale')); return
+            }
+            binding.archiveStart = boundary.record_start
+          }
           // archive_only（仅恢复归档）：不注入提示或启动推理，保留原始持久记录。
           if (path === 'session.resume' && body.archive_only !== true) discardResumedAuthoritativeContext(binding)
           bindings.set(binding.dshSessionId, binding)
+          registerVoiceScope(handle.agent, binding)
+          const contexts = ctx.voiceSessionContexts
+          if (body.archive_only !== true && contexts) {
+            binding.contextPort = {
+              async opened() {
+                // 使用根会话持久工作目录；设置变更不能把旧根的研究资料改挂到另一个工作区。
+                const cwd = binding.handle!.agent.session.header.cwd
+                const workspace = cwd ? await ctx.workspaceRegistry.resolveByPath(cwd) : undefined
+                if (!workspace) { console.error('[voice-session-context] 根会话缺少已登记工作区，研究分支未开启。'); return }
+                const workspaceId = String(workspace.id)
+                await contexts.open({ root: binding.handle!.agent, rootId: binding.dshSessionId,
+                  voiceSessionId: binding.voiceSessionId, epoch: binding.epoch, workspaceId, cwd: workspace.path })
+              },
+              closing: reason => contexts.close(binding.dshSessionId, reason),
+            }
+            await binding.contextPort.opened()
+          }
           const voiceLabel = binding.voiceSessionId.replace(/^conversation[-_]/, '').slice(0, 8)
           ctx.sessionTitle.rename(handle.agent.session, `Voice Shadow · ${voiceLabel} · epoch ${binding.epoch}`)
           if (body.archive_only !== true) handle.agent.inject(createBridgeUserMessage([
@@ -161,21 +251,32 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
         }
         if (!existing || existing.voiceSessionId !== body.voice_session_id) { json(res, 404, result('not_found')); return }
         // 没有退役回执的 retired（已停止准入）绑定仍可能正在或等待重试收尾，不能提前确认完成。
-        if (existing.epoch !== body.epoch || existing.state === 'retired' && path !== 'session.retire') { json(res, 409, result('stale')); return }
+        if (existing.epoch !== body.epoch || existing.state !== 'active' && path !== 'session.retire'
+          && !(path === 'session.cancel' && body.release_runtime === true)
+          && !(path === 'session.state' && body.archive_only === true)) { json(res, 409, result('stale')); return }
+        if (controls) {
+          if (Number(body.control_generation) < (existing.controlGeneration ?? 0)) { json(res, 409, result('stale')); return }
+          existing.controlGeneration = Number(body.control_generation)
+        }
         if (path.startsWith('context.') || path === 'wake') {
           const previous = existing.contextOperation ?? Promise.resolve()
           existing.contextOperation = new Promise<void>(resolve => { releaseContext = resolve })
           await previous
           const replay = existing.requests.get(body.request_id)
           if (replay) { json(res, 200, replay.digest === bodyDigest ? result('duplicate', { original: replay.response }) : result('conflict')); return }
-          if (record(existing).state === 'retired' || existing.epoch !== body.epoch) { json(res, 409, result('stale')); return }
+          if (record(existing).state === 'retired' || existing.epoch !== body.epoch || Number(body.control_generation) !== existing.controlGeneration) { json(res, 409, result('stale')); return }
         }
         let response: Json
         if (path === 'approval.decide') {
-          const pending = existing.pendingApprovals?.get(String(body.approval_id ?? ''))
-          if (!pending || pending.activationId !== existing.activationId || body.activation_id !== pending.activationId) response = result('stale')
-          else if (body.decision !== 'allowed-once' && body.decision !== 'rejected') response = result('conflict')
-          else { pending.settle(body.decision); response = result('accepted') }
+          const id = String(body.approval_id ?? '')
+          const pending = existing.pendingApprovals?.get(id)
+          const previous = existing.approvalReceipts?.get(id)
+          if (body.decision !== 'allowed-once' && body.decision !== 'rejected') response = result('conflict')
+          else if (body.activation_id !== existing.activationId || !existing.activationId) response = result('stale')
+          else if (previous?.activationId === existing.activationId) {
+            response = result(previous.outcome === body.decision ? 'duplicate' : 'stale')
+          } else if (pending?.activationId === existing.activationId && pending.settle(body.decision)) response = result('accepted')
+          else response = result('stale')
         } else if (path === 'approval.policy') {
           // approval.policy（审批策略纠正）：语音侧确认连续授权后，把 DSH 的
           // 「从不再询问」恢复为询问。never 会在设备工具显式请求一次性审批时
@@ -207,7 +308,7 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
           else if (!isSnapshot && revision === existing.revision) response = result('conflict')
           else {
             await prepareContextImages(existing, (Array.isArray(body.frames) ? body.frames : []) as Json[])
-            if (record(existing).state === 'retired' || existing.epoch !== body.epoch) { json(res, 409, result('stale')); return }
+            if (record(existing).state === 'retired' || existing.epoch !== body.epoch || Number(body.control_generation) !== existing.controlGeneration) { json(res, 409, result('stale')); return }
             if (body.guidance_delivery === 'hold') holdAuthoritativeContext(existing, body, isSnapshot ? 'snapshot' : 'delta')
             else {
               if (!existing.heldContext) existing.gateObserved = false
@@ -246,9 +347,9 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
           const revision = Number(body.context_revision)
           if (revision !== existing.revision) response = revision < existing.revision ? result('stale') : result('resync_required')
           else {
+            existing.runtimePrepared = false
             existing.activationId = String(body.activation_id ?? '')
             existing.activationOrigin = 'voice'
-            existing.activationReady = undefined
             existing.actionSeq = 0
             existing.terminalActivationId = undefined
             existing.pendingTools.clear()
@@ -288,7 +389,10 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
             if (committed !== undefined && committed !== digest(message.content)) {
               json(res, 200, result('conflict')); return
             }
-            if (committed === undefined) existing.handle!.agent.followup(message)
+            if (committed === undefined) {
+              existing.runtimePrepared = false
+              existing.handle!.agent.followup(message)
+            }
             response = result(committed === undefined ? 'accepted' : 'duplicate', { dsh_session_id: existing.dshSessionId, message_id: occurrenceId })
             // 加入官方收件箱后即记录提交身份；磁盘确认失败时只补落盘，不再次执行副作用。
             const delivery = { digest: bodyDigest, response, flushPending: true }
@@ -298,13 +402,29 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
             delivery.flushPending = false
           }
         } else if (path === 'session.cancel') {
+          if (body.release_runtime === true) existing.state = 'resetting'
           stopRuntimeActivity(existing)
           stopRuntimeReminder(existing, true); existing.handle!.agent.cancel({ kind: 'hook', reason: 'voice-terminal-cancel' }, { keepInbox: false }); existing.pendingContext = undefined; existing.queuedMessages?.clear(); existing.heldContext = undefined; existing.deferredRevision = undefined; existing.pendingReminder = undefined; delete existing.activationId
           // whenIdle（结算至空闲）包括工具取消与最终记录，不能只确认取消信号。
           await existing.handle!.agent.whenIdle()
-          if (!await ctx.sessions.flush(existing.handle!.agent.session)) throw new Error('session cancel persistence failed')
+          if (!existing.runtimeReopening && !await ctx.sessions.flush(existing.handle!.agent.session)) throw new Error('session cancel persistence failed')
+          if (body.release_runtime === true) {
+            await existing.callbacks?.dispose()
+            try {
+              await reopenVoiceRuntime(existing)
+            } catch (error) {
+              const unavailable = await sessionUnavailable(ctx, body.dsh_session_id)
+              if (!unavailable) throw error
+              await releaseVoiceBinding(existing)
+              bindings.delete(body.dsh_session_id)
+              json(res, 404, result('not_found', { reason: unavailable })); return
+            }
+            existing.callbacks = new CallbackScope()
+            existing.state = 'active'
+          }
           response = result('accepted')
         } else if (path === 'session.retire') {
+          await existing.contextPort?.closing('retire')
           // 先关闭准入再等待空闲和落盘；失败仍保留绑定，允许退役重试完成收尾。
           existing.state = 'retired'
           stopRuntimeActivity(existing)
@@ -313,7 +433,6 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
           if (!await ctx.sessions.flush(existing.handle!.agent.session)) throw new Error('session retire persistence failed')
           // Retire（解绑归档）后的后台回执不再属于活跃会话，取消并等待释放。
           await existing.callbacks?.dispose()
-          await existing.actionQueue
           existing.exportSnapshot = undefined
           const voiceLabel = existing.voiceSessionId.replace(/^conversation[-_]/, '').slice(0, 8)
           ctx.sessionTitle.rename(existing.handle!.agent.session, `Voice Shadow · ${voiceLabel} · epoch ${existing.epoch} · retired`)
@@ -332,13 +451,16 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
         } else if (path === 'session.state') {
           response = result('accepted', {
             state: existing.state,
+            control_generation: existing.controlGeneration ?? 0,
             context_revision: existing.revision,
             activation_id: existing.activationId ?? '',
             activation_origin: existing.activationOrigin ?? 'voice',
             terminal: !existing.activationId,
             agent_state: existing.handle!.agent.status,
-            ready_for_handoff: !existing.activationId && existing.handle!.agent.status === 'idle',
-            record_count: existing.handle!.agent.session.snapshotEvents().length, // record_count（归档记录水位）。
+            ready_for_handoff: existing.state === 'active' && !existing.activationId && existing.handle!.agent.status === 'idle'
+              && !hasRunningOwnedWork(ctx, bindings, existing),
+            record_count: existing.handle!.agent.session.snapshotEvents().length - (existing.archiveStart ?? 0), // record_count（本轮归档记录数）。
+            record_start: existing.archiveStart ?? 0, // record_start（本轮起始水位）。
             queued_revision: existing.queuedRevision ?? 0,
             claimed_revision: existing.claimedRevision ?? 0,
             deferred_revision: existing.deferredRevision ?? 0,
@@ -374,7 +496,7 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
               trace_revision: existing.traceRevision,
               agent_state: existing.agentState,
               committed_model_steps: existing.committedSteps,
-              telemetry: readSessionTelemetry(existing, ctx.get('tokenMeter')),
+              telemetry: readSessionTelemetry(existing, ctx.get('sessionProjections')),
               pending_tools: [...existing.pendingTools.entries()].map(([call_id, name]) => ({ call_id, name })),
               pending_subagents: [...existing.pendingTools.entries()]
                 .filter(([, name]) => name.includes('subagent'))

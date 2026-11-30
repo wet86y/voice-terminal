@@ -7,10 +7,6 @@ export type FloatingDock = 'free' | 'left' | 'right' | 'top' | 'bottom'
 export interface FloatingOrbFrame {
   orb_x: number // orb_x（菱形中心横坐标）。
   orb_y: number // orb_y（菱形中心纵坐标）。
-  caption_x: number // caption_x（字幕朝菱形一侧的横坐标）。
-  caption_y: number // caption_y（字幕顶部坐标）。
-  caption_align: number // caption_align（字幕按近边对齐的百分比）。
-  caption_width: number // caption_width（字幕宽度上限）。
 }
 
 /** FloatingCaption（单行语音字幕）：只允许识别和实际播报文本，不接受聊天附件或工具消息。 */

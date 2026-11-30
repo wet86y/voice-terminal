@@ -505,10 +505,10 @@ def _build_model(args: argparse.Namespace, np: Any, pcm: bytes, sampler: Sampler
 
     if role == "speaker":
         sampler.phase("model_import")
-        from voice_terminal.speaker.engine import WeSpeakerOnnxEngine
-        path = args.model_root / "speaker/wespeaker-cnceleb-resnet34/cnceleb_resnet34.onnx"
+        from voice_terminal.speaker.native import CamPlusPlusFunAsrEngine
+        path = args.model_root / "speaker/campplus-zh-cn-common/campplus_cn_common.bin"
         sampler.phase("model_load")
-        model = WeSpeakerOnnxEngine(path, device=args.device)
+        model = CamPlusPlusFunAsrEngine(path, device=args.device)
         model.load()
         sampler.phase("explicit_warmup")
         return model, lambda data: list(model.embed_pcm(data[:max(64000, 16000 * 2)]))

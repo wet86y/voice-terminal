@@ -17,6 +17,20 @@ def client():
     return DeepSeekClient(base_url="https://api.deepseek.com", model="deepseek-flash", api_key="fixture", transport="responses")
 
 
+def test_picture_tail_never_stringifies_the_image_content():
+    from voice_terminal.session.context import consolidate_request_tail
+    from voice_terminal.session.context_frames import ContextFrame, ContextLane
+
+    class ImageParts(list):
+        def __str__(self):
+            raise AssertionError("图片内容不能生成无用的大字符串")
+
+    parts = ImageParts([{'type': 'image', 'data': 'eA==', 'mime_type': 'image/png'}])
+    frame = ContextFrame.make(ContextLane.REQUEST_TAIL, 'user', parts, context_kind='observation')
+    result = consolidate_request_tail([frame])
+    assert result[0] == frame and result[0]['content'] is parts
+
+
 def material():
     ledger = SessionLedger()
     stored = ledger.store_screen_capture(packet(), "c", "t")
@@ -25,86 +39,100 @@ def material():
     return ledger, stored
 
 
-def test_file_upload_deduplicates_parallel_history_and_survives_restart():
+def test_first_inline_then_background_file_projection_preserves_frozen_history():
     async def scenario():
-        ledger, stored = material()
-        requests = []
+        ledger, stored = material(); requests = []
+        gate = asyncio.Event()
         async def reply(request):
-            requests.append(request)
-            await asyncio.sleep(0)
-            return httpx.Response(200, json={"id": f"file-api-{len(requests)}", "expires_at": time.time() + 600})
+            requests.append(request); await gate.wait()
+            return httpx.Response(200, json={'id': f'file-api-{len(requests)}', 'expires_at': time.time() + 600})
         provider = client(); provider._client = httpx.AsyncClient(transport=httpx.MockTransport(reply))
-        messages = ledger.context_messages("")
-        first, duplicate = await asyncio.gather(provider.prepare_messages(messages), provider.prepare_messages(messages))
-        assert first == duplicate and len(requests) == 2
-        assert "data" not in first[0]["content"][1] and "data" in messages[0]["content"][1]
-        assert len([p for p in provider._responses_payload(first, model=provider.model, schema={}, schema_name="test", reasoning_effort="off", max_output_tokens=64)["input"][0]["content"] if "file_id" in p]) == 2
-        checkpoint = provider.image_transport_snapshot()
-        assert stored["attachments"][0]["base64"] not in json.dumps(checkpoint)
-        restored = client(); restored.restore_image_transport(checkpoint)
-        restored._client = httpx.AsyncClient(transport=httpx.MockTransport(reply))
-        assert await restored.prepare_messages(messages) == first and len(requests) == 2
-        wrong_scope = client(); wrong_scope.api_key = "another"
-        wrong_scope.restore_image_transport(checkpoint)
-        assert wrong_scope.image_transport_snapshot()["sources"] == {}
-        await restored.close(); await provider.close()
+        original = ledger.context_messages('')
+        parts = original[0]['content'][1:]
+        provider.upload_images(parts); provider.upload_images(parts)
+        first = provider.prepare_messages(original)
+        assert all('data' in part and 'file_id' not in part for part in first[0]['content'][1:])
+        await asyncio.sleep(0)
+        assert len(provider._image_upload_tasks) == 2
+        gate.set(); await asyncio.gather(*tuple(provider._image_upload_tasks.values()))
+        again = provider.prepare_messages(original)
+        assert len(requests) == 2 and all('file_id' in part and 'data' not in part for part in again[0]['content'][1:])
+        assert all('data' in part for part in first[0]['content'][1:])
+        assert ledger.context_messages('') == original
+        snapshot = provider.image_transport_snapshot()
+        assert stored['attachments'][0]['base64'] not in json.dumps(snapshot)
+        restored = client(); restored.restore_image_transport(snapshot)
+        assert restored.prepare_messages(original) == first
+        assert restored.prepare_messages(original) == again
+        wrong = client(); wrong.api_key = 'another'; wrong.restore_image_transport(snapshot)
+        assert wrong.image_transport_snapshot()['sources'] == {}
+        assert wrong.prepare_messages(original) == first
+        await restored.close(); await wrong.close(); await provider.close()
     asyncio.run(scenario())
 
 
-def test_file_failure_chooses_stable_inline_without_repeated_upload(caplog):
+def test_background_upload_failure_never_blocks_inline_or_changes_history(caplog):
     async def scenario():
-        ledger, stored = material()
-        requests = []
+        ledger, stored = material(); requests = []
         def reply(request):
             requests.append(request)
-            return httpx.Response(503, text="不可用")
+            if len(requests) <= 2: return httpx.Response(503, text='不可用')
+            return httpx.Response(200, json={'id': f'file-api-{len(requests)}', 'expires_at': time.time() + 600})
         provider = client(); provider._client = httpx.AsyncClient(transport=httpx.MockTransport(reply))
-        first = await provider.prepare_messages(ledger.context_messages(""))
-        assert await provider.prepare_messages(ledger.context_messages("")) == first
-        assert len(requests) == 2 and "data" in first[0]["content"][1]
-        assert stored["attachments"][0]["base64"] not in caplog.text
+        original = ledger.context_messages(''); first = provider.prepare_messages(original)
+        provider.upload_images(original[0]['content'][1:])
+        await asyncio.gather(*tuple(provider._image_upload_tasks.values()))
+        assert provider.prepare_messages(original) == first
+        assert provider.image_transport_snapshot()['sources'] == {} and len(requests) == 2
+        provider.upload_images(original[0]['content'][1:])
+        await asyncio.gather(*tuple(provider._image_upload_tasks.values()))
+        assert all('file_id' in part for part in provider.prepare_messages(original)[0]['content'][1:])
+        assert len(requests) == 4 and ledger.context_messages('') == original
+        assert stored['attachments'][0]['base64'] not in caplog.text
         await provider.close()
     asyncio.run(scenario())
 
 
-def test_expired_file_is_reuploaded_and_new_reference_is_stable():
+def test_expired_file_uses_inline_until_background_replacement_is_ready():
     async def scenario():
-        ledger, _ = material()
-        provider = client()
-        requests = []
+        ledger, _ = material(); provider = client(); requests = []
         def reply(request):
             requests.append(request)
-            return httpx.Response(200, json={"id": f"file-api-{len(requests)}", "expires_at": None})
+            return httpx.Response(200, json={'id': f'file-api-{len(requests)}', 'expires_at': None})
         provider._client = httpx.AsyncClient(transport=httpx.MockTransport(reply))
-        before = await provider.prepare_messages(ledger.context_messages(""))
-        for source in provider._image_sources.values(): source["expires_at"] = 0
-        after = await provider.prepare_messages(ledger.context_messages(""))
+        original = ledger.context_messages(''); inline = provider.prepare_messages(original)
+        provider.upload_images(original[0]['content'][1:]); await asyncio.gather(*tuple(provider._image_upload_tasks.values()))
+        before = provider.prepare_messages(original)
+        for source in provider._image_sources.values(): source['expires_at'] = 0
+        assert provider.prepare_messages(original) == inline and len(requests) == 2
+        provider.upload_images(original[0]['content'][1:]); await asyncio.gather(*tuple(provider._image_upload_tasks.values()))
+        after = provider.prepare_messages(original)
         assert before != after and len(requests) == 4
-        assert await provider.prepare_messages(ledger.context_messages("")) == after
-        assert len(requests) == 4
+        assert provider.prepare_messages(original) == after
         await provider.close()
     asyncio.run(scenario())
 
 
-def test_server_deleted_file_rebuilds_only_invalid_reference_and_preserves_history():
+def test_server_deleted_file_falls_back_only_for_invalid_reference():
     async def scenario():
-        ledger, _ = material()
-        requests = []
+        ledger, _ = material(); requests = []
         def reply(request):
             if request.url.path == '/files':
                 requests.append(request)
-                return httpx.Response(200, json={"id": f"file-api-{len(requests)}", "expires_at": time.time() + 600})
-            return httpx.Response(400, json={"error": {"message": "file-api-1 does not exist"}})
+                return httpx.Response(200, json={'id': f'file-api-{len(requests)}', 'expires_at': time.time() + 600})
+            return httpx.Response(400, json={'error': {'message': 'file-api-1 does not exist'}})
         provider = client(); provider._client = httpx.AsyncClient(transport=httpx.MockTransport(reply))
-        history = ledger.context_messages("")
-        first = await provider.prepare_messages(history)
+        history = ledger.context_messages(''); provider.prepare_messages(history)
+        provider.upload_images(history[0]['content'][1:]); await asyncio.gather(*tuple(provider._image_upload_tasks.values()))
+        first = provider.prepare_messages(history)
         with pytest.raises(DeepSeekImageReferenceError) as error:
-            async for item in provider.stream_events(first, schema={}): pass
+            async for _ in provider.stream_events(first, schema={}): pass
         assert error.value.retryable
-        restored = await provider.prepare_messages(history)
-        assert restored[0]["content"][1]["file_id"] != first[0]["content"][1]["file_id"]
-        assert restored[0]["content"][2] == first[0]["content"][2]
-        assert len(requests) == 3 and ledger.context_messages("") == history
+        restored = provider.prepare_messages(history)
+        assert 'data' in restored[0]['content'][1]
+        assert restored[0]['content'][2] == first[0]['content'][2]
+        assert len(requests) == 2 and ledger.context_messages('') == history
+        assert 'file_id' in first[0]['content'][1]
         await provider.close()
     asyncio.run(scenario())
 

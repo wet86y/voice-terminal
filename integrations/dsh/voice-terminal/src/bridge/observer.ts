@@ -5,11 +5,11 @@ import type { Json } from '../shared/protocol.js'
 import { redactSensitive } from '../shared/protocol.js'
 import type { Binding } from './contracts.js'
 /** session export（会话完整导出）；offset（起点）、limit（页大小）、total（记录上界）。 */
-export function exportSessionPage(binding: Pick<Binding, 'handle' | 'exportSnapshot'>, body: Record<string, unknown>): Record<string, Json> {
+export function exportSessionPage(binding: Pick<Binding, 'handle' | 'exportSnapshot' | 'archiveStart'>, body: Record<string, unknown>): Record<string, Json> {
   const id = body.export_id
   if (typeof id !== 'string' || !id || id.length > 128) throw new Error('invalid export_id（导出标识）')
   if (binding.exportSnapshot?.id !== id) {
-    binding.exportSnapshot = { id, records: JSON.parse(JSON.stringify(binding.handle!.agent.session.snapshotEvents())) }
+    binding.exportSnapshot = { id, records: JSON.parse(JSON.stringify(binding.handle!.agent.session.snapshotEvents().slice(binding.archiveStart ?? 0))) }
   }
   const events = binding.exportSnapshot.records
   const offset = Number(body.offset ?? 0), limit = Number(body.limit ?? 100)
@@ -19,52 +19,36 @@ export function exportSessionPage(binding: Pick<Binding, 'handle' | 'exportSnaps
       || total < offset || total > events.length) throw new Error('invalid export range（导出范围）')
   const end = Math.min(offset + limit, total)
   return { records: events.slice(offset, end) as Json, export_id: id,
-           total, next_offset: end < total ? end : null }
+           total, record_start: binding.archiveStart ?? 0, record_end: (binding.archiveStart ?? 0) + total,
+           next_offset: end < total ? end : null }
 }
 
 
 /** readSessionTelemetry（会话用量）：仅导出插件获得的上下文词元和供应商缓存计数。 */
-export function readSessionTelemetry(binding: Pick<Binding, 'handle'>, meter?: Context['tokenMeter']): Record<string, Json> {
+export function readSessionTelemetry(binding: Pick<Binding, 'handle'>, projections?: Context['sessionProjections']): Record<string, Json> {
   const session = binding.handle!.agent.session
   const count = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
-  const events = session.snapshotEvents()
-  let usage: Record<string, unknown> | undefined
-  for (let index = events.length - 1; index >= 0; index--) {
-    const event = events[index]
-    if (!event) continue
-    if (!['assistant/message', 'assistant/attempt'].includes(event.type)) continue
-    // stream（持久流记录）的 usage（供应商用量）以原始 chunk（数据块）保存。
-    const data = record(event.data)
-    const stream = Array.isArray(data.stream) ? data.stream : []
-    const chunk = record(stream.findLast(value => record(value).type === 'chunk' && record(record(value).chunk).type === 'usage'))
-    const sample = data.usage ?? record(chunk.chunk).usage
-    usage = sample === undefined ? undefined : record(sample)
-    if (usage) break
-  }
+  // cachedSnapshot 不补扫日志或读取上下文正文；仅映射 DSH 已维护的标量投影。
+  const values = projections?.cachedSnapshot(session, ['contextPressure', 'tokenUsage'])?.values
+  const pressure = values?.contextPressure
+  const usage = values?.tokenUsage
   const telemetry: Record<string, Json> = {}
-  // DSH 的 inputTokens（未缓存输入词元）与 cacheReadTokens（缓存读取词元）分开计数。
-  if (usage && count(usage.inputTokens)) {
-    const cached = count(usage.cacheReadTokens) ? usage.cacheReadTokens : undefined
-    const written = count(usage.cacheWriteTokens) ? usage.cacheWriteTokens : 0
-    const total = usage.inputTokens + (cached ?? 0) + written
-    if (count(total)) {
-      telemetry.provider_input_tokens = total // provider_input_tokens（最近请求的全部输入词元）。
-      telemetry.context_token_estimate = total // context_token_estimate（供应商测得的最近上下文用量）。
-      if (cached !== undefined) {
-        telemetry.provider_cached_tokens = cached // provider_cached_tokens（最近请求的缓存命中词元）。
-        if (total > 0) telemetry.provider_cache_hit_ratio = cached / total // provider_cache_hit_ratio（缓存命中比例）。
-      }
-    }
-  }
-  try {
-    const measurement = meter?.measure(session)
-    if (count(measurement?.totalTokens)) telemetry.context_token_estimate = measurement.totalTokens
-  } catch { /* 用量采样失败不能影响代理执行，继续使用最近供应商样本。 */ }
-  const limit = session.requestContext?.()?.contextWindow
+  const used = count(pressure?.projectedTokens) ? pressure.projectedTokens : pressure?.pressureTokens
+  if (count(used)) telemetry.context_token_estimate = used
+  const limit = pressure?.contextWindow
   if (count(limit) && limit > 0) {
-    telemetry.context_limit_tokens = limit // context_limit_tokens（插件当前模型的上下文容量）。
-    const used = telemetry.context_token_estimate
-    if (typeof used === 'number') telemetry.context_usage_percent = used / limit * 100 // context_usage_percent（上下文占用百分比）。
+    telemetry.context_limit_tokens = limit
+    if (count(used)) telemetry.context_usage_percent = used / limit * 100
+  }
+  // 累计用量单独命名，避免把会话总缓存读量当成最近请求的样本。
+  if (usage && count(usage.uncachedInputTokens) && count(usage.cacheReadTokens)
+      && count(usage.cacheWriteTokens) && count(usage.outputTokens)) {
+    const total = usage.uncachedInputTokens + usage.cacheReadTokens + usage.cacheWriteTokens
+    telemetry.provider_input_tokens = total
+    telemetry.provider_cached_tokens = usage.cacheReadTokens
+    telemetry.provider_output_tokens = usage.outputTokens
+    telemetry.provider_usage_scope = 'session'
+    if (total > 0) telemetry.provider_cache_hit_ratio = usage.cacheReadTokens / total
   }
   return telemetry
 }

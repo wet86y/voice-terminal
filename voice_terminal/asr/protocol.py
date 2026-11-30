@@ -5,6 +5,9 @@ from dataclasses import dataclass
 from typing import Any
 
 
+OBSERVATION_SEGMENT_MAX_BYTES = 16_000 * 2 * 3  # OBSERVATION_SEGMENT_MAX_BYTES（观察语音每段最多三秒）。
+
+
 @dataclass(frozen=True)
 class AudioChunk:
     turn_id: str

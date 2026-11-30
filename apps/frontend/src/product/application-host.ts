@@ -1,8 +1,8 @@
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { locateNativeInvoker } from '../runtime/desktop-preflight'
 import { startupWasSkipped, rememberStartupSkip } from '../runtime/startup-choice'
 import { desktopPort } from './desktop-port'
-import { matchesRemoteManagementEnvelope, nativeDeviceApi, type RemoteManagementResponse } from './native-device-api'
+import { remoteConnectionSnapshot, refreshRemoteConnection, stopRemoteVoiceForwarder, type RemoteConnectionSnapshot } from './remote-client-runtime'
 import type { RuntimeOperation } from '../runtime/runtime-operations'
 
 /** DesktopRecovery（原生恢复快照）：独立于可能离线的网页宿主。 */
@@ -199,37 +199,8 @@ let events: EventSource | null = null
 let fallback: ReturnType<typeof setInterval> | undefined
 let reconnect: ReturnType<typeof setTimeout> | undefined
 let refreshRequest: Promise<void> | null = null
-let remoteApplicationRevision = 0 // remoteApplicationRevision（远程桌面状态投影修订号）。
 let remoteApplicationStartedAt: number | null = null // remoteApplicationStartedAt（本窗口首次读取远程状态的时间）。
-let remoteVoiceForwarderHostId: string | null = null // remoteVoiceForwarderHostId（本机回环转发绑定的服务端编号）。
-let remoteVoiceForwarderUrl = '' // remoteVoiceForwarderUrl（当前固定地址，只保留已认证连接）。
-
-async function stopRemoteVoiceForwarder() {
-  if (!remoteVoiceForwarderHostId) return
-  remoteVoiceForwarderHostId = null
-  remoteVoiceForwarderUrl = ''
-  try { await nativeDeviceApi.remoteVoiceForwarder('stop') } catch { /* SSH 断开时本机转发仍由原生生命周期回收。 */ }
-}
-
-async function ensureRemoteVoiceForwarder(hostId: string): Promise<string> {
-  if (remoteVoiceForwarderHostId !== hostId) {
-    await stopRemoteVoiceForwarder()
-    const started = await nativeDeviceApi.remoteVoiceForwarder('start')
-    if (started.state !== 'running') throw new Error('远程语音本机转发未能启动。')
-    remoteVoiceForwarderHostId = hostId
-    remoteVoiceForwarderUrl = started.url
-    return started.url
-  }
-  try {
-    const status = await nativeDeviceApi.remoteVoiceForwarder('status')
-    if (status.state === 'running') { remoteVoiceForwarderUrl = status.url; return status.url }
-  } catch { /* 状态补查失败后尝试重新确认或启动固定转发。 */ }
-  const started = await nativeDeviceApi.remoteVoiceForwarder('start')
-  if (started.state !== 'running') throw new Error('远程语音本机转发未能恢复。')
-  remoteVoiceForwarderHostId = hostId
-  remoteVoiceForwarderUrl = started.url
-  return started.url
-}
+let unlistenRemoteSnapshot: (() => void) | undefined
 
 if (typeof window !== 'undefined' && window.__VOICE_APPLICATION__) {
   window.__VOICE_APPLICATION__.business_ready = false
@@ -314,67 +285,37 @@ async function remoteApplicationSnapshot(): Promise<ApplicationSnapshot | null> 
     if (remoteModeSelected()) throw new Error('远程模式缺少原生管理通道，已取消本机宿主请求。')
     return null
   }
-  const local = await nativeDeviceApi.deviceConfigStatus()
-  if (local.runtime.mode !== 'remote') {
-    await stopRemoteVoiceForwarder()
-    return null
-  }
+  return projectRemoteApplicationSnapshot(await refreshRemoteConnection())
+}
+
+/** 远端界面只映射监督快照；读取和定时恢复均由连接监督维护。 */
+function projectRemoteApplicationSnapshot(value: RemoteConnectionSnapshot): ApplicationSnapshot | null {
+  const local = value.local
+  if (local.runtime.mode !== 'remote') return null
   const hostId = local.device_config?.paired_host?.host_id ?? null
   const hostName = local.device_config?.paired_host?.display_name ?? (hostId ? '已配对服务端' : '尚未配对服务端')
-  let sshConnected = false
-  let management: RemoteManagementResponse | null = null
-  let remoteError: string | null = null
-  try {
-    sshConnected = Boolean(hostId) && (await nativeDeviceApi.sshHostStatus()).connected
-    if (sshConnected) management = await nativeDeviceApi.remoteManagementRequest('management.status', {})
-  } catch (failure) {
-    remoteError = failure instanceof Error ? failure.message : '远程连接状态暂不可读。'
-  }
-  const managementEnvelopeValid = management !== null
-    && matchesRemoteManagementEnvelope(management, hostId, 'management.status')
-  const managementConnected = sshConnected && management?.status === 200 && managementEnvelopeValid
+  const management = value.management
+  const managementConnected = value.sshConnected && management?.status === 200
+  const remoteError = value.error
   const managementBody = management?.body && typeof management.body === 'object'
     ? management.body as Record<string, unknown> : {}
   const remoteCoreState = managementBody.core_state === 'ready' || managementBody.core_state === 'starting'
     ? managementBody.core_state : 'unavailable'
-  if (sshConnected && management && management.status !== 200) {
-    const detail = typeof management.body?.detail === 'string' ? management.body.detail : ''
-    remoteError = detail || `服务端管理状态暂不可用（HTTP ${management.status}）。`
-  } else if (sshConnected && management?.status === 200 && !managementEnvelopeValid) {
-    remoteError = '服务端管理回执的目标主机或连接代次无效，已丢弃该状态。'
-  }
-  let taskGeneration: number | undefined
-  let voiceWsUrl = ''
-  let remoteVoiceError: string | null = null
-  if (sshConnected && hostId && !local.device_config?.reconnect_suspended_reason) {
-    try {
-      const task = await nativeDeviceApi.remoteTaskChannel('status')
-      if (task.state === 'running' && task.device_id === local.runtime.device_id) {
-        taskGeneration = task.connection_generation
-        voiceWsUrl = await ensureRemoteVoiceForwarder(hostId)
-      }
-    } catch (failure) {
-      remoteVoiceError = failure instanceof Error ? failure.message : '远程语音本机转发不可用。'
-    }
-  } else {
-    await stopRemoteVoiceForwarder()
-  }
+  const taskGeneration = value.taskGeneration
   const taskReady = taskGeneration !== undefined
   const remoteBusinessReady = taskReady && managementConnected
   const corePhase: 'ready' | 'starting' | 'failed' = taskReady ? 'ready' : !managementConnected
     || remoteCoreState !== 'unavailable' ? 'starting' : 'failed'
   const coreAvailable = corePhase === 'ready'
   if (remoteApplicationStartedAt === null) remoteApplicationStartedAt = Date.now() / 1000
-  remoteApplicationRevision += 1
   const unavailableCapabilities: ApplicationCapability[] = !managementConnected || coreAvailable ? [] : [{
     id: 'voice', label: '服务端语音核心', state: corePhase === 'starting' ? 'STARTING' : 'ERROR', blocking: true,
     phase: remoteError || (managementConnected ? '服务端语音核心仍在准备' : '等待远程服务端连接'),
     error: remoteError ?? '', retry: null,
   }]
-  const now = Date.now() / 1000
   return {
     instance_id: hostId ?? `remote-${local.runtime.device_id ?? 'unpaired'}`,
-    revision: remoteApplicationRevision,
+    revision: value.revision,
     endpoint_revision: taskGeneration,
     remote_mode: true,
     remote_connection_state: !hostId ? 'unpaired' : local.device_config?.reconnect_suspended_reason ? 'paused'
@@ -384,7 +325,7 @@ async function remoteApplicationSnapshot(): Promise<ApplicationSnapshot | null> 
     management_connected: managementConnected,
     remote_business_ready: remoteBusinessReady,
     remote_error: remoteError,
-    remote_voice_error: remoteVoiceError,
+    remote_voice_error: value.voiceError,
     state: managementConnected ? 'running' : 'waiting',
     core_phase: corePhase,
     unavailable_capabilities: unavailableCapabilities,
@@ -395,9 +336,9 @@ async function remoteApplicationSnapshot(): Promise<ApplicationSnapshot | null> 
     stopping: false,
     voice_api_url: '',
     voice_api_ready: remoteBusinessReady,
-    voice_ws_url: voiceWsUrl,
+    voice_ws_url: value.voiceWsUrl,
     capabilities: {},
-    sampled_at: managementConnected ? now : null,
+    sampled_at: managementConnected ? value.sampledAt : null,
     total_memory_rss_bytes: null,
     total_memory_private_commit_bytes: null,
     total_gpu_dedicated_bytes: null,
@@ -554,6 +495,12 @@ async function start() {
   if (started || !managed.value || sessionInvalid.value) return
   started = true
   const version = ++lifecycle
+  unlistenRemoteSnapshot = watch(remoteConnectionSnapshot, value => {
+    if (!value || !started || version !== lifecycle || sessionInvalid.value || recovery.value?.suspended) return
+    const remote = projectRemoteApplicationSnapshot(value)
+    if (remote) { closeEvents(); apply(remote) }
+    else if (remoteModeSelected()) void refresh().then(subscribe)
+  })
   const port = desktopPort()
   if (port.available && !remoteModeSelected()) {
     void port.listen?.<DesktopRecovery>('desktop://runtime-recovery', event => {
@@ -567,9 +514,8 @@ async function start() {
   if (!started || version !== lifecycle || sessionInvalid.value) return
   subscribe()
   fallback = setInterval(() => {
-    const remote = snapshot.value?.remote_mode === true
     if (started && !sessionInvalid.value && snapshot.value?.state !== 'stopped'
-      && (remote || !connected.value)) void refresh()
+      && !remoteModeSelected() && !connected.value) void refresh()
   }, 2000)
 }
 
@@ -617,6 +563,8 @@ function stop() {
   recoveryTimer = undefined
   unlistenRecovery?.()
   unlistenRecovery = undefined
+  unlistenRemoteSnapshot?.()
+  unlistenRemoteSnapshot = undefined
   hostGeneration++
   recovery.value = null
   entered = false

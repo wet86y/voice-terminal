@@ -13,6 +13,7 @@ from voice_terminal.controller.turn_workspace import AudioFrame, CurrentTurnAudi
 from voice_terminal.core.state import RuntimeState, TerminalState
 from voice_terminal.session.ledger import SessionLedger
 from voice_terminal.session.runtime import ConversationRuntime
+from voice_terminal.vad.barge_in import BargeInGate
 
 
 class InputContinuityRecoveryTests(unittest.IsolatedAsyncioTestCase):
@@ -74,6 +75,13 @@ class InputContinuityRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(controller.states, [(TerminalState.LISTENING, True)])
         self.assertEqual(controller.state.current["capture_diagnostics"]["dropped_chunks"], 2)
 
+    async def test_asr_backpressure_is_distinct_from_missing_capture_samples(self) -> None:
+        controller = self._controller()
+        await controller._recover_input_continuity(AudioFrame(b"\0\0" * 10, 10, 2.0),
+            reason="asr_queue_overflow", expected_start_sample=10)
+        self.assertEqual(controller.cancelled, [("asr_queue_overflow", True)])
+        self.assertEqual(controller.errors, [("AUDIO_ASR_BACKPRESSURE", True)])
+
     async def test_frame_processing_error_is_recoverable_not_a_session_stop(self) -> None:
         controller = self._controller()
 
@@ -103,12 +111,14 @@ class InputContinuityRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("AUDIO_INPUT_FRAME_FAILED", True), controller.errors)
         detail = controller.state.current["capture_diagnostics"]
         self.assertEqual(detail["reason"], "frame_processing_error")
+        self.assertEqual(controller.cancelled, [("frame_processing_error", True)])
         self.assertEqual(detail["error_type"], "RuntimeError")
 
     async def test_protected_activity_skip_keeps_current_turn_pcm_contiguous(self) -> None:
         """A rejected speaker/AEC frame must not create a later buffer gap."""
 
         controller = object.__new__(RealtimeController)
+        controller.barge_in_gate = BargeInGate()
         controller._asr_queue_overflow = False
         controller._last_frame = None
         controller.audio_processor = None
@@ -124,7 +134,7 @@ class InputContinuityRecoveryTests(unittest.IsolatedAsyncioTestCase):
         controller.wake_enabled = False
         controller.vad = SimpleNamespace(
             feed=lambda _pcm: SimpleNamespace(
-                speech_started=False, speech_ended=False, speech_end_sample=None,
+                speech_started=False, speech_ended=False, speech_end_sample=None, is_speech=False,
             ),
         )
         controller.workspace = SimpleNamespace(audio=CurrentTurnAudioBuffer())
@@ -252,10 +262,13 @@ class BargeInCompletionGuardTests(unittest.IsolatedAsyncioTestCase):
         async def cancel_all_confirmed(reason):
             cancelled.append(reason)
         controller.output.cancel_all_confirmed = cancel_all_confirmed
-        controller.episode = SimpleNamespace(closed=False, log=log)
+        pending_stops = []
+        controller.episode = SimpleNamespace(closed=False, log=log,
+            _schedule_output_cancel_confirmed=lambda reason: pending_stops.append(asyncio.create_task(cancel_all_confirmed(reason))))
         controller.barge_in_gate = SimpleNamespace(reset=lambda: resets.append(True))
 
         await controller._handle_aec_unavailable(controller.output.handle)
+        await asyncio.gather(*pending_stops)
 
         self.assertEqual(cancelled, ["input_unavailable"])
         self.assertEqual(resets, [True])
@@ -294,10 +307,12 @@ class BargeInCompletionGuardTests(unittest.IsolatedAsyncioTestCase):
         )
         controller.episode = SimpleNamespace(log=log)
         controller.output = SimpleNamespace(cancel_all_confirmed=cancel_all)
+        controller._background = set()
         controller._aec_recovery_task = None
         controller._barge_in_protected_available = lambda: True
         controller.barge_in_gate = SimpleNamespace(reset=lambda: calls.append(("gate_reset",)))
-        handle = SimpleNamespace(workspace=SimpleNamespace(playback_key="remote-speech"))
+        handle = SimpleNamespace(workspace=SimpleNamespace(playback_key="remote-speech"), reason=None)
+        controller.output.handle = handle
 
         await controller._handle_aec_unavailable(handle)
         await controller._aec_recovery_task
@@ -329,11 +344,13 @@ class BargeInCompletionGuardTests(unittest.IsolatedAsyncioTestCase):
         controller.audio_processor = SimpleNamespace(status="DEGRADED", error="reference stalled")
         controller.episode = SimpleNamespace(log=log)
         controller.output = SimpleNamespace(cancel_all_confirmed=cancel_all)
+        controller._background = set()
         controller._aec_recovery_task = None
-        handle = SimpleNamespace(workspace=SimpleNamespace(playback_key="remote-speech"))
+        handle = SimpleNamespace(workspace=SimpleNamespace(playback_key="remote-speech"), reason=None)
+        controller.output.handle = handle
 
         await controller._handle_aec_unavailable(handle)
-
+        await controller._aec_recovery_task
         self.assertEqual(calls, ["input_unavailable"])
         self.assertEqual([kind for kind, _payload in traces], ["AEC_FAILED"])
 

@@ -11,7 +11,7 @@ const zoom = ref(1), actual = ref(false), offset = ref({ x: 0, y: 0 })
 const active = computed(() => selected.value === null ? null : props.attachments[selected.value])
 let retained: ImageAttachment[] = [], generation = 0
 let drag: { x: number; y: number; ox: number; oy: number } | null = null
-const label = (a: ImageAttachment) => a.role === 'global' ? '全局画面' : '局部区域'
+const label = (a: ImageAttachment) => a.role === 'global' ? '全局画面' : a.role === 'window' ? '窗口原图' : '局部区域'
 async function load(a: ImageAttachment) {
   const current = generation
   errors.value[a.attachment_id] = ''

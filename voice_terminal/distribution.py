@@ -152,10 +152,12 @@ def verify_install(root: Path) -> None:
     verify(program, release)
     required = set(release.get('required_components', ['python', 'models', 'dsh', 'webview2']))
     optional = set(release.get('optional_components', []))
+    # node（脚本环境）是 DSH（代理宿主）按需管理的附属组件，兼容旧四类发行声明。
+    optional.add('node')
     kinds = {item['kind'] for item in release['components']}
     if not required.issubset(kinds) or kinds - (required | optional):
         raise ValueError('发行组合与必要／可选组件定义不符')
-    if required | optional != {'python', 'models', 'dsh', 'webview2'}:
+    if required | optional != {'python', 'models', 'dsh', 'webview2', 'node'}:
         raise ValueError('发行组合必须定义全部四类组件')
     for component in release["components"]:
         directory = safe_path(root, component["path"])
@@ -168,6 +170,8 @@ def verify_install(root: Path) -> None:
         if record.get("kind") != component["kind"] or record.get("build") != component["build"]:
             raise ValueError("组件标识与程序要求不符")
         selected_path = selected.get(component["kind"])
+        if component['kind'] == 'node':
+            selected_path = 'runtimes/node'
         if component["kind"] == "python":
             selected_path = str(Path(selected_path).parent).replace("\\", "/") if selected_path else None
         if component['kind'] == 'webview2' and selected_path is None and component['kind'] in optional:
@@ -175,6 +179,21 @@ def verify_install(root: Path) -> None:
         if selected_path != component["path"]:
             raise ValueError(f"便携配置不符合程序所需组合：{component['kind']}")
         verify(directory, record)
+    dsh_metadata = safe_path(root, 'runtimes/dsh/runtime.json')
+    if dsh_metadata.is_file():
+        binding = json.loads(dsh_metadata.read_text(encoding='utf-8-sig')).get('node_environment')
+        if binding is not None and not isinstance(binding, dict):
+            raise ValueError('DSH（代理宿主）脚本环境选择记录无效')
+        if binding and binding.get('source') == 'workspace':
+            node_manifest = safe_path(root, 'runtimes/node/manifest.json')
+            if binding.get('path') != 'runtimes/node/node.exe' or not node_manifest.is_file():
+                raise ValueError('DSH（代理宿主）绑定的私有 Node.js（脚本环境）缺失')
+            checksum = digest(node_manifest)
+            if binding.get('manifest_sha256') != checksum or not any(
+                row.get('kind') == 'node' and row.get('path') == 'runtimes/node' and row.get('manifest_sha256') == checksum
+                for row in release['components']
+            ):
+                raise ValueError('DSH（代理宿主）与私有 Node.js（脚本环境）登记不一致')
     for item in release.get("root_files", []):
         path = safe_path(root, item["path"])
         if path.stat().st_size != item["size"] or digest(path) != item["sha256"]:

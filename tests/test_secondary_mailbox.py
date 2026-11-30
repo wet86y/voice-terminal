@@ -150,10 +150,12 @@ def test_same_information_and_progress_use_only_the_ordinary_entry(progress_firs
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("failure_stage", ["messages", "fit", "audit"])
-def test_failed_context_freeze_keeps_the_pending_progress(failure_stage):
+@pytest.mark.parametrize("failure_stage", ["messages", "contract", "audit"])
+def test_failed_context_freeze_keeps_pending_but_audit_failure_does_not(failure_stage, audit_writer):
+    from voice_terminal.logging_setup import flush_audit_logs
     async def scenario():
-        runtime = _speaking_runtime(_BlockingProvider())
+        provider = _BlockingProvider()
+        runtime = _speaking_runtime(provider)
         await _shadow_progress(runtime, "等待评估", "p1")
 
         def fail(*_args, **_kwargs):
@@ -161,14 +163,30 @@ def test_failed_context_freeze_keeps_the_pending_progress(failure_stage):
 
         if failure_stage == "messages":
             runtime.messages = fail
-        elif failure_stage == "fit":
-            runtime._fit_context = fail
-        audit_patch = patch("voice_terminal.agent.episode.capture_context_snapshot", fail) if failure_stage == "audit" else nullcontext()
+        elif failure_stage == "contract":
+            runtime._guard_context_contract = fail
+        audit_patch = patch("voice_terminal.agent.context_audit.capture_context_snapshot", fail) if failure_stage == "audit" else nullcontext()
         with audit_patch:
-            with pytest.raises(RuntimeError, match="freeze failed"):
-                await runtime._step((runtime.episode_id, "request-1"), {"USER_INPUT_FINALIZED"})
-        assert runtime._secondary_pending == {"agent": 1}
-        assert runtime._retry_secondary_by_turn == {}
+            if failure_stage == "audit":
+                task = asyncio.create_task(runtime._step((runtime.episode_id, "request-1"), {"USER_INPUT_FINALIZED"}))
+                try:
+                    await wait_for_calls(provider, 1)
+                    assert runtime._secondary_pending == {}
+                    assert runtime._retry_secondary_by_turn["turn-a"]
+                    await _shadow_progress(runtime, "较新状态", "p2")
+                    newer = runtime._secondary_snapshot()
+                    await asyncio.to_thread(flush_audit_logs)
+                    assert runtime._secondary_snapshot() == newer
+                    assert runtime._secondary_pending == {"agent": 2}
+                finally:
+                    provider.release.set()
+                    await task
+                    await asyncio.to_thread(flush_audit_logs)
+            else:
+                with pytest.raises(RuntimeError, match="freeze failed"):
+                    await runtime._step((runtime.episode_id, "request-1"), {"USER_INPUT_FINALIZED"})
+                assert runtime._secondary_pending == {"agent": 1}
+                assert runtime._retry_secondary_by_turn == {}
 
     asyncio.run(scenario())
 
@@ -532,6 +550,7 @@ def test_live_server_bridge_delivers_progress_to_secondary_and_information_to_no
         await bridge.request_wake()
         base = bridge._envelope(protocol_version="2.0", context_revision=bridge.last_applied_revision,
                                 activation_id=bridge.activation_id)
+        base.pop("control_generation")  # Outbound controls and plugin event envelopes differ.
         progress = {**base, "request_id": "request-p", "event_id": "p", "event": {"type": "progress", "text": "真实投递进度"}}
         assert await bridge.accept_event(progress) == "accepted"
         assert session.shadow_product.summary == "真实投递进度"

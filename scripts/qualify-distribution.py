@@ -14,8 +14,8 @@ import threading
 import time
 from urllib.parse import unquote, urlsplit, urlencode
 
-SANDBOX = Path("D:/ExampleWorkspace/测试").resolve()
 REPOSITORY = Path(__file__).resolve().parents[1]
+SANDBOX = (REPOSITORY.parent / "测试").resolve()
 
 
 def write_json(path: Path, value: dict) -> None:

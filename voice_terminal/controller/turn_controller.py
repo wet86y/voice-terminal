@@ -207,6 +207,7 @@ class InputController:
         *,
         audio_processing=None,
         processing_identity: AudioProcessingIdentity | None = None,
+        adc_at: float | None = None,
     ) -> bytes:
         """_process_audio（处理采集帧）：远端 PCM 已处理，保留其帧级健康证据并跳过本机 AEC。"""
         if processing_identity is not None:
@@ -215,7 +216,8 @@ class InputController:
         self._clear_remote_audio_processing()
         if self.audio_processor is None:
             return chunk
-        processed = self.audio_processor.process(chunk)
+        processed = (self.audio_processor.process(chunk, adc_at=adc_at) if adc_at is not None
+                     else self.audio_processor.process(chunk))
         if self.audio_processor.enabled:
             self.state.current["audio_processing_status"] = self.audio_processor.status
             self.state.current["audio_processing_error"] = self.audio_processor.error or ""
@@ -223,11 +225,6 @@ class InputController:
 
     def _accept_remote_audio_processing(self, status, identity: AudioProcessingIdentity) -> None:
         """_accept_remote_audio_processing（登记远端状态）：租约或反向代次变化时丢弃旧参考。"""
-        if (not isinstance(identity, tuple) or len(identity) != 5
-                or not isinstance(identity[0], str) or not identity[0]
-                or any(type(value) is not int or value < 1 for value in identity[1:4])
-                or not isinstance(identity[4], str) or not identity[4]):
-            raise ValueError("远端音频处理状态缺少有效设备、租约或流身份。")
         interaction_generation = identity[3]
         previous_interaction_generation = getattr(self, "_remote_audio_max_interaction_generation", None)
         if (previous_interaction_generation is not None
@@ -253,15 +250,9 @@ class InputController:
             previous_interaction_generation or interaction_generation,
         )
 
-        from ..devices.media_protocol import AudioProcessingStatus
+        from ..audio.processing_status import AudioProcessingStatus
         if status is None:
             status = AudioProcessingStatus.unavailable()
-        if not isinstance(status, AudioProcessingStatus):
-            raise ValueError("远端音频处理状态格式无效。")
-        try:
-            status = AudioProcessingStatus.from_wire(status.to_wire())
-        except ValueError as exc:
-            raise ValueError("远端音频处理状态未通过协议校验。") from exc
         previous_reverse_generation = getattr(self, "_remote_audio_reverse_generation", None)
         if (previous_reverse_generation is not None
                 and status.reverse_generation < previous_reverse_generation):
@@ -357,6 +348,34 @@ class InputController:
         if self.audio_processor is None or not self.audio_processor.enabled:
             return None
         return self.audio_processor.last_voice_activity if self.audio_processor.last_voice_activity is not None else False
+
+    def _feed_barge_in_gate(self, activity, frame, *, near_voice, protected_available):
+        origin = getattr(self, "_vad_origin", None)
+
+        def sample_time(sample):
+            if origin is None or sample is None:
+                return None
+            return frame.captured_at - max(0, frame.end_sample - (origin + sample)) / 16000
+
+        identity = getattr(frame, "processing_identity", None)
+        if identity is not None:
+            identity = (identity, getattr(frame.audio_processing, "reverse_generation", None))
+        handle = getattr(getattr(self, "output", None), "handle", None)
+        output_workspace = getattr(handle, "workspace", None) or getattr(self, "workspace", None)
+        identity = (identity, getattr(output_workspace, "playback_key", None))
+        boundaries = tuple(
+            (boundary.kind, at)
+            for boundary in getattr(activity, "boundaries", ())
+            if (at := sample_time(boundary.sample)) is not None
+        )
+        return self.barge_in_gate.feed(
+            activity, now=frame.captured_at, near_voice=near_voice,
+            protected_available=protected_available,
+            speech_started_at=sample_time(getattr(activity, "speech_start_sample", None)),
+            speech_ended_at=sample_time(getattr(activity, "speech_end_sample", None)),
+            evidence_identity=identity,
+            speech_boundaries=boundaries,
+        )
 
     async def _record_interruption(self, *args: Any, **kwargs: Any) -> None:
         # EpisodeSpeechOutput is the only V0.6 delivery settlement owner.

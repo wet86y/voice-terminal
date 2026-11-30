@@ -370,9 +370,13 @@ def test_manual_start_arms_silence_once_before_any_user_speech():
         controller.wake_always_on = True
         controller.quiet_policy = None
         controller.llm = SimpleNamespace()
-        controller.episode = SimpleNamespace(closed=False, arm_silence_window=AsyncMock())
+        controller.episode = SimpleNamespace(
+            closed=False, prepare_manual_silence_window=lambda: None,
+            arm_silence_window=AsyncMock(), prepare_context=AsyncMock(),
+        )
 
         async def started(_controller):
+            _controller.episode.prepare_context.assert_awaited_once()
             _controller.state.listening = True
             _controller.state.input_owner = "asr"
 
@@ -382,6 +386,36 @@ def test_manual_start_arms_silence_once_before_any_user_speech():
         controller.episode.arm_silence_window.assert_awaited_once()
         assert controller.episode.arm_silence_window.await_args.kwargs["anchor_source"] == "manual_start"
     asyncio.run(scenario())
+
+
+def test_kws_prepares_context_before_dispatch_and_stopped_activation_cannot_wake():
+    async def scenario(stop_during_prepare):
+        controller = object.__new__(EpisodeController)
+        controller.state = SimpleNamespace(listening=True)
+        controller._activation_generation = 4
+        controller.quiet_policy = None
+        controller._ensure_speaker_policy = lambda: None
+        controller.speaker_policy = SimpleNamespace(activate=lambda _: None)
+        controller.episode = SimpleNamespace(schedule_system_check=AsyncMock())
+
+        async def prepare():
+            if stop_during_prepare:
+                controller.state.listening = False
+            controller.prepared = True
+
+        controller.episode.prepare_context = prepare
+        result = await controller._on_kws_activated("wake", 4)
+        assert controller.prepared
+        if stop_during_prepare:
+            assert result is False
+            controller.episode.schedule_system_check.assert_not_awaited()
+        else:
+            assert result is True
+            controller.episode.schedule_system_check.assert_awaited_once_with(
+                "kws_wake", "wake", arm_silence=True, immediate_dispatch=True, controller_generation=4)
+
+    asyncio.run(scenario(False))
+    asyncio.run(scenario(True))
 
 
 def test_early_silence_marks_immediately_and_survives_new_ladder():

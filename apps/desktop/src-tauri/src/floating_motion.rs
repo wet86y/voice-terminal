@@ -1,5 +1,5 @@
 //! 悬浮窗在桌面线程应用实际位置和尺寸，网页命中区域随窗口一起移动。
-use crate::floating_geometry::{Bounds, Point};
+use crate::floating_geometry::{Bounds, Contour, Point};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::WebviewWindow;
@@ -85,6 +85,85 @@ pub fn start_window_timer(
     }
 }
 
+/// 拖动采样与两个窗口共用桌面合成节拍；等待刷新不会阻塞界面线程，繁忙时合并待绘帧。
+#[cfg(windows)]
+pub fn start_window_frames(
+    window: &WebviewWindow,
+    task: impl FnMut() -> bool + Send + 'static,
+) -> Result<(), String> {
+    use std::cell::{Cell, RefCell};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use windows_sys::Win32::Graphics::Dwm::DwmFlush;
+    type FrameTask = Box<dyn FnMut() -> bool>;
+    thread_local! {
+        static FRAMES: RefCell<Vec<FrameTask>> = RefCell::new(Vec::new());
+        static RUNNING: Cell<bool> = const { Cell::new(false) };
+    }
+    FRAMES.with(|frames| frames.borrow_mut().push(Box::new(task)));
+    if RUNNING.with(|running| running.replace(true)) {
+        return Ok(());
+    }
+    let window = window.clone();
+    let started = std::thread::Builder::new()
+        .name("floating-vsync".into())
+        .spawn(move || {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let alive = Arc::new(AtomicBool::new(true));
+            let posted = Arc::new(AtomicBool::new(false));
+            while alive.load(Ordering::Acquire) {
+                let start = Instant::now();
+                if unsafe { DwmFlush() } < 0 {
+                    // 远程桌面断开等情况下，合成器可能暂时不可用。
+                    std::thread::sleep(Duration::from_millis(16).saturating_sub(start.elapsed()));
+                }
+                if !alive.load(Ordering::Acquire) {
+                    break;
+                }
+                if posted.swap(true, Ordering::AcqRel) {
+                    continue;
+                }
+                let posted = posted.clone();
+                let alive = alive.clone();
+                if window
+                    .run_on_main_thread(move || {
+                        if !alive.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let mut tasks = FRAMES.with(|frames| frames.take());
+                        tasks.retain_mut(|task| {
+                            catch_unwind(AssertUnwindSafe(task)).unwrap_or(false)
+                        });
+                        let pending = FRAMES.with(|frames| {
+                            let mut next = frames.borrow_mut();
+                            next.extend(tasks);
+                            !next.is_empty()
+                        });
+                        RUNNING.with(|running| running.set(pending));
+                        alive.store(pending, Ordering::Release);
+                        posted.store(false, Ordering::Release);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    if let Err(error) = started {
+        RUNNING.with(|running| running.set(false));
+        FRAMES.with(|frames| frames.borrow_mut().clear());
+        return Err(error.to_string());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn start_window_frames(
+    window: &WebviewWindow,
+    task: impl FnMut() -> bool + Send + 'static,
+) -> Result<(), String> {
+    start_window_timer(window, 16, task)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Motion {
     Instant, // Instant（立即布局）：用于首帧和显示器变化。
@@ -101,9 +180,16 @@ struct MotionState {
 #[derive(Default)]
 pub struct WindowMotion(Arc<Mutex<MotionState>>);
 
-/// DisplayClip（展示窗口圆角区域）：只在切换状态时更新系统裁切和鼠标命中区。
 #[derive(Default)]
-pub struct DisplayClip(Arc<Mutex<MotionState>>);
+struct ClipState {
+    generation: u64,
+    target: Option<Contour>,
+    painted: Option<Contour>,
+    polygon: Option<[(i32, i32); 36]>,
+}
+
+#[derive(Default)]
+pub struct WindowClip(Arc<Mutex<ClipState>>);
 
 pub fn window_bounds(window: &WebviewWindow) -> Result<Bounds, String> {
     let position = window.outer_position().map_err(|error| error.to_string())?;
@@ -118,11 +204,16 @@ pub fn window_bounds(window: &WebviewWindow) -> Result<Bounds, String> {
     })
 }
 
-fn reposition(window: &WebviewWindow, bounds: Bounds, above_orb: bool) -> Result<(), String> {
+fn reposition(
+    window: &WebviewWindow,
+    bounds: Bounds,
+    above_orb: bool,
+    resize: bool,
+) -> Result<(), String> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOZORDER,
+            SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOSIZE, SWP_NOZORDER,
         };
         let handle = window.hwnd().map_err(|error| error.to_string())?;
         // 展示窗可以覆盖球体宿主的透明边缘，命中区仍随实际展示边界移动。
@@ -139,7 +230,7 @@ fn reposition(window: &WebviewWindow, bounds: Bounds, above_orb: bool) -> Result
                 bounds.origin.y.round() as i32,
                 bounds.width.round() as i32,
                 bounds.height.round() as i32,
-                flags,
+                flags | SWP_NOCOPYBITS | if resize { 0 } else { SWP_NOSIZE },
             )
         };
         if result == 0 {
@@ -155,6 +246,9 @@ fn reposition(window: &WebviewWindow, bounds: Bounds, above_orb: bool) -> Result
                 bounds.origin.y.round() as i32,
             ))
             .map_err(|error| error.to_string())?;
+        if !resize {
+            return Ok(());
+        }
         window
             .set_size(tauri::PhysicalSize::new(
                 bounds.width.round() as u32,
@@ -186,112 +280,95 @@ fn animations_enabled() -> bool {
     true
 }
 
-fn apply_clip(window: &WebviewWindow, bounds: Bounds) -> Result<(), String> {
+fn paint_contour(window: &WebviewWindow, polygon: &[(i32, i32); 36]) -> Result<(), String> {
     #[cfg(windows)]
     {
-        use crate::floating_geometry::{DISPLAY_CLIP_MARGIN, DISPLAY_WIDTH};
-        use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
-        let handle = window.hwnd().map_err(|error| error.to_string())?;
-        let diameter = (24. * bounds.width / DISPLAY_WIDTH).round() as i32;
-        // 网页负责绘制抗锯齿圆角。系统区域略大，给描边和分数像素留出空间。
-        let clip = bounds.enclosing_pixels(DISPLAY_CLIP_MARGIN);
-        let region = unsafe {
-            CreateRoundRectRgn(
-                clip.origin.x as i32,
-                clip.origin.y as i32,
-                clip.right() as i32,
-                clip.bottom() as i32,
-                diameter,
-                diameter,
-            )
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::Graphics::Gdi::{
+            CreatePolygonRgn, DeleteObject, SetWindowRgn, WINDING,
         };
+        let handle = window.hwnd().map_err(|e| e.to_string())?;
+        let points = polygon.map(|(x, y)| POINT { x, y });
+        let region = unsafe { CreatePolygonRgn(points.as_ptr(), points.len() as i32, WINDING) };
         if region.is_null() {
-            return Err("无法建立展示框的圆角区域。".into());
+            return Err("无法建立悬浮窗轮廓。".into());
         }
-        // 系统成功接管后负责释放区域。
         if unsafe { SetWindowRgn(handle.0, region, 1) } == 0 {
             unsafe { DeleteObject(region) };
-            return Err("无法应用展示框的圆角区域。".into());
+            return Err("无法应用悬浮窗轮廓。".into());
         }
     }
     #[cfg(not(windows))]
-    let _ = (window, bounds);
+    let _ = (window, polygon);
     Ok(())
 }
 
-fn clear_clip(window: &WebviewWindow) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Graphics::Gdi::SetWindowRgn;
-        let handle = window.hwnd().map_err(|error| error.to_string())?;
-        if unsafe { SetWindowRgn(handle.0, std::ptr::null_mut(), 1) } == 0 {
-            return Err("无法展开图文展示的临时绘制区域。".into());
-        }
-    }
-    #[cfg(not(windows))]
-    let _ = window;
-    Ok(())
-}
-
-impl DisplayClip {
+impl WindowClip {
     pub fn cancel(&self) {
-        self.0.lock().unwrap().target = None;
+        let mut state = self.0.lock().unwrap();
+        *state = ClipState {
+            generation: state.generation.wrapping_add(1),
+            ..ClipState::default()
+        };
     }
 
     pub fn apply(
         &self,
         window: &WebviewWindow,
-        target: Bounds,
-        defer: bool, // defer（等合成层完成过渡后再收紧裁切）。
+        target: Contour,
+        duration_ms: u64,
     ) -> Result<(), String> {
-        let (previous, generation) = {
+        let (from, generation) = {
             let mut state = self.0.lock().unwrap();
             if state.target == Some(target) {
                 return Ok(());
             }
+            state.target = Some(target);
             state.generation += 1;
-            (state.target.replace(target), state.generation)
+            (state.painted, state.generation)
         };
-        let moving = previous
-            .filter(|_| defer && animations_enabled() && window.is_visible().unwrap_or(false));
-        let Some(previous) = moving else {
-            if let Err(error) = apply_clip(window, target) {
-                self.cancel();
-                return Err(error);
-            }
-            return Ok(());
-        };
-        // 换边会改变卡片在窗口内的偏移。为移动中的圆角留出整块透明画布。
-        if target.origin.x < previous.origin.x
-            || target.origin.y < previous.origin.y
-            || target.right() > previous.right()
-            || target.bottom() > previous.bottom()
-        {
-            if let Err(error) = clear_clip(window) {
-                self.cancel();
-                return Err(error);
-            }
-        }
-        // 允许合成层先完成收放，随后收紧系统命中区域，避免中途裁切正文。
         let state = self.0.clone();
         let render = window.clone();
-        let scheduled = start_window_timer(window, 200, move || {
-            let current = {
-                let state = state.lock().unwrap();
-                state.generation == generation && state.target == Some(target)
-            };
-            if current && apply_clip(&render, target).is_err() {
-                state.lock().unwrap().target = None;
+        let paint = move |shape: Contour| -> Result<bool, String> {
+            let polygon = shape.outline();
+            {
+                let mut state = state.lock().unwrap();
+                if state.generation != generation {
+                    return Ok(false);
+                }
+                state.painted = Some(shape);
+                if state.polygon.as_ref() == Some(&polygon) {
+                    return Ok(true);
+                }
             }
-            false
-        });
-        if scheduled.is_err() {
-            if let Err(error) = apply_clip(window, target) {
-                self.cancel();
-                return Err(error);
+            // SetWindowRgn 可能重入窗口消息循环，调用时不持有状态锁。
+            let result = paint_contour(&render, &polygon);
+            let mut state = state.lock().unwrap();
+            if state.generation == generation {
+                if result.is_ok() {
+                    state.polygon = Some(polygon)
+                } else {
+                    state.target = None;
+                    state.polygon = None
+                }
+            }
+            result.map(|_| true)
+        };
+        if let Some(from) = from.filter(|_| {
+            duration_ms > 0 && animations_enabled() && window.is_visible().unwrap_or(false)
+        }) {
+            let start = Instant::now();
+            let next = paint.clone();
+            if start_window_frames(window, move || {
+                let t = (start.elapsed().as_secs_f64() * 1000. / duration_ms as f64).min(1.);
+                next(from.interpolate(target, 1. - (1. - t).powi(3))).unwrap_or(false) && t < 1.
+            })
+            .is_ok()
+            {
+                return Ok(());
             }
         }
-        Ok(())
+        paint(target).map(|_| ())
     }
 }
 
@@ -322,11 +399,11 @@ impl WindowMotion {
             || !animations_enabled()
             || !window.is_visible().unwrap_or(false)
         {
-            return reposition(window, target, above_orb);
+            return reposition(window, target, above_orb, true);
         }
         let origin = window_bounds(window)?;
         if origin == target {
-            return reposition(window, target, above_orb);
+            return reposition(window, target, above_orb, true);
         }
         let generation = {
             let mut state = self.0.lock().unwrap();
@@ -338,7 +415,8 @@ impl WindowMotion {
         let render = window.clone();
         let start = Instant::now();
         let duration = Duration::from_millis(160); // 与共享界面的常规过渡时长一致。
-        let scheduled = start_window_timer(window, 12, move || {
+        let mut last_bounds = origin;
+        let scheduled = start_window_frames(window, move || {
             let fraction = (start.elapsed().as_secs_f64() / duration.as_secs_f64()).min(1.);
             let target = {
                 let mut state = state.lock().unwrap();
@@ -353,7 +431,19 @@ impl WindowMotion {
             };
             let Some(target) = target else { return false };
             let eased = 1. - (1. - fraction).powi(3);
-            if reposition(&render, origin.interpolate(target, eased), above_orb).is_err() {
+            let mut bounds = origin.interpolate(target, eased);
+            // 移动期间保持网页绘制表面尺寸稳定，只在过渡两端分配或收紧画布。
+            if fraction < 1. {
+                bounds.width = target.width.max(origin.width);
+                bounds.height = target.height.max(origin.height);
+            }
+            let resize = bounds.width.round() != last_bounds.width.round()
+                || bounds.height.round() != last_bounds.height.round();
+            let moved = resize
+                || bounds.origin.x.round() != last_bounds.origin.x.round()
+                || bounds.origin.y.round() != last_bounds.origin.y.round();
+            last_bounds = bounds;
+            if moved && reposition(&render, bounds, false, resize).is_err() {
                 let mut state = state.lock().unwrap();
                 if state.generation == generation {
                     state.target = None;
@@ -364,7 +454,7 @@ impl WindowMotion {
         });
         if scheduled.is_err() {
             self.cancel();
-            return reposition(window, target, above_orb);
+            return reposition(window, target, above_orb, true);
         }
         Ok(())
     }

@@ -120,6 +120,10 @@ pub struct RemoteManagementOpenResponse {
     pub session_generation: u64,  // session_generation（管理服务授予的会话代次）。
     pub expires_at_ms: u64,       // expires_at_ms（管理会话到期时刻，Unix 毫秒）。
     pub fields: BTreeMap<String, String>, // fields（字段中文说明）。
+    pub product_version: String, // 产品版本，随本次已认证管理握手交接。
+    pub build: String, // 当前本体构建，不参与产品版本高低比较。
+    pub native_instance_id: String, // 本体服务启动身份，防止 SSH 存活跨越本体更新。
+
 }
 
 /// RemoteManagementRequest（远程管理请求）：固定操作枚举名和类型化参数，不接收任意命令或网址。

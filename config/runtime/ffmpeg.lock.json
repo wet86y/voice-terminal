@@ -1,0 +1,55 @@
+{
+  "schema": 1,
+  "version": "6.1.1-static-b6.1.1",
+  "platform": "windows-x64",
+  "archive_format": "gzip",
+  "archive": {
+    "url": "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-win32-x64.gz",
+    "size": 29581307,
+    "sha256": "8883a3dffbd0a16cf4ef95206ea05283f78908dbfb118f73c83f4951dcc06d77",
+    "path": "ffmpeg-win32-x64.gz"
+  },
+  "mirrors": [
+    "https://cdn.npmmirror.com/binaries/ffmpeg-static/b6.1.1/ffmpeg-win32-x64.gz",
+    "https://registry.npmmirror.com/-/binary/ffmpeg-static/b6.1.1/ffmpeg-win32-x64.gz"
+  ],
+  "files": [
+    {
+      "source": "ffmpeg-win32-x64",
+      "path": "ffmpeg.exe",
+      "size_bytes": 82797568,
+      "sha256": "04e1307997530f9cf2fe35cba2ca7e8875ca91da02f89d6c7243df819c94ad00"
+    }
+  ],
+  "provenance": {
+    "release_url": "https://github.com/eugeneware/ffmpeg-static/releases/tag/b6.1.1",
+    "metadata_url": "https://api.github.com/repos/eugeneware/ffmpeg-static/releases/tags/b6.1.1",
+    "mirror_documentation": "https://www.npmjs.com/package/ffmpeg-static",
+    "license": "GPL-3.0",
+    "license_url": "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/win32-x64.LICENSE",
+    "build_info_url": "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/win32-x64.README"
+  },
+  "fields": {
+    "schema": "固定采集运行资源清单格式",
+    "version": "固定构建标识；不使用滚动最新版",
+    "platform": "本次资源适用的操作系统及处理器架构",
+    "archive_format": "gzip为单文件压缩，zip为归档",
+    "archive": "原站归档的固定内容身份",
+    "url": "上游固定下载地址，镜像失败后的最终备用",
+    "size": "归档精确字节数",
+    "sha256": "由上游发行资产公布的SHA-256（完整性摘要）",
+    "mirrors": "国内二进制镜像候选；按顺序尝试，均使用同一份上游摘要",
+    "files": "校验后安装的必要运行文件，不包含探测器或播放器",
+    "source": "归档内来源文件名称",
+    "path": "安装目录内相对文件名",
+    "size_bytes": "展开后的精确字节数",
+    "provenance": "来源、许可证及构建参数的追溯记录；本仓库不分发二进制包体",
+    "release_url": "固定上游发行记录",
+    "metadata_url": "公布归档及原程序大小和摘要的上游资产接口",
+    "mirror_documentation": "上游安装说明给出的国内二进制镜像入口",
+    "license": "本次固定二进制采用的GNU通用公共许可证第三版",
+    "license_url": "对应构建的许可证原文",
+    "build_info_url": "对应构建的来源与编译参数",
+    "fields": "字段中文说明"
+  }
+}

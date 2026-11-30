@@ -18,10 +18,29 @@ import { productApi } from './api';
 import { useHotwordSettings } from './useHotwordSettings';
 import { useFloatingWindowProjection } from './useFloatingWindowProjection';
 import type { FloatingSessionAction } from '../interface/floating/floating-window';
+import type { ApprovalDecision } from '../interface/approval';
 
 /** useProductControls（页面控件组合逻辑）：复用业务适配器并集中保留表单和录音生命周期。 */
 export function useProductControls() {
   const adapter = useProductAdapter();
+  async function saveScreenObservation(value: boolean | NonNullable<import('./types').ProductSettingsSnapshot['screen_observation']>) {
+    adapter.saving.value = true;
+    try {
+      adapter.applySettingsResult(await productApi.saveScreenObservation(value));
+      adapter.setNotice(typeof value === 'boolean'
+        ? (value ? '已允许模型按需开启持续观察；当前保持待命。' : '持续屏幕观察已关闭，周期材料已失效。')
+        : '观察存储配置已保存，将在下一次持续语音回合生效。');
+    } catch (error) { adapter.setError(error); }
+    finally { adapter.saving.value = false; }
+  }
+  async function controlScreenObservation(operation: 'pause' | 'resume') {
+    adapter.saving.value = true;
+    try {
+      await productApi.controlScreenObservation(operation);
+      adapter.setNotice(operation === 'pause' ? '采集已暂停，当前周期材料仍保留。' : '采集已恢复，将建立新的采集段。');
+    } catch (error) { adapter.setError(error); }
+    finally { adapter.saving.value = false; }
+  }
   const hotwordControls = useHotwordSettings(message => adapter.setNotice(message));
   let hotwordSyncKey = ''; // hotwordSyncKey（热词页已处理的服务端设置修订）。
   watch([() => adapter.settings.sync ? `${adapter.settings.sync.instance_id}:${adapter.settings.sync.revision}` : '',
@@ -690,13 +709,19 @@ export function useProductControls() {
     );
   });
   const approvalBusy = ref(''); // approvalBusy（决定提交中的权限）：防止重复点击。
-  async function decideDshApproval(approvalId: string, runSeq: number, decision: 'allowed-once' | 'allowed-until-silence' | 'rejected') {
+  const approvalError = ref<{ approvalId: string; runSeq: number; text: string } | null>(null);
+  async function decideDshApproval(approvalId: string, runSeq: number, decision: ApprovalDecision) {
     if (approvalBusy.value) return;
     const pending = shadowRunningTrace.value.find(item => item.approval_id === approvalId && item.run_seq === runSeq && item.phase === 'started');
     if (!pending) return;
+    approvalError.value = null;
     approvalBusy.value = approvalId;
     try { await productApi.decideDshApproval({ approval_id: approvalId, run_seq: runSeq, decision }); }
-    catch (error) { lastError.value = error instanceof Error ? error.message : String(error); }
+    catch (error) {
+      const text = error instanceof Error ? error.message : String(error);
+      approvalError.value = { approvalId, runSeq, text };
+      lastError.value = text;
+    }
     finally { approvalBusy.value = ''; }
   }
   const shadowEventActivities = computed(() => {
@@ -1605,6 +1630,19 @@ export function useProductControls() {
       });
     return conversation;
   });
+  const workbenchTrace = computed<WorkbenchModel['shadow']['trace']>(() => shadowRunningTrace.value.map(item => ({
+    key: item.run_seq + '-' + item.item_id,
+    title: item.stream === 'approval' ? '需要授权'
+      : item.stream === 'output' ? (item.tool_name || '运行输出') : item.stream === 'tool'
+      ? (item.tool_name ? `工具 · ${item.tool_name}` : '工具调用')
+      : 'DSH 思考',
+    text: item.text || '',
+    status: shadowActivityPhaseLabel(item),
+    time: formatTime(item.timestamp),
+    approvalId: item.approval_id,
+    runSeq: item.run_seq,
+    approvalPending: item.stream === 'approval' && item.phase === 'started',
+  })));
   const workbenchModel = computed<WorkbenchModel>(() => {
     const remoteDisabled = !listeningControlReady.value || voice.deviceIntent.value?.enable === false
       || Boolean(voice.sessionOperation.value)
@@ -1693,19 +1731,7 @@ export function useProductControls() {
           shadowCacheHitRatio.value === null
             ? "—"
             : Math.round(shadowCacheHitRatio.value * 100) + "%",
-        trace: shadowRunningTrace.value.map((item) => ({
-          key: item.run_seq + "-" + item.item_id,
-          title: item.stream === 'approval' ? '需要授权'
-            : item.stream === 'output' ? (item.tool_name || '运行输出') : item.stream === "tool"
-            ? (item.tool_name ? `工具 · ${item.tool_name}` : "工具调用")
-            : "DSH 思考",
-          text: item.text || "",
-          status: shadowActivityPhaseLabel(item),
-          time: formatTime(item.timestamp),
-          approvalId: item.approval_id,
-          runSeq: item.run_seq,
-          approvalPending: item.stream === 'approval' && item.phase === 'started',
-        })),
+        trace: workbenchTrace.value,
         approvalBusy: approvalBusy.value,
         continuousApproval: shadow.value.continuous_approval === true,
         approvalWindowActive: listening.value && !waitingForWake.value,
@@ -1724,11 +1750,14 @@ export function useProductControls() {
     floatingSessionAction,
     current,
     decideDshApproval,
+    approvalError,
     applicationSnapshot,
     showApplicationSystem,
     voice,
     activePage,
     activeSettingsTab,
+    saveScreenObservation,
+    controlScreenObservation,
     settings,
     loading,
     saving,
@@ -1778,6 +1807,7 @@ export function useProductControls() {
     lastError,
     notice,
     noticeVisible,
+    systemNoticeId: adapter.systemNoticeId,
     runtimeAction,
     resetSession,
     clearSession,

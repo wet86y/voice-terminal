@@ -1,0 +1,12 @@
+{
+  "commit": "59c4d1a1b4bab0f6efec896f8bed578c352aca23",
+  "version": "0.2.6",
+  "repository": "https://github.com/SAOS-3624/dsh-see-now",
+  "pipeline_sha256": "db9d2dc2b61d2ebca116fcc03e02dc66c3a1802f4ee2c42cc9345ae5c0b7146a",
+  "fields": {
+    "commit": "固定提交",
+    "version": "上游版本",
+    "repository": "官方来源",
+    "pipeline_sha256": "原始管线内容摘要"
+  }
+}

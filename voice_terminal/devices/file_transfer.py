@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
@@ -51,6 +52,7 @@ class _Transfer:
     expected_bytes: int | None = None
     expected_sha256: str | None = None
     screen_upload: bool = False  # screen_upload（截屏票据）：编码结束后由设备登记准确长度。
+    screen_data: bytes | None = field(default=None, repr=False)  # 瞬时截图直接交付内存，不要求中转文件耐久化。
     target_path: str | None = None
     modified_ns: int | None = None
     touched_at: float = 0.0
@@ -61,9 +63,12 @@ class _Transfer:
     channel_completed: bool = False  # channel_completed（该 FILE 会话是否已完成长度与摘要复核）。
     channel_next_offset: int = 0  # channel_next_offset（下载 FILE 会话中下一个顺序读取偏移）。
     channel_chunk_receipts: dict[int, tuple[int, str, int]] = field(default_factory=dict)  # channel_chunk_receipts（下载块的幂等收据）。
+    operation_lock: Any = field(default_factory=threading.RLock, repr=False)
     tts_import_ticket: dict[str, Any] | None = None  # tts_import_ticket（可选的受管 TTS 单文件导入票据绑定）。
     tts_import_committed: bool = False  # tts_import_committed（VOICE 库已按本票据持久化导入结果）。
     reading: bool = False  # reading（二进制读取正在占用暂存文件）。
+    streaming: bool = False  # 长期文件信道持有句柄，释放前不删除文件。
+    close_requested: bool = False  # 原业务取消后由流所有者完成清理。
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -89,6 +94,112 @@ class _Transfer:
                 "expected_sha256": "在登记时锁定的预期 SHA-256 摘要",
             },
         }
+
+
+class StreamingDeviceFile:
+    """单票据的流所有者；句柄只开一次，保留最终文件提交与当前代次边界。"""
+
+    def __init__(self, store, record, key, channel):
+        self.store, self.record, self.key, self.channel = store, record, key, channel
+        self.handle = None
+        self.memory = bytearray() if record.screen_upload and not channel["ready"] else None
+        self.closed = False
+        self.offset = channel["next_offset"] if channel["operation"] == "file.sftp.upload" else 0
+        if not channel["ready"] and self.memory is None:
+            if store._is_reparse(record.partial_path):
+                raise DeviceFileTransferError("文件流暂存路径不能是链接。")
+            self.handle = record.partial_path.open("ab" if self.offset else "xb")
+        elif channel["operation"] == "file.sftp.download":
+            self.handle = record.path.open("rb")
+
+    def write(self, offset, raw):
+        if self.memory is not None:
+            # 内存流由当前信道单独持有；只与同票据的取消／收尾同步，不逐块查磁盘索引及令牌。
+            with self.record.operation_lock:
+                return self._write_owned(self.record, offset, raw)
+        with self.store._transfer_lock(self.record.transfer_id):
+            record = self.store._get_channel(**self.key, operation="file.sftp.upload")
+            return self._write_owned(record, offset, raw)
+
+    def _write_owned(self, record, offset, raw):
+        if (self.closed or record.close_requested or self.channel["ready"] or offset != self.offset
+                or not 0 < len(raw) <= MAX_CHUNK_BYTES or offset + len(raw) > record.expected_bytes):
+            raise DeviceFileTransferError("文件流偏移或长度超过原票据。")
+        if self.memory is not None:
+            self.memory.extend(raw)
+        else:
+            self.handle.write(raw)
+        self.offset += len(raw)
+        record.bytes = self.offset
+        record.state = "receiving"
+        record.channel_touched_at = record.touched_at = time.monotonic()
+
+    def read(self):
+        with self.store._transfer_lock(self.record.transfer_id):
+            record = self.store._get_channel(**self.key, operation="file.sftp.download")
+            if self.closed or record.close_requested:
+                raise DeviceFileTransferError("文件流已关闭。")
+            raw = self.handle.read(min(MAX_CHUNK_BYTES, record.bytes - self.offset))
+            offset = self.offset
+            if not raw and offset != record.bytes:
+                raise DeviceFileTransferError("附件内容在传输期间缩短。")
+            self.offset += len(raw)
+            record.channel_next_offset = self.offset
+            record.channel_touched_at = record.touched_at = time.monotonic()
+            return offset, raw
+
+    def finish(self, expected_bytes, expected_sha256):
+        with self.store._transfer_lock(self.record.transfer_id):
+            return self._finish(expected_bytes, expected_sha256)
+
+    def _finish(self, expected_bytes, expected_sha256):
+        if self.record.close_requested:
+            raise DeviceFileTransferError("原业务已关闭文件票据。")
+        self._close_handle()
+        if self.record.screen_data is not None:
+            if self.record.bytes != expected_bytes or self.record.sha256 != expected_sha256:
+                raise DeviceFileTransferError("原截图材料与重复完成声明不一致。")
+            return self.store._device_channel_snapshot(self.record)
+        if self.channel["operation"] == "file.sftp.download":
+            return self.store.finish_device_channel_download(**self.key,
+                expected_bytes=expected_bytes, expected_sha256=expected_sha256)
+        if self.memory is None:
+            return self.store.finish_device_channel_upload(**self.key,
+                expected_bytes=expected_bytes, expected_sha256=expected_sha256)
+        with self.store._transfer_lock(self.record.transfer_id):
+            record = self.store._get_channel(**self.key, operation="file.sftp.upload")
+            raw = bytes(self.memory)
+            if (expected_bytes != record.expected_bytes or len(raw) != expected_bytes
+                    or hashlib.sha256(raw).hexdigest() != expected_sha256):
+                raise DeviceFileTransferError("完整截图材料长度或内容标识不匹配。")
+            record.screen_data, record.sha256 = raw, expected_sha256
+            record.state, record.channel_completed = "ready", True
+            record.channel_touched_at = record.touched_at = time.monotonic()
+            self.memory = None
+            return self.store._device_channel_snapshot(record)
+
+    def _close_handle(self):
+        if self.handle is not None:
+            self.handle.close()
+            self.handle = None
+        self.closed = True
+
+    def abort(self):
+        with self.store._transfer_lock(self.record.transfer_id, missing=True):
+            self._close_handle()
+            self.memory = None
+            try:
+                self.store.cancel_device_file_channel(**self.key)
+            finally:
+                self.close()
+
+    def close(self):
+        with self.store._transfer_lock(self.record.transfer_id, missing=True):
+            self._close_handle()
+            self.record.streaming = False
+            if self.record.close_requested and self.store._records.get(self.record.transfer_id) is self.record:
+                self.store.close(**{name: self.key[name] for name in
+                    ("transfer_id", "device_id", "connection_generation", "executor_generation")})
 
 
 class DeviceFileTransferStore:
@@ -130,12 +241,17 @@ class DeviceFileTransferStore:
     def consume_screen_upload(self, *, transfer_id: str, device_id: str, connection_generation: int,
                               executor_generation: int, expected_bytes: int, expected_sha256: str) -> bytes:
         """consume_screen_upload（读取并释放截图暂存）：关闭读句柄后清除本次文件。"""
-        with self._lock:
+        with self._transfer_lock(transfer_id):
             record = self._get(transfer_id, device_id, connection_generation, executor_generation)
             if not record.screen_upload:
                 raise DeviceFileTransferError("原上传票据没有绑定双图。")
         try:
-            with self._lock:
+            with self._transfer_lock(transfer_id):
+                if record.screen_data is not None:
+                    if (record.state != "ready" or record.bytes != expected_bytes
+                            or record.sha256 != expected_sha256):
+                        raise DeviceFileTransferError("截屏任务回执与双图材料不匹配。")
+                    return record.screen_data
                 self._verify_ready_file(record)
                 if (type(expected_bytes) is not int or record.bytes != expected_bytes
                         or record.sha256 != expected_sha256):
@@ -148,6 +264,35 @@ class DeviceFileTransferStore:
         finally:
             self.close(transfer_id=transfer_id, device_id=device_id, connection_generation=connection_generation,
                        executor_generation=executor_generation)
+
+    async def consume_screen_material(self, **binding):
+        """完整材料交给一个消费者；票据清理与兼容磁盘生产者都不占用事件循环。"""
+        import asyncio
+        return await asyncio.to_thread(self.consume_screen_upload, **binding)
+
+    def open_stream(self, **binding) -> "StreamingDeviceFile":
+        """复用原票据与授权，一次取得读写句柄；数据帧不重复摘要或经过控制 API。"""
+        key = {name: binding[name] for name in
+               ("transfer_id", "device_id", "connection_generation", "executor_generation")}
+        with self._transfer_lock(key["transfer_id"]):
+            record = self._get(**key)
+            if record.streaming or record.close_requested:
+                raise DeviceFileTransferError("文件票据已有流所有者或已被原业务关闭。")
+            channel = self.open_device_file_channel(**binding)
+            if record.screen_upload:
+                with self._lock:
+                    reserved = sum(item.expected_bytes or 0 for item in self._records.values()
+                                   if item.screen_upload and item.expected_bytes is not None)
+                if reserved > MAX_SCREEN_UPLOAD_BYTES:
+                    record.channel_token = None
+                    raise DeviceFileTransferError("并行截图内存材料超过原双图预算。")
+            try:
+                stream = StreamingDeviceFile(self, record, {**key, "channel_token": channel["channel_token"]}, channel)
+            except Exception:
+                self.cancel_device_file_channel(**key, channel_token=channel["channel_token"])
+                raise
+            record.streaming = True
+            return stream
 
     def prepare_tts_asset_import(self, *, transfer_id: str, device_id: str,
                                  connection_generation: int, executor_generation: int,
@@ -178,6 +323,7 @@ class DeviceFileTransferStore:
                 raise DeviceFileTransferError("已有普通 DSH 文件票据不能改绑为 TTS 音频导入。")
             record = self._new(device_id, connection_generation, executor_generation,
                 "device_upload", transfer_id, expected_bytes=expected_bytes)
+        with self._transfer_lock(transfer_id):
             record = self._get(transfer_id, device_id, connection_generation, executor_generation)
             if record.direction != "device_upload" or record.expected_bytes != expected_bytes:
                 raise DeviceFileTransferError("TTS 导入票据与原设备上传票据冲突。")
@@ -208,7 +354,7 @@ class DeviceFileTransferStore:
             "connection_generation": connection_generation, "executor_generation": executor_generation,
             "parent_request_id": parent_request_id, "model_id": model_id,
             "purpose": purpose, "filename": filename, "expected_bytes": expected_bytes}
-        with self._lock:
+        with self._transfer_lock(transfer_id):
             record = self._get(transfer_id, device_id, connection_generation, executor_generation)
             if record.direction != "device_upload" or record.tts_import_ticket != expected:
                 raise DeviceFileTransferError("TTS commit 请求与预留 DFT 票据字段不匹配。")
@@ -233,7 +379,7 @@ class DeviceFileTransferStore:
                                        connection_generation: int, executor_generation: int,
                                        metadata: dict[str, Any]) -> None:
         """标记原 DFT TTS 票据已由 VoiceLibrary 原子持久化。"""
-        with self._lock:
+        with self._transfer_lock(transfer_id):
             record = self._get(transfer_id, device_id, connection_generation, executor_generation)
             if record.tts_import_ticket != metadata or record.state != "ready":
                 raise DeviceFileTransferError("TTS 导入提交结果无法绑定回原 DFT 票据。")
@@ -244,7 +390,7 @@ class DeviceFileTransferStore:
                                connection_generation: int, executor_generation: int,
                                parent_request_id: str) -> bool:
         """回滚未提交的 TTS 上传暂存；已入库票据不会删除音频素材。"""
-        with self._lock:
+        with self._transfer_lock(transfer_id, missing=True):
             record = self._records.get(transfer_id)
             if record is None:
                 closed = self._closed_tts_imports.get(transfer_id)
@@ -282,7 +428,7 @@ class DeviceFileTransferStore:
                 or not isinstance(transfer_id, str) or not _TRANSFER_ID.fullmatch(transfer_id)):
             raise DeviceFileTransferError("TTS 完成清理的原票据编号或摘要无效。")
         self._expire()
-        with self._lock:
+        with self._transfer_lock(transfer_id, missing=True):
             record = self._records.get(transfer_id)
             if record is None:
                 return True
@@ -320,7 +466,7 @@ class DeviceFileTransferStore:
     def stage_local_file(self, *, transfer_id: str, device_id: str, connection_generation: int,
                          executor_generation: int, source_path: str | Path) -> dict[str, Any]:
         """将获准的本机文件流式复制到核心暂存，并核对读取前后的文件身份。"""
-        with self._lock:
+        with self._transfer_lock(transfer_id):
             record = self._get(transfer_id, device_id, connection_generation, executor_generation)
             if record.direction != "local_upload":
                 raise DeviceFileTransferError("文件暂存租约不接受本机文件读取。")
@@ -367,12 +513,16 @@ class DeviceFileTransferStore:
                 raise DeviceFileTransferError("本机文件暂存读取或提交失败。") from exc
 
     def commit_local_file(self, *, transfer_id: str, device_id: str, connection_generation: int,
-                          executor_generation: int, target_path: str | Path) -> dict[str, Any]:
+                          executor_generation: int, target_path: str | Path, expected_bytes: int | None = None,
+                       expected_sha256: str | None = None) -> dict[str, Any]:
         """将已校验附件原子创建到本机用户目标；拒绝覆盖已有文件。"""
-        with self._lock:
+        with self._transfer_lock(transfer_id):
             record = self._get(transfer_id, device_id, connection_generation, executor_generation)
             if record.direction != "core_upload":
                 raise DeviceFileTransferError("文件暂存租约不接受本机文件写入。")
+            if ((expected_bytes is not None and expected_bytes != record.bytes)
+                    or (expected_sha256 is not None and expected_sha256 != record.sha256)):
+                raise DeviceFileTransferError("本机任务与已核验的附件长度或摘要不同。")
             target = Path(target_path)
             if str(target) != record.target_path:
                 raise DeviceFileTransferError("本机文件写入目标与一次性审批时的路径不一致。")
@@ -455,7 +605,7 @@ class DeviceFileTransferStore:
             raise DeviceFileTransferError("文件暂存分块 Base64 编码无效。") from exc
         if not raw or len(raw) > MAX_CHUNK_BYTES or base64.b64encode(raw).decode("ascii") != data_base64:
             raise DeviceFileTransferError("文件暂存分块为空、超限或不是规范 Base64。")
-        with self._lock:
+        with self._transfer_lock(transfer_id):
             record = self._get(transfer_id, device_id, connection_generation, executor_generation)
             if record.direction != "core_upload":
                 raise DeviceFileTransferError("文件暂存租约不接受核心上传分块。")
@@ -492,7 +642,7 @@ class DeviceFileTransferStore:
     def finish_core_upload(self, *, transfer_id: str, device_id: str, connection_generation: int,
                            executor_generation: int, expected_bytes: int, expected_sha256: str) -> dict[str, Any]:
         """完成核心附件暂存并核验完整长度、摘要后才允许设备下载。"""
-        with self._lock:
+        with self._transfer_lock(transfer_id):
             record = self._get(transfer_id, device_id, connection_generation, executor_generation)
             if record.direction != "core_upload":
                 raise DeviceFileTransferError("文件暂存租约不能完成核心上传。")
@@ -526,7 +676,7 @@ class DeviceFileTransferStore:
     def verify_device_upload(self, *, transfer_id: str, device_id: str, connection_generation: int,
                              executor_generation: int, expected_bytes: int, expected_sha256: str) -> dict[str, Any]:
         """复核原设备上传票据的完整长度和设备文件通道摘要。"""
-        with self._lock:
+        with self._transfer_lock(transfer_id):
             record = self._get(transfer_id, device_id, connection_generation, executor_generation)
             if record.direction != "device_upload":
                 raise DeviceFileTransferError("文件暂存租约不接受设备上传回执。")
@@ -558,7 +708,7 @@ class DeviceFileTransferStore:
                 or (expected_sha256 is not None and (not isinstance(expected_sha256, str)
                     or not _SHA256.fullmatch(expected_sha256)))):
             raise DeviceFileTransferError("固定文件通道操作、大小上限或摘要格式无效。")
-        with self._lock:
+        with self._transfer_lock(transfer_id):
             record = self._get(transfer_id, device_id, connection_generation, executor_generation)
             expected_direction = "device_upload" if operation == "file.sftp.upload" else "core_upload"
             if record.direction != expected_direction:
@@ -631,7 +781,7 @@ class DeviceFileTransferStore:
         actual_chunk_sha256 = hashlib.sha256(raw).hexdigest()
         if actual_chunk_sha256 != chunk_sha256:
             raise DeviceFileTransferError("固定文件通道分块摘要不匹配。")
-        with self._lock:
+        with self._transfer_lock(transfer_id):
             record = self._get_channel(transfer_id, device_id, connection_generation,
                                        executor_generation, channel_token, "file.sftp.upload")
             if record.state == "ready":
@@ -680,7 +830,7 @@ class DeviceFileTransferStore:
         """读取设备写入分块；下载内容来自原附件票据的已核验暂存文件。"""
         if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= MAX_CHUNK_BYTES:
             raise DeviceFileTransferError("固定文件通道读取偏移或分块上限无效。")
-        with self._lock:
+        with self._transfer_lock(transfer_id):
             record = self._get_channel(transfer_id, device_id, connection_generation,
                                        executor_generation, channel_token, "file.sftp.download")
             self._verify_ready_file(record)
@@ -720,7 +870,7 @@ class DeviceFileTransferStore:
                                      channel_token: str, expected_bytes: int,
                                      expected_sha256: str) -> dict[str, Any]:
         """完成设备读取上传并复用原设备上传票据执行长度与摘要核验。"""
-        with self._lock:
+        with self._transfer_lock(transfer_id):
             record = self._get_channel(transfer_id, device_id, connection_generation,
                                        executor_generation, channel_token, "file.sftp.upload")
             if record.state == "ready":
@@ -762,7 +912,7 @@ class DeviceFileTransferStore:
                                        channel_token: str, expected_bytes: int,
                                        expected_sha256: str) -> dict[str, Any]:
         """确认客户端已完整读取获批附件；不提交或修改原附件票据。"""
-        with self._lock:
+        with self._transfer_lock(transfer_id):
             record = self._get_channel(transfer_id, device_id, connection_generation,
                                        executor_generation, channel_token, "file.sftp.download")
             self._verify_ready_file(record)
@@ -778,7 +928,7 @@ class DeviceFileTransferStore:
                                   connection_generation: int, executor_generation: int,
                                   channel_token: str) -> bool:
         """取消当前 FILE 会话；不删除 DSH 已审批的核心附件票据。"""
-        with self._lock:
+        with self._transfer_lock(transfer_id):
             record = self._get_channel_any_operation(transfer_id, device_id, connection_generation,
                                                     executor_generation, channel_token)
             if record.channel_completed:
@@ -807,7 +957,7 @@ class DeviceFileTransferStore:
     def open_staged_read(self, *, transfer_id: str, device_id: str, connection_generation: int,
                          executor_generation: int) -> tuple[BinaryIO, int]:
         """open_staged_read（打开已复核的原始读取流）：读取期间保留暂存文件。"""
-        with self._lock:
+        with self._transfer_lock(transfer_id):
             record = self._get(transfer_id, device_id, connection_generation, executor_generation)
             if (record.reading or record.direction not in {"local_upload", "device_upload"}
                     or record.screen_upload or record.tts_import_ticket is not None):
@@ -821,7 +971,7 @@ class DeviceFileTransferStore:
     def finish_staged_read(self, handle: BinaryIO, *, transfer_id: str, device_id: str,
                            connection_generation: int, executor_generation: int) -> None:
         """finish_staged_read（结束读取）：完成、取消或断开时都释放句柄与原票据。"""
-        with self._lock:
+        with self._transfer_lock(transfer_id, missing=True):
             handle.close()
             record = self._records.get(transfer_id)
             if record is not None and (record.device_id, record.connection_generation,
@@ -835,7 +985,7 @@ class DeviceFileTransferStore:
     def device_file_download_ticket(self, *, transfer_id: str, device_id: str,
                                     connection_generation: int, executor_generation: int) -> dict[str, Any]:
         """为固定文件通道返回获批目标、长度与摘要；不返回服务端暂存路径。"""
-        with self._lock:
+        with self._transfer_lock(transfer_id):
             record = self._get(transfer_id, device_id, connection_generation, executor_generation)
             if record.direction != "core_upload":
                 raise DeviceFileTransferError("文件暂存租约不是等待设备下载的核心附件。")
@@ -847,11 +997,18 @@ class DeviceFileTransferStore:
     def close(self, *, transfer_id: str, device_id: str, connection_generation: int,
               executor_generation: int) -> bool:
         """关闭传输租约；验收保留策略启用时保留现场文件。"""
-        with self._lock:
+        with self._transfer_lock(transfer_id):
             record = self._get(transfer_id, device_id, connection_generation, executor_generation)
             if record.reading:
                 raise DeviceFileTransferError("暂存文件正在读取，由读取流负责释放。")
-            self._records.pop(transfer_id, None)
+            if record.streaming:
+                record.close_requested = True
+                return True
+            with self._lock:
+                self._records.pop(transfer_id, None)
+            if record.screen_data is not None:
+                record.screen_data = None
+                return True
             if self.preserve_staged_files and not record.screen_upload:
                 return True
             for path in (record.partial_path, record.path, Path(f"{record.path}.{record.transfer_id}.part")):
@@ -1060,17 +1217,42 @@ class DeviceFileTransferStore:
                 or stat.st_mtime_ns != record.modified_ns):
             raise DeviceFileTransferError("已复核文件暂存项在读取期间发生变化。")
 
+    @contextmanager
+    def _transfer_lock(self, transfer_id: str, *, missing: bool = False):
+        """Hold one ticket across file I/O; the shared index never waits for it."""
+        if not isinstance(transfer_id, str) or not _TRANSFER_ID.fullmatch(transfer_id):
+            raise DeviceFileTransferError("文件传输编号无效。")
+        with self._lock:
+            record = self._records.get(transfer_id)
+            if record is None:
+                if not missing:
+                    raise DeviceFileTransferError("文件传输租约不存在、已过期或设备代次已变化。")
+                # Missing-ticket handlers only inspect the index/tombstone; no file I/O.
+                yield
+                return
+        with record.operation_lock:
+            with self._lock:
+                if self._records.get(transfer_id) is not record:
+                    raise DeviceFileTransferError("文件传输租约已关闭或被替换。")
+            yield
+
     def _expire(self) -> None:
         now = time.monotonic()
         with self._lock:
-            closed = [key for key, item in self._closed_tts_imports.items()
-                      if now - item[4] >= TRANSFER_TTL_SECONDS]
-            for key in closed:
-                self._closed_tts_imports.pop(key, None)
-            expired = [key for key, item in self._records.items()
-                       if not item.reading and now - item.touched_at >= TRANSFER_TTL_SECONDS]
-            for key in expired:
-                record = self._records.pop(key)
+            for key, item in tuple(self._closed_tts_imports.items()):
+                if now - item[4] >= TRANSFER_TTL_SECONDS:
+                    self._closed_tts_imports.pop(key, None)
+            candidates = tuple(self._records.items())
+        for key, record in candidates:
+            # An active ticket must not delay admission of unrelated transfers.
+            if not record.operation_lock.acquire(blocking=False):
+                continue
+            try:
+                with self._lock:
+                    if (self._records.get(key) is not record or record.reading or record.streaming
+                            or now - record.touched_at < TRANSFER_TTL_SECONDS):
+                        continue
+                    self._records.pop(key)
                 if not self.preserve_staged_files or record.screen_upload:
                     for path in (record.partial_path, record.path, Path(f"{record.path}.{record.transfer_id}.part")):
                         try:
@@ -1078,3 +1260,5 @@ class DeviceFileTransferStore:
                                 path.unlink()
                         except OSError:
                             pass
+            finally:
+                record.operation_lock.release()

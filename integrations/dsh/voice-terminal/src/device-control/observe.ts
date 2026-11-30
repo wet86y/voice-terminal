@@ -13,6 +13,7 @@
 
 import { createHash, randomUUID } from 'node:crypto'
 import type { DeviceTarget, ObservationConfig, Rect, WindowSnapshot } from './types.js'
+import type { PreparedWindowImage } from './window-image.js'
 
 /** One cached observation, immutable after construction. */
 export interface ObservationRecord {
@@ -28,6 +29,8 @@ export interface ObservationRecord {
   elementCount: number
   /** Wall-clock capture time in milliseconds. */
   observedAt: number
+  visualOnly: boolean // visualOnly（结构不可用时，仅按窗口身份及图像复核）。
+  image: PreparedWindowImage | null // image（同一帧参考图片、原图及不可变坐标映射）。
   limits: Readonly<{ maxElements: number; maxDepth: number }> // limits（原观察的元素数量和深度上限）。
   /**
    * The SSH target this observation came from. A later action citing this
@@ -87,7 +90,7 @@ export class ObservationStore {
    * @returns the stored record (id = hash of the state).
    */
   record(snapshot: WindowSnapshot, target: DeviceTarget,
-    limits = { maxElements: 100, maxDepth: 16 }): ObservationRecord {
+    limits = { maxElements: 100, maxDepth: 16 }, visualOnly = false, image: PreparedWindowImage | null = null): ObservationRecord {
     if (!target.deviceId || target.deviceId.length > 128 || target.deviceId !== target.deviceId.trim()
       || !Number.isSafeInteger(target.connectionGeneration) || target.connectionGeneration < 1
       || !Number.isSafeInteger(target.executorGeneration) || target.executorGeneration < 1) {
@@ -105,6 +108,8 @@ export class ObservationStore {
       shotHash: snapshot.shotHash,
       elementCount: snapshot.elementCount,
       observedAt: Date.now(),
+      visualOnly,
+      image: image === null ? null : freezeImage(image),
       limits: Object.freeze({ ...limits }),
       target: Object.freeze({ ...target }),
     }
@@ -177,12 +182,15 @@ export class ObservationStore {
         detail: `window ${record.windowId} no longer matches observation ${record.id} (title/class/process or rect changed)`,
       }
     }
-    if (checkTree && this.config.staleCheckTree && fresh.treeHash !== record.treeHash) {
+    if (checkTree && !record.visualOnly && this.config.staleCheckTree && fresh.treeHash !== record.treeHash) {
       return {
         ok: false,
         code: 'STALE_TREE',
         detail: `the accessibility tree of window ${record.windowId} changed since observation ${record.id}`,
       }
+    }
+    if (checkPixels && this.config.staleCheckPixels && (!record.shotHash || !fresh.shotHash)) {
+      return { ok: false, code: 'STALE_PIXELS', detail: '窗口图像不可用，无法复核坐标动作，请重新观察。' }
     }
     if (checkPixels && this.config.staleCheckPixels && fresh.shotHash !== record.shotHash) {
       const pixelCheckExempt = this.config.staleCheckPixelsExemptMatchers.some(matcher => {
@@ -201,4 +209,16 @@ export class ObservationStore {
     }
     return { ok: true }
   }
+}
+
+/** freezeImage（冻结图片事实）：不缓存像素字节，图片引用与映射随有界观察缓存一起淘汰。 */
+function freezeImage(image: PreparedWindowImage): PreparedWindowImage {
+  const clone = JSON.parse(JSON.stringify(image)) as PreparedWindowImage
+  const freeze = (value: unknown): void => {
+    if (!value || typeof value !== 'object') return
+    for (const child of Object.values(value)) freeze(child)
+    Object.freeze(value)
+  }
+  freeze(clone)
+  return clone
 }

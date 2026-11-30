@@ -29,6 +29,22 @@ pub mod device_files; // device_files（设备文件任务）：安全目录清�
 pub mod device_helper; // device_helper（设备桌面辅助进程）：受管管道与生命周期。
 #[cfg(all(windows, feature = "ssh-device"))]
 pub mod native_screen; // native_screen（客户端原生双图截图）。
+#[cfg(all(windows, feature = "ssh-device"))]
+mod window_graphics_capture; // window_graphics_capture（系统合成器的单窗口 GPU 图像捕获）。
+#[cfg(all(windows, feature = "ssh-device"))]
+pub mod screen_observation; // screen_observation（客户端进程内筛帧、队列与封图）。
+#[cfg(all(windows, feature = "ssh-device"))]
+pub mod observation_client; // observation_client（定时单屏采集与周期控制）。
+#[cfg(all(windows, feature = "ssh-device"))]
+mod observation_audio; // observation_audio（观察程序音的封段、暂存及传输）。
+#[cfg(all(windows, feature = "ssh-device"))]
+mod playback_loopback; // playback_loopback（Windows 播放回环）。
+#[cfg(all(windows, feature = "ssh-device"))]
+mod window_observation; // window_observation（已选窗口的持续观察）。
+#[cfg(all(windows, feature = "ssh-device"))]
+mod desktop_capture; // desktop_capture（桌面复制与传统桌面采集回退）。
+#[cfg(all(test, windows, feature = "ssh-device"))]
+mod ffmpeg_capture; // ffmpeg_capture（迁移前的对照采集器，仅测试编译）。
 pub mod device_management_contract; // device_management_contract（设备管理契约）：独立会话、固定操作请求和字段说明。
 #[cfg(feature = "ssh-device")]
 pub mod device_pairing; // device_pairing（原生 OPAQUE 六位码配对）：不在网络传送明文配对码。
@@ -42,7 +58,10 @@ pub mod device_trust; // device_trust（原生设备信任唯一写入者，兼�
 pub mod device_worker; // device_worker（设备工作进程）：不加载解释器的有界控制入口。
 pub mod download;
 pub mod download_sources; // download_sources（统一国内镜像与原站候选策略）。
+#[cfg(test)]
+pub mod ffmpeg_runtime; // ffmpeg_runtime（屏幕采集环境）：系统路径复用、固定资源下载与准备状态。
 pub mod dsh; // dsh（宿主分发适配）：版本声明、运行依赖和组件安装。
+pub mod node_environment; // node_environment（DSH 专用脚本环境选择和私有候选）。
 #[cfg(feature = "ssh-device")]
 pub mod dsh_console; // dsh_console（受保护的本机网页入口与固定已配对宿主转发）。
 pub mod installation; // installation（本体安装）：正式程序包校验、重装与启动交接。
@@ -67,6 +86,12 @@ mod runtime_delta; // runtime_delta（依赖文件增量）：保持未变化文
 pub mod shortcuts; // shortcuts（桌面快捷方式）：仅维护本程序创建的入口。
 #[cfg(feature = "ssh-device")]
 pub mod ssh_device; // ssh_device（固定主机指纹的原生 SSH 业务通道）。
+#[cfg(feature = "ssh-device")]
+pub mod business_channel;
+#[cfg(feature = "ssh-device")]
+pub(crate) mod business_send;
+#[cfg(feature = "ssh-device")]
+mod business_files;
 pub mod system_feature; // system_feature（系统功能）：共享主机专用的 Windows 能力查询与受管任务。
 #[cfg(windows)]
 pub mod system_maintenance; // system_maintenance（仅本次运行复用的受限提权宿主）。
@@ -249,7 +274,7 @@ impl LaunchContext {
                 if metadata["source_kind"] == "npm_package" {
                     dsh::target(&program)
                         .ok()
-                        .and_then(|spec| dsh::discover(&spec, false).ok().map(|v| v.0))
+                        .and_then(|spec| crate::node_environment::resolve(&program, &install, &spec, false).ok().map(|v| v.0))
                 } else {
                     metadata["node"]
                         .as_str()
@@ -503,6 +528,7 @@ impl LaunchContext {
             ("MODELSCOPE_CACHE", "cache/modelscope"),
             ("TORCH_HOME", "cache/torch"),
             ("PIP_CACHE_DIR", "cache/pip"),
+            ("TIKTOKEN_CACHE_DIR", "cache/tiktoken"),
             ("CUDA_CACHE_PATH", "cache/cuda"),
             ("TORCH_EXTENSIONS_DIR", "cache/torch/extensions"),
             ("MPLCONFIGDIR", "cache/matplotlib"),

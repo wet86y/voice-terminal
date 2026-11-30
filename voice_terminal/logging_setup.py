@@ -31,11 +31,25 @@ _AUDIT_FILE_LIMIT = (16 * 1024 * 1024, 3)
 _context_audit_listener: QueueListener | None = None
 _context_audit_handler: logging.Handler | None = None
 _speaker_audit_listener: QueueListener | None = None  # 声纹控制诊断复用普通日志处理器，异步写入。
+_request_audit_listener: QueueListener | None = None  # 请求用量和计时独立于正文诊断开关。
+_request_audit_handler: logging.Handler | None = None
+_control_handlers: tuple[logging.Handler, ...] = ()  # 普通日志与声纹控制诊断共用原有写出线程。
 
 
 class _AuditQueueListener(QueueListener):
     """导出屏障：只等待屏障前的日志，不暂停音频线程或持续入队。"""
     def handle(self, record):
+        prepare = record.__dict__.pop("_audit_prepare", None)
+        if prepare is not None:
+            # 正文整理也在既有审计线程执行；直接写处理器，避免重新排到导出屏障后。
+            def write(message):
+                prepared = logging.makeLogRecord({**record.__dict__, "msg": message, "args": ()})
+                super(_AuditQueueListener, self).handle(prepared)
+            try:
+                prepare(write)
+            except Exception:
+                logging.getLogger(__name__).warning("logging.context_audit_prepare_failed")
+            return
         completed = getattr(record, "_audit_flush_event", None)
         if completed is None:
             return super().handle(record)
@@ -52,17 +66,28 @@ class _AuditQueueListener(QueueListener):
             completed.set()
 
 
+def enqueue_context_audit(prepare) -> bool:
+    """复用正文审计队列；实时调用方不等待整理、摘要或写盘。"""
+    listener = _context_audit_listener
+    if listener is None:
+        return False
+    record = logging.LogRecord("voice_terminal.llm_context_audit", logging.INFO, __file__, 0, "", (), None)
+    record._audit_prepare = prepare
+    listener.queue.put_nowait(record)
+    return True
+
+
 def flush_audit_logs(timeout: float = 2.0) -> None:
     """桌面导出线程调用：确保已入队的控制诊断及完整文字先落盘。"""
     deadline = time.monotonic() + timeout
-    for listener in (_speaker_audit_listener, _context_audit_listener):
+    for listener in (_context_audit_listener, _request_audit_listener, _speaker_audit_listener):
         if listener is None:
             continue
         marker = logging.LogRecord(__name__, logging.INFO, __file__, 0, "", (), None)
         marker._audit_flush_event = threading.Event()
         listener.queue.put_nowait(marker)
         if not marker._audit_flush_event.wait(max(0, deadline-time.monotonic())):
-            raise TimeoutError("声纹与内容审计日志刷新超时")
+            raise TimeoutError("声纹、内容与请求诊断日志刷新超时")
         error = getattr(marker, "_audit_flush_error", None)
         if error is not None:
             raise error
@@ -70,15 +95,26 @@ def flush_audit_logs(timeout: float = 2.0) -> None:
 
 def _stop_context_audit() -> None:
     global _context_audit_listener, _context_audit_handler, _speaker_audit_listener
-    if _speaker_audit_listener is not None:
-        _speaker_audit_listener.stop()
-        _speaker_audit_listener = None
+    global _request_audit_listener, _request_audit_handler, _control_handlers
+    # 正文任务可能追加普通诊断；先收拢生产者，最后排空共用控制日志队列。
     if _context_audit_listener is not None:
         _context_audit_listener.stop()
         _context_audit_listener = None
     if _context_audit_handler is not None:
         _context_audit_handler.close()
         _context_audit_handler = None
+    if _request_audit_listener is not None:
+        _request_audit_listener.stop()
+        _request_audit_listener = None
+    if _request_audit_handler is not None:
+        _request_audit_handler.close()
+        _request_audit_handler = None
+    if _speaker_audit_listener is not None:
+        _speaker_audit_listener.stop()
+        _speaker_audit_listener = None
+    for handler in _control_handlers:
+        handler.close()
+    _control_handlers = ()
 
 
 atexit.register(_stop_context_audit)
@@ -108,23 +144,24 @@ def configure_logging(log_path: Path) -> None:
     file_handler.setFormatter(formatter)
     console_handler = logging.StreamHandler(sys.stdout)
     console_handler.setFormatter(formatter)
+    control_queue: queue.SimpleQueue = queue.SimpleQueue()
     logging.basicConfig(
         # Keep third-party model/websocket internals at INFO while allowing
         # our own modules to emit full DEBUG diagnostics when requested.
         level=logging.INFO,
-        handlers=[file_handler, console_handler],
+        handlers=[QueueHandler(control_queue)],
         force=True,
     )
     logging.getLogger("voice_terminal").setLevel(level)
     logging.getLogger("apps").setLevel(level)
-    global _speaker_audit_listener
+    global _speaker_audit_listener, _control_handlers
     speaker_logger = logging.getLogger("voice_terminal.speaker.audit")
     speaker_logger.handlers.clear()
     speaker_logger.propagate = False
     speaker_logger.setLevel(logging.INFO)
-    speaker_queue: queue.SimpleQueue = queue.SimpleQueue()
-    speaker_logger.addHandler(QueueHandler(speaker_queue))
-    _speaker_audit_listener = _AuditQueueListener(speaker_queue, file_handler, console_handler, respect_handler_level=True)
+    speaker_logger.addHandler(QueueHandler(control_queue))
+    _control_handlers = (file_handler, console_handler)
+    _speaker_audit_listener = _AuditQueueListener(control_queue, *_control_handlers, respect_handler_level=True)
     _speaker_audit_listener.start()
     logging.getLogger(__name__).info("logging configured: path=%s level=%s", log_path, level_name)
 
@@ -163,10 +200,28 @@ def configure_logging(log_path: Path) -> None:
         audit_logger.disabled = True
         logging.getLogger(__name__).info("LLM context audit disabled by VOICE_LLM_CONTEXT_AUDIT")
 
-    # 日志目录总量预算：本进程打开的两个文件永不删除，其余按最旧优先逐步剔除。
+    # 请求计量只含标识、官方令牌数与时钟，不受正文诊断开关影响，磁盘写入仍走后台队列。
+    global _request_audit_listener, _request_audit_handler
+    request_logger = logging.getLogger("voice_terminal.request_audit")
+    request_logger.handlers.clear()
+    request_logger.propagate = False
+    request_logger.disabled = False
+    request_logger.setLevel(logging.INFO)
+    request_handler = BudgetedRotatingFileHandler(
+        log_path.with_name(f"{log_path.stem}-request-audit.jsonl"),
+        maxBytes=4 * 1024 * 1024, backupCount=3, encoding="utf-8")
+    request_handler.setFormatter(logging.Formatter("%(message)s"))
+    request_queue: queue.SimpleQueue = queue.SimpleQueue()
+    request_logger.addHandler(QueueHandler(request_queue))
+    _request_audit_handler = request_handler
+    _request_audit_listener = _AuditQueueListener(request_queue, request_handler, respect_handler_level=True)
+    _request_audit_listener.start()
+
+    # 日志目录总量预算：本进程打开的日志永不删除，其余按既有预算逐步剔除。
     protected = [file_handler.baseFilename]
     if _context_audit_handler is not None:
         protected.append(_context_audit_handler.baseFilename)
+    protected.append(request_handler.baseFilename)
     protect_log_files(*protected)
     enforce_log_budget(log_path.parent, protect=protected)
     start_log_budget_watchdog(log_path.parent, protect=protected)

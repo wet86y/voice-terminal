@@ -182,7 +182,7 @@ export class TaskService {
   private retryAt = new Map<string, number>() // retryAt（瞬时重试截止）：不改写已提交的任务快照。
   private settlements = new Map<string, Row>() // settlements（已获投递回执的待保存结算）：写盘前冻结正文和触发序号。
 
-  constructor() {
+  constructor(private readonly notifyCreated?: (taskId: string) => Promise<unknown>) {
     if (!STORE_PATH) throw new Error('DSH 任务存储路径缺失。')
     const stored = readJson(STORE_PATH)
     if (stored !== undefined) {
@@ -318,6 +318,10 @@ export class TaskService {
         reference, record: finalRecord, status: 'pending', created_at: stamp, updated_at: stamp,
         last_triggered_at: null, occurrence: 1, history: [], ...recurrence }
       this.commitState(new Map(this.rows).set(id, row))
+      // 提示是短时反馈，语音端离线时仍应返回已经保存的任务。
+      if (this.notifyCreated && row.creation_source === 'agent') {
+        void Promise.resolve().then(() => this.notifyCreated?.(id)).catch(() => undefined)
+      }
       return this.view(row)
     })
   }

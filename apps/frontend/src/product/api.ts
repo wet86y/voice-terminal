@@ -152,7 +152,7 @@ const REMOTE_PRODUCT_OPERATIONS: Record<string, RemoteManagementOperation> = {
   'GET /api/v1/product/compute-status': 'product.compute_status',
   'GET /api/v1/product/compute-status?refresh=true': 'product.compute_status.refresh',
   'GET /api/v1/dsh/status': 'product.dsh_status',
-  'POST /api/v1/application/dsh-approval': 'dsh.approval.decide', // dsh.approval.decide（提交服务端权限答复）。
+  'POST /api/v1/application/approval': 'approval.decide',
   'GET /api/v1/wake-tasks': 'product.wake_tasks',
   'POST /api/v1/application/wake-tasks': 'wake_task.create', // wake_task.create（服务端创建定时任务）。
   'GET /api/v1/product/settings/hotwords': 'settings.hotwords.read',
@@ -170,6 +170,8 @@ const REMOTE_PRODUCT_OPERATIONS: Record<string, RemoteManagementOperation> = {
   'PUT /api/v1/product/settings/compute': 'settings.compute.save',
   'PUT /api/v1/product/settings/audio-enhancements': 'settings.audio_enhancements.save',
   'PUT /api/v1/product/settings/screen-capture': 'settings.screen_capture.save',
+  'PUT /api/v1/product/settings/screen-observation': 'settings.screen_observation.save',
+  'POST /api/v1/product/screen-observation/control': 'screen_observation.control',
   'PUT /api/v1/product/settings/tts': 'settings.tts.save',
   'PUT /api/v1/settings/inference': 'settings.inference.save',
   'GET /api/v1/models/registry': 'models.registry.read',
@@ -233,7 +235,7 @@ async function remoteProductResponse(path: string, init: RequestInit): Promise<R
   let operation = REMOTE_PRODUCT_OPERATIONS[`${method} ${path}`]
     ?? REMOTE_PRODUCT_OPERATIONS[`${method} ${pathWithoutQuery}`]
   let pathArguments: Record<string, unknown> = {}
-  let bodyRequired = operation === 'dsh.approval.decide'
+  let bodyRequired = operation === 'approval.decide'
   if (!operation) {
     const wakeTask = /^\/api\/v1\/wake-tasks\/([^/]+)(\/cancel)?$/.exec(pathWithoutQuery)
     const model = /^\/api\/v1\/models\/([^/]+)(?:\/(hide|restore))?$/.exec(pathWithoutQuery)
@@ -366,7 +368,7 @@ async function remoteProductResponse(path: string, init: RequestInit): Promise<R
     })
   }
   let argumentsValue = pathArguments
-  if (operation === 'dsh.approval.decide') {
+  if (operation === 'approval.decide') {
     if (typeof init.body !== 'string') {
       throw new ProductApiError('远程 DSH 权限答复缺少结构化 JSON 参数。', 400)
     }
@@ -380,7 +382,8 @@ async function remoteProductResponse(path: string, init: RequestInit): Promise<R
     const keys = Object.keys(fields).sort()
     if (keys.join(',') !== 'approval_id,decision,run_seq'
       || typeof fields.approval_id !== 'string' || fields.approval_id.length < 1 || fields.approval_id.length > 160
-      || !['allowed-once', 'allowed-until-silence', 'rejected'].includes(String(fields.decision))
+      || fields.approval_id.trim() !== fields.approval_id || fields.approval_id.includes('\0')
+      || typeof fields.decision !== 'string' || !['allowed-once', 'allowed-until-silence', 'rejected'].includes(fields.decision)
       || !Number.isSafeInteger(fields.run_seq) || (fields.run_seq as number) < 0) {
       throw new ProductApiError('远程 DSH 权限答复字段或取值无效。', 400)
     }
@@ -510,11 +513,11 @@ export const productApi = {
     run_seq: number // run_seq（服务端运行序号，用于拒绝已过期请求）。
   }) => {
     if (await remoteModeSelected()) {
-      return request<{ result: string }>('/api/v1/application/dsh-approval', {
+      return request<{ result: string }>('/api/v1/application/approval', {
         method: 'POST', body: JSON.stringify(value),
       })
     }
-    const response = await fetch('/api/v1/application/dsh-approval', { method: 'POST', credentials: 'same-origin', headers: { Accept: 'application/json', 'Content-Type': 'application/json' }, body: JSON.stringify(value) })
+    const response = await fetch('/api/v1/application/approval', { method: 'POST', credentials: 'same-origin', headers: { Accept: 'application/json', 'Content-Type': 'application/json' }, body: JSON.stringify(value) })
     if (!response.ok) throw await readError(response)
     return await response.json() as { result: string }
   },
@@ -598,6 +601,9 @@ export const productApi = {
   saveWake: (value: unknown) => request<ProductMutationResult>('/api/v1/product/settings/wake', jsonBody(value)),
   saveSilence: (value: unknown) => request<ProductMutationResult>('/api/v1/product/settings/silence', jsonBody(value)),
   saveQuietHours: (value: unknown) => request<ProductMutationResult>('/api/v1/product/settings/quiet-hours', jsonBody(value)),
+  saveScreenObservation: (value: boolean | NonNullable<import('./types').ProductSettingsSnapshot['screen_observation']>) =>
+    request<ProductMutationResult>('/api/v1/product/settings/screen-observation', jsonBody(typeof value === 'boolean' ? { enabled: value } : value)),
+  controlScreenObservation: (operation: 'pause' | 'resume' | 'status') => request<{ screen_observation: ProductSnapshot['screen_observation'] }>('/api/v1/product/screen-observation/control', { method: 'POST', body: JSON.stringify({ operation }) }),
   saveShadow: (value: unknown) => request<ProductMutationResult>('/api/v1/product/settings/shadow', jsonBody(value)),
   saveApprovals: (value: unknown) => request<ProductMutationResult>('/api/v1/product/settings/approvals', jsonBody(value)), // saveApprovals（保存授权确认偏好）。
   savePersona: (value: unknown) => request<ProductMutationResult>('/api/v1/product/settings/persona', jsonBody(value)),

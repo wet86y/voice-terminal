@@ -1,6 +1,6 @@
 # 项目内 DSH 插件维护手册
 
-本手册维护项目内 DeepSeek Harness（DSH，代理执行宿主）集成。唯一安装包为 `@voice-terminal/dsh-plugin`（语音终端功能包），项目插件版本为 `0.2.2`，桥接协议版本为 `2.0`。上游宿主锁定预发布版 `dsh-v0.2.1-rc.5`，提交号 `b830ec950faba0a46dda564be3e2d854afed94f1`；三种版本分别管理，不以插件版本推断宿主或协议版本。
+本手册维护项目内 DeepSeek Harness（DSH，代理执行宿主）集成。唯一安装包为 `@voice-terminal/dsh-plugin`（语音终端功能包），项目插件源码版本为 `0.2.3`，桥接协议版本为 `2.0`。上游宿主锁定预发布版 `dsh-v0.2.1-rc.5`，提交号 `b830ec950faba0a46dda564be3e2d854afed94f1`；三种版本分别管理，不以插件版本推断宿主或协议版本。源码版本不代表已经覆盖当前正式安装。
 
 源码唯一入口是 [`integrations/dsh/voice-terminal/`](../../integrations/dsh/voice-terminal/README.md)。运行源码、产物和数据分别位于项目 `.local/build/dsh/source`（官方源码）、`.local/build/dsh/bundles/voice-terminal`（统一插件产物）及 `.local/data/dsh`（项目数据目录）。本流程不安装或维护用户级 DSH，不变更语音端的后端选择，也不发布桌面程序。
 
@@ -10,11 +10,12 @@
 
 | 组件 | 源码入口，相对于插件目录 | 负责内容 | 生命周期所有者 |
 | --- | --- | --- | --- |
-| `bridge`（桥接） | `src/bridge/plugin.ts` | 会话绑定、上下文合并与门禁、10 个根代理工具（含按需截屏与悬浮图文）、回执、观察、工作区及模型设置 | 桥接插件上下文及绑定的根代理 |
+| `bridge`（桥接） | `src/bridge/plugin.ts` | 会话绑定、上下文合并与门禁、11 个根代理工具（含按需截屏与悬浮图文）、回执、观察、工作区及模型设置 | 桥接插件上下文及绑定的根代理 |
 | `device-control`（设备控制） | `src/device-control/plugin.ts` | 向当前绑定根代理登记七项工具，支持本机及已配对设备的桌面观察、动作、受限终端、文件与回执查询 | 设备控制加载器与当前桥接绑定 |
 | `wake-tasks`（项目唤醒任务） | `src/wake-tasks/plugin.ts` | 8 个任务及语音事件工具、任务接口、持久化、旧项目任务迁移、定时投递 | 任务插件上下文及任务服务 |
+| `presearch`（独立预搜索） | `src/presearch/plugin.ts` | 私有监控分支、卡片绑定研究、固定低强度官方联网与文档适配、已有卡片工具及资料库 | 独立研究插件上下文及根会话公开生命周期 |
 | `client`（浏览器界面） | `src/client/index.ts` | 设置页、消息渲染、语言资源和界面插槽 | 浏览器插件上下文及服务期间注册 |
-| `preset`（代理预设） | `preset/shadow-agent/agent.cordis.yml` | 官方工具、压缩、子代理及工作流的完整组合 | 官方代理预设注册器 |
+| `preset`（代理预设） | `preset/shadow-agent/agent.cordis.yml` | 官方工具选择、压缩、子代理及工作流 | 官方代理预设注册器 |
 | `shared`（共享契约） | `src/shared/protocol.ts` | 协议、稳定标识、鉴权、网络传输、取消作用域、设置契约、生成提示词 | 使用它的组件 |
 
 ```mermaid
@@ -23,23 +24,26 @@ graph LR
   B --> D[device-control 设备控制]
   D --> S
   W[wake-tasks 项目唤醒任务] --> S
+  R[presearch 独立预搜索] --> S
   C[client 浏览器界面] --> S
   P[preset 代理预设] --> O[官方能力组合]
 ```
 
 桥接与任务组件没有互相导入。共有鉴权、回环地址约束和传输实现只维护一份；任务组件通过公开语音接口取得当前语音会话。浏览器只使用共享类型和设置契约，不导入宿主运行实现。组件依赖必须先声明，构建检查会拒绝未声明依赖、循环依赖和缺失入口。
 
-一次安装只登记一个功能包。`host.patch.yml`（宿主组合补丁）保持三个独立加载行：`./device-control`（设备控制子入口）先提供根代理工具服务，根包入口随后加载桥接，`./wake-tasks`（任务子入口）加载任务组件。构建再合入 `preset-shadow-agent`（预设加载行）。只有根包声明 `dsh.client`（浏览器模块元数据），避免任务子入口重复注册设置页。
+一次安装只登记一个功能包。`host.patch.yml`（宿主组合补丁）保持四个独立加载行：`./device-control`（设备控制子入口）先提供根代理工具服务，根包入口随后加载桥接，`./wake-tasks`（任务子入口）加载任务组件，`./presearch`（研究子入口）默认关闭且可独立重载。构建再合入 `preset-shadow-agent`（预设加载行）。只有根包声明 `dsh.client`（浏览器模块元数据），避免子入口重复注册设置页。
+
+项目的 `shadow-agent` 预设默认禁用 Bash，适用于 Linux 和 WSL2。Windows 上默认启用 PowerShell。维护 Linux 或 WSL2 的自定义角色时，可在角色配置中显式启用 `tool-bash`。启用后的执行审批按同一异步挂起契约处理。[预设配置](../../integrations/dsh/voice-terminal/preset/shadow-agent/agent.cordis.yml) · [DSH 审批适配](../architecture/approvals.md#dsh-适配)
 
 ## 必须保持的兼容契约
 
 | 契约 | 保留值及维护要求 |
 | --- | --- |
-| 加载行 | `voice-terminal-device-control`（设备控制行）、`voice-terminal-shadow-bridge`（桥接行）、`voice-terminal-wake-tasks`（任务行）、`preset-shadow-agent`（预设行）；包名变化不能改变行标识 |
+| 加载行 | `voice-terminal-device-control`（设备控制行）、`voice-terminal-shadow-bridge`（桥接行）、`voice-terminal-wake-tasks`（任务行）、`voice-terminal-presearch`（研究行）、`preset-shadow-agent`（预设行）；包名变化不能改变行标识 |
 | 设置命名空间 | `voice-terminal-shadow-bridge`（桥接设置）；保留已有工作区、模型、推理强度和恢复提示 |
 | 消息来源 | `plugin:voice-terminal-shadow-bridge`（桥接消息来源）；语音端和客户端依赖此值 |
-| 预设标识 | `shadow-agent`（影子代理预设）；保持原有官方默认工具、压缩、子代理及工作流能力 |
-| 包导出 | `./device-control`（设备控制加载入口）；构建收据必须记录并核验该运行路径 |
+| 预设标识 | `shadow-agent`（影子代理预设）。工具选择、压缩、子代理及工作流以项目预设声明为准 |
+| 包导出 | `./device-control`（设备控制）、`./wake-tasks`（任务）、`./presearch`（研究加载入口）；构建收据必须记录并核验运行路径 |
 | 网络接口 | `/api/voice-terminal-shadow/v1`（桥接接口）、`/api/voice-terminal-wake/v1`（任务接口）、`/api/internal/dsh-bridge/`（语音回调前缀，含 `screen.capture`（DSH 按需截屏）） |
 | 任务存储 | `storages/voice-terminal-wake-tasks.json`（项目任务文件）；`schema_version: 1`（存储格式版本）、`tasks`（任务记录）、`deleted_task_ids`（删除确认标识） |
 | 会话映射 | `.local/build/dsh/session-mappings.json`（语音与 DSH 会话映射）；`schema_version: 2`（映射格式版本） |
@@ -47,9 +51,11 @@ graph LR
 | 激活与上下文 | `activation_id`（激活标识）、`context_revision`（上下文版本）；过期调用必须保持拒绝，不能用新激活替代旧请求水位 |
 | 实时运行轨迹 | `shadow.activity`（内部活动回调）的 `action_seq`（动作序号）在激活内递增，思考、工具和运行状态串行发送；`activity`（实时活动正文）只使用绑定根代理的公开实时流及工具事件，字段与拒收规则见 [桥接活动协议](../architecture/bridge-2.0-protocol.md) |
 
-桥接组件提供 10 个根代理工具，包括 `capture_screen`（捕获前台屏幕双图）、`get_latest_context`（读取权威上下文）、`publish_progress`（发布进度）、`publish_voice_information`（发布可替换信息）、`show_floating_display`（展示悬浮图文）、`clear_floating_display`（清除悬浮图文）、`request_early_silence`（请求提前静默）、`request_user_input`（请求用户澄清）、`return_shadow_result`（提交终态结果）和 `finish_shadow_no_action`（终态无需动作）。设备控制组件提供 `device_list`（设备列表）、`device_windows`（窗口清单）、`device_observe`（界面观察）、`device_control`（窗口动作）、`device_task_query`（原任务查询）、`device_terminal`（受限终端）和 `device_file`（设备文件）。这些工具只允许当前绑定的根代理调用。`capture_screen`（按需截屏工具）使用当前绑定的 `voice_session_id`（语音会话标识）、`dsh_session_id`（DSH 会话标识）、`epoch`（会话世代）和 `activation_id`（激活标识），由服务端校验激活并复用屏幕捕获服务；插件校验图片长度、媒体类型和 `sha256`（内容摘要）后写入 DSH 附件库。截图只进入当前 DSH 工具结果，受“屏幕图像”设置控制，不新增 Voice 用户发言。捕获事实字段的中文说明见[屏幕双图输入](screen-input.md)。悬浮图文共用正式展示槽与时长、排版规则，回调身份、幂等结果和模式边界见[后台悬浮图文协议](../architecture/bridge-2.0-protocol.md#后台悬浮图文)。
+桥接组件向当前绑定的根代理登记 11 个工具，包括 `capture_screen`（捕获前台屏幕双图）、`get_latest_context`（读取权威上下文）、`publish_progress`（发布进度）、`publish_voice_information`（发布可替换信息）、`show_floating_display`（展示悬浮图文）、`clear_floating_display`（清除悬浮图文）、`request_early_silence`（请求提前静默）、`request_user_input`（请求用户澄清）、`return_shadow_result`（提交终态结果）、`finish_shadow_no_action`（终态无需动作）和 `approval_job_result`（读取审批作业）。所属普通子代理可以用 `approval_job_result` 查看自己提交的审批作业。设备控制组件向根代理提供 `device_list`（设备列表）、`device_windows`（窗口清单）、`device_observe`（界面观察）、`device_control`（窗口动作）、`device_task_query`（原任务查询）、`device_terminal`（受限终端）和 `device_file`（设备文件）。
 
-窗口动作审批通过后只做一次实况复核，服务端在派发时固定原连接和执行器代次。元素动作由辅助进程重新定位指定元素，纯窗口动作核对窗口身份，坐标及按键动作继续比较同一观察范围内的窗口内容。执行结果以原任务回执为准，结果未知时返回原任务编号。只读查询校验当前激活及原任务设备归属，设备离线或未登记桌面能力时仍可读取台账。
+`capture_screen`（按需截屏工具）使用当前绑定的 `voice_session_id`（语音会话标识）、`dsh_session_id`（DSH 会话标识）、`epoch`（会话世代）和 `activation_id`（激活标识），由服务端校验激活并复用屏幕捕获服务。插件校验图片长度、媒体类型和 `sha256`（内容摘要）后写入 DSH 附件库。截图只进入当前 DSH 工具结果，受“屏幕图像”设置控制。捕获事实字段的中文说明见[屏幕双图输入](screen-input.md)。悬浮图文共用正式展示槽与时长、排版规则，回调身份、幂等结果和模式边界见[后台悬浮图文协议](../architecture/bridge-2.0-protocol.md#后台悬浮图文)。
+
+所有需要授权的新增工具必须使用[执行审批与异步挂起](../architecture/approvals.md#接入合同)。窗口动作审批通过后只做一次实况复核，服务端在派发时固定原连接和执行器代次。元素动作由辅助进程重新定位指定元素，纯窗口动作核对窗口身份，坐标及按键动作继续比较同一观察范围内的窗口内容。执行结果以原任务回执为准，结果未知时返回原任务编号。只读查询校验当前激活及原任务设备归属，设备离线或未登记桌面能力时仍可读取台账。
 
 8 个任务工具为 `schedule_wake`（简易创建）、`cancel_wake`（取消）、`read_wake_reference`（按需读取冻结参考）、`publish_voice_event`（发布语音事件）、`wake_task_create`（创建）、`wake_task_list`（查询）、`wake_task_update`（更新）、`wake_task_delete`（删除）。保留完整任务标识、历史、删除确认、写入失败恢复及重启恢复。
 
@@ -91,16 +97,18 @@ graph LR
 
 浏览器组件使用 `inject.hooks`（可观测状态钩子注入），设置页从官方设置表单服务获得状态与变更入口，工作区使用官方状态钩子。页面、语言和渲染贡献随上下文释放；设置页通过 `whileServed()`（服务可用期间注册）跟随命名空间的存在。不自行使用 `useSyncExternalStore`（手动外部状态订阅）或额外状态镜像模拟官方钩子。
 
-模型及 `reasoningEffort`（推理强度）共用宿主 `agent-default-model`（全局模型设置）表单，选项和默认值来自公开 `session.modelCatalog()`（模型目录接口），不向插件设置增加第二份模型覆盖或等级枚举。目录通过公开设置、适配器、凭据及连接重置事件更新；提交携带表单读取时的版本，过期目录或并发修改拒绝保存。新建语音会话使用宿主当前全局选择，恢复会话保留已有选择。
+普通根代理的模型及 `reasoningEffort`（推理强度）共用宿主 `agent-default-model`（全局模型设置）表单，选项和默认值来自公开 `session.modelCatalog()`（模型目录接口），不向插件设置增加第二份模型覆盖或等级枚举。目录通过公开设置、适配器、凭据及连接重置事件更新；提交携带表单读取时的版本，过期目录或并发修改拒绝保存。新建语音会话使用宿主当前全局选择，恢复会话保留已有选择。
+
+独立研究模块的监控代理沿用根代理模型选择，私有搜索工作请求固定使用官方研究模型及低强度思考，只路由插件获准的卡片会话，不反向修改普通代理配置。绑定、原地升级、合并事务与权限边界见[独立预搜索架构](../architecture/presearch-cards.md)。研究模块通过 `voiceSessionContexts`（公开语音会话生命周期服务）接入，不能导入桥接内部调度实现。
 
 ## 新功能与修改流程
 
 1. 先确定所属组件以及用户可见行为。属于一个组件的功能留在该组件；确实跨组件共用的协议或无状态能力才进入共享目录。新增组件必须更新组件声明、依赖、运行入口和宿主组合补丁。
 2. 明确输入、输出、拒绝条件、取消方式、幂等规则和数据所有者。每个新增英文专业名词及公开字段配中文说明；错误回执必须使调用者能区分拒绝、重试和已完成。
 3. 检查包清单：实际运行导入必须属于普通或同宿主依赖，浏览器服务必须加入浏览器依赖声明，类型引用加入对应类型配置。不得为了消除类型错误放宽全局检查。
-4. 工具、异步功能和界面变更需覆盖根代理身份、旧激活拒绝、边界参数、终态结算、取消清理及设置服务重复出现等边界；回归范围见[测试、启动与现场验收入口](../testing/operations-and-quality.md#dsh-插件专项回归)。
+4. 按修改涉及的边界选择回归：工具或桥接改动核对根代理身份、旧激活拒绝及参数；异步流程核对终态和取消清理；设置服务变化核对重复出现。纯界面文案或样式变更只验证相应显示与交互，不自动扩大到全部桥接和任务测试。范围见[测试、启动与现场验收入口](../testing/operations-and-quality.md#dsh-插件专项回归)。
 5. 数据格式变更先设计版本判断、幂等迁移、失败回滚和旧记录保留。不能删除旧字段后再试图推断迁移。项目任务、原生会话任务和语音映射不得混用。
-6. 更新本手册与相应协议、操作文档，按[专项回归入口](../testing/operations-and-quality.md#dsh-插件专项回归)完成验证后再安装。调整上游版本时同时检查版本锁、许可证、公开接口、包依赖和真实组合测试，不追踪浮动版本。
+6. 行为、接口或维护方式变化时更新对应主责文档；本手册只在其说明受到影响时同步，避免每次修改重复维护多份说明。按[专项回归入口](../testing/operations-and-quality.md#dsh-插件专项回归)完成验证；需要安装验收时再部署。调整上游版本时同时检查版本锁、许可证、公开接口、包依赖和真实组合测试，不追踪浮动版本。
 
 ## 构建与项目安装
 
@@ -155,8 +163,8 @@ node scripts/dsh-diagnose/upgrade-smoke.mjs
 要让后台推理（reasoning，推理）及思考流（thinking stream，思考输出）使用简体中文，应将规则写入该预设的
 `persona.prefix`（人设系统提示前缀），要求直接用中文生成，不要先用英文展开再翻译，并保留代码、命令、路径、
 配置项、标识符和错误原文。`shadow_prompt_sha256`（后台桥接指令摘要）覆盖受管桥接指令；预设修改由预设源码
-新鲜度及运行产物摘要核验。修改受管规则或预设后都必须重建插件、运行 DSH（后台执行宿主）验证并安装，
-再按项目维护流程重启 Voice Server（语音服务）和 DSH（后台执行宿主）。通过这些步骤后新会话使用新配置；
+新鲜度及运行产物摘要核验。受管规则或预设变化时，按影响验证生成内容；需要将修改应用到本机时，重建插件、核验 DSH（后台执行宿主）组合并安装，
+再按项目维护流程重启 Voice Server（语音服务）和 DSH（后台执行宿主）。仅审阅源码或文档不要求安装和重启。完成部署后新会话使用新配置；
 已经开始的语音会话继续使用它原有的冻结提示词。
 
 `build-state.json`（构建记录）格式更新为 `schema_version: 6`（格式版本），记录 `plugin_bundle_version`（统一插件版本）、`plugin_runtime_artifacts_sha256`（运行产物摘要）、`plugin_build_inputs_sha256`（构建输入摘要）、`shadow_prompt_sha256`（提示词摘要）及宿主身份。源码新鲜度检查覆盖全部组件源码、预设、清单、声明、构建和检查脚本、宿主补丁及两套类型配置；运行摘要覆盖包清单、生成补丁、组件声明和完整编译目录，包括源码映射。文档与测试不参与运行新鲜度判断。
@@ -165,10 +173,10 @@ node scripts/dsh-diagnose/upgrade-smoke.mjs
 
 ## 维护完成标准
 
-- 一个安装包、三个稳定加载行、一个浏览器模块；没有旧包重复登记或遗漏运行入口。
+- 一个安装包；加载行、运行入口和浏览器模块与 `components.json`（组件声明）及生成的宿主补丁一致，没有旧包重复登记或遗漏。
 - 旧工具名、拒绝规则、回执语义、任务恢复、设置保存和完整预设能力的回归范围见[DSH 插件专项回归](../testing/operations-and-quality.md#dsh-插件专项回归)。
-- 类型与依赖检查通过；共享逻辑无重复；组件卸载后不遗留网络回调、计时器、路由或代理。
-- 安装、重复安装及失败恢复可验证；用户插件、原生自动化、任务、会话映射和设置得到保留。
+- 受影响代码的类型与依赖检查通过；构建已执行同一检查时复用其结果。新增或调整异步资源时验证卸载清理。
+- 安装、迁移或组件组合变化时，验证安装、重复安装及失败恢复，并核对用户插件、原生自动化、任务、会话映射和设置得到保留。
 - 新功能的中文字段说明、行为回归及维护说明齐全；真实模型和设备验收与隔离测试的边界明确。
 
 排障先检查构建状态、完整摘要和展开配置，再检查公开接口回执与加载器状态。日志只记录必要标识和错误；不得输出访问令牌、模型密钥、鉴权头或带令牌的控制台地址。当前维护以本手册和统一源码目录为准。

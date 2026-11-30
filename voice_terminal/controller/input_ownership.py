@@ -5,7 +5,7 @@ import asyncio
 import logging
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from uuid import uuid4
 
 from .turn_workspace import AudioFrame, TurnWorkspace
@@ -77,6 +77,9 @@ class InputOwnershipMixin:
 
     async def _reset_owner_boundary(self) -> None:
         self._drain_asr_queue()
+        self._observation_boundary = None
+        self._observation_idle = False
+        self._observation_speech_until = 0.
         self._asr_queue_overflow = False
         self._asr_queue_overflow_at = None
         self._recent.clear()
@@ -313,8 +316,9 @@ class InputOwnershipMixin:
                     if start != context.next_sample:
                         await self._fail_wake_preparation(context, "检测结果后的音频保留窗口存在缺口。")
                         return
-                    context.frames.append(AudioFrame(frame.pcm[(start - frame.start_sample) * 2:],
-                                                     start, frame.captured_at, frame.clock_uncertainty_seconds))
+                    context.frames.append(replace(
+                        frame, pcm=frame.pcm[(start - frame.start_sample) * 2:], start_sample=start,
+                    ))
                     context.next_sample = frame.end_sample
             logger.info("controller.wake_detected source_id=%s label=%s start_sample=%s end_sample=%s",
                         source_id, detection.label, detection.start_sample, detection.end_sample)
@@ -395,6 +399,9 @@ class InputOwnershipMixin:
         if published is not None: published.clear()
         pending = getattr(self, "_speaker_pending_audio", None)
         if pending is not None: pending.clear()
+        observation = getattr(getattr(self, "history", None), "screen_observation", None)
+        if observation is not None:
+            observation.invalidate()
         self.state.input_owner = "none"
         self._activation_generation += 1
         transition_generation = self._activation_generation
@@ -657,7 +664,7 @@ class InputOwnershipMixin:
         self._asr_queue_overflow = False
         self._asr_queue_overflow_at = None
         if ws is not None:
-            await self._cancel_turn(reason="capture_gap", record=True)
+            await self._cancel_turn(reason=reason, record=True)
         self._recent.clear()
         self._last_frame = frame
         self._vad_origin = frame.start_sample
@@ -670,13 +677,25 @@ class InputOwnershipMixin:
         if self.vad is not None:
             await asyncio.to_thread(self.vad.reset)
         self._reset_vad_pending = False
+        # 重置会丢掉旧 VAD 区间的 speech_ended 边沿，但有效输出仍保留。
+        # 为遗留的起播锁恢复有界放行；新讲话仍经正式起始边沿撤销计时。
+        # 连续缺口没有新输入时沿用已有期限，不能每帧把放行时间向后推。
+        activity = getattr(getattr(self, "episode", None), "speech_activity", None)
+        if callable(activity):
+            await activity(None)
+        fallback = getattr(self, "_tts_hold_fallback_task", None)
+        if self.state.listening and (fallback is None or fallback.done()):
+            self._start_tts_hold_fallback()
         self.state.current.update(capture_diagnostics=detail)
-        error_code = "AUDIO_CAPTURE_GAP" if error is None else "AUDIO_INPUT_FRAME_FAILED"
-        error_message = (
-            "音频采集出现缺口，已放弃当前未完成输入并继续监听。"
-            if error is None
-            else "音频帧处理异常，已放弃当前未完成输入并继续监听。"
-        )
+        if reason == "capture_gap":
+            error_code = "AUDIO_CAPTURE_GAP"
+            error_message = "音频采集出现缺口，已放弃当前未完成输入并继续监听。"
+        elif reason == "asr_queue_overflow":
+            error_code = "AUDIO_ASR_BACKPRESSURE"
+            error_message = "语音识别发送积压，已放弃当前未完成输入并继续监听。"
+        else:
+            error_code = "AUDIO_INPUT_FRAME_FAILED"
+            error_message = "音频帧处理异常，已放弃当前未完成输入并继续监听。"
         await self._error(
             error_code,
             error_message,

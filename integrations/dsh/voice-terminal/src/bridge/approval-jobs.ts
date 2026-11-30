@@ -1,0 +1,207 @@
+import { randomUUID } from 'node:crypto'
+import { defineTool, type ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { approvalFingerprint, type ApprovalJob, type SubmitApprovalJob } from '../shared/approval-job.js'
+import type { JobOutcome } from '@deepseek-ai/dsh-jobs'
+import type { Context } from '../shared/services.js'
+import { redactSensitive, type Json } from '../shared/protocol.js'
+import { sendApprovalActivity } from './events.js'
+import type { Binding } from './contracts.js'
+
+declare module '@deepseek-ai/dsh-jobs' {
+  interface JobKindMap { 'voice-approval': 'voice-approval' }
+}
+
+export type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled'
+const MAX_PENDING = 8
+const MAX_JOBS = 40
+const WAIT_MS = 120_000
+
+function askBridgeApproval(binding: Binding, activationId: string, toolName: string, reason: string,
+  signal: AbortSignal, approvalId: string, voiceEligible = true): Promise<ApprovalOutcome> {
+  if (binding.state !== 'active' || binding.activationId !== activationId
+      || signal.aborted || (binding.pendingApprovals?.size ?? 0) >= MAX_PENDING) {
+    return Promise.resolve('cancelled')
+  }
+  const pending = binding.pendingApprovals ??= new Map()
+  const text = redactSensitive(reason).slice(0, 12000)
+  const activity = { stream: 'approval' as const, item_id: 'approval-' + approvalId, approval_id: approvalId, tool_name: toolName }
+  return new Promise(resolve => {
+    const abort = () => settle('cancelled')
+    const timer = setTimeout(abort, WAIT_MS)
+    timer.unref()
+    const settle = (outcome: ApprovalOutcome) => {
+      if (!pending.delete(approvalId)) return false
+      clearTimeout(timer)
+      signal.removeEventListener('abort', abort)
+      const receipts = binding.approvalReceipts ??= new Map()
+      receipts.set(approvalId, { activationId, outcome })
+      if (receipts.size > 128) receipts.delete(receipts.keys().next().value!)
+      const detail = outcome === 'allowed-once' ? '已同意本次操作' : outcome === 'rejected' ? '已拒绝本次操作' : '权限请求已取消或到期'
+      void sendApprovalActivity(binding, activationId, {
+        ...activity, phase: outcome === 'allowed-once' ? 'completed' : 'failed',
+        text: (text + '\n\n' + detail).slice(-12000),
+      }).catch(() => undefined)
+      resolve(outcome)
+      return true
+    }
+    pending.set(approvalId, { activationId, settle })
+    signal.addEventListener('abort', abort, { once: true })
+    void sendApprovalActivity(binding, activationId, { ...activity, phase: 'started', text,
+      ...(binding.voiceApprovalBatches ? { voice_eligible: voiceEligible && text === reason } : {}) }, signal)
+      .then(receipt => { if (!['accepted', 'duplicate'].includes(String(receipt.result))) settle('cancelled') }, () => settle('cancelled'))
+  })
+}
+
+interface ApprovalJobRecord {
+  jobId: string
+  approvalId: string
+  requestId: string
+  owner: ToolRunContext['agent']
+  status: 'waiting_approval' | 'running' | 'completed' | 'rejected' | 'cancelled' | 'failed'
+  controller: AbortController
+  result?: Record<string, Json>
+  error?: string
+  render?: ApprovalJob['render']
+}
+
+/** 待批作业沿用宿主的拥有者、取消、结果唤醒和作业审计。 */
+export class ApprovalJobs {
+  private readonly operations = new Map<string, ApprovalJobRecord>()
+  private readonly jobs = new Map<string, ApprovalJobRecord>()
+  private readonly executionLanes = new Map<string, Promise<unknown>>()
+
+  constructor(private readonly ctx: Context, private readonly binding: Binding) {}
+
+  get active(): boolean {
+    return [...this.jobs.values()].some(row => row.status === 'waiting_approval' || row.status === 'running')
+  }
+
+  cancel(): void {
+    for (const row of this.jobs.values()) row.controller.abort()
+    this.jobs.clear()
+    this.operations.clear()
+  }
+
+  submit: SubmitApprovalJob = (exec, spec) => {
+    const { agent, signal } = exec
+    const { activationId, epoch } = this.binding
+    if (!agent || !activationId || this.binding.state !== 'active' || signal.aborted) {
+      throw new Error('审批作业所属执行已经结束。')
+    }
+    const allowedToAsk = () => {
+      const policy = this.ctx.get('approval')
+      return policy !== undefined && (policy.overrideOf(agent.session) ?? policy.config.policy ?? 'ask') === 'ask'
+    }
+    if (!allowedToAsk()) throw new Error('当前 DSH 策略未允许发起审批。')
+    const operation = approvalFingerprint([agent.id, spec.toolName, spec.operation])
+    const previous = this.operations.get(operation)
+    if (previous) return this.project(previous)
+    if (this.jobs.size >= MAX_JOBS || (this.binding.pendingApprovals?.size ?? 0) >= MAX_PENDING
+        || [...this.jobs.values()].filter(row => row.status === 'waiting_approval').length >= MAX_PENDING) {
+      throw new Error('当前任务的审批作业达到上限，请先处理已有申请。')
+    }
+    const registry = this.ctx.get('jobs')
+    if (!registry) throw new Error('当前 DSH 会话没有可用的作业服务。')
+    const controller = new AbortController()
+    const row: ApprovalJobRecord = {
+      jobId: '', approvalId: randomUUID(), requestId: spec.requestId ?? randomUUID(),
+      owner: agent, status: 'waiting_approval', controller, render: spec.render,
+    }
+    row.jobId = registry.start({
+      kind: 'voice-approval', owner: agent.id, label: spec.toolName + ' 审批作业',
+      toolCall: { callId: exec.callId, rootCallId: exec.rootCallId },
+      run: job => {
+        job.updateProgress('等待用户审批')
+        const done = Promise.resolve().then(async (): Promise<JobOutcome> => {
+          if (this.jobs.get(job.id) !== row || signal.aborted || !allowedToAsk()) {
+            row.status = 'cancelled'
+            return { status: 'killed', detail: '审批作业已取消' }
+          }
+          const outcome = await askBridgeApproval(this.binding, activationId, spec.toolName, spec.reason,
+            controller.signal, row.approvalId, spec.voiceEligible)
+          if (outcome === 'rejected') {
+            row.status = 'rejected'
+            return { status: 'failed', detail: '用户已拒绝审批' }
+          }
+          const valid = () => !controller.signal.aborted && allowedToAsk()
+            && this.binding.activationId === activationId && this.binding.epoch === epoch
+            && this.binding.state === 'active'
+          if (outcome !== 'allowed-once' || !valid()) {
+            row.status = 'cancelled'
+            return { status: 'killed', detail: '审批作业已取消、到期或失效' }
+          }
+          const execute = async () => {
+            if (!valid()) return
+            job.updateProgress('已审批，正在执行')
+            return spec.execute(controller.signal, row.requestId)
+          }
+          row.status = 'running'
+          const value = await this.executeInOrder(spec.serialKey, execute)
+          if (!value) {
+            row.status = 'cancelled'
+            return { status: 'killed', detail: '派发前已取消或失效' }
+          }
+          row.result = value
+          row.status = 'completed'
+          return { status: 'completed', result: JSON.stringify(this.project(row)) }
+        }).catch((error: unknown): JobOutcome => {
+          row.status = 'failed'
+          row.error = redactSensitive(error instanceof Error ? error.message : String(error)).slice(0, 3000)
+          return { status: 'failed', detail: row.error }
+        })
+        return { done, cancel: () => controller.abort() }
+      },
+    })
+    this.operations.set(operation, row)
+    this.jobs.set(row.jobId, row)
+    return this.project(row)
+  }
+
+  private async executeInOrder<T>(key: string | undefined, execute: () => Promise<T>): Promise<T> {
+    if (!key) return execute()
+    const previous = this.executionLanes.get(key) ?? Promise.resolve()
+    const current = previous.catch(() => undefined).then(execute)
+    this.executionLanes.set(key, current)
+    try { return await current }
+    finally { if (this.executionLanes.get(key) === current) this.executionLanes.delete(key) }
+  }
+
+  installResultTool(agentCtx: Context): void {
+    agentCtx.tools.guard(exec => {
+      const args = exec.arguments as { job_id?: string; wait?: boolean } | null
+      if (exec.name !== 'job_output' || args?.wait !== true || typeof args.job_id !== 'string') return
+      const row = this.jobs.get(args.job_id)
+      if (row && row.owner === exec.agent && (row.status === 'waiting_approval' || row.status === 'running')) {
+        return '审批作业结算后会通知当前代理。等待期间可继续独立任务，或用 approval_job_result 查看状态。'
+      }
+    })
+    agentCtx.tools.register(defineTool({
+      name: 'approval_job_result',
+      description: '通过作业编号读取审批作业状态或已执行工具的原始结果（含附件）。待批或运行中可以继续独立工作；作业完成时会收到通知。',
+      parameters: { job_id: { type: 'string', required: true, description: '审批作业返回的 job_id。' } },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: (_args: unknown, value: Record<string, Json>) => {
+          const row = typeof value.job_id === 'string' ? this.jobs.get(value.job_id) : undefined
+          return row?.result && row.render ? row.render(row.result)
+            : [{ type: 'text' as const, text: JSON.stringify(value) }]
+        },
+      },
+      execute: async (args, exec) => this.resultFor(args.job_id, exec),
+    }))
+  }
+
+  private resultFor(jobId: string, exec: ToolRunContext): Record<string, Json> {
+    const row = this.jobs.get(jobId)
+    if (!row || !exec.agent || row.owner !== exec.agent) throw new Error('未找到当前代理的审批作业。')
+    return this.project(row)
+  }
+
+  private project(row: ApprovalJobRecord): Record<string, Json> {
+    return {
+      job_id: row.jobId, approval_id: row.approvalId, request_id: row.requestId, status: row.status,
+      ...(row.result ? { outcome: row.result } : {}),
+      ...(row.error ? { error: row.error } : {}),
+    }
+  }
+}

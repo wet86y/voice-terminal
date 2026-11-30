@@ -51,6 +51,8 @@ LABELS = {
     "record_type": "记录类型", "version": "记录格式版本", "kind": "事件类型", "at": "时间戳秒",
     "speaker_summary": "本轮声纹摘要", "interpretation": "声纹参考说明", "raw_text": "原始全文",
     "speech_id": "播报事务编号", "request_id": "请求编号", "status": "处理状态",
+    "request_attempt_id": "本次派发编号", "provider_attempt_id": "供应方实际调用编号",
+    "response_scope": "响应归属", "user_response": "是否属于用户回复",
     "latency": "延迟测量", "delivery": "实际播放结果", "count": "条目数量",
     "source_revision": "来源修订号", "input_finished_at": "输入完成单调时钟",
     "continuity_window_ms": "连续主人进入时限毫秒", "continuity_max_ms": "连续主人最长时限毫秒",

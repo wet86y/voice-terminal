@@ -10,6 +10,8 @@ from .media_protocol import AudioProcessingStatus, MediaFrame, MediaProtocolErro
 from .opus_codec import OpusDecoder
 from .registry import DeviceRegistry, InteractionLease
 
+_ZERO_PCM_FRAME = bytes(640)  # 只恢复源端已确证的全零采样，不按幅度或 VAD 阈值过滤。
+
 
 class PcmInputStream:
     """PcmInputStream（原始音频输入流）：标记采样缺口，由识别链路重新建立连续性。"""
@@ -37,10 +39,11 @@ class PcmInputStream:
         self._opus_decoder = OpusDecoder(16_000) if audio_codec == "opus" else None
         self._opus_pre_skip_remaining = encoder_pre_skip_samples
         self._opus_buffer = bytearray()
-        self._opus_processing_chunks: deque[tuple[AudioProcessingStatus, int]] = deque()
+        self._opus_processing_chunks: deque[tuple[AudioProcessingStatus, int, bool]] = deque()
         self._opus_stream_start_sample: int | None = None
         self._opus_stream_start_host_time: float | None = None
         self._opus_output_samples = 0
+        self._opus_discontinuity_pending = False
         self._opus_uncertainty: float | None = None
         self._last_reverse_generation: int | None = None  # _last_reverse_generation（拒绝旧设备播放参考状态回退）。
         self._next_sequence = 0
@@ -63,8 +66,11 @@ class PcmInputStream:
         """matches_current_lease（迟到帧所属身份）：只供结束输入的丢弃判断，不替代正常帧校验。"""
         return (self._registry.accepts(self.lease) and frame.device_id == self.lease.device_id
                 and frame.core_session_id == self.core_session_id
+                and type(frame.connection_generation) is int
                 and frame.connection_generation == self.lease.connection_generation
+                and type(frame.executor_generation) is int
                 and frame.executor_generation == self.lease.executor_generation
+                and type(frame.interaction_generation) is int
                 and frame.interaction_generation == self.lease.interaction_generation)
 
     def accept(self, frame: MediaFrame) -> AudioFrame | None:
@@ -74,11 +80,12 @@ class PcmInputStream:
         try:
             if not self._registry.accepts(self.lease):
                 raise MediaProtocolError("交互设备租约已失效。")
-            if (any(type(value) is not int for value in (frame.sequence, frame.connection_generation,
-                                                          frame.executor_generation, frame.interaction_generation))
-                    or frame.device_id != self.lease.device_id or frame.core_session_id != self.core_session_id
+            if (frame.device_id != self.lease.device_id or frame.core_session_id != self.core_session_id
+                    or type(frame.connection_generation) is not int
                     or frame.connection_generation != self.lease.connection_generation
+                    or type(frame.executor_generation) is not int
                     or frame.executor_generation != self.lease.executor_generation
+                    or type(frame.interaction_generation) is not int
                     or frame.interaction_generation != self.lease.interaction_generation):
                 raise MediaProtocolError("音频帧设备、核心或交互代次不匹配。")
             if frame.stream_id != self.stream_id:
@@ -87,9 +94,7 @@ class PcmInputStream:
                 return None
             if frame.audio_codec != self.audio_codec:
                 raise MediaProtocolError("音频帧编解码模式与签名媒体握手不一致。")
-            if not isinstance(frame.audio_processing, AudioProcessingStatus):
-                raise MediaProtocolError("音频帧缺少设备前处理状态。")
-            processing = AudioProcessingStatus.from_wire(frame.audio_processing.to_wire())
+            processing = frame.audio_processing
             if (self._last_reverse_generation is not None
                     and processing.reverse_generation < self._last_reverse_generation):
                 return None
@@ -149,11 +154,12 @@ class PcmInputStream:
             if gap and frame.sequence:
                 self._opus_decoder.close()
                 self._opus_decoder = OpusDecoder(16_000)
-                self._opus_pre_skip_remaining = 0
+                self._opus_pre_skip_remaining = self.encoder_pre_skip_samples
                 self._opus_buffer.clear()
                 self._opus_processing_chunks.clear()
                 self._opus_stream_start_sample = None
                 self._opus_output_samples = 0
+            self._opus_discontinuity_pending |= gap
             decoded = self._opus_decoder.decode(frame.payload)
             if not isinstance(decoded, bytes) or len(decoded) % 2:
                 raise MediaProtocolError("Opus 解码器返回了不完整的 PCM 采样。")
@@ -165,40 +171,46 @@ class PcmInputStream:
                 decoded = decoded[skipped * 2:]
                 self._opus_pre_skip_remaining -= skipped
             self._opus_buffer.extend(decoded)
-            decoded_samples = len(decoded) // 2
-            if decoded_samples:
-                self._opus_processing_chunks.append((processing, decoded_samples))
+            # Header facts describe original source samples. The first decoded
+            # packet contributes only 320-L samples, but its source facts own all
+            # 320 positions, including the L samples decoded from the next packet.
+            self._opus_processing_chunks.append((processing, frame.sample_count, frame.source_pcm_all_zero))
             self._opus_uncertainty = float(uncertainty) if uncertainty is not None else self._opus_uncertainty
             output_bytes = 320 * 2
             if len(self._opus_buffer) < output_bytes:
                 return None
+            output_processing = self._consume_opus_processing(320)
             pcm = bytes(self._opus_buffer[:output_bytes])
             del self._opus_buffer[:output_bytes]
             start_sample = self._opus_stream_start_sample + self._opus_output_samples
             captured_at = self._opus_stream_start_host_time + self._opus_output_samples / 16_000
             self._opus_output_samples += 320
-            output_processing = self._consume_opus_processing(320)
+            output_gap = self._opus_discontinuity_pending
+            self._opus_discontinuity_pending = False
             return AudioFrame(
                 pcm, start_sample, captured_at, self._opus_uncertainty,
-                output_processing, processing_identity, gap,
+                output_processing, processing_identity, output_gap,
             )
         except Exception:
             self.close()
             raise
 
     def _consume_opus_processing(self, sample_count: int) -> AudioProcessingStatus:
-        """_consume_opus_processing（按解码样本位置合并状态）：代次变更时打断保护采用最保守值。"""
+        """沿去除 pre-skip 后的原 source 范围消费同帧事实，并恢复已确证数字静音。"""
         remaining = sample_count
         statuses: list[AudioProcessingStatus] = []
         while remaining > 0 and self._opus_processing_chunks:
-            status, available = self._opus_processing_chunks[0]
+            status, available, all_zero = self._opus_processing_chunks[0]
             consumed = min(remaining, available)
             statuses.append(status)
+            if all_zero:
+                offset = sample_count - remaining
+                self._opus_buffer[offset * 2:(offset + consumed) * 2] = _ZERO_PCM_FRAME[:consumed * 2]
             remaining -= consumed
             if consumed == available:
                 self._opus_processing_chunks.popleft()
             else:
-                self._opus_processing_chunks[0] = (status, available - consumed)
+                self._opus_processing_chunks[0] = (status, available - consumed, all_zero)
         if remaining or not statuses:
             raise MediaProtocolError("Opus 解码输出没有对应的前处理状态。")
 

@@ -1,10 +1,13 @@
+import { fileURLToPath } from 'node:url'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { clearActivationIfCurrent, stableBridgeToolId } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/bridge/messages.js'
 import { exportSessionPage, readSessionTelemetry } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/bridge/observer.js'
 import { armRuntimeReminder, deliverRuntimeReminder, enqueueAuthoritativeContext, enqueueDeferredActivation, holdAuthoritativeContext, releaseHeldContext, stopRuntimeReminder } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/bridge/context.js'
-import { assertV4MessageSources } from '../../../../../.local/build/dsh/source/packages/session/session-format-v3-to-v4/src/message-sources.ts'
+import { pathToFileURL } from 'node:url'
+import { resolve } from 'node:path'
+const { assertV4MessageSources } = await import(pathToFileURL(resolve(fileURLToPath(new URL('../../../../../.local/build/dsh/source/', import.meta.url)), 'packages/session/session-format-v3-to-v4/src/message-sources.ts')).href)
 
 function fixture() {
   const nextStep = []
@@ -37,7 +40,7 @@ function fixture() {
 
 function envelope(revision, frames, fromRevision = undefined) {
   return {
-    protocol_version: '2.0', request_id: `request-${revision}`,
+    protocol_version: '2.0', control_generation: 0, request_id: `request-${revision}`,
     voice_session_id: 'voice-session', dsh_session_id: 'dsh-session', epoch: 1,
     context_revision: revision, ...(fromRevision === undefined ? {} : { from_revision: fromRevision }),
     frames,
@@ -48,21 +51,34 @@ function textOf(message) {
   return message.content[0].text
 }
 
-test('插件会话用量包含缓存词元且不重复计算，缺失缓存样本保持空值', () => {
-  const events = [{ type: 'assistant/message', data: { usage: { inputTokens: 2000, cacheReadTokens: 8000, cacheWriteTokens: 0 } } }]
-  const binding = { handle: { agent: { session: { snapshotEvents: () => events, requestContext: () => ({ contextWindow: 100000 }) } } } }
-  const telemetry = readSessionTelemetry(binding, { measure: () => ({ totalTokens: 12000 }) })
+test('遥测只映射 DSH 已缓存投影，不扫描历史或读取上下文，累计缓存口径明确', () => {
+  const forbidden = () => assert.fail('展示遥测不得读取历史、正文或触发计算')
+  const session = { snapshotEvents: forbidden, requestContext: forbidden }
+  const binding = { handle: { agent: { session } } }
+  const values = { contextPressure: { projectedTokens: 12000, pressureTokens: 10000, contextWindow: 100000 },
+    tokenUsage: { uncachedInputTokens: 2000, outputTokens: 900, cacheReadTokens: 8000, cacheWriteTokens: 0 } }
+  const projections = { snapshot: forbidden, stateOf: forbidden, measure: forbidden, cachedSnapshot(owner, names) {
+    assert.equal(owner, session)
+    assert.deepEqual(names, ['contextPressure', 'tokenUsage'])
+    return { values }
+  } }
+  const telemetry = readSessionTelemetry(binding, projections)
   assert.equal(telemetry.context_token_estimate, 12000)
   assert.equal(telemetry.context_usage_percent, 12)
   assert.equal(telemetry.provider_input_tokens, 10000)
+  assert.equal(telemetry.provider_cached_tokens, 8000)
+  assert.equal(telemetry.provider_output_tokens, 900)
+  assert.equal(telemetry.provider_usage_scope, 'session')
   assert.equal(telemetry.provider_cache_hit_ratio, 0.8)
-  events[0].data = { stream: [{ type: 'chunk', chunk: { type: 'usage', usage: { inputTokens: 4000, cacheReadTokens: 0 } } }] }
-  assert.equal(readSessionTelemetry(binding).provider_cache_hit_ratio, 0)
-  events[0].data = { usage: { inputTokens: 4000 } }
-  assert.equal(readSessionTelemetry(binding).provider_cache_hit_ratio, undefined)
-  events.length = 0
+  values.tokenUsage.cacheReadTokens = 0
+  assert.equal(readSessionTelemetry(binding, projections).provider_cache_hit_ratio, 0)
+  delete values.tokenUsage
+  delete values.contextPressure.projectedTokens
+  assert.equal(readSessionTelemetry(binding, projections).context_token_estimate, 10000)
+  assert.equal(readSessionTelemetry(binding, projections).provider_cache_hit_ratio, undefined)
   assert.equal(readSessionTelemetry(binding).context_token_estimate, undefined)
   assert.equal(readSessionTelemetry(binding).provider_cache_hit_ratio, undefined)
+  assert.deepEqual(readSessionTelemetry(binding, { cachedSnapshot: () => undefined }), {})
 })
 
 test('session export（完整归档）保留长记录并冻结分页，不受后续活动影响', () => {

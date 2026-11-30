@@ -1,3 +1,23 @@
+import type { ApprovalDecision, ApprovalPrompt } from '../approval'
+
+export interface FloatingNotifications {
+  approvals: ApprovalPrompt[]
+  busy: boolean
+  continuous: boolean
+  error: ApprovalPrompt | null
+  message: { id: number; text: string; fading: boolean } | null
+}
+
+export type FloatingApprovalAction = {
+  kind: 'decide_approval'; generation: number; approval_id: string; run_seq: number; decision: ApprovalDecision
+}
+
+export type FloatingNotificationUpdate = {
+  kind: 'set_notifications'; generation: number; notifications: FloatingNotifications
+}
+
+export const FLOATING_APPROVAL_EVENT = 'voice-terminal:floating-approval'
+
 /** DisplayRun（正文片段）：由固定排版语法生成的纯文本，强调片段使用加粗。 */
 export interface DisplayRun { text: string; bold: boolean }
 
@@ -24,15 +44,22 @@ export interface DisplayFrame {
   x: number // x（左侧偏移）。
   y: number // y（顶部偏移）。
   scale: number // scale（图文缩放比例）。
+  width: number // 同一布局帧内的未缩放宽高。
+  height: number
+  origin_x: number // 球心投影到靠球一侧的缩放轴心，卡片局部逻辑像素。
+  origin_y: number
 }
 
 /** DisplayEvent（展示窗口回执）：报告排版结果、到期和鼠标关注。 */
 export type DisplayEvent =
+  | { kind: 'caption_presence'; generation: number; shown: boolean }
   | { kind: 'hover'; id: number; focused: boolean }
   | { kind: 'display_status'; id: number; status: 'visible' | 'rejected' | 'expired'; reason?: string }
 
 /** DISPLAY_BOUNDS（展示框尺寸）：先在紧凑态验收完整正文。 */
 export const DISPLAY_BOUNDS = { width: 256, height: 160 }
+export const APPROVAL_HEIGHT = 128
+export const NOTICE_HEIGHT = 44
 
 /** resolveFloatingImage（解析展示图片）：只接受公开图片使用的加密地址。 */
 export function resolveFloatingImage(reference: string) {

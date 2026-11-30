@@ -330,7 +330,7 @@ def _modelscope_files(repository: str, requested_revision: str | None) -> tuple[
 class AnifLiveImportService:
     """Import service（导入服务）：只准备输入；正式转换仍由受管桌面任务执行。"""
 
-    def __init__(self, local_root: Path, data_root: Path, *, voice_libraries=None):
+    def __init__(self, local_root: Path, data_root: Path, *, voice_libraries=None, model_registry=None):
         local_candidate = Path(local_root).absolute()
         if _is_reparse(local_candidate):
             raise ValueError("AnifLive 本机缓存根目录不能是目录联接或符号链接。")
@@ -340,6 +340,10 @@ class AnifLiveImportService:
             raise ValueError("用户数据根目录不能是目录联接或符号链接。")
         self.data_root = data_candidate.resolve()
         self.voice_libraries = voice_libraries  # voice_libraries（运行时唯一音色库实例）。
+        if model_registry is None:
+            from .aniflive_models import AnifLiveModelRegistry
+            model_registry = AnifLiveModelRegistry(self.local_root, self.data_root)
+        self.model_registry = model_registry
         self.cache_root = self.local_root / "cache/aniflive-tts"
         self.scans_root = self.cache_root / "import-scans"
         self.staging_root = self.cache_root / "import-staging"
@@ -1086,6 +1090,13 @@ class AnifLiveImportService:
                                         'task_id': '导入任务编号', 'model_id': '模型编号',
                                         'registration': '参考登记结果及音色版本'}})
                                 task['reference_registration'] = result
+                                # The existing background import monitor owns
+                                # this completed-model inventory, never a live
+                                # status GET or the microphone event loop.
+                                try:
+                                    self.model_registry.models()
+                                except (OSError, ValueError, KeyError, TypeError):
+                                    LOGGER.warning('aniflive.model_status_inventory_failed', exc_info=True)
                             except (OSError, ValueError, RuntimeError, KeyError) as exc:
                                 task.pop('reference_registration', None)
                                 task.update(status='reference_failed', phase='模型已登记，参考资料登记失败；资料已保留，可重试',

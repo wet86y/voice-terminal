@@ -27,7 +27,7 @@ def decision_schema(action_definitions: Iterable[dict[str, Any]], *, include_dis
     schema = {
         "type": "object",
         "additionalProperties": False,
-        "required": ["speak", "actions"],
+        "required": ["speak", "actions", "observation_note"],
         "properties": {
             "speak": {
                 "type": "object",
@@ -52,6 +52,7 @@ def decision_schema(action_definitions: Iterable[dict[str, Any]], *, include_dis
                 },
             },
             "actions": actions,
+            "observation_note": {"type": ["string", "null"], "description": "关注发现：仅记与用户意图或既定关注点有关、值得保留的新发现；没有相关发现为null（空值），不逐图描述。"},
         },
     }
     if include_display:

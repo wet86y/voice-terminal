@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import TtsSettings from "./panels/TtsSettings.vue";
 import OperationNotice from './OperationNotice.vue';
+import NoticeMessage from '../interface/NoticeMessage.vue';
+import { pendingApprovals } from '../interface/approval';
 import { provideTtsVoiceState } from "../interface/useTtsVoiceState";
 provideTtsVoiceState();
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
@@ -20,6 +22,7 @@ import PersonaSettings from "./panels/PersonaSettings.vue";
 import SpeakerSettings from "./panels/SpeakerSettings.vue";
 import WakeTasksSettings from "./panels/WakeTasksSettings.vue";
 import ComputeSettings from "./panels/ComputeSettings.vue";
+import ScreenObservationSettings from "./panels/ScreenObservationSettings.vue";
 import WorkspaceSettings from "./panels/WorkspaceSettings.vue";
 import DeviceSettings from "../management/DeviceSettings.vue";
 import LanVersionDialog from '../interface/LanVersionDialog.vue'
@@ -27,7 +30,8 @@ import { provideProductContext } from "./product-context";
 import { useWorkspaceResources } from './useWorkspaceResources'
 import { startRemoteClientRuntimeSupervisor } from './remote-client-runtime'
 import {
-  FLOATING_MODE_EVENT, FLOATING_RESULT_EVENT, type FloatingDisplayMode, type FloatingDisplayReceipt,
+  FLOATING_APPROVAL_EVENT, FLOATING_MODE_EVENT, FLOATING_RESULT_EVENT,
+  type FloatingApprovalAction, type FloatingDisplayMode, type FloatingDisplayReceipt, type FloatingNotifications,
 } from '../interface/floating/floating-display'
 import { FLOATING_WINDOW_CONTROL_EVENT, FLOATING_WINDOW_ERROR_EVENT, FLOATING_WINDOW_WORKBENCH_EVENT,
   type FloatingSessionAction, type FloatingWindowProjection } from '../interface/floating/floating-window'
@@ -48,6 +52,7 @@ const {
   lastError,
   notice,
   noticeVisible,
+  systemNoticeId,
   runtimeAction,
   resetSession,
   clearSession,
@@ -55,6 +60,7 @@ const {
   setNotice,
   workbenchModel,
   decideDshApproval,
+  approvalError,
   floatingModel,
   floatingSessionAction,
 } = controls;
@@ -100,6 +106,44 @@ if (desktop.available && desktop.floatingWindow && desktop.listen) {
     }).catch(() => undefined)
   subscribeFloating<FloatingDisplayReceipt>(FLOATING_RESULT_EVENT, receipt => {
     if (displayMode.value?.generation === receipt.generation) voice.reportFloatingDisplay(receipt)
+  })
+  const trace = computed(() => workbenchModel.value.shadow.trace)
+  const approvals = computed(() => pendingApprovals(trace.value))
+  const busy = computed(() => Boolean(workbenchModel.value.shadow.approvalBusy))
+  const continuous = computed(() => Boolean(workbenchModel.value.shadow.approvalWindowActive))
+  const notifications = computed<FloatingNotifications>(() => {
+    const pending = voice.connection.value === 'connected' ? approvals.value : []
+    const error = approvalError.value
+    return {
+      approvals: pending,
+      busy: busy.value && pending.length > 0,
+      continuous: continuous.value && pending.length > 0,
+      error: error && pending.some(item => item.approvalId === error.approvalId && item.runSeq === error.runSeq)
+        ? { ...error, text: Array.from(error.text).slice(0, 1000).join('') } : null,
+      message: systemNoticeId.value !== null && notice.value
+        ? { id: systemNoticeId.value, text: notice.value, fading: !noticeVisible.value }
+        : null,
+    }
+  })
+  let notificationRevision = 0
+  let notificationSync = Promise.resolve()
+  watch([displayMode, notifications], ([mode, value]) => {
+    const revision = ++notificationRevision
+    if (!mode?.enabled) return
+    notificationSync = notificationSync.then(async () => {
+      if (disposed || revision !== notificationRevision) return
+      await invokeWindow({ kind: 'set_notifications', generation: mode.generation, notifications: value })
+    }).catch(error => {
+      if (!disposed && displayMode.value?.generation === mode.generation && revision === notificationRevision) {
+        lastError.value = error instanceof Error ? error.message : String(error)
+      }
+    })
+  }, { immediate: true })
+  subscribeFloating<FloatingApprovalAction>(FLOATING_APPROVAL_EVENT, action => {
+    if (!displayMode.value?.enabled || displayMode.value.generation !== action.generation || voice.connection.value !== 'connected') return
+    if (!notifications.value.approvals.some(item => item.approvalId === action.approval_id && item.runSeq === action.run_seq)) return
+    if (action.decision === 'allowed-until-silence' && !notifications.value.continuous) return
+    void decideDshApproval(action.approval_id, action.run_seq, action.decision)
   })
   watch([displayMode, voice.connection, () => applicationSnapshot.value?.remote_mode], async ([, connection, remote], previous) => {
     const lostConnection = previous?.[1] === 'connected' && connection !== 'connected'
@@ -165,7 +209,7 @@ function publishFloatingModel() {
     clearTimeout(floatingPublishTimer);
     floatingPublishTimer = undefined;
   }
-  floatingPublishAt = now + 34; // 音量由实时事件主动更新，静止时用计时器补送最后一帧。
+  floatingPublishAt = now + 1000 / 60; // 合并音量事件，最多每秒发送 60 次；隐藏的工作台仍会补送最后一个状态。
   floatingPublishing = true;
   void desktop.publishFloatingModel(latest).then(() => {
     lastPublishedFloatingModel = latest;
@@ -281,6 +325,7 @@ function exportLogs() {
         <SpeakerSettings v-if="activeSettingsTab === 'speaker'" />
         <HotwordSettings v-if="activeSettingsTab === 'speaker'" />
         <WakeTasksSettings v-if="activeSettingsTab === 'wakes'" />
+        <ScreenObservationSettings v-if="activeSettingsTab === 'compute' || activeSettingsTab === 'system'" />
         <ComputeSettings v-if="activeSettingsTab === 'compute' || activeSettingsTab === 'system'" :resource-controller="workspaceResources" :operations="operations" :expand-anif-live-tts="expandAnifLiveTtsCard" />
         <WorkspaceSettings v-if="activeSettingsTab === 'workspace'" :controller="workspaceResources" @open-settings="setSettingsTab" />
         <DeviceSettings v-if="activeSettingsTab === 'devices'" @notice="setNotice" /></article
@@ -296,15 +341,14 @@ function exportLogs() {
         </div></Transition
       >
       <Transition name="save-notice"
-        ><div
+        ><NoticeMessage
           v-if="notice"
           class="save-notice"
-          :class="{ 'is-fading': !noticeVisible }"
-          role="status"
+          :fading="!noticeVisible"
+          :text="notice"
         >
-          <span>✓</span>{{ notice
-          }}<button aria-label="关闭提示" @click="setNotice('')">×</button>
-        </div></Transition
+          <button aria-label="关闭提示" @click="setNotice('')">×</button>
+        </NoticeMessage></Transition
       >
       </div>
       <ApplicationStartup v-if="!resourceMaintenance || entering || exiting" :entering="entering" :exiting="exiting" /></template>

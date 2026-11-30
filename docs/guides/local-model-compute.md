@@ -24,7 +24,7 @@ Paraformer、emotion2vec（情绪模型）和 CAM++（声纹模型）的设备�
 
 `gpu_dedicated_bytes`（进程专用显存字节）从 Windows（操作系统）GPU Process Memory（显卡进程内存）性能计数器读取，不初始化推理框架；多适配器按进程合并，共享进程与子进程按进程标识、创建时间去重。读取失败保留未知，不能用整张显卡已用量代替应用占用。接口实现依据 [PdhAddEnglishCounterW（加入性能计数器）](https://learn.microsoft.com/en-us/windows/win32/api/pdh/nf-pdh-pdhaddenglishcounterw) 与 [PdhGetFormattedCounterArrayW（读取实例计数数组）](https://learn.microsoft.com/en-us/windows/win32/api/pdh/nf-pdh-pdhgetformattedcounterarrayw)。
 
-CPU（中央处理器）模式的 FSMN-VAD（语音活动检测）可按策略使用已校验的轻量 ONNX（开放神经网络交换格式）模型；GPU（图形处理器）请求继续使用原 PyTorch（深度学习框架）后端。旧 SenseVoice（语音理解模型）及其量化候选均不再进入生产加载。每个模型当前可用的运行设备以状态接口逐项结果为准；当前替换模型实测见[音频增强验收记录](../testing/audio-enhancements-20261020.md)，此前模型的历史测量见[本地模型设备基准](../testing/local-model-compute-benchmark.md)及[内存优化报告](../testing/memory-optimization-20261010.md)。
+CPU（中央处理器）模式的 FSMN-VAD（语音活动检测）可按策略使用已校验的轻量 ONNX（开放神经网络交换格式）模型；GPU（图形处理器）请求继续使用原 PyTorch（深度学习框架）后端。旧 SenseVoice（语音理解模型）及其量化候选均不再进入生产加载。每个模型当前可用的运行设备以状态接口逐项结果为准。
 
 ## GPU 推理后端与环境更新
 
@@ -36,7 +36,7 @@ Voice Server（语音服务）管理 CPU（中央处理器）必需依赖和 GPU
 
 `CUDA_MODULE_LOADING=LAZY`（CUDA 模块延迟加载策略）属于 CUDA（显卡计算平台）运行库的模块加载行为，不构成独立的模型权重迁移或可叠加的内存收益。实际效果取决于运行库与进程环境；显存计量以状态接口和基准工具提供的逐进程指标为准。
 
-内存管理当前实现和未启用的优化候选见[运行资源管理](runtime-resource-management.md)；逐模型输入、输出和内存对照见[内存优化报告](../testing/memory-optimization-20261010.md)。
+内存管理当前实现和未启用的优化候选见[运行资源管理](runtime-resource-management.md)。
 
 Paraformer（语音识别）的流式与离线模型使用同一解释器、框架环境及实际设备。主路整体回退时离线路跟随；仅离线路加载失败时报告双路不可用并保留单路，不独立回退形成跨设备组合。emotion2vec+ base（基础版情绪模型）使用独立设备偏好，迁移时继承旧模型的有效偏好，缺省为处理器。FunASR（语音识别工具包）通过 `device="cuda"`（显卡设备）或 `device="cpu"`（处理器设备）选择运行位置，以加载结果和组件健康状态为准。
 

@@ -4,6 +4,8 @@ import asyncio
 import time
 from types import SimpleNamespace
 
+import pytest
+
 from voice_terminal.agent.decision_envelope import DecisionEnvelope, SpeechDecision
 from voice_terminal.agent.episode import AgentEpisodeRuntime
 from voice_terminal.agent.streamed_speech import StreamedSpeechAdmissionState, queue_streamed_speech
@@ -212,7 +214,7 @@ def test_new_speak_is_rejected_until_actual_pcm_playback_completes():
     asyncio.run(scenario())
 
 
-def test_unconfirmed_remote_stop_is_recorded_as_unknown_delivery():
+def test_unconfirmed_remote_stop_does_not_rewrite_immediate_business_delivery():
     async def scenario():
         harness = ContinuationHarness()
 
@@ -222,17 +224,318 @@ def test_unconfirmed_remote_stop_is_recorded_as_unknown_delivery():
         try:
             handle = await harness.first()
             harness.render(20)
-            harness.player.stop_and_snapshot_confirmed = stop_without_receipt
+            harness.player.request_stop_and_snapshot = lambda key, **_kwargs: asyncio.create_task(stop_without_receipt(key))
             assert await harness.output.cancel_confirmed(handle.speech_id, "interrupted")
             await asyncio.gather(handle.task, return_exceptions=True)
             delivery = harness.records[-1]["delivery"]
             assert delivery["status"] == "unknown"
             assert delivery["heard_text"] == ""
             assert delivery["uncertain_text"] == FIRST_TEXT
-            assert delivery["reason"] == "playback_stop_unconfirmed"
+            assert "reason" not in delivery  # Unknown text alignment is not an unconfirmed device stop.
+            assert handle.playback_outcome_unknown
+            state = AgentEpisodeRuntime._model_speak_state(harness.output.speak_snapshot)
+            assert state["delivery"]["status"] == "unknown"
+            assert state["delivery"]["heard_text"] == ""
+            assert state["delivery"]["uncertain_text"] == FIRST_TEXT
         finally:
             await harness.close()
 
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("aligned", [False, True])
+def test_local_interruption_commits_v1_facts_before_stop_acknowledgement(aligned):
+    async def scenario():
+        from unittest.mock import AsyncMock, Mock
+        from voice_terminal.controller.episode_controller import EpisodeController
+        from voice_terminal.session.contracts import DeliveryReport
+
+        harness = ContinuationHarness()
+        runtime = _agent(harness)
+        ledger = runtime.ledger
+        controller = harness.output.controller
+        controller.history, controller.episode = ledger, runtime
+        controller._settle_committed_turn = AsyncMock()
+        controller.on_silence_anchor = Mock()
+        controller._publish = AsyncMock()
+
+        async def completed(record):
+            harness.records.append(record)
+            await EpisodeController._agent_event(controller, "speech.completed", record)
+
+        harness.runtime.output_completed = completed
+        try:
+            old = await harness.first()
+            old.text += SUFFIX_TEXT  # 已接受的完整计划；后半段尚未提交给供应商。
+            if aligned:
+                harness.output._delivery_resolvers[old.speech_id].add_provider_alignment([
+                    {"word": FIRST_TEXT[:2], "start_ms": 0, "end_ms": 10},
+                    {"word": FIRST_TEXT[2:], "start_ms": 40, "end_ms": 80},
+                ])
+            harness.render(20)
+            old.overlap_start_ms = 15
+            await harness.output.cancel_confirmed(old.speech_id, "interrupted")
+            await old.task
+            report = harness.records[-1]["delivery"]
+            assert report["termination"] == "interrupted"
+            assert SUFFIX_TEXT in report["unheard_text"]
+            assert SUFFIX_TEXT not in report["uncertain_text"]
+            before = ledger.model_context_messages()
+            if aligned:
+                assert f"<heard>{FIRST_TEXT[:2]}</heard>" in before[-1]["content"]
+            else:
+                assert "上一段语音被打断" in before[-1]["content"]
+                assert FIRST_TEXT in before[-1]["content"]
+            ledger.commit_delivery("stop-ack", "好，停了。", DeliveryReport(
+                status="full", termination="completed", heard_text="好，停了。"))
+            for turn, text in (("where", "刚刚念到哪儿了？"), ("continue", "继续念。")):
+                ledger.commit_input(turn, text)
+                runtime.inputs[turn] = {"text": text, "final": True}
+                runtime.last_turn_id = turn
+                messages = runtime.messages({"USER_INPUT_FINALIZED"})
+                history = [frame for frame in messages if frame.get("context_lane") == "history"]
+                assert history[:len(before)] == before
+            assert "pending_deliveries" not in harness.output.speak_snapshot
+            assert len([frame for frame in ledger.shadow_context_snapshot().frames
+                        if frame.kind == "delivery_interruption"]) == 1
+        finally:
+            await harness.close()
+
+    asyncio.run(scenario())
+
+
+def test_interruption_commits_history_and_next_speech_before_fade_and_provider_close(monkeypatch):
+    async def scenario():
+        from unittest.mock import AsyncMock, Mock
+        from voice_terminal.controller.episode_controller import EpisodeController
+
+        harness = ContinuationHarness()
+        runtime = _agent(harness)
+        ledger = runtime.ledger
+        controller = harness.output.controller
+        controller.history, controller.episode = ledger, runtime
+        controller._settle_committed_turn = AsyncMock()
+        controller.on_silence_anchor = Mock()
+        controller._publish = AsyncMock()
+        fade_release, close_release, close_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        physical = []
+
+        async def completed(record):
+            harness.records.append(record)
+            await EpisodeController._agent_event(controller, "speech.completed", record)
+
+        harness.runtime.output_completed = completed
+        try:
+            old = await harness.first()
+            harness.output._delivery_resolvers[old.speech_id].add_provider_alignment([
+                {"word": FIRST_TEXT[:2], "start_ms": 0, "end_ms": 10},
+                {"word": FIRST_TEXT[2:], "start_ms": 70, "end_ms": 80},
+            ])
+            harness.render(20)
+            original_close = old.tts_session.close
+
+            async def close_old():
+                close_started.set()
+                await close_release.wait()
+                await original_close()
+
+            monkeypatch.setattr(old.tts_session, "close", close_old)
+            original_stop = harness.player.request_stop_and_snapshot
+
+            def delayed_stop(key, *, fade_ms=0):
+                if key != old.workspace.playback_key:
+                    return original_stop(key, fade_ms=fade_ms)
+                snapshot = harness.player.stop_and_snapshot(key)
+                async def receipt():
+                    await fade_release.wait()
+                    return snapshot
+                task = asyncio.create_task(receipt())
+                physical.append(task)
+                return task
+
+            monkeypatch.setattr(harness.player, "request_stop_and_snapshot", delayed_stop)
+            await asyncio.wait_for(harness.output.cancel_confirmed(old.speech_id, "interrupted"), .5)
+            await asyncio.wait_for(close_started.wait(), .5)
+            assert not old.task.done() and not physical[0].done()
+            assert len(ledger.delivery_records) == 1
+            assert ledger.delivery_records[0]["delivery"]["heard_text"] == FIRST_TEXT[:2]
+            before = ledger.model_context_messages()
+            assert f"<heard>{FIRST_TEXT[:2]}</heard>" in before[-1]["content"]
+            assert "pending_deliveries" not in harness.output.speak_snapshot
+
+            successor = await harness.output.begin(harness.identity, "next-turn")
+            await successor.feed(SUFFIX_TEXT)
+            await successor.finish()
+            await harness.wait_for_drain(successor)
+            assert len(harness.tts.sessions) == 2
+            assert successor.tts_session is not old.tts_session
+            assert not close_release.is_set() and not physical[0].done()
+            harness.render()
+            await asyncio.wait_for(asyncio.shield(successor.task), .5)
+            after_successor = ledger.model_context_messages()
+            assert after_successor[:len(before)] == before
+            frozen_delivery = dict(ledger.delivery_records[0]["delivery"])
+
+            fade_release.set()
+            close_release.set()
+            await asyncio.wait_for(asyncio.shield(old.task), .5)
+            assert ledger.model_context_messages() == after_successor
+            assert ledger.delivery_records[0]["delivery"] == frozen_delivery
+            assert len([r for r in ledger.delivery_records if r["speech_id"] == old.speech_id]) == 1
+            assert not any(r.get("late_delivery") for r in harness.records)
+        finally:
+            fade_release.set()
+            close_release.set()
+            await harness.close()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("unknown_reply", [False, True])
+@pytest.mark.parametrize("explicit_reset", [False, True])
+def test_media_receipt_after_interruption_only_retires_device_resources(unknown_reply, explicit_reset):
+    async def scenario():
+        from unittest.mock import AsyncMock, Mock
+        from voice_terminal.controller.episode_controller import EpisodeController
+        from voice_terminal.core.event_bus import EventBus
+        from voice_terminal.devices.media_playback import MediaPlaybackControl
+        from voice_terminal.server.http_api import _forward_events
+        from voice_terminal.server.snapshot import ProtocolSequencer
+        from voice_terminal.server.websocket import SessionRuntime
+        from tests.test_media_playback_control import stopped
+
+        harness = ContinuationHarness()
+        ledger = SessionLedger()
+        controller = harness.output.controller
+        controller.history = ledger
+        controller.episode = SimpleNamespace(log=AsyncMock(), episode_id="conversation", last_turn_id="turn")
+        controller._settle_committed_turn = AsyncMock()
+        controller.on_silence_anchor = Mock()
+        server = object.__new__(SessionRuntime)
+        server.history = ledger
+        server.device_state_waiters = []
+        server._conversation_tasks = set()
+        server.bus = controller.bus = EventBus(observe=server._observe_device_state)
+        controller._publish = EpisodeController._publish.__get__(controller)
+        ledger.conversation.set_sink(server._publish_conversation_entry)
+        forwarded = []
+        class Socket:
+            async def send_json(self, value):
+                import json
+                forwarded.append(json.loads(json.dumps(value)))
+            async def close(self, **_kwargs):
+                pass
+        forwarding = asyncio.create_task(_forward_events(Socket(), server.bus.subscribe(), ProtocolSequencer("conversation")))
+        await asyncio.sleep(0)
+        async def emit(kind, payload):
+            await EpisodeController._agent_event(controller, kind, payload)
+        harness.runtime.emit = emit
+        async def completed(record):
+            harness.records.append(record)
+            await emit("speech.completed", record)
+        harness.runtime.output_completed = completed
+        cached_runtime = AgentEpisodeRuntime(None, SimpleNamespace(action_definitions=lambda:[]),
+            harness.output, emit, conversation=ConversationRuntime(), ledger=ledger)
+        cached_runtime.episode_id = "conversation"
+        cached_runtime.outputs = harness.runtime.outputs = harness.records
+        cached_runtime._wake = Mock()
+        cached_runtime._notify_research = AsyncMock()
+        controller.episode = cached_runtime
+        controls = MediaPlaybackControl({"device_id":"device-a", "core_session_id":"core-a",
+            "connection_generation":1,"executor_generation":1,"interaction_generation":1,"stream_id":"stream-a"},
+            revoke_source=lambda *_args: None)
+        controls.timeout_seconds = .01
+        try:
+            old = await harness.first()
+            harness.output._delivery_resolvers[old.speech_id].add_provider_alignment([
+                {"word": FIRST_TEXT[:2], "start_ms":0, "end_ms":10},
+                {"word": FIRST_TEXT[2:], "start_ms":70, "end_ms":80},
+            ])
+            harness.render(20)
+            await asyncio.sleep(0)
+            old.playback_occurred_at = "2026-11-28T20:00:01+08:00"
+            key = old.workspace.playback_key
+            harness.player.configure_remote_output(enqueue=lambda *_args:None, is_bound=lambda value:value==key,
+                progress=lambda _key:{"enqueued_ms":80,"played_ms":20,"buffered_ms":60,
+                    "output_estimated_ms":20,"started":True,"precision":"device_time"},
+                buffered_ms=lambda _key:60, wait_until_complete=lambda *_args:None,
+                finish_stream=lambda *_args:None, transactions=lambda _key:controls)
+            harness.player._remote_active_key = key
+            requested = harness.output.request_cancel_all("interrupted")
+            command = controls.queue.get_nowait()
+            if unknown_reply:
+                unknown = stopped(command)
+                unknown.pop("snapshot")
+                unknown.pop("samples")
+                unknown["outcome"] = "unknown"
+                assert controls.accept_result(unknown)
+            await requested
+            await old.task
+            assert command["operation"] == "stop" and command["fade_ms"] == 120
+            assert controls.queue.empty(), "observer timeout must never enqueue a retry stop"
+            assert old.playback_outcome_unknown and old.snapshot is None
+            assert ledger.delivery_records[0]["delivery"]["status"] == "partial"
+            unknown_history = ledger.model_context_messages()
+            assert len(unknown_history) == 2  # 时间基准与打断边界已经冻结的交付事实。
+            assert unknown_history[-1]["role"] == "assistant"
+            assert "voice_delivery" in unknown_history[-1]["content"]
+            assert FIRST_TEXT[:2] in unknown_history[-1]["content"]
+            assert old.speech_id in harness.output._unresolved_stops
+            ledger.commit_input("successor-turn", "后继用户正文")
+            before = ledger.model_context_messages()
+            settled_before = controller._settle_committed_turn.await_count
+            silence_before = controller.on_silence_anchor.call_count
+            successor_prefix = harness.output.delivered = {"turn_id":"successor-turn","text":"后继固定前缀"}
+            harness.output.generation += 1
+            settle_command = command
+            reset = None
+            if explicit_reset:
+                reset = harness.output.request_cancel_all("reset")
+                settle_command = controls.queue.get_nowait()
+                assert settle_command["playback_key"] == key and settle_command["fade_ms"] == 0
+                assert settle_command["stream_id"] == command["stream_id"]
+            reply = stopped(settle_command)
+            reply["samples"].update(source_sample_rate=1000,accepted_samples=80,played_samples=80,
+                rendered_frames=80,output_frames=80,output_sample_rate=1000)
+            assert controls.accept_result(reply) is (explicit_reset or not unknown_reply)
+            assert not controls.accept_result(reply)
+            if reset is not None:
+                await reset
+                late_original = {**reply, **{name:command[name] for name in ("command_id",)}}
+                controls.accept_result(late_original)
+            await asyncio.sleep(0)
+            observed = await asyncio.gather(*harness.background, return_exceptions=True)
+            assert any(isinstance(value, PlaybackOutcomeUnknown) for value in observed)
+            after = ledger.model_context_messages()
+            assert after == before
+            speech = next(frame for frame in after if frame["role"] == "assistant")
+            assert FIRST_TEXT[:2] in speech["content"]
+            assert "[00:01]" in speech["content"]
+            original_entry = next(entry for entry in ledger.entries if entry.kind == "speech")
+            assert original_entry.metadata["occurred_at"] == "2026-11-28T20:00:01+08:00"
+            assert len(ledger.delivery_records) == 1
+            assert len([line for line in ledger.conversation.entries if line.get("speech_id") == old.speech_id]) == 1
+            assert old.speech_id not in harness.output._unresolved_stops
+            assert ledger.delivery_records[0]["delivery"]["status"] == "partial"
+            assert harness.output.delivered is successor_prefix
+            assert controller._settle_committed_turn.await_count == settled_before
+            assert controller.on_silence_anchor.call_count == silence_before
+            assert len(harness.tts.sessions) == 1
+            cached = cached_runtime.snapshot(include_history=True)["outputs"]
+            assert len(cached) == 1 and cached[0]["delivery"]["heard_text"] == FIRST_TEXT[:2]
+            assert cached[0]["occurred_at"] == "2026-11-28T20:00:01+08:00"
+            assert not cached[0].get("late_delivery")
+            cached_runtime._wake.assert_not_called()
+            cached_runtime._notify_research.assert_not_awaited()
+            await asyncio.gather(*server._conversation_tasks)
+            await asyncio.sleep(0)
+            public = [item for item in forwarded if item["type"] == "speech.completed"
+                      and item["payload"].get("late_delivery") is True]
+            assert public == []
+        finally:
+            controls.close()
+            await harness.close()
+            forwarding.cancel()
+            await asyncio.gather(forwarding, return_exceptions=True)
     asyncio.run(scenario())
 
 
@@ -297,7 +600,8 @@ def test_settlement_stays_busy_and_rejected_request_is_never_replayed():
 
 def test_cancel_with_text_replaces_busy_output_and_rejects_old_audio(monkeypatch):
     # 固定播放器时钟，避免机器负载决定本例是提前衔接还是旧音已自然到期。
-    monkeypatch.setattr("voice_terminal.audio.player.time", SimpleNamespace(monotonic=lambda: 100.0))
+    player_clock = [100.0]
+    monkeypatch.setattr("voice_terminal.audio.player.time", SimpleNamespace(monotonic=lambda: player_clock[0]))
     async def scenario():
         harness = ContinuationHarness()
         runtime = _agent(harness)
@@ -317,6 +621,8 @@ def test_cancel_with_text_replaces_busy_output_and_rejects_old_audio(monkeypatch
             assert samples[60:110] == [2] * 50
             assert samples[110:] == [0] * 50
             assert harness.player.progress(replacement.workspace.playback_key)["played_ms"] == 80
+            # 回调提交的采样仍占据输出时间；推进设备尾部时钟后才等待真实结算。
+            player_clock[0] += .16
             await asyncio.wait_for(asyncio.shield(replacement.task), HANDOFF_TIMEOUT_SECONDS)
             assert first.reason == "replaced"
             assert harness.records[-1]["text"] == "我刚才听错了，改口。"

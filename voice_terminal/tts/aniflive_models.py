@@ -23,6 +23,8 @@ BUILD_ADAPTER_FILES = (
 
 def validate_build_identity(identity, program: Path):
     """按稳定推理协议判断兼容性；旧规则仍支持精确审阅的兼容组合。"""
+    if not isinstance(identity, dict) or not isinstance(identity.get('source', {}), dict):
+        raise ValueError('模型构建身份格式无效，请在组件列表重新转换。')
     rules_path = program / 'config/runtime/aniflive-build-compatibility.json'
     rules = json.loads(rules_path.read_text(encoding='utf-8')) if rules_path.is_file() else {}
     contract = rules.get('runtime_contract')
@@ -106,13 +108,14 @@ class AnifLiveModelRegistry:
         self.data = Path(data).absolute() if data else self.local / 'data'
         contained(self.local, self.data)
         self.path = contained(self.local, self.data / 'config/aniflive-models.json')
+        self._status_rows: tuple[dict, ...] = ()  # 最近正式盘点；展示读取不触碰磁盘或等待登记锁。
 
     def read(self):
         contained(self.local, self.path)
         if not self.path.exists():
             return {'schema': 1, 'models': {}}
         value = json.loads(self.path.read_text(encoding='utf-8'))
-        if value.get('schema') != 1 or not isinstance(value.get('models'), dict):
+        if not isinstance(value, dict) or value.get('schema') != 1 or not isinstance(value.get('models'), dict):
             raise ValueError('AnifLive 模型登记格式无效，原件已保留。')
         return value
 
@@ -126,16 +129,22 @@ class AnifLiveModelRegistry:
         revision = revision or entry['current_revision']
         if not isinstance(revision, str) or not _REVISION.fullmatch(revision):
             raise ValueError('模型版本编号无效。')
-        version = entry['versions'].get(revision)
-        if not isinstance(version, dict) or version.get('state') != 'validated':
+        versions = entry.get('versions')
+        version = versions.get(revision) if isinstance(versions, dict) else None
+        if (not isinstance(version, dict) or version.get('state') != 'validated'
+                or not isinstance(version.get('identity'), dict)):
             raise ValueError('模型版本尚未通过本机验证。')
         package = contained(self.local, self.local / 'models/aniflive-tts/packages' / model_id / revision)
         manifest = json.loads(contained(package, package / 'manifest.json').read_text(encoding='utf-8'))
-        if manifest.get('model_id') != model_id or manifest.get('format') != 'aniflive-tts-model-package':
+        if (not isinstance(manifest, dict) or manifest.get('model_id') != model_id
+                or manifest.get('format') != 'aniflive-tts-model-package'):
             raise ValueError('模型包与登记身份不匹配。')
         receipt = json.loads(contained(package, package / 'application-receipt.json').read_text(encoding='utf-8'))
+        if not isinstance(receipt, dict):
+            raise ValueError('模型缺少完整的本机合成验证收据。')
         validation = receipt.get('validation', {})
-        if (receipt.get('identity') != version['identity'] or validation.get('enqueue_verified') is not True
+        if (not isinstance(validation, dict) or receipt.get('identity') != version['identity']
+                or validation.get('enqueue_verified') is not True
                 or validation.get('engine_count') != 9 or receipt.get('streaming_verified') is not True):
             raise ValueError('模型缺少完整的本机合成验证收据。')
         validate_build_identity(version['identity'], Path(__file__).resolve().parents[2])
@@ -148,6 +157,8 @@ class AnifLiveModelRegistry:
             raise ValueError('模型缺少实际生成文件清单。')
         seen = set()
         for row in files:
+            if not isinstance(row, dict):
+                raise ValueError('模型生成文件清单无效。')
             relative = row.get('path')
             if not isinstance(relative, str) or relative in seen:
                 raise ValueError('模型生成文件清单无效。')
@@ -210,13 +221,34 @@ class AnifLiveModelRegistry:
                            'versions': '不可变模型版本', 'current_revision': '新选择采用的已验证版本',
                            'state': '本机验证状态', 'identity': '原始输入及完整构建身份'})
             atomic_json(self.path, value)
+            self._status_rows = tuple(
+                {**row, 'name': display_name} if row['id'] == model_id else row
+                for row in self._status_rows
+            )
         return {'id': model_id, 'name': display_name}
 
+    def models_snapshot(self):
+        """Return the last inventory without filesystem work or a lock wait."""
+        return [dict(row) for row in self._status_rows]
+
     def models(self):
+        # Full inventory is owned by initialization/recovery or a completed
+        # import.  Serialize its publication with rename/register so a slow
+        # reader cannot overwrite a newer name; live snapshots never take it.
+        with _REGISTRY_LOCK:
+            try:
+                rows = self._read_models()
+            except (ValueError, KeyError, OSError, TypeError):
+                self._status_rows = ()
+                raise
+            self._status_rows = tuple(rows)
+            return [dict(row) for row in rows]
+
+    def _read_models(self):
         registered = self.read()['models']
-        defaults = {key: row.get('name', key) for key, row in registered.items()}
         rows = []
-        for model_id, name in defaults.items():
+        for model_id, entry in registered.items():
+            name = entry.get('name', model_id) if isinstance(entry, dict) else model_id
             available, revision = False, None
             try:
                 _, revision, _ = self.resolve(model_id)

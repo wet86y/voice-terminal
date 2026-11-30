@@ -574,12 +574,6 @@ fn inspect_installed_model(
                 }
             }
         }
-        // legacy TTS（旧本地语音模型）迁入时没有更新总清单；只接受锁定目标记录，不信任未登记大小。
-        if rows.is_empty() && (resource_id == "tts-voxcpm1" || resource_id == "tts-voxcpm2") {
-            for row in spec["files"].as_array().ok_or("本地语音文件清单缺失")? {
-                rows.push(json!({"path":row["path"],"size":row["size_bytes"],"sha256":row["sha256"],"optional":row["optional"]==true}));
-            }
-        }
         (None, rows)
     };
     inspect_model_files(&root, &files, spec, verify_hashes)?;
@@ -974,7 +968,7 @@ pub(crate) fn inventory_raw(context: &LaunchContext) -> Result<Vec<Value>, Strin
             crate::runtime::model_group(item["resource_id"].as_str().unwrap_or(""))
         });
         let node_status = if item["kind"] == "dsh" && item["origin"] == "npm_package" {
-            crate::dsh::discover(&crate::dsh::target(&context.installed_program())?, false)
+            crate::node_environment::resolve(&context.installed_program(), &context.install, &crate::dsh::target(&context.installed_program())?, false)
                 .map(|_| ())
         } else {
             Ok(())
@@ -1575,189 +1569,6 @@ pub fn disable_unavailable_enhancements(context: &LaunchContext) -> Result<(), S
     }
     Ok(())
 }
-#[cfg(test)] // 旧启动算法仅供回归对照，正式启动不再执行。
-pub(crate) fn validate_inventory_hashes(
-    context: &LaunchContext,
-    rows: &mut [Value],
-    cancel: &AtomicBool,
-    progress: &mut Progress,
-) -> Result<(), String> {
-    let environment = context.install.join("runtimes/python");
-    let runtime_budget: Result<(u64, u64), String> = (|| {
-        let manifest = load(&environment.join("manifest.json"))?;
-        let records = manifest["files"].as_array().ok_or("组件清单缺少文件集合")?;
-        let total = records.iter().try_fold(0u64, |sum, file| {
-            sum.checked_add(file["size"].as_u64().ok_or("清单大小无效")?)
-                .ok_or("清单大小溢出")
-        })?;
-        Ok((total, records.len() as u64))
-    })();
-    let (runtime_total, runtime_files) = match runtime_budget {
-        Ok(value) => value,
-        Err(error) => {
-            if let Some(server) = rows.first_mut() {
-                server["can_start"] = json!(false);
-                server["installation_state"] = json!("incomplete");
-                server["error"] = json!(format!("语音环境文件清单无效：{error}"));
-            }
-            return Ok(());
-        }
-    };
-
-    let mut plans = Vec::new();
-    for index in 1..rows.len() {
-        let row = &rows[index];
-        let local_tts = row["resource_id"]
-            .as_str()
-            .is_some_and(|id| id.starts_with("tts-"));
-        if (row["required"] == false && !local_tts)
-            || row["files_installed"] != true
-            || row["resource_id"] == "tts"
-        {
-            continue;
-        }
-        let Some(id) = row["resource_id"].as_str() else {
-            continue;
-        };
-        let label = row["label"].as_str().unwrap_or(id).to_owned();
-        let budget: Result<u64, String> = (|| {
-            let item = spec(context, id)?;
-            let root = destination(context, &item)?;
-            let records = if item["kind"] == "model" {
-                inspect_installed_model(context, &item, false)?
-                    .files
-                    .into_iter()
-                    .filter(|file| {
-                        file["optional"] != true
-                            || root.join(file["path"].as_str().unwrap_or("")).is_file()
-                    })
-                    .collect::<Vec<_>>()
-            } else {
-                load(&root.join("manifest.json"))?["files"]
-                    .as_array()
-                    .ok_or("组件清单缺少文件集合")?
-                    .clone()
-            };
-            Ok(records.iter().try_fold(0u64, |sum, file| {
-                sum.checked_add(file["size"].as_u64().ok_or("清单大小无效")?)
-                    .ok_or("清单大小溢出")
-            })?)
-        })();
-        match budget {
-            Ok(total) => plans.push((index, id.to_owned(), label, total)),
-            Err(error) => {
-                let row = &mut rows[index];
-                row["files_installed"] = json!(false);
-                row["installation_state"] = json!("incomplete");
-                row["can_start"] = json!(false);
-                row["error"] = json!(format!("无法准备组件摘要复核：{error}"));
-            }
-        }
-    }
-    let total = plans
-        .iter()
-        .try_fold(runtime_total, |sum, (_, _, _, size)| {
-            sum.checked_add(*size).ok_or("组件校验总大小溢出")
-        })?;
-    let result = crate::workspace::verify_tree_sizes_with_progress(
-        &environment,
-        "manifest.json",
-        cancel,
-        &mut |_, done, files| {
-            let checked = if runtime_files == 0 || files == 0 {
-                0
-            } else {
-                ((runtime_total as u128) * (done as u128) / (files as u128)) as u64
-            };
-            progress(
-                "正在校验：Voice Server（语音服务）",
-                checked.min(runtime_total),
-                total,
-            );
-        },
-    );
-    check_cancel(cancel)?;
-    if let Err(error) = result {
-        if let Some(server) = rows.first_mut() {
-            server["can_start"] = json!(false);
-            server["installation_state"] = json!("incomplete");
-            server["error"] = json!(format!("语音环境文件清单或大小校验失败：{error}"));
-        }
-        return Ok(());
-    }
-    if runtime_total > 0 {
-        progress("正在校验：Voice Server（语音服务）", runtime_total, total);
-    }
-    let mut completed = runtime_total;
-    for (index, id, label, component_total) in plans {
-        check_cancel(cancel)?;
-        progress(&format!("正在校验：{label}"), completed, total);
-        let result = (|| {
-            let item = spec(context, &id)?;
-            let root = destination(context, &item)?;
-            let mut report = |_: &str, done: u64, _: u64| {
-                progress(
-                    &format!("正在校验：{label}"),
-                    completed
-                        .saturating_add(done.min(component_total))
-                        .min(total),
-                    total,
-                )
-            };
-            if item["kind"] == "model" {
-                let installed = inspect_installed_model(context, &item, false)?;
-                let files = installed
-                    .files
-                    .into_iter()
-                    .filter(|file| {
-                        file["optional"] != true
-                            || root.join(file["path"].as_str().unwrap()).is_file()
-                    })
-                    .collect::<Vec<_>>();
-                crate::workspace::verify_records_with_progress(
-                    &root,
-                    &files,
-                    false,
-                    cancel,
-                    &mut report,
-                )
-            } else {
-                let cache = safe_path(&context.install, "cache/component-validation/dsh.json")?;
-                crate::workspace::verify_cached_tree_with_progress(
-                    &root,
-                    "manifest.json",
-                    &cache,
-                    cancel,
-                    &mut report,
-                )
-            }
-        })();
-        check_cancel(cancel)?;
-        if let Err(error) = result {
-            let row = &mut rows[index];
-            row["files_installed"] = json!(false);
-            row["installation_state"] = json!("incomplete");
-            row["can_start"] = json!(false);
-            row["error"] = json!(format!("已安装组件完整摘要复核失败：{error}"));
-        }
-        completed = completed.saturating_add(component_total).min(total);
-    }
-    if total > 0 {
-        progress("组件校验完成", total, total);
-    }
-    update_tts_readiness(context, rows)?;
-    if rows
-        .iter()
-        .skip(1)
-        .any(|row| row["required"] != false && row["can_start"] != true)
-    {
-        if let Some(server) = rows.first_mut() {
-            server["can_start"] = json!(false);
-            server["error"] = json!("有组件文件损坏、尚未就绪或需要更新，请完成修复后再启动。");
-        }
-    }
-    Ok(())
-}
 fn readiness_from_inventory(rows: &[Value]) -> Value {
     let missing=rows.iter().filter(|row|row["required"]!=false&&row["can_start"]!=true).map(|row|json!({
         "resource_id":row["resource_id"],"label":row["label"],
@@ -2234,9 +2045,11 @@ fn activation_companions(record: &Value) -> Result<Vec<Value>, String> {
         let metadata = matches!(path, "models/manifest.json" | "app/release.json");
         let retired = path == "models/speaker/wespeaker-cnceleb-resnet34"
             || crate::installation::RETIRED_PROFILE_PATHS.contains(&path);
+        let node = path == crate::node_environment::PRIVATE_ROOT && record["target"] == "runtimes/dsh" && row["replacement"].is_boolean() && (row["replacement"] == true || row["original"] == true);
         if !seen.insert(path)
             || !row["original"].is_boolean()
             || !((metadata && row["copied"] == true)
+                || (node && row["copied"] == false)
                 || (retired
                     && row["copied"] == false
                     && row["original"] == true
@@ -2332,6 +2145,35 @@ pub fn begin_activation(
     for path in crate::component_upgrade::speaker_retirements(context, relative)? {
         companions.push(json!({"path":path,"original":true,"copied":false}));
     }
+    let node_stage = stage.with_extension("node");
+    let replace_node = relative == "runtimes/dsh" && node_stage.exists();
+    let retire_node = relative == "runtimes/dsh" && !replace_node
+        && load(&stage.join("runtime.json"))?["node_environment"]["source"] == "system"
+        && load(&context.installed_program().join("release.json"))?["components"].as_array().is_some_and(|rows| rows.iter().any(|row| row["kind"] == "node" && row["path"] == crate::node_environment::PRIVATE_ROOT));
+    if replace_node {
+        crate::node_environment::inspect_private(&context.installed_program(), &node_stage, true, &AtomicBool::new(false), &mut |_,_,_|{})?;
+        let selected = load(&stage.join("runtime.json"))?["node_environment"].clone();
+        if selected["source"] != "workspace" || selected["manifest_sha256"].as_str() != Some(file_hash(&node_stage.join("manifest.json"))?.as_str()) {
+            return Err("DSH（代理宿主）候选与私有脚本环境绑定不一致。".into());
+        }
+        companions.push(json!({"path":crate::node_environment::PRIVATE_ROOT,"original":safe_path(&context.install,crate::node_environment::PRIVATE_ROOT)?.exists(),"copied":false,"replacement":true}));
+    }
+    if retire_node && safe_path(&context.install,crate::node_environment::PRIVATE_ROOT)?.exists() {
+        companions.push(json!({"path":crate::node_environment::PRIVATE_ROOT,"original":true,"copied":false,"replacement":false}));
+    }
+    if relative == "runtimes/dsh" && !replace_node {
+        let selected = load(&stage.join("runtime.json"))?["node_environment"].clone();
+        if selected["source"] == "workspace" {
+            let node = safe_path(&context.install, crate::node_environment::PRIVATE_ROOT)?;
+            crate::node_environment::inspect_private(&context.installed_program(), &node, false, &AtomicBool::new(false), &mut |_,_,_|{})?;
+            if selected["manifest_sha256"].as_str() != Some(file_hash(&node.join("manifest.json"))?.as_str()) {
+                return Err("DSH（代理宿主）候选指向的私有脚本环境不存在或绑定不一致。".into());
+            }
+            if !load(&context.installed_program().join("release.json"))?["components"].as_array().is_some_and(|rows| rows.iter().any(|row|row["kind"]=="node"&&row["path"]==crate::node_environment::PRIVATE_ROOT&&row["manifest_sha256"]==selected["manifest_sha256"])) {
+                return Err("DSH（代理宿主）复用的私有脚本环境尚未正确登记。".into());
+            }
+        }
+    }
     remove_owned(
         &context.install.join("tmp/native-companions"),
         &context.install,
@@ -2422,8 +2264,12 @@ pub fn begin_activation(
                 &format!("tmp/native-companions/{relative}"),
             )?;
             fs::create_dir_all(backup.parent().unwrap()).map_err(|e| e.to_string())?;
-            fs::rename(safe_path(&context.install, relative)?, backup)
-                .map_err(|e| e.to_string())?;
+            if row["original"] == true {
+                fs::rename(safe_path(&context.install, relative)?, backup).map_err(|e| e.to_string())?;
+            }
+            if row["replacement"] == true {
+                fs::rename(&node_stage, safe_path(&context.install, relative)?).map_err(|e| e.to_string())?;
+            }
         }
         atomic_json(
             &transaction.journal,
@@ -2453,6 +2299,21 @@ pub fn begin_activation(
             Ok(()) => error,
             Err(rollback) => format!("{error}；恢复旧资源失败：{rollback}"),
         });
+    }
+    if retire_node {
+        let path = context.installed_program().join("release.json");
+        let mut release = load(&path)?;
+        release["components"].as_array_mut().unwrap().retain(|row| row["kind"] != "node");
+        if let Err(error) = atomic_json(&path, &release) {
+            rollback_activation(context, &mut transaction)?;
+            return Err(error);
+        }
+    }
+    if replace_node {
+        if let Err(error) = bind_component(context, "node", crate::node_environment::PRIVATE_ROOT, &context.install.join(crate::node_environment::PRIVATE_ROOT)) {
+            let recovery = rollback_activation(context, &mut transaction);
+            return Err(match recovery { Ok(()) => error, Err(rollback) => format!("{error}；恢复旧脚本环境失败：{rollback}") });
+        }
     }
     if let Some(proof) = dsh_proof {
         // cache handoff（复核结果交接）：不匹配就留待启动完整复核，不绕过任何兼容门禁。
@@ -2769,6 +2630,7 @@ pub fn import_review_with_activation(
                         == file_hash(&current.join("manifest.json")).ok()
                     && dsh_validate_with_progress(context, &current, false, &cancel, progress)
                         .is_ok()
+                    && (resource["origin"] != "npm_package" || crate::node_environment::resolve(&context.installed_program(), &context.install, &crate::dsh::target(&context.installed_program())?, true).is_ok())
             } else {
                 inspect_installed_model(context, &resource, false)
                     .is_ok_and(|installed| !model_update_available(&resource, &installed))
@@ -2797,6 +2659,16 @@ pub fn import_review_with_activation(
             inspect_dsh_with_progress(context, &candidate, true, &cancel, progress)?;
         } else {
             prepare_model_candidate(context, &resource, &path, &candidate, &cancel, progress)?;
+        }
+        if key == "dsh" && load(&candidate.join("runtime.json"))?["source_kind"] == "npm_package" {
+            let (_, _, selected) = crate::node_environment::prepare(context, &candidate, &crate::dsh::target(&context.installed_program())?, &cancel, progress)?;
+            let mut metadata = load(&candidate.join("runtime.json"))?;
+            metadata["node_environment"] = selected;
+            if !metadata["fields"].is_object() { metadata["fields"] = json!({}); }
+            metadata["fields"]["node_environment"] = json!("导入后在目标工作区重新选择的脚本环境");
+            atomic_json(&candidate.join("runtime.json"), &metadata)?;
+            let proof = candidate.with_extension("verified.json");
+            crate::workspace::manifest_with_verified_cache(&candidate,"dsh",&crate::workspace::new_id(),&proof,&cancel,progress)?;
         }
         check_cancel(&cancel)?;
         progress("正在启用资源", 1, 1);
@@ -2950,7 +2822,7 @@ fn download_resource_inner(
                 && dsh_validate_with_progress(context, &installed, false, &cancel, progress).is_ok()
                 && (item["origin"] != "npm_package"
                     || crate::dsh::target(&context.installed_program())
-                        .is_ok_and(|spec| crate::dsh::discover(&spec, true).is_ok()))
+                        .is_ok_and(|spec| crate::node_environment::resolve(&context.installed_program(), &context.install, &spec, true).is_ok()))
         } else {
             inspect_installed_model(context, &item, false)
                 .is_ok_and(|current| !model_update_available(&item, &current))
@@ -3000,17 +2872,14 @@ fn download_resource_inner(
             );
         }
     }
-    if item["source"]["transfer"]["kind"] == "official_audiocpp_patch" {
-        return download_patched_audiocpp(context, &item, cancel, progress, enable, true);
-    }
     if id == "dsh" && item["origin"] == "npm_package" {
         let root = safe_path(&context.install, "tmp/resource-downloads/dsh")?;
         fs::create_dir_all(&root).map_err(|e| e.to_string())?;
         let candidate = root.join(crate::dsh::candidate_name(&crate::dsh::target(
             &context.installed_program(),
         )?)?);
-        let mut installer = |candidate: &Path, cancel: &AtomicBool, progress: &mut Progress| {
-            crate::dsh::install(context, candidate, cancel, progress)
+        let mut installer = |candidate: &Path, _: &AtomicBool, progress: &mut Progress| {
+            crate::dsh::install(context, candidate, &cancel, progress)
         };
         let result =
             install_and_activate_dsh(&candidate, &cancel, progress, &mut installer, enable);
@@ -3112,116 +2981,6 @@ fn download_resource_inner(
     })?;
     install_downloaded_model(context, &item, &root, &cancel, progress, enable)
 }
-/// download_patched_audiocpp（官方原生包加随包补丁）：逐层校验后才原子启用，无客户机编译。
-fn download_patched_audiocpp(
-    context: &LaunchContext,
-    item: &Value,
-    cancel: Arc<AtomicBool>,
-    progress: &mut Progress,
-    enable: &mut Activation,
-    allow_download: bool,
-) -> Result<Vec<String>, String> {
-    let transfer = &item["source"]["transfer"];
-    let task = safe_path(
-        &context.install,
-        "tmp/resource-downloads/tts-audiocpp-runtime",
-    )?;
-    fs::create_dir_all(&task).map_err(|e| e.to_string())?;
-    let patch = &transfer["patch"];
-    let patch_file = resource_asset(
-        context,
-        patch["asset"]
-            .as_str()
-            .ok_or("原生覆盖补丁缺失，请修复本体安装。")?,
-    )?;
-    if patch_file.metadata().map_err(|e| e.to_string())?.len()
-        != patch["size_bytes"].as_u64().ok_or("补丁大小缺失")?
-        || crate::workspace::file_hash_with_progress(&patch_file, &cancel, progress)?
-            != patch["sha256"].as_str().ok_or("补丁摘要缺失")?
-    {
-        return Err("audio.cpp（原生语音框架）随包补丁损坏，请修复本体安装。".into());
-    }
-    remove_owned(&task.join("unpacked/patch"), &context.install)?;
-    unpack_zip(&patch_file, &task.join("unpacked/patch"), &cancel, progress)?;
-    let candidate = task.join("candidate");
-    remove_owned(&candidate, &context.install)?;
-    if crate::component_upgrade::offline_tts(context, item, &candidate, &cancel, progress)? {
-        check_cancel(&cancel)?;
-        progress("正在启用离线迁移的本地语音运行程序", 1, 1);
-        enable(&candidate, "models/audiocpp/runtime")?;
-        return Ok(vec!["tts-audiocpp-runtime".into()]);
-    }
-    if !allow_download {
-        return Err(
-            "现有语音基础库需要修复，原组件保持不变；请在组件列表更新共用运行程序。".into(),
-        );
-    }
-    let archives = transfer["artifacts"]
-        .as_array()
-        .ok_or("官方原生归档清单缺失")?;
-    for artifact in archives {
-        check_cancel(&cancel)?;
-        let file = file_spec(
-            artifact,
-            artifact["url"].as_str().ok_or("官方原生包地址缺失")?.into(),
-        )?;
-        let path = safe_path(&task, &file.path)?;
-        crate::download::download_with_progress(
-            &file,
-            &path,
-            cancel.clone(),
-            &mut |phase, done, total| progress(&format!("官方原生运行包：{phase}"), done, total),
-            0,
-        )?;
-        let archive_id = artifact["id"].as_str().ok_or("官方归档编号缺失")?;
-        let out = safe_path(&task, &format!("unpacked/{archive_id}"))?;
-        remove_owned(&out, &context.install)?;
-        unpack_zip(&path, &out, &cancel, progress)?;
-    }
-    progress("正在应用本地语音补丁", 0, 0);
-    if candidate.exists() {
-        remove_owned(&candidate, &context.install)?;
-    }
-    fs::create_dir_all(&candidate).map_err(|e| e.to_string())?;
-    let mut verified = vec![];
-    let mut buffer = vec![0; 1024 * 1024];
-    for row in item["files"].as_array().ok_or("原生最终文件清单缺失")? {
-        let archive_id = row["archive_id"].as_str().ok_or("原生文件来源编号缺失")?;
-        if archive_id != "patch" && !archives.iter().any(|entry| entry["id"] == archive_id) {
-            return Err("原生文件引用未锁定归档。".into());
-        }
-        let source = safe_path(
-            &task,
-            &format!(
-                "unpacked/{archive_id}/{}",
-                row["source_path"].as_str().ok_or("原生文件来源路径缺失")?
-            ),
-        )?;
-        let name = row["path"].as_str().ok_or("原生文件安装路径缺失")?;
-        let target = safe_path(&candidate, name)?;
-        if source.metadata().map_err(|e| e.to_string())?.len()
-            != row["size_bytes"].as_u64().ok_or("原生文件大小缺失")?
-        {
-            return Err(format!("原生补丁安装文件大小不符：{name}"));
-        }
-        let hash = copy_file_buffered(
-            &source,
-            &target,
-            &cancel,
-            &AtomicBool::new(false),
-            Some(row["sha256"].as_str().ok_or("原生文件摘要缺失")?),
-            &mut buffer,
-            progress,
-        )?;
-        verified.push(json!({"path":name,"size":row["size_bytes"],"sha256":hash,"optional":false}));
-    }
-    write_model_receipt(&candidate, item, verified)?;
-    check_cancel(&cancel)?;
-    progress("正在启用本地语音运行程序", 1, 1);
-    enable(&candidate, "models/audiocpp/runtime")?;
-    Ok(vec!["tts-audiocpp-runtime".into()])
-}
-
 /// upgrade_bundled_with_activation（本体离线迁移任务）：普通更新交接只使用随包资源和已验证的本机基础库。
 pub fn upgrade_bundled_with_activation(
     context: &LaunchContext,
@@ -3243,17 +3002,6 @@ pub fn upgrade_bundled_with_activation(
                 &mut |_| Ok(()),
                 enable,
             )
-        }
-        "tts-audiocpp-runtime" => {
-            let item = spec(context, id)?;
-            if current_for_upgrade(context, &item) {
-                return Ok(vec![id.into()]);
-            }
-            let result = download_patched_audiocpp(context, &item, cancel, progress, enable, false);
-            if result.is_ok() {
-                crate::workspace_cleanup::reclaim_cache(&context.install, "tmp/resource-downloads/tts-audiocpp-runtime");
-            }
-            result
         }
         _ => Err("不支持的离线组件迁移。".into()),
     }
@@ -3551,6 +3299,16 @@ fn inspect_dsh_with_progress(
     // 日常启动与状态读取仅验证上述身份和必要入口；完整目录检查只在维护任务执行。
     if full {
         crate::workspace::verify_tree_with_progress(source, "manifest.json", cancel, progress)?;
+        if source == context.install.join("runtimes/dsh") {
+            let node = safe_path(&context.install, crate::node_environment::PRIVATE_ROOT)?;
+            let owned = load(&context.installed_program().join("release.json"))?["components"].as_array().is_some_and(|rows|rows.iter().any(|row|row["kind"]=="node"&&row["path"]==crate::node_environment::PRIVATE_ROOT));
+            if (node.exists() && owned) || metadata["node_environment"]["source"] == "workspace" {
+                crate::node_environment::inspect_private(&context.installed_program(), &node, true, cancel, progress)?;
+            }
+            if metadata["node_environment"]["source"] == "workspace" && (metadata["node_environment"]["path"] != "runtimes/node/node.exe" || metadata["node_environment"]["manifest_sha256"].as_str() != Some(file_hash(&node.join("manifest.json"))?.as_str()) || !owned) {
+                return Err("DSH（代理宿主）与私有 Node.js（脚本环境）绑定不一致。".into());
+            }
+        }
     }
     check_cancel(cancel)?;
     Ok(metadata)
@@ -3625,7 +3383,7 @@ pub fn bind_component(
     relative: &str,
     root: &Path,
 ) -> Result<(), String> {
-    let path = context.program.join("release.json");
+    let path = context.installed_program().join("release.json");
     if !path.is_file() {
         return Ok(());
     }
@@ -3775,87 +3533,6 @@ mod download_tests {
             .to_string_lossy()
             .starts_with("voice-enhancements-"));
         fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    #[ignore = "手动验收：仅使用已下载官方归档，在独立报告目录安装及复核原生补丁，不修改正式工作区"]
-    fn install_official_audiocpp_patch_in_isolated_workspace() {
-        let root = PathBuf::from(
-            std::env::var_os("VOICE_TTS_TEST_ROOT")
-                .expect("需要 VOICE_TTS_TEST_ROOT（独立原生测试目录）"),
-        );
-        let program = PathBuf::from(
-            std::env::var_os("VOICE_TTS_SOURCE_ROOT")
-                .expect("需要 VOICE_TTS_SOURCE_ROOT（源码目录）"),
-        );
-        let cache = PathBuf::from(
-            std::env::var_os("VOICE_TTS_ARCHIVE_CACHE")
-                .expect("需要 VOICE_TTS_ARCHIVE_CACHE（已校验官方归档缓存）"),
-        );
-        assert!(root.starts_with(program.join(".local/cache/reports/tts-distribution")));
-        fs::create_dir_all(root.parent().unwrap()).unwrap();
-        crate::workspace::initialize(&root).unwrap();
-        fs::create_dir_all(root.join("app/config/resources/assets/audiocpp")).unwrap();
-        fs::create_dir_all(root.join("app/scripts")).unwrap();
-        fs::write(root.join("app/config/default.yaml"), b"{}").unwrap();
-        fs::write(root.join("app/scripts/backend-entry.py"), b"# fixture").unwrap();
-        let catalog = load(&program.join("config/resources/catalog.json")).unwrap();
-        let entry = catalog["resources"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["resource_id"] == "tts-audiocpp-runtime")
-            .unwrap();
-        atomic_json(
-            &root.join("app/config/resources/catalog.json"),
-            &json!({"resources":[entry]}),
-        )
-        .unwrap();
-        fs::copy(
-            program.join("config/resources/assets/audiocpp/voxcpm-patch.zip"),
-            root.join("app/config/resources/assets/audiocpp/voxcpm-patch.zip"),
-        )
-        .unwrap();
-        let context = LaunchContext::portable(&root).unwrap();
-        let item = spec(&context, "tts-audiocpp-runtime").unwrap();
-        let task = root.join("tmp/resource-downloads/tts-audiocpp-runtime");
-        fs::create_dir_all(&task).unwrap();
-        for artifact in item["source"]["transfer"]["artifacts"].as_array().unwrap() {
-            let filename = artifact["filename"].as_str().unwrap();
-            let verified = cache.join(filename.replace(".zip", ".verified.zip"));
-            let source = if verified.is_file() {
-                verified
-            } else {
-                cache.join(filename)
-            };
-            let target = task.join(filename);
-            if !target.is_file() {
-                fs::copy(source, &target).unwrap();
-            }
-        }
-        let result = download_resource(
-            &context,
-            "tts-audiocpp-runtime",
-            Arc::new(AtomicBool::new(false)),
-            &mut |_, _, _| {},
-        )
-        .unwrap();
-        assert_eq!(result, vec!["tts-audiocpp-runtime"]);
-        let target = destination(&context, &item).unwrap();
-        model_validate(&context, &item, &target).unwrap();
-        let before = file_hash(&target.join(MODEL_RECEIPT)).unwrap();
-        download_resource(
-            &context,
-            "tts-audiocpp-runtime",
-            Arc::new(AtomicBool::new(false)),
-            &mut |_, _, _| {},
-        )
-        .unwrap();
-        assert_eq!(file_hash(&target.join(MODEL_RECEIPT)).unwrap(), before);
-        println!(
-            "已通过官方归档、随包补丁、最终文件及重试复用校验：{}",
-            target.display()
-        );
     }
 
     #[test]
@@ -4017,130 +3694,6 @@ mod download_tests {
             false
         );
         crate::workspace::remove_owned(&root, &std::env::temp_dir()).unwrap();
-    }
-
-    #[test]
-    #[ignore = "手动验收：只读真实环境并在指定缓存中复制样本、对照旧流程和优化流程"]
-    fn benchmark_resource_copy_and_validation() {
-        let source = PathBuf::from(
-            std::env::var_os("VOICE_PIPELINE_TEST_ROOT").expect("需要只读源组件目录"),
-        );
-        let report =
-            PathBuf::from(std::env::var_os("VOICE_PIPELINE_REPORT").expect("需要缓存报告路径"));
-        let owner = report.parent().unwrap();
-        fs::create_dir_all(owner).unwrap();
-        let run = owner.join(format!("复制 真实样本-{}", crate::workspace::new_id()));
-        let sample = run.join("source");
-        fs::create_dir_all(&sample).unwrap();
-        let original_manifest = file_hash(&source.join("manifest.json")).unwrap();
-        let all = walk(&source).unwrap();
-        let mut selected = all
-            .iter()
-            .filter(|path| {
-                path.metadata()
-                    .is_ok_and(|metadata| metadata.len() > 0 && metadata.len() <= 64 * 1024)
-            })
-            .take(1000)
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut large = all
-            .iter()
-            .filter(|path| {
-                path.metadata().is_ok_and(|metadata| {
-                    metadata.len() > 1024 * 1024 && metadata.len() <= 8 * 1024 * 1024
-                })
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        large.sort_by_key(|path| std::cmp::Reverse(path.metadata().unwrap().len()));
-        selected.extend(large.into_iter().take(4));
-        for path in selected {
-            let relative = path.strip_prefix(&source).unwrap();
-            let output = sample.join(relative);
-            fs::create_dir_all(output.parent().unwrap()).unwrap();
-            fs::copy(path, output).unwrap();
-        }
-        let manifest = manifest(&sample, "sample", "benchmark").unwrap();
-        let files = walk(&sample).unwrap();
-        let sample_bytes = files
-            .iter()
-            .map(|file| file.metadata().unwrap().len())
-            .sum::<u64>();
-        let mut rounds = vec![];
-        for (round, order) in [["legacy", "optimized"], ["optimized", "legacy"]]
-            .into_iter()
-            .enumerate()
-        {
-            for mode in order {
-                let target = run.join(format!("{round}-{mode}"));
-                fs::create_dir_all(&target).unwrap();
-                let started = Instant::now();
-                let caller = std::thread::current().id();
-                let mut callbacks = 0;
-                if mode == "optimized" {
-                    copy_verified(&sample, &target, &AtomicBool::new(false), &mut |_, _, _| {
-                        assert_eq!(std::thread::current().id(), caller);
-                        callbacks += 1;
-                    })
-                    .unwrap();
-                } else {
-                    for input in &files {
-                        let relative = input.strip_prefix(&sample).unwrap();
-                        let output = target.join(relative);
-                        fs::create_dir_all(output.parent().unwrap()).unwrap();
-                        let mut reader = fs::File::open(input).unwrap();
-                        let mut writer = fs::File::create(&output).unwrap();
-                        let mut buffer = vec![0; 65536];
-                        loop {
-                            let count = reader.read(&mut buffer).unwrap();
-                            if count == 0 {
-                                break;
-                            }
-                            writer.write_all(&buffer[..count]).unwrap();
-                            callbacks += 1;
-                        }
-                        writer.sync_all().unwrap();
-                        drop(writer);
-                        assert_eq!(file_hash(input).unwrap(), file_hash(&output).unwrap());
-                    }
-                }
-                let elapsed = started.elapsed().as_secs_f64();
-                atomic_json(&target.join("manifest.json"), &manifest).unwrap();
-                crate::workspace::verify_tree(&target, "manifest.json").unwrap();
-                rounds.push(json!({"round":round+1,"mode":mode,"seconds":elapsed,"callbacks":callbacks,"full_target_validation":true}));
-            }
-        }
-        let cancel = AtomicBool::new(false);
-        let started = Instant::now();
-        let result = copy_verified(
-            &sample,
-            &run.join("cancelled"),
-            &cancel,
-            &mut |phase, _, _| {
-                if phase == "正在复制并校验" {
-                    cancel.store(true, Ordering::Release);
-                }
-            },
-        );
-        let cancel_seconds = started.elapsed().as_secs_f64();
-        assert!(result.unwrap_err().contains("取消"));
-        let mut validation_callbacks = 0;
-        let started = Instant::now();
-        crate::workspace::verify_tree_with_progress(
-            &source,
-            "manifest.json",
-            &AtomicBool::new(false),
-            &mut |_, _, _| validation_callbacks += 1,
-        )
-        .unwrap();
-        let full_validation_seconds = started.elapsed().as_secs_f64();
-        assert_eq!(
-            file_hash(&source.join("manifest.json")).unwrap(),
-            original_manifest
-        );
-        atomic_json(&report,&json!({"success":true,"source":source,"sample_files":files.len(),"sample_bytes":sample_bytes,"rounds":rounds,"cancel_seconds":cancel_seconds,"full_source_validation_seconds":full_validation_seconds,"validation_callbacks":validation_callbacks,"source_manifest_preserved":true,
-            "fields":{"source":"只读真实运行环境","sample_files":"实测样本文件数","sample_bytes":"样本字节数","rounds":"反转执行顺序的两轮完整复制对照","mode":"旧实现或优化实现","seconds":"完整复制并读回复核的秒数","callbacks":"进度回调次数","full_target_validation":"复制后再次独立完整复核","cancel_seconds":"取消样本复制并收集线程的秒数","full_source_validation_seconds":"真实源组件的完整集合及摘要核验秒数","source_manifest_preserved":"原组件清单摘要保持不变"}})).unwrap();
-        crate::workspace::remove_owned(&run, owner).unwrap();
     }
 
     #[test]
@@ -5373,15 +4926,7 @@ mod download_tests {
                 item["kind"] == "model" && !item["source"]["transfer"]["artifact"].is_object()
             })
         {
-            if model["source"]["transfer"]["kind"] == "official_audiocpp_patch" {
-                for artifact in model["source"]["transfer"]["artifacts"].as_array().unwrap() {
-                    assert!(artifact["url"].as_str().unwrap().starts_with(
-                        "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.1/"
-                    ));
-                    assert!(valid_sha256(artifact["sha256"].as_str().unwrap()));
-                }
-                continue;
-            }
+
             for row in model["files"]
                 .as_array()
                 .unwrap()
@@ -5442,10 +4987,10 @@ mod download_tests {
             crate::workspace::new_id()
         ));
         crate::workspace::initialize(&root).unwrap();
-        let folder = root.join("models/audiocpp/runtime");
+        let folder = root.join("models/fixture/current");
         fs::create_dir_all(&folder).unwrap();
         fs::write(folder.join("model.bin"), b"aaaa").unwrap();
-        let mut item = json!({"resource_id":"tts-audiocpp-runtime","kind":"model","title":"音频运行程序","destination":"audiocpp/runtime",
+        let mut item = json!({"resource_id":"fixture-current","kind":"model","title":"当前组件测试夹具","destination":"fixture/current",
             "version":"v0.9.1-aaaaaaaaaaaa","files":[{"path":"model.bin","size_bytes":4,"sha256":file_hash(&folder.join("model.bin")).unwrap()}]});
         atomic_json(
             &root.join("app/config/resources/catalog.json"),
@@ -5475,11 +5020,11 @@ mod download_tests {
         );
         let session = crate::verification::VerificationSession::begin();
         let mut transaction =
-            begin_activation(&context, &candidate, "models/audiocpp/runtime").unwrap();
+            begin_activation(&context, &candidate, "models/fixture/current").unwrap();
         commit_activation(&context, &mut transaction).unwrap();
         // 收据不在自己的文件清单里：总清单必须以磁盘内容为准重新登记，不能沿用换版前的摘要。
         let manifest = load(&root.join("models/manifest.json")).unwrap();
-        let path = "audiocpp/runtime/resource-install.json";
+        let path = "fixture/current/resource-install.json";
         let record = manifest["files"]
             .as_array()
             .unwrap()

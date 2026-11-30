@@ -20,14 +20,16 @@ def test_explicit_scope_changes_only_on_turn_or_cancel_and_reset_changes_convers
 
 def test_context_projection_excludes_runtime_identity_and_keeps_semantics() -> None:
     ledger = SessionLedger()
+    # A short generation such as 17 can also occur in legitimate history times.
+    runtime_generation = 987654321
     ledger.commit_input("turn_a", "查上海天气")
     ledger.commit_tool(ToolExchange("web_search", {"q": "上海天气"}, {"text": "晴"}, "now",
-                                    "conversation-secret", "decision-secret", 17))
+                                    "conversation-secret", "decision-secret", runtime_generation))
     messages = LLMContextProjector().project(ledger, CurrentInput("改成明天", True, False, ("input.finalized",)))
     rendered = "\n".join(str(message["content"]) for message in messages)
     assert "conversation-secret" not in rendered
     assert "decision-secret" not in rendered
-    assert "17" not in rendered
+    assert str(runtime_generation) not in rendered
     assert "查上海天气" in rendered and "改成明天" in rendered
 
 
@@ -54,9 +56,10 @@ def test_context_projection_keeps_identical_text_for_a_new_turn() -> None:
         text="重复文本", primary_transcript="重复文本", finalized=True, turn_id="turn_b",
     ))
     user_messages = [message for message in messages if message.get("role") == "user"]
-    assert user_messages == [
-        {"role": "user", "content": '用户语音最终文本：{"asr_final":"重复文本"}',
-         "context_lane": ContextLane.HISTORY},
-        {"role": "user", "content": "重复文本", "context_lane": ContextLane.REQUEST_TAIL,
-         "context_kind": "current_user_input"},
-    ]
+    assert len(user_messages) == 2
+    assert user_messages[0]["context_lane"] == ContextLane.HISTORY
+    assert user_messages[0]["content"].startswith("[")
+    assert user_messages[0]["content"].endswith(" 重复文本")
+    assert "asr_final" not in user_messages[0]["content"]
+    assert user_messages[1] == {"role": "user", "content": "重复文本", "context_lane": ContextLane.REQUEST_TAIL,
+                               "context_kind": "current_user_input"}

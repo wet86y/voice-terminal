@@ -3,8 +3,16 @@
   "description": "组件职责声明：英文标识仅用于代码，中文说明用于维护。安装单位始终为一个功能包。",
   "components": [
     {
+      "id": "presearch",
+      "description": "预搜索：独立开关，私有监控代理、研究工具、官方联网文档适配与工作区资料库。通过共享公开生命周期服务接入桥接。",
+      "entry": "src/presearch/plugin.ts",
+      "loader_id": "voice-terminal-presearch",
+      "depends_on": ["shared"],
+      "runtime_entry": "lib/presearch/plugin.js"
+    },
+    {
       "id": "device-control",
-      "description": "设备控制：为已绑定根代理提供设备清单、窗口观察和动作工具；通过统一设备路由固定本机或远端目标，复核连接与执行器代次、沿用一次性审批并查询原任务。真实远端交互验收仍待完成。",
+      "description": "桌面执行层：为已绑定根代理统一注册截图、持续观察和设备辅助工具。窗口和控件可用短引用查看、操作；读取控件树默认同步展示标尺图，同帧参考坐标由插件映射；通过统一设备路由固定目标，写入和管理沿用审批与原任务查询。真实远端交互验收仍待完成。",
       "entry": "src/device-control/plugin.ts",
       "loader_id": "voice-terminal-device-control",
       "depends_on": ["shared"],

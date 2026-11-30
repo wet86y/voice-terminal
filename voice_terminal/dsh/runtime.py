@@ -166,6 +166,7 @@ class DshRuntimeManager:
                 "DSH_TELEMETRY_DISABLED": "1",
                 "VOICE_DSH_BRIDGE_TOKEN": self._bridge_token,
                 "VOICE_DSH_CALLBACK_ORIGIN": self.callback_origin,
+                "VOICE_DSH_OBSERVATION_ROOT": str(self.config.home_dir / "storages" / "voice-screen-observation"),
                 "VOICE_DSH_TASKS_PATH": str(self.config.home_dir / "storages" / "voice-terminal-wake-tasks.json"),
                 "VOICE_DSH_LEGACY_WAKE_PATH": str(self.paths.config / "wake-tasks.json"),
                 "VOICE_DSH_TASKS_ACTIVE": "1",
@@ -178,6 +179,9 @@ class DshRuntimeManager:
             if os.name == "nt" and managed:
                 creationflags |= subprocess.CREATE_NO_WINDOW
             env.pop("ELECTRON_RUN_AS_NODE", None)
+            env.pop("NODE_OPTIONS", None)  # NODE_OPTIONS（外部脚本选项）不能注入受管宿主。
+            if node is not None:
+                env["PATH"] = os.pathsep.join([str(Path(node).parent), env.get("PATH", "")])
             # 两种 DSH（代理宿主）格式的包管理器与临时数据均进入当前工作区。
             self._prepare_official_environment(env)
             from ..download_sources import npm_environment

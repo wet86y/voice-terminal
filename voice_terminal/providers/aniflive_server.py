@@ -17,9 +17,10 @@ from ..tts.aniflive_native import contained
 
 class AnifLiveTtsServer:
     def __init__(self, local: Path, program: Path, *, local_model: str, library_root: Path,
-                 revision: str | None = None, data: Path | None = None):
+                 revision: str | None = None, data: Path | None = None,
+                 registry: AnifLiveModelRegistry | None = None):
         self.local, self.program = Path(local).absolute(), Path(program).absolute()
-        self.registry = AnifLiveModelRegistry(self.local, data)
+        self.registry = registry if registry is not None else AnifLiveModelRegistry(self.local, data)
         self.local_model, self.revision = local_model, revision
         self.library = contained(self.local, Path(library_root).absolute())
         self._process = None
@@ -40,7 +41,7 @@ class AnifLiveTtsServer:
         return self.local_model if self.pid and self._state == 'ready' else None
 
     def model_status(self):
-        rows = self.registry.models()
+        rows = self.registry.models_snapshot()
         for row in rows:
             row['loaded'] = row['id'] == self.loaded_model
         return {'local_model': self.local_model, 'model_id': self.local_model, 'revision': self.revision,

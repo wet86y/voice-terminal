@@ -174,6 +174,11 @@ impl DeviceHelper {
         {
             return Err("设备请求编号、操作或超时无效".into());
         }
+        #[cfg(all(windows, feature = "ssh-device"))]
+        if matches!(operation, "displays" | "cursorPosition") {
+            let result = crate::native_screen::desktop_info(operation)?;
+            return Ok(json!({"protocol_version": 1, "request_id":request_id, "ok":true, "result":result}));
+        }
         let request = serde_json::to_vec(&json!({"protocol_version": 1, "request_id": request_id,
             "op": operation, "args": arguments}))
         .map_err(|_| "设备请求无法编码".to_owned())?;

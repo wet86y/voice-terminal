@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import logging
@@ -270,7 +271,6 @@ class AsrWorkerClient:
 
     async def transcribe_reference(self, pcm: bytes) -> dict:
         """transcribe_reference（人工上传参考音频转写），与实时 VAD（语音活动检测）路线分离。"""
-        import base64
         await self.connect()
         request_id = uuid.uuid4().hex
         waiter = asyncio.get_running_loop().create_future()
@@ -282,6 +282,30 @@ class AsrWorkerClient:
             if response.get("type") == "error":
                 raise AsrWorkerError(str(response.get("message")))
             return response["result"]
+        finally:
+            self._retire_request(request_id)
+
+    async def transcribe_observation(self, pcm: bytes, *, allow_streaming: bool) -> dict:
+        """transcribe_observation（闭段程序音转写）：结果受请求编号约束。"""
+        await self.connect()
+        request_id = uuid.uuid4().hex
+        waiter = asyncio.get_running_loop().create_future()
+        self._health_waiters[request_id] = waiter
+        try:
+            await self._send({"type": "observation.transcribe", "request_id": request_id,
+                              "turn_id": f"observation/{request_id}", "allow_streaming": allow_streaming,
+                              "pcm_base64": base64.b64encode(pcm).decode("ascii")})
+            response = await asyncio.wait_for(waiter, 30)
+            if response.get("type") == "error":
+                raise AsrWorkerError(str(response.get("message")), code="OBSERVATION_ASR_FAILED")
+            return response["result"]
+        except (asyncio.CancelledError, TimeoutError):
+            if self.connected:
+                try:
+                    await self._send({"type": "observation.cancel", "request_id": request_id})
+                except AsrWorkerError:
+                    pass  # 断开连接也会使观察任务失效。
+            raise
         finally:
             self._retire_request(request_id)
 

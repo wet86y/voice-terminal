@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import test from 'node:test'
 
 const repo = resolve(fileURLToPath(new URL('../../../../../', import.meta.url)))
-const dshSource = join(repo, '.local/build/dsh/source')
+const dshSource = fileURLToPath(new URL('../../../../../.local/build/dsh/source/', import.meta.url))
 const scheduleDir = join(dshSource, 'packages/schedule/schedule')
 const scheduleToolsDir = join(dshSource, 'packages/schedule/tool-schedule')
 const scheduleRequire = createRequire(join(scheduleDir, 'package.json'))

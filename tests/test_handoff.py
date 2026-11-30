@@ -248,6 +248,10 @@ def test_held_stream_only_captures_complete_validated_output(validated):
     async def scenario():
         output, old, tts, player = _output_harness("playback_window", 500)
         output.handle = None
+        # This harness registers its caller task as a synthetic active owner.
+        # Retire that fixture owner when modelling an initially empty output.
+        output._handles_by_token.pop(old.workspace.token)
+        assert not output.speech_busy
         output.runtime.should_defer_speech = lambda: True
         captured = []
         output.runtime.defer_speech = lambda *args, **kwargs: captured.append((args, kwargs))
@@ -304,6 +308,7 @@ def test_only_kws_marks_user_interaction_and_silence_expiry_clears_it():
         controller.activate_asr_for_model_speech = AsyncMock(return_value=True)
         controller.episode.arm_silence_window = AsyncMock()
         controller.episode.schedule_system_check = AsyncMock()
+        controller.episode.prepare_context = AsyncMock()
         await controller._on_model_speech_accepted()
         assert policy.passive()
         await controller._on_kws_activated("wake-a", 4)
@@ -371,7 +376,7 @@ def test_dsh_cancellation_releases_event_lock_while_waiting_for_final_records(tm
         session._opened, session.activation_id = True, "old-activation"
         await session.cancel(strict=True)
         await session.reset(strict=True)
-        assert not session._opened
+        assert session._opened
     asyncio.run(scenario())
 
 
@@ -581,10 +586,11 @@ def test_clear_archives_both_sessions_and_context_without_organizer_or_later_rev
         await runtime.clear_session()
 
         runtime._organize_archive.assert_not_called()
-        assert "session.export" in operations and "session.retire" in operations
+        assert "session.export" in operations and "session.reset" in operations
+        assert "session.retire" not in operations
         assert runtime.conversation.conversation_id != old_voice_id
-        assert session.dsh_session_id != old_dsh_id
-        assert not session._opened
+        assert session.dsh_session_id == old_dsh_id
+        assert session._opened
         assert not runtime.history.entries and not runtime.history.conversation.entries
         assert runtime.continuity.document == ""
         assert runtime.pending_transfer.snapshot() == []

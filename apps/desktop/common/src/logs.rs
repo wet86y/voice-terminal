@@ -6,52 +6,146 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+const CLIENT_EVENT_QUEUE_RECORDS: usize = 64;
+static CLIENT_EVENT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+type QueuedClientEvent = (PathBuf, Vec<u8>);
+
+/// 诊断使用单个有界后台写者；满额可丢弃，绝不等待磁盘或影响真实回执日志。
+pub fn record_client_event_background(
+    install_root: &Path,
+    event: &str,
+    details: &serde_json::Value,
+) -> Result<bool, String> {
+    static WRITER: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<QueuedClientEvent>>> =
+        std::sync::OnceLock::new();
+    let bytes = client_event_bytes(event, details)?;
+    let writer = WRITER.get_or_init(|| {
+        let (sender, receiver) =
+            std::sync::mpsc::sync_channel::<QueuedClientEvent>(CLIENT_EVENT_QUEUE_RECORDS);
+        std::thread::Builder::new()
+            .name("client-event-log".into())
+            .spawn(move || {
+                while let Ok((root, bytes)) = receiver.recv() {
+                    let _ = append_client_event(&root, &bytes);
+                }
+            })
+            .ok()
+            .map(|_| sender)
+    });
+    Ok(writer
+        .as_ref()
+        .is_some_and(|writer| writer.try_send((install_root.to_path_buf(), bytes)).is_ok()))
+}
+
 /// record_client_event（客户端边界事件）：只记录登记的标量元数据，4 KiB（单行字节）上限，4 MiB × 3（滚动文件）。
-pub fn record_client_event(install_root: &Path, event: &str, details: &serde_json::Value) -> Result<(), String> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = LOCK.lock().map_err(|_| "客户端日志写入锁不可用。")?;
+pub fn record_client_event(
+    install_root: &Path,
+    event: &str,
+    details: &serde_json::Value,
+) -> Result<(), String> {
+    append_client_event(install_root, &client_event_bytes(event, details)?)
+}
+
+fn append_client_event(install_root: &Path, bytes: &[u8]) -> Result<(), String> {
+    let _guard = CLIENT_EVENT_LOCK
+        .lock()
+        .map_err(|_| "客户端日志写入锁不可用。")?;
     let directory = crate::workspace::safe_path(install_root, "cache/logs")?;
     fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
     let path = crate::workspace::safe_path(install_root, "cache/logs/client.log")?;
-    if path.metadata().is_ok_and(|value| value.len() >= 4 * 1024 * 1024) {
+    if path
+        .metadata()
+        .is_ok_and(|value| value.len() >= 4 * 1024 * 1024)
+    {
         let first = crate::workspace::safe_path(install_root, "cache/logs/client.log.1")?;
         let second = crate::workspace::safe_path(install_root, "cache/logs/client.log.2")?;
-        if second.is_file() { fs::remove_file(&second).map_err(|error| error.to_string())?; }
-        if first.is_file() { fs::rename(&first, &second).map_err(|error| error.to_string())?; }
+        if second.is_file() {
+            fs::remove_file(&second).map_err(|error| error.to_string())?;
+        }
+        if first.is_file() {
+            fs::rename(&first, &second).map_err(|error| error.to_string())?;
+        }
         fs::rename(&path, &first).map_err(|error| error.to_string())?;
     }
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(bytes))
+        .map_err(|error| error.to_string())
+}
+
+fn client_event_bytes(event: &str, details: &serde_json::Value) -> Result<Vec<u8>, String> {
     let mut record = serde_json::json!({
         "event":event.chars().take(96).collect::<String>(),
         "timestamp_ms":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
         "role":"client", "fields":{"event":"客户端事件","timestamp_ms":"UTC（协调世界时）毫秒时间","role":"client（客户端）"}
     });
     for (key, label) in [
-        ("device_id","设备编号"),("core_session_id","核心运行编号"),("build","程序构建"),
-        ("version","程序版本"),("connection_generation","设备连接代次"),
-        ("executor_generation","执行器代次"),("interaction_generation","交互占用代次"),
-        ("stream_id","媒体连接编号"),("capture_stream_id","本轮输入流编号"),
-        ("state","通道状态"),("reason","结束或失败原因"),("duration_ms","持续毫秒"),
-        ("playback_key","播放事务编号"),("request_id","合成请求编号"),
-        ("client_online_tts_local","客户端在线合成播放开关"),("audio_compression","音频压缩开关"),
-        ("previous_client_online_tts_local","保存前的客户端在线合成开关"),
-        ("previous_audio_compression","保存前的音频压缩开关"),("trigger","操作来源"),
-        ("mode","运行模式"),("result","操作结果"),
+        ("device_id", "设备编号"),
+        ("core_session_id", "核心运行编号"),
+        ("build", "程序构建"),
+        ("version", "程序版本"),
+        ("connection_generation", "设备连接代次"),
+        ("executor_generation", "执行器代次"),
+        ("interaction_generation", "交互占用代次"),
+        ("stream_id", "媒体连接编号"),
+        ("capture_stream_id", "本轮输入流编号"),
+        ("state", "通道状态"),
+        ("reason", "结束或失败原因"),
+        ("duration_ms", "持续毫秒"),
+        ("playback_key", "播放事务编号"),
+        ("request_id", "合成请求编号"),
+        ("command_id", "原媒体控制命令编号"),
+        ("operation", "原媒体控制操作"),
+        ("received_device_time_us", "客户端接收命令时的可选 QPC 时刻"),
+        (
+            "admitted_device_time_us",
+            "设备明确提供的可选受理时刻，不借用输出终态",
+        ),
+        ("accepted_samples", "设备接纳累计样本"),
+        ("played_samples", "设备输出累计样本"),
+        ("end_sample", "生成最终累计样本"),
+        ("output_complete", "设备输出完成状态"),
+        ("client_online_tts_local", "客户端在线合成播放开关"),
+        ("audio_compression", "音频压缩开关"),
+        (
+            "previous_client_online_tts_local",
+            "保存前的客户端在线合成开关",
+        ),
+        ("previous_audio_compression", "保存前的音频压缩开关"),
+        ("trigger", "操作来源"),
+        ("mode", "运行模式"),
+        ("result", "操作结果"),
     ] {
-        let Some(value) = details.get(key) else { continue };
-        if !value.is_string() && !value.is_number() && !value.is_boolean() && !value.is_null() { continue }
+        let Some(value) = details.get(key) else {
+            continue;
+        };
+        if !value.is_string() && !value.is_number() && !value.is_boolean() && !value.is_null() {
+            continue;
+        }
         record[key] = if let Some(value) = value.as_str() {
-            serde_json::json!(value.chars().filter(|value| !value.is_control()).take(240).collect::<String>())
-        } else { value.clone() };
+            serde_json::json!(value
+                .chars()
+                .filter(|value| !value.is_control())
+                .take(240)
+                .collect::<String>())
+        } else {
+            value.clone()
+        };
         record["fields"][key] = serde_json::json!(label);
-        if serde_json::to_vec(&record).map_err(|error| error.to_string())?.len() > 4095 {
+        if serde_json::to_vec(&record)
+            .map_err(|error| error.to_string())?
+            .len()
+            > 4095
+        {
             record.as_object_mut().unwrap().remove(key);
             record["fields"].as_object_mut().unwrap().remove(key);
         }
     }
     let mut bytes = serde_json::to_vec(&record).map_err(|error| error.to_string())?;
     bytes.push(b'\n');
-    OpenOptions::new().create(true).append(true).open(path)
-        .and_then(|mut file| file.write_all(&bytes)).map_err(|error| error.to_string())
+    Ok(bytes)
 }
 
 /// record_device_channel_error（设备通道诊断）：固定日志名，最多保留两份约 1 MiB（兆二进制字节）日志。
@@ -160,10 +254,66 @@ mod channel_tests {
     use super::*;
 
     #[test]
+    fn background_client_diagnostics_drop_on_full_without_waiting_for_the_disk_owner() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../.local/tmp")
+            .join(format!(
+                "client-log-background-{}",
+                crate::workspace::new_id()
+            ));
+        let disk = CLIENT_EVENT_LOCK.lock().unwrap();
+        let (done, reply) = std::sync::mpsc::channel();
+        let producer_root = root.clone();
+        let producer = std::thread::spawn(move || {
+            let mut accepted = 0;
+            let mut dropped = 0;
+            for index in 0..CLIENT_EVENT_QUEUE_RECORDS * 2 + 2 {
+                if record_client_event_background(
+                    &producer_root,
+                    "client.test",
+                    &serde_json::json!({"state":index}),
+                )
+                .unwrap()
+                {
+                    accepted += 1;
+                } else {
+                    dropped += 1;
+                }
+            }
+            done.send((accepted, dropped)).unwrap();
+        });
+        let outcome = reply.recv_timeout(std::time::Duration::from_secs(5));
+        drop(disk);
+        producer.join().unwrap();
+        let (accepted, dropped) =
+            outcome.expect("diagnostic admission must not wait for the disk lock");
+        assert!((1..=CLIENT_EVENT_QUEUE_RECORDS + 1).contains(&accepted));
+        assert!(
+            dropped > 0,
+            "the background diagnostic queue must remain bounded"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let bytes = fs::read(root.join("cache/logs/client.log")).unwrap_or_default();
+            if bytes.iter().filter(|&&byte| byte == b'\n').count() == accepted {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "accepted diagnostic records must drain"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn client_diagnostics_exclude_payloads_bound_lines_and_rotate_into_the_archive() {
         let owner = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.local/tmp");
         let root = owner.join(format!("client-log-{}", crate::workspace::new_id()));
         let details = serde_json::json!({"device_id":"device-log","reason":"原因\r\n".repeat(300),
+            "command_id":"command-a","operation":"stop","received_device_time_us":1234,
+            "admitted_device_time_us":2345,
             "credential":"must-never-appear","text":"private-transcript","body":{"credential":"secret"}});
         record_client_event(&root, "client.start", &details).unwrap();
         let path = root.join("cache/logs/client.log");
@@ -173,16 +323,32 @@ mod channel_tests {
         assert!(!text.contains("must-never-appear") && !text.contains("private-transcript"));
         let record: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(record["fields"]["device_id"], "设备编号");
-        assert!(!record["reason"].as_str().unwrap().chars().any(char::is_control));
+        assert_eq!(record["command_id"], "command-a");
+        assert_eq!(record["operation"], "stop");
+        assert_eq!(record["received_device_time_us"], 1234);
+        assert_eq!(record["admitted_device_time_us"], 2345);
+        assert!(!record["reason"]
+            .as_str()
+            .unwrap()
+            .chars()
+            .any(char::is_control));
         fs::write(&path, vec![b'x'; 4 * 1024 * 1024]).unwrap();
-        record_client_event(&root, "client.media_closed", &serde_json::json!({"state":"stopped"})).unwrap();
+        record_client_event(
+            &root,
+            "client.media_closed",
+            &serde_json::json!({"state":"stopped"}),
+        )
+        .unwrap();
         assert!(root.join("cache/logs/client.log.1").is_file());
         let archive = archive_logs(&root.join("cache/logs"), &root).unwrap();
         let mut zip = zip::ZipArchive::new(File::open(archive).unwrap()).unwrap();
         assert!(zip.by_name("client.log").is_ok());
         assert!(zip.by_name("client.log.1").is_ok());
         drop(zip);
-        assert!(root.canonicalize().unwrap().starts_with(owner.canonicalize().unwrap()));
+        assert!(root
+            .canonicalize()
+            .unwrap()
+            .starts_with(owner.canonicalize().unwrap()));
         fs::remove_dir_all(root).unwrap();
     }
 

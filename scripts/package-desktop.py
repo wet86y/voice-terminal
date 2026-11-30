@@ -29,7 +29,8 @@ def export(root: Path, output: Path) -> dict:
         spec = importlib.util.spec_from_file_location('assemble_desktop', ROOT / 'scripts/assemble-desktop.py')
         assembler = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(assembler)
-        published = ['app', *(row['path'] for row in release['components']), *(row['path'] for row in release['root_files']), 'portable.json']
+        # node（私有脚本环境）可能已由完整性维护清除；绑定私有环境的 DSH 会被前面的组合校验拒绝。
+        published = ['app', *(row['path'] for row in release['components'] if row['kind'] != 'node' or (root / row['path']).exists()), *(row['path'] for row in release['root_files']), 'portable.json']
         if (root / '使用与环境说明.md').exists() and '使用与环境说明.md' not in published:
             published.append('使用与环境说明.md')
         temporary = root / 'tmp/export-latest.zip'

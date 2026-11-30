@@ -16,7 +16,7 @@
 | [dsh-windows-remote-ssh](https://github.com/pureexe/dsh-windows-remote-ssh)（社区远程桌面插件） | 设备控制中观察缓存、动作复核、脱敏、文件类型判断及 Windows（操作系统）辅助进程的选择性派生源码；具体接入边界见[统一插件说明](integrations/dsh/voice-terminal/README.md)。 | 上游为 MIT（宽松开源许可证），版权归 dsh-windows-remote-ssh contributors（上游贡献者）；保留 [原始许可证与版权声明](licenses/dsh-windows-remote-ssh-MIT.txt)，固定来源与本项目二次开发版权边界见下节。构建 DSH（代理执行宿主）功能包时复制该许可证。 |
 | tiktoken（分词器）词表 | 固定摘要的 o200k_base（分词词表）随程序交付，避免首次运行下载。 | MIT；保留 [词表许可证](config/resources/assets/tokenizers/LICENSE) 和原始文件；来源及摘要见 `config/download-sources.json`（下载来源配置）。 |
 | [DesktopUpdateKit](https://github.com/wet86y/DesktopUpdateKit) | 固定版本的 Windows 本机 WinHTTP（Windows 网络通信接口）传输层，用于资源下载、取消、续传和摘要校验。应用更新仍由 Voice Terminal（语音终端）的工作区安装事务处理。 | MIT；见 [许可证文本](licenses/DesktopUpdateKit-MIT.txt)。上游修订记录见 [config/update-kit.lock.json](config/update-kit.lock.json)（更新组件锁）。 |
-| [audio.cpp](https://github.com/0xShug0/audio.cpp/tree/v0.9.1)（退役的原生语音组件） | 旧兼容源码补丁保留在 `config/resources/patches/audiocpp-quality.patch`（源码补丁文件）；当前桌面程序不再使用 audio.cpp（旧语音框架）作为运行后端，`config/resources/assets/audiocpp/`（旧组件资源目录）不进入正式程序包。 | Apache-2.0；见 [许可证文本](licenses/audio.cpp-Apache-2.0.txt)。固定来源及修订见 `config/resources/catalog.json`（资源目录）和 `scripts/prepare-audiocpp-patch.py`（补丁准备脚本）；补丁生成的上游文件仍保留其来源许可。 |
+| [audio.cpp](https://github.com/0xShug0/audio.cpp/tree/v0.9.1)（已退役） | 旧 provider、补丁及资源配置已从当前源码移除。旧实现可在 Git 提交 `d71183115554c5a4522c923af79ca8dadda33176` 追溯。 | 历史许可 Apache-2.0，保留[许可证文本](licenses/audio.cpp-Apache-2.0.txt)。 |
 | [ASR-Hotword](https://github.com/HaujetZhao/asr-hotword)（语音识别热词处理） | 复制进仓库的识别后处理源码。 | MIT；保留 [许可证文本](voice_terminal/vendor/asr_hotword/LICENSE) 和 [来源说明](voice_terminal/vendor/asr_hotword/UPSTREAM.md)。 |
 | [AnifLive-TTS](https://github.com/Hiruynk/AnifLive-TTS)（可选本地语音引擎） | 本项目提供独立适配器和兼容补丁器；用户安装该可选组件时，正式程序按固定提交获取上游源码，在本机打补丁并构建模型包。桌面程序包不包含完整上游源码归档、已生成模型包或推理引擎，但补丁器含少量上游代码锚点。 | 分项许可、补丁目标、固定提交及 `Required Notice`（必须保留的版权声明）见本文件“AnifLive-TTS（本地语音引擎）”一节；上游 PolyForm Noncommercial 1.0.0（非商业用途许可证）文本及本地副本见 [许可证文本](licenses/AnifLive-TTS-PolyForm-Noncommercial-1.0.0.txt)。该路径不表示此许可证文本已被组装进正式程序包；依赖和模型仍各循其许可证。 |
 | DSH（代理执行宿主）的 npm（JavaScript 包管理器）、Python（后端解释器）及捆绑工具依赖 | DSH 独立控制台和运行时载荷。 | 完整包级清单与许可说明见 [config/dsh/licenses/THIRD_PARTY_NOTICES.md](config/dsh/licenses/THIRD_PARTY_NOTICES.md)；程序包按现有 DSH 配置保留其上游许可证与声明文件。 |
@@ -67,3 +67,7 @@ PolyForm Noncommercial 1.0.0 仅许可符合该许可证定义的非商业用途
 桌面程序组装器会把根目录 `LICENSE`（项目许可证）复制为 `app/LICENSE.txt`，把 `licenses/native-audio/`（原生音频第三方许可证与专利声明）复制到 `app/licenses/native-audio/`，并将固定 libopus 共享库 `opus.dll`（动态链接库）作为正式程序和轻量客户端运行载荷收录。它不会把整个仓库 `licenses/`、本文件或未随包安装的其他组件声明一并复制；DSH、模型、运行环境及独立组件仍按各自组件清单保留许可证和声明。
 
 本次更新让新增静态链接的 AEC/VAD 组件与实验用 libopus 原生组件在正式程序包内带有所需上游声明。其他可能随未来功能加入的第三方代码仍须在其进入程序包前更新许可清单和组装闭包；不能把“源码仓库已有声明”视为所有声明均已交付。
+
+## 持续屏幕观察算法
+
+原生评分与筛帧选择性移植自 dsh-see-now 0.2.6，固定来源见 [来源清单](licenses/screen-observation/source.json)。上游采用 Apache-2.0；[许可证](licenses/screen-observation/LICENSE.txt)和[版权声明](licenses/screen-observation/NOTICE.txt)随本体及客户端交付。JavaScript 参考实现仅用于开发对照，生产采集使用 Windows 原生接口。

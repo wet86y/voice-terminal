@@ -8,6 +8,7 @@ import pytest
 from voice_terminal.config import AppConfig, SpeakerConfig
 from voice_terminal.speaker.engine import SpeakerModelError
 from voice_terminal.speaker.factory import CAMPPLUS_MODEL_ID, create_speaker_engine
+from voice_terminal.speaker.features import probe_pcm
 
 
 def _tone_pcm(seconds: float, sample_rate: int = 16000) -> bytes:
@@ -17,14 +18,17 @@ def _tone_pcm(seconds: float, sample_rate: int = 16000) -> bytes:
     return np.clip(signal * 32767, -32768, 32767).astype("<i2").tobytes()
 
 
-def test_speaker_model_path_selects_each_export_filename(tmp_path: Path) -> None:
-    wespeaker = AppConfig(model_dir=tmp_path, speaker=SpeakerConfig(model_id="wespeaker-cnceleb-resnet34")).speaker_model_path
+def test_current_speaker_model_path_selects_native_weights(tmp_path: Path) -> None:
     campplus = AppConfig(
         model_dir=tmp_path,
         speaker=SpeakerConfig(model_id=CAMPPLUS_MODEL_ID),
     ).speaker_model_path
-    assert wespeaker == tmp_path / "speaker" / "wespeaker-cnceleb-resnet34" / "cnceleb_resnet34.onnx"
     assert campplus == tmp_path / "speaker" / CAMPPLUS_MODEL_ID / "campplus_cn_common.bin"
+
+
+def test_current_speaker_probe_is_deterministic():
+    assert probe_pcm(16000) == probe_pcm(16000)
+    assert len(probe_pcm(16000)) == 16000 * 2 * 2
 
 
 def test_factory_rejects_unknown_speaker_model_id(tmp_path: Path) -> None:
@@ -59,7 +63,7 @@ def test_real_worker_loads_campplus_and_emits_short_and_off_grid_windows() -> No
 
     model_path = Path(__file__).resolve().parents[1] / ".local" / "models" / "speaker" / CAMPPLUS_MODEL_ID / "campplus_cn_common.bin"
     if not model_path.is_file():
-        pytest.skip("optional CAM++ ONNX asset has not been prepared")
+        pytest.skip("CAM++ 官方原生权重尚未安装")
 
     worker = SpeakerWorkerEngine(
         model_path,

@@ -263,6 +263,118 @@ class DshBridgeSessionTests(unittest.IsolatedAsyncioTestCase):
             "activity": {"stream": "thinking", "phase": "delta", "item_id": "thinking-a", "delta": " 思考\n"},
         }
 
+    async def test_wake_allows_early_terminal_callback_without_resurrecting_activation(self) -> None:
+        self.session.set_context_gate_enabled(True)
+        self.session._deferred_revision = 2
+        original = self.client.call
+        async def call(operation, payload):
+            if operation == "session.state":
+                return {"result": "accepted", "context_revision": 2, "activation_id": "", "ready_for_handoff": True}
+            if operation == "wake":
+                event = {**self._runtime_activity_payload(), "request_id": "early-wake",
+                         "event_id": "early-wake", "event": {"type": "result", "text": "done"}}
+                event.pop("activity")
+                event.pop("action_seq")
+                self.assertEqual(await self.session.accept_event(event), "accepted")
+            return await original(operation, payload)
+        self.client.call = call
+        await asyncio.wait_for(self.session.request_wake(), 2)
+        self.assertIsNone(self.session.activation_id)
+        self.assertEqual(len(self.events), 1)
+        self.assertEqual(self.session._deferred_revision, 0)
+        self.assertIsNone(self.session._handoff_task)
+
+    async def test_cancel_during_wake_does_not_wait_for_network_or_revive_old_run(self) -> None:
+        entered, release = asyncio.Event(), asyncio.Event()
+        original = self.client.call
+        async def call(operation, payload):
+            if operation == "wake":
+                entered.set()
+                await release.wait()
+            return await original(operation, payload)
+        self.client.call = call
+        wake = asyncio.create_task(self.session.request_wake())
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            await asyncio.wait_for(self.session.cancel(), 2)
+            self.assertIsNone(self.session.activation_id)
+        finally:
+            release.set()
+            await asyncio.wait_for(wake, 2)
+        self.assertIsNone(self.session.activation_id)
+
+    async def test_cancel_during_context_sync_cannot_start_a_successor_wake(self) -> None:
+        context = MutableContext()
+        self.session.context_source = context
+        await self.session.request_wake()
+        initial_wakes = sum(operation == "wake" for operation, _ in self.client.calls)
+        context.advance("pending sync")
+        entered, release = asyncio.Event(), asyncio.Event()
+        original = self.client.call
+        async def call(operation, payload):
+            if operation == "context.update":
+                entered.set()
+                await release.wait()
+            return await original(operation, payload)
+        self.client.call = call
+        pending = asyncio.create_task(self.session.request_wake())
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            await asyncio.wait_for(self.session.cancel(), 2)
+        finally:
+            release.set()
+            await asyncio.wait_for(pending, 2)
+        self.assertIsNone(self.session.activation_id)
+        self.assertEqual(sum(operation == "wake" for operation, _ in self.client.calls), initial_wakes)
+
+    async def test_context_sync_accepts_early_new_revision_terminal_without_state_roundtrip(self) -> None:
+        context = MutableContext()
+        self.session.context_source = context
+        await self.session.request_wake()
+        context.advance("new revision")
+        original = self.client.call
+        before = len(self.client.calls)
+        async def call(operation, payload):
+            if operation == "context.update":
+                event = {**self._runtime_activity_payload(), "context_revision": 3,
+                         "request_id": "early-context", "event_id": "early-context",
+                         "event": {"type": "result", "text": "done"}}
+                event.pop("activity")
+                event.pop("action_seq")
+                self.assertEqual(await self.session.accept_event(event), "accepted")
+            return await original(operation, payload)
+        self.client.call = call
+        await asyncio.wait_for(self.session._sync_context(), 2)
+        self.assertEqual(self.session.last_applied_revision, 3)
+        self.assertEqual(len(self.events), 1)
+        self.assertFalse(any(operation == "session.state" for operation, _ in self.client.calls[before:]))
+
+    async def test_unchanged_mapping_is_not_rewritten_and_terminal_save_retries_without_redelivery(self) -> None:
+        await self.session.request_wake()
+        saved = self.mapping_store.path.read_bytes()
+        await self.session._save_mapping(state="active")
+        self.assertEqual(self.mapping_store.path.read_bytes(), saved)
+        original = self.mapping_store.save
+        failures = 0
+        async def save(mapping):
+            nonlocal failures
+            if mapping.last_terminal_event_id and failures == 0:
+                failures += 1
+                raise OSError("disk unavailable")
+            await original(mapping)
+        self.mapping_store.save = save
+        event = {**self._runtime_activity_payload(), "request_id": "disk-terminal",
+                 "event_id": "disk-terminal", "event": {"type": "result", "text": "done"}}
+        event.pop("activity")
+        event.pop("action_seq")
+        with self.assertRaises(OSError):
+            await self.session.accept_event(event)
+        self.assertEqual(await self.session.accept_event(event), "duplicate")
+        self.assertEqual(len(self.events), 1)
+        row = json.loads(self.mapping_store.path.read_text(encoding="utf-8"))["sessions"]["voice-session"]
+        self.assertEqual(row["last_terminal_event_id"], "disk-terminal")
+        self.assertIsNone(self.session._pending_mapping)
+
     async def test_approval_activity_and_decision_keep_the_original_activation(self) -> None:
         await self.session.request_wake()
         payload = self._runtime_activity_payload()
@@ -369,9 +481,12 @@ class DshBridgeSessionTests(unittest.IsolatedAsyncioTestCase):
                    "state": "running", "telemetry": {"context_token_estimate": 12000,
                    "context_limit_tokens": 100000, "context_usage_percent": 12,
                    "provider_input_tokens": 10000, "provider_cached_tokens": 8000,
+                   "provider_output_tokens": 900, "provider_usage_scope": "session",
                    "provider_cache_hit_ratio": 0.8, "api_key": "do-not-export"}}
         self.assertEqual(await self.session.accept_activity(payload), "accepted")
         self.assertEqual(self.session.snapshot()["provider_cache_hit_ratio"], 0.8)
+        self.assertEqual(self.session.snapshot()["provider_output_tokens"], 900)
+        self.assertEqual(self.session.snapshot()["provider_usage_scope"], "session")
         self.assertNotIn("api_key", self.session.snapshot())
         self.session._update_telemetry({"trace_revision": 7, "telemetry": {"provider_cache_hit_ratio": 0}})
         self.assertEqual(self.session.snapshot()["provider_cache_hit_ratio"], 0.8)
@@ -725,7 +840,7 @@ class DshBridgeSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.last_applied_revision, 3)
         names = [name for name, _ in client.calls]
         self.assertEqual(names.count("context.update"), 1)
-        self.assertEqual(names.count("session.state"), 1)
+        self.assertEqual(names.count("session.state"), 2)
 
     async def test_transport_retry_reuses_the_original_request_id(self) -> None:
         context = MutableContext()
@@ -990,12 +1105,14 @@ class DshBridgeSessionTests(unittest.IsolatedAsyncioTestCase):
                             "event": {"type": "progress", "text": "ok"}}
         self.assertEqual(await self.session.accept_event(invalid_envelope), "conflict")
 
-    async def test_reset_retires_old_dsh_session_and_rotates_identity(self) -> None:
+    async def test_reset_preserves_dsh_session_and_advances_context_epoch(self) -> None:
         await self.session.request_wake()
         old = self.session.dsh_session_id
         await self.session.reset()
-        self.assertNotEqual(old, self.session.dsh_session_id)
-        self.assertIn("session.retire", [name for name, _ in self.client.calls])
+        self.assertEqual(old, self.session.dsh_session_id)
+        self.assertIn("session.reset", [name for name, _ in self.client.calls])
+        self.assertNotIn("session.retire", [name for name, _ in self.client.calls])
+        self.assertEqual(self.session.epoch, 2)
         self.assertEqual(self.session.last_applied_revision, -1)
 
     async def test_status_observer_uses_dsh_provider_adapter(self) -> None:

@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import ApprovalActions from './ApprovalActions.vue';
+import { pendingApprovals, type ApprovalDecision } from './approval';
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { WorkbenchModel } from "./workbench";
 import type { ReasoningMode } from "../types";
@@ -37,12 +39,12 @@ const emit = defineEmits<{
   mode: [value: ReasoningMode]; // mode（切换运行模式）。
   settings: []; // settings（打开设置页面）。
   console: []; // console（打开代理控制台）。
-  approval: [approvalId: string, runSeq: number, decision: 'allowed-once' | 'allowed-until-silence' | 'rejected']; // approval（本次同意、连续同意或拒绝）。
+  approval: [approvalId: string, runSeq: number, decision: ApprovalDecision];
 }>();
 const conversation = ref<HTMLElement | null>(null);
 const conversationStream = ref<HTMLElement | null>(null); // conversationStream（气泡内容容器）：观察内容高度而非只观察视口。
 const trace = ref<HTMLElement | null>(null);
-const pendingApproval = computed(() => props.model.shadow.trace.find(item => item.approvalPending && item.approvalId)); // pendingApproval（优先展示的待决权限）。
+const pendingApproval = computed(() => pendingApprovals(props.model.shadow.trace)[0]);
 const voiceColumn = ref<HTMLElement | null>(null);
 const sessionActive = computed(() => props.model.sessionActive ?? ['listening', 'thinking', 'speaking'].includes(props.model.state));
 const runtimeLabels: Record<string, string> = { // runtimeLabels（运行状态的中文名称）。
@@ -185,11 +187,9 @@ onBeforeUnmount(() => {
             </details>
           </div>
         </div>
-        <div v-if="pendingApproval" class="trace-permission-actions">
-          <button class="save-button" type="button" :disabled="!!model.shadow.approvalBusy" @click="emit('approval', pendingApproval.approvalId!, pendingApproval.runSeq!, 'allowed-once')">{{ model.shadow.approvalBusy ? '提交中…' : '同意' }}</button>
-          <button class="outline-button continuous-approval-button" type="button" :disabled="!!model.shadow.approvalBusy || !model.shadow.approvalWindowActive" title="同意本次及后续授权，进入关键词静默或停止录音时结束" @click="emit('approval', pendingApproval.approvalId!, pendingApproval.runSeq!, 'allowed-until-silence')">连续同意</button>
-          <button class="outline-button" type="button" :disabled="!!model.shadow.approvalBusy" @click="emit('approval', pendingApproval.approvalId!, pendingApproval.runSeq!, 'rejected')">拒绝</button>
-        </div>
+        <ApprovalActions v-if="pendingApproval" :busy="!!model.shadow.approvalBusy"
+          :continuous="!!model.shadow.approvalWindowActive"
+          @decide="emit('approval', pendingApproval.approvalId, pendingApproval.runSeq, $event)" />
       </section>
       <section class="shadow-event shadow-region">
         <header class="shadow-region-heading"><span>最新进展</span></header>

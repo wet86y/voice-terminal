@@ -7,6 +7,10 @@ version = "1.1.1"
 edition = "2021"
 license = "Apache-2.0"
 
+[profile.dev]
+debug = 1 # debug（精简调试信息）：保留定位信息，减少类型和变量调试符号。
+incremental = true # incremental（增量编译）：保留开发与继承此配置的测试编译加速。
+
 [profile.release]
 strip = true
 lto = "thin" # lto（薄链接时优化）；保留跨模块优化，控制对正式运行表现的影响。

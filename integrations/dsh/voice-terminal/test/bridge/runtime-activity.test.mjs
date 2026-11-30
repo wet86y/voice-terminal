@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { registerSessionEvents, stopRuntimeActivity } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/bridge/events.js'
+import { registerSessionEvents, sendApprovalActivity, sendRuntimeActivity, stopRuntimeActivity } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/bridge/events.js'
+import { installRootTools } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/bridge/tools.js'
 import { stopRuntimeReminder } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/bridge/context.js'
 import { clearActivationIfCurrent } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/bridge/messages.js'
 
@@ -35,6 +36,51 @@ function fixture(t) {
   return { binding, received, frame, start, delta, end, event, status, callbacks, agent, controller, claim }
 }
 
+function blockActivity(f) {
+  const send = f.binding.callbacks.send
+  let release
+  f.binding.callbacks.send = async (path, payload, signal) => {
+    if (path.endsWith('/shadow.activity') && payload.activity?.stream !== 'approval') {
+      await new Promise((resolve, reject) => {
+        release = resolve
+        signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+      })
+    }
+    return send(path, payload, signal)
+  }
+  return { release: () => { f.binding.callbacks.send = send; release?.() } }
+}
+
+test('执行异常直接回传原始错误，不伪装为缺少结束工具或重复恢复执行', async t => {
+  const f = fixture(t)
+  f.event('turn/end', { turn: 1, reason: { kind: 'error', error: {
+    message: "Cannot read properties of undefined (reading 'assets')", code: 'UNKNOWN',
+  } } })
+  await new Promise(resolve => setImmediate(resolve))
+  const rows = f.received.filter(row => row.path.endsWith('/shadow.event'))
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].payload.event.code, 'agent_execution_error')
+  assert.match(rows[0].payload.event.message, /reading 'assets'/)
+  assert.equal(rows[0].payload.event.infrastructure, true)
+  assert.equal(f.binding.activationId, undefined)
+  assert.equal(Boolean(f.binding.protocolRecoveryPending), false)
+})
+
+test('正常结束却遗漏终态工具时仍只允许一次协议恢复', async t => {
+  const f = fixture(t)
+  f.event('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  assert.equal(f.binding.protocolRecoveryAttempted, true)
+  assert.equal(f.binding.protocolRecoveryPending, true)
+  assert.equal(f.received.filter(row => row.path.endsWith('/shadow.event')).length, 0)
+  f.binding.protocolRecoveryPending = false
+  f.event('turn/end', { turn: 2, reason: { kind: 'completed' } })
+  await new Promise(resolve => setImmediate(resolve))
+  const rows = f.received.filter(row => row.path.endsWith('/shadow.event'))
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].payload.event.code, 'missing_terminal_tool')
+  assert.match(rows[0].payload.event.message, /结束回合工具/)
+})
+
 test('空闲根代理领取定时任务后登记新激活，再按顺序回传思考、工具及终态', async t => {
   const f = fixture(t)
   delete f.binding.activationId
@@ -63,31 +109,56 @@ test('空闲根代理领取定时任务后登记新激活，再按顺序回传�
   assert.equal(rows.at(-1).state, 'idle')
 })
 
-test('定时起始回传临时失败后复用同一请求重试，后续动作等待确认', async t => {
+test('定时起始活动挂起时正式工具、审批和本轮结束直接交付并携带原生归属', async t => {
   const f = fixture(t)
   delete f.binding.activationId
   f.binding.reminderIntervalMs = 60_000
   f.binding.nextReminderMs = 60_000
+  const blocked = blockActivity(f)
+  f.claim('schedule')
+  const activation = f.binding.activationId
+  const tools = new Map()
+  installRootTools({ tools: { register(tool) { tools.set(tool.name, tool) } } }, f.binding)
+  let concluded = 0
+  const exec = { agent: f.agent, callId: 'result-1', signal: f.controller.signal, concludeTurn() { concluded++ } }
+  assert.equal((await sendApprovalActivity(f.binding, activation, {
+    stream: 'approval', phase: 'started', item_id: 'approval-1', approval_id: 'approval-1', tool_name: 'bash', text: '审批',
+  })).result, 'accepted')
+  assert.equal((await tools.get('publish_progress').execute({ text: '任务进度' }, exec)).result, 'accepted')
+  assert.equal((await tools.get('return_shadow_result').execute({ text: '任务完成' }, exec)).result, 'accepted')
+  assert.equal(concluded, 1)
+  assert.equal(f.binding.activationId, undefined)
+  assert.equal(f.received.length, 3)
+  assert.ok(f.received.every(row => row.payload.run_origin === 'schedule' && row.payload.activation_id === activation))
+  blocked.release()
+  await f.binding.actionQueue
+  assert.equal(f.callbacks().filter(row => !row.activity).length, 1)
+})
+
+test('慢活动发送期间合并增量并限制积压，发送失败不重试也不影响后续通知', async t => {
+  const f = fixture(t)
+  const blocked = blockActivity(f)
+  sendRuntimeActivity(f.binding, 'activation-a', { stream: 'tool', phase: 'started', item_id: 'blocked-first', tool_name: 'read_file' })
+  for (let index = 0; index < 300; index++) {
+    sendRuntimeActivity(f.binding, 'activation-a', { stream: 'tool', phase: 'started', item_id: `tool-${index}`, tool_name: 'read_file' })
+  }
+  blocked.release()
+  await f.binding.actionQueue
+  const tools = f.callbacks().filter(row => row.activity?.stream === 'tool')
+  assert.equal(tools.length, 97)
+  assert.equal(tools[0].activity.item_id, 'blocked-first')
+  assert.equal(tools[1].activity.item_id, 'tool-204')
+  assert.equal(tools.at(-1).activity.item_id, 'tool-299')
   const send = f.binding.callbacks.send
   let attempts = 0
-  f.binding.callbacks.send = async (path, payload) => {
-    const result = await send(path, payload)
-    if (payload.run_origin === 'schedule') {
-      attempts += 1
-      if (attempts <= 2) throw new Error('confirmation temporarily unavailable（确认回执暂不可用）')
-      return { result: 'duplicate' } // 第一次可能已被服务端处理，只是回执丢失。
-    }
-    return result
-  }
-  f.claim('schedule')
-  f.event('tool/call', { callId: 'task-tool', name: 'read_file' })
-  assert.equal((await f.binding.activationReady).result, 'duplicate')
+  f.binding.callbacks.send = async () => { attempts++; throw new Error('发送失败') }
+  sendRuntimeActivity(f.binding, 'activation-a', { stream: 'tool', phase: 'started', item_id: 'failed-once', tool_name: 'read_file' })
   await f.binding.actionQueue
-  const rows = f.callbacks()
-  assert.equal(attempts, 3)
-  assert.deepEqual(rows.map(row => row.action_seq), [1, 1, 1, 2])
-  assert.equal(new Set(rows.slice(0, 3).map(row => row.request_id)).size, 1)
-  assert.equal(rows[3].activity.item_id, 'tool-task-tool')
+  assert.equal(attempts, 1)
+  f.binding.callbacks.send = send
+  f.status('idle')
+  await f.binding.actionQueue
+  assert.equal(f.callbacks().at(-1).state, 'idle')
 })
 
 test('根代理思考保留空白并累加，新块与工具按同一动作序号发送', async t => {
@@ -172,16 +243,16 @@ test('旧修订帧和旧尝试结束不能刷新或替换新思考块', async t 
 
 test('激活替换丢弃旧缓冲与排队回调，旧工具结果不能进入新激活', async t => {
   const f = fixture(t)
-  let release
-  f.binding.actionQueue = new Promise(resolve => { release = resolve })
+  const blocked = blockActivity(f)
   f.start(); f.delta('尚未发送的旧思考')
   f.event('tool/call', { callId: 'old-tool', name: 'old_name' })
   stopRuntimeActivity(f.binding)
+  blocked.release()
   f.binding.activationId = 'activation-b'; f.binding.actionSeq = 0
   f.delta('旧尝试在新激活内迟到')
   f.event('tool/result', { message: { source: { callId: 'old-tool' } } })
   f.start('attempt-b'); f.delta('当前思考', 0, 'attempt-b'); f.end('attempt-b')
-  release(); await f.binding.actionQueue
+  await f.binding.actionQueue
   assert.deepEqual(f.callbacks().map(value => value.activation_id), ['activation-b', 'activation-b'])
   assert.deepEqual(f.callbacks().map(value => value.action_seq), [1, 2])
   assert.equal(f.callbacks()[0].activity.delta, '当前思考')
@@ -226,14 +297,13 @@ test('长思考分片保留 Unicode（统一字符编码）且自动刷新缓冲
 
 test('释放绑定后停止定时器，排队工作与后续事件不再发送', async t => {
   const f = fixture(t)
-  let release
-  f.binding.actionQueue = new Promise(resolve => { release = resolve })
+  const blocked = blockActivity(f)
   f.start(); f.delta('待清理')
   assert.ok(f.binding.thinkingTimer)
   f.event('tool/call', { callId: 'queued', name: 'queued_tool' })
   f.delta('已清理尝试')
   stopRuntimeActivity(f.binding); f.binding.state = 'retired'; f.controller.abort()
-  release(); await f.binding.actionQueue
+  blocked.release(); await f.binding.actionQueue
   f.start(); f.delta('卸载后'); f.event('tool/call', { callId: 'late', name: 'late' }); f.status('idle')
   await f.binding.actionQueue
   assert.equal(f.received.length, 0)

@@ -6,7 +6,7 @@ from typing import Any, Protocol
 
 import numpy as np
 
-from .engine import SpeakerModelError, WeSpeakerOnnxEngine
+from .engine import SpeakerModelError, cosine_similarity
 from .features import CAMPLUS_FRONTEND_VERSION, InsufficientAudioError, probe_pcm
 
 WEIGHT_SHA256 = "3388cf5fd3493c9ac9c69851d8e7a8badcfb4f3dc631020c4961371646d5ada8"
@@ -114,7 +114,7 @@ class CamPlusPlusFunAsrEngine:
             self._probe = self.embed_pcm(probe_pcm(self.sample_rate))
         return self._probe
 
-    similarity = staticmethod(WeSpeakerOnnxEngine.similarity)
+    similarity = staticmethod(cosine_similarity)
 
     def close(self) -> None:
         """调用方须在所有原生计算完成后释放模型引用。"""

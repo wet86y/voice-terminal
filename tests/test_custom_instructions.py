@@ -96,8 +96,6 @@ def test_voice_static_context_does_not_expose_shadow_goal(tmp_path):
         )
         assert "帮我查查" in static and "保持等待" in static
         assert "查询用户所问的资料并核实" not in static
-        if runtime._tokenizer_prewarm_task is not None:
-            await runtime._tokenizer_prewarm_task
         await runtime.end("test_complete")
 
     asyncio.run(scenario())

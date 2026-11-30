@@ -117,7 +117,7 @@ if (process.argv.includes('--test')) {
   }
   const entrypointCheck = spawnSync(process.execPath, ['--input-type=module', '-e', [
     "import { readFile } from 'node:fs/promises'",
-    "for (const specifier of ['@voice-terminal/dsh-plugin', '@voice-terminal/dsh-plugin/device-control', '@voice-terminal/dsh-plugin/wake-tasks']) {",
+    "for (const specifier of ['@voice-terminal/dsh-plugin', '@voice-terminal/dsh-plugin/device-control', '@voice-terminal/dsh-plugin/wake-tasks', '@voice-terminal/dsh-plugin/presearch']) {",
     '  const plugin = await import(specifier)',
     "  if (typeof plugin.apply !== 'function') throw new Error(`${specifier} has no plugin apply export`)",
     '}',
@@ -126,7 +126,7 @@ if (process.argv.includes('--test')) {
     "  const resource = JSON.parse(await readFile(url, 'utf8'))",
     "  if (!resource.meta?.title || !resource.meta?.description) throw new Error(`Wake task ${language} metadata is incomplete`)",
     '}',
-    "console.log('Bridge, device-control and wake-task entries load successfully.')",
+    "console.log('桥接、设备控制、唤醒任务和独立研究入口均已加载。')",
     '',
   ].join('\n')], { cwd: outputRoot, stdio: 'inherit', windowsHide: true })
   if (entrypointCheck.error) throw entrypointCheck.error
@@ -143,6 +143,7 @@ await writeFile(resolve(outputRoot, 'dsh-compatibility.json'), JSON.stringify({
     bridge: manifest.exports['.'],
     device_control: manifest.exports['./device-control'],
     wake_tasks: manifest.exports['./wake-tasks'],
+    presearch: manifest.exports['./presearch'],
     wake_tasks_locale_en: manifest.exports['./wake-tasks/locale/en.json'],
     wake_tasks_locale_zh_cn: manifest.exports['./wake-tasks/locale/zh-CN.json'],
   },

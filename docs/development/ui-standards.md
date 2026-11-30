@@ -8,7 +8,7 @@
 2. 颜色、字号、控件尺寸和反馈从共享设计系统取值；页面局部样式只描述该页面特有的布局和内容。
 3. 确需增加公共能力时，扩展对应基础组件；新增有独立语义的组件放入 `apps/frontend/src/interface`（公共界面目录）。业务调用、权限及持久化继续留在既有业务层。
 4. 同一功能的正式页与样例页使用同一组件。样例只注入展示数据和事件，不复制正式控件，也不连接真实设备或配置。
-5. 验证默认态、悬停、按下、键盘焦点、禁用、处理中、选中或展开状态，以及长内容和小窗口。只运行与改动相关的业务回归，不为样式验证触发下载、删除、迁移或模型运行。
+5. 按改动验证受影响的默认态、悬停、按下、键盘焦点、禁用、处理中、选中或展开状态，以及长内容和小窗口。只运行与改动相关的业务回归，不为样式验证触发下载、删除、迁移或模型运行。
 
 ## 资产目录与权威入口
 
@@ -19,12 +19,13 @@
 | [design.css（共享设计系统）](../../apps/frontend/src/interface/design.css) | 配色、字号、尺寸、表单、设置布局、弹窗与响应式规则的权威入口；正式页、管理页、悬浮窗与样例均加载。 |
 | [startup.css（最小共享界面层）](../../apps/desktop/boot/startup.css) | 独立启动、维护、故障页的样式，以及全程序的公共按钮反馈。完整界面由共享设计系统导入；独立入口可直接加载或内嵌，无需先加载界面框架。 |
 | [application.css（产品运行状态布局）](../../apps/frontend/src/product/application.css) | 组件运行、降级提示等专用内容；新增普通设置页不以此建立第二套配色。 |
-| [floating-window.css（悬浮窗布局）](../../apps/frontend/src/interface/floating/floating-window.css) | 透明窗口与字幕布局，复用主界面的球体、颜色和反馈。 |
-| [FloatingDisplayWindow.vue（悬浮图文展示）](../../apps/frontend/src/interface/floating/FloatingDisplayWindow.vue) | 紧凑排版校验、关注放大和计时颜色。正式窗口与测试台复用，正式图文依据语音核心投递。 |
+| [floating-window.css（悬浮窗布局）](../../apps/frontend/src/interface/floating/floating-window.css) | 透明球窗、语音波形与贴边过渡，复用主界面的球体、颜色和反馈。 |
+| [FloatingDisplayWindow.vue（悬浮卡片）](../../apps/frontend/src/interface/floating/FloatingDisplayWindow.vue) | 字幕、图文和通知共用背景、圆角外框和尺寸过渡。图文保留紧凑排版校验和计时边框。正式窗口与测试台复用，正式图文依据语音核心投递。 |
 | [AppFrame.vue（应用框架）](../../apps/frontend/src/interface/AppFrame.vue)、[Workbench.vue（工作台）](../../apps/frontend/src/interface/Workbench.vue) | 应用外壳、三栏工作台与会话操作。已有区域通过模型和事件扩展。 |
 | [SettingsFrame.vue（设置框架）](../../apps/frontend/src/interface/SettingsFrame.vue)、[SettingsPageHeader.vue（设置页标题）](../../apps/frontend/src/interface/SettingsPageHeader.vue)、[settings.ts（设置分区定义）](../../apps/frontend/src/interface/settings.ts) | 导航、页面标题、说明及标题右侧操作。页面名称和分区归属沿用同一份定义。 |
 | [UiButton.vue（通用按钮）](../../apps/frontend/src/interface/UiButton.vue) | 普通操作的首选，提供主要、次要、危险及忙碌状态。选择器、图标操作、媒体控制等有专用语义的原生按钮同样继承公共反馈。 |
 | [UiDialog.vue（通用模态弹窗）](../../apps/frontend/src/interface/UiDialog.vue) | 所有业务确认、编辑、版本、资源和图片查看弹窗的公共外壳；负责模态隔离、标题、内容滚动、操作区与关闭焦点恢复。 |
+| [ApprovalActions.vue（审批按钮）](../../apps/frontend/src/interface/ApprovalActions.vue)、[NoticeMessage.vue（短时提示）](../../apps/frontend/src/interface/NoticeMessage.vue) | 主工作台与悬浮卡片共用审批按钮、处理状态和短时提示内容。 |
 | [DatePicker.vue（日期选择器）](../../apps/frontend/src/interface/DatePicker.vue)、[TimePicker.vue（时间选择器）](../../apps/frontend/src/interface/TimePicker.vue)、[WeekdayPicker.vue（星期选择器）](../../apps/frontend/src/interface/WeekdayPicker.vue) | 输入与选择面板、键盘导航、选中状态和边界定位。继续使用 Popover（非模态弹出面板），不改成业务确认框。 |
 | [SilenceTimeoutControl.vue（静默时长）](../../apps/frontend/src/interface/SilenceTimeoutControl.vue)、[WakeTaskSchedule.vue（唤醒计划）](../../apps/frontend/src/interface/WakeTaskSchedule.vue)、[WakeTaskTabs.vue（任务切换）](../../apps/frontend/src/interface/WakeTaskTabs.vue) | 时长、定时规则、待执行与归档视图，保留既有输入校验和状态语义。 |
 | [InstructionEditorRow.vue（指令编辑条目）](../../apps/frontend/src/interface/InstructionEditorRow.vue)、[ModelPoolEntry.vue（模型条目）](../../apps/frontend/src/interface/ModelPoolEntry.vue)、[ModelAssignmentField.vue（模型分配）](../../apps/frontend/src/interface/ModelAssignmentField.vue)、[ModelAccordion.vue（模型折叠卡片）](../../apps/frontend/src/interface/ModelAccordion.vue) | 条目标题、启停、展开编辑、分配及折叠布局。不要在新页面重做同类卡片。 |
@@ -141,11 +142,13 @@
 
 ## 验收与后续维护
 
+- 验证范围按[测试入口的影响矩阵](../testing/operations-and-quality.md#按改动选择验证范围)选择；纯文案或局部样式调整检查对应页面，不默认执行后端、原生或插件全量测试，也不要求完整桌面构建。
 - 通过[代理调试入口](../guides/agent-debug.md)观察正式控件、状态和业务回执；按钮悬停、按下、原生模态隔离等接口未覆盖的视觉细节，再补充渲染或电脑控制验收。
-- 检查主工作台、设置、设备管理、资源弹窗、版本弹窗、图片查看、悬浮窗和独立启动样式；动态添加的条目与传送到文档根部的内容同样继承规则。
-- 检查禁用、处理中、选中、展开、危险操作、键盘焦点、关闭后还焦点；长标题、长路径及窄窗口不能遮住操作，减少动态效果时仍能辨认反馈。
-- 改公共弹窗的键盘与生命周期时运行对应行为回归；改共享样式时完成前端类型检查、相关组件测试和正式前端构建。真实渲染须使用实际业务组件及完整数据量，检查折叠与展开、首尾条目的文字完整性、滚动可达性和操作区可见性；仅确认控件存在或模拟长段落不足以证明列表布局正确。诊断和截图保存在 `.local/cache/reports`（受管报告目录）。
-- `npm test`（常规回归）包含 `npm run frontend:check-layout`（真实弹窗布局检查）：使用本机 Edge（浏览器）渲染正式组件与固定数据，检查完整版本历史、资源清单、热词编辑器、工作区清理、版本同步、图片查看和长说明。可通过 `VOICE_TERMINAL_LAYOUT_BROWSER`（渲染引擎路径）指定兼容浏览器；不安装浏览器、不连接正式业务、不执行确认操作。
-- 新增公共组件、共享变量或界面入口时，在本文件补充用途与复用路径。调整既有设计基线时同时修改源样式和本文，不建立第二份主题、按钮反馈或弹窗规则。
+- 局部改动检查对应页面或组件；修改共享变量、按钮或弹窗时，根据使用处选择代表性的主工作台、设置、设备管理、资源、版本、图片、悬浮窗或独立启动场景。只有多个入口共同受影响时才扩大覆盖，动态条目和传送到文档根部的内容也纳入对应范围。
+- 检查改动涉及的禁用、处理中、选中、展开、危险操作、键盘焦点或关闭后还焦点。修改布局时核对长标题、长路径及窄窗口；修改动效时核对减少动态效果设置。无需对未改动的状态重复逐项验收。
+- 修改公共弹窗的键盘与生命周期时运行对应行为回归；修改 Vue 或 TypeScript 逻辑时做类型检查；影响入口、导入、静态资源或打包时运行 `npm run frontend:build`（含类型检查的正式前端构建）。纯样式调整以受影响场景的实际渲染为主，不额外要求类型检查和完整构建。
+- 修改公共弹窗内容布局时，使用 `npm run frontend:check-layout`（真实弹窗布局检查）或等效的受影响场景渲染验证。使用实际业务组件和足量数据，检查折叠与展开、首尾文字完整性、滚动可达性及操作区可见性；仅确认控件存在或模拟长段落不足以证明列表布局正确。该脚本使用本机 Edge（浏览器）及固定数据，覆盖版本历史、资源清单、热词编辑器、工作区清理、版本同步、图片查看和长说明；可通过 `VOICE_TERMINAL_LAYOUT_BROWSER`（渲染引擎路径）指定兼容浏览器，不安装浏览器、不连接正式业务、不执行确认操作。诊断和截图保存在 `.local/cache/reports`（受管报告目录）。
+- `npm test` 包含前端全量、开发与代理入口测试以及上述布局检查。局部组件回归通过工作区命令指定测试文件，命令及其范围统一见[测试入口](../testing/operations-and-quality.md#命令范围与定向示例)。相关检查已通过且没有新改动或风险时，不再重复执行更大的组合。
+- 新增需要跨页面复用的公共组件、共享变量或界面入口时，在本文件补充用途与复用路径；局部业务控件不要求加入公共资产目录。调整既有设计基线时同时修改源样式和本文，不建立第二份主题、按钮反馈或弹窗规则。
 
-本轮梳理将普通按钮反馈集中到最小共享界面层，将资源确认、图片查看和样例确认迁移到公共弹窗，并移除相应分叉的悬停与弹窗外壳。该范围不要求重构既有业务数据流、原生系统界面或宿主插件样式。
+本规范维护现行复用与验收边界；普通界面修订不要求顺带重构既有业务数据流、原生系统界面或宿主插件样式。

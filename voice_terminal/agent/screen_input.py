@@ -5,6 +5,66 @@ import asyncio
 
 
 class ScreenInputMixin:
+    async def _execute_observation_query(self, identity, action):
+        """共用查询服务；召回不会消费信箱，也不会为了查询额外封图。"""
+        if self.closed or self.input_scope_closed or identity[0] != self.episode_id:
+            return
+        from ..screen_observation.queries import interaction_query
+        import hashlib
+        import json
+        query_id = hashlib.sha256((identity[1] + action.name + json.dumps(action.arguments, sort_keys=True)).encode()).hexdigest()
+        if any(entry.kind == "event" and isinstance(entry.content, dict)
+               and (entry.metadata.get("query_id") or entry.content.get("query_id")) == query_id
+               for entry in self.ledger.entries):
+            return
+        try:
+            if action.name == "screen_companion":
+                service = getattr(self.ledger, "screen_observation", None)
+                if service is None:
+                    raise RuntimeError("持续观察服务不可用")
+                result = await service.control(self, **action.arguments)
+            elif action.name == "record_observation_point":
+                service = getattr(self.ledger, "screen_observation", None)
+                if service is None:
+                    raise RuntimeError("持续观察服务不可用")
+                result = service.record_point(voice_session_id=self.episode_id, **action.arguments)
+                # 无变化的同名设置、重复移除或空清理不形成新的调度循环。
+                if result.get("changed") is False:
+                    return
+                # 当前状态接口仍保留完整引用；历史与DSH（后台宿主）只保留语义确认。
+                result = {"changed": True, "attention_points": [
+                    {key: point[key] for key in ("point_key", "focus", "at", "matched_from", "matched_to") if key in point}
+                    for point in result.get("attention_points", [])]}
+            elif action.name == "recall_observation":
+                service = getattr(self.ledger, "screen_observation", None)
+                if service is None:
+                    raise RuntimeError("持续观察服务不可用")
+                result = service.query_observation(voice_session_id=self.episode_id, **action.arguments)
+                # 台账仅记录轻量引用；实际图像在本次后续请求中取得周期租约。
+                service.queue_recall(query_id, result["assets"])
+                # 历史仅确认时间查询；原始字幕和图片都由本次请求尾部临时投影。
+                result = {"cycle_id": result["cycle_id"], "next_offset": result.get("next_offset"),
+                          "assets": [{key: row[key] for key in ("asset_id", "from", "to")}
+                                     for row in result["assets"]]}
+            else:
+                self.ledger.model_context_messages()
+                result = interaction_query(self.ledger._model_generation, **action.arguments)
+        except (ValueError, TypeError, RuntimeError, KeyError, BufferError) as error:
+            result = {"error": str(error)[:240]}
+        if self.closed or self.input_scope_closed or identity[0] != self.episode_id:
+            return
+        if action.name == "record_observation_point":
+            self.ledger.commit_semantic_event("观察记录点返回", {"tool": action.name, "result": result},
+                metadata={"query_id": query_id})  # query_id（重试关联）不进入模型和后台历史。
+        else:
+            self.ledger.commit_semantic_event("历史查询返回", {"tool": action.name, "result": result, "query_id": query_id})
+        self._wake("OBSERVATION_QUERY_READY")
+
+    async def _execute_observation_actions(self, identity, actions):
+        """同份决策的观察控制按顺序执行，避免开启和设置参照点并发竞态。"""
+        for action in actions:
+            await self._execute_observation_query(identity, action)
+
     def invalidate_screen_capture(self):
         service = getattr(self.ledger, "screen_capture", None)
         if service is not None:
@@ -24,14 +84,15 @@ class ScreenInputMixin:
         self.pending.discard("SCREEN_CAPTURE_READY")
         self.pending.discard("SCREEN_CAPTURE_FAILED")
 
-    async def _capture_screen_action(self, identity, turn_id):
+    async def _capture_screen_action(self, identity, turn_id, target="desktop"):
         service = getattr(self.ledger, "screen_capture", None)
         if service is None or not service.available or self.input_scope_closed or self.closed:
             return
         generation = service.generation
         lease_generation = service.lease_generation("llm", identity[0])
         try:
-            packet = await service.grab(source="llm", scope=identity[0])
+            packet = (await service.grab(source="llm", scope=identity[0]) if target == "desktop"
+                      else await service.grab_window(target))
             if (self.closed or self.input_scope_closed or generation != service.generation
                     or lease_generation != service.lease_generation("llm", identity[0])
                     or identity[0] != self.episode_id):
@@ -42,7 +103,7 @@ class ScreenInputMixin:
                 self._screen_pending,
                 self._screen_context_packet,
                 *self._screen_requests.values(),
-                *reversed(self.ledger.image_records),
+                self.ledger.live_screen_capture(capture_id),
             ) if item is not None and item.get("capture_id") == capture_id), None)
             if existing is not None:
                 # 同一未消费图片可能已进入待发送槽或请求重试槽；复用原记录，不重复入账。
@@ -62,6 +123,10 @@ class ScreenInputMixin:
             if self._screen_pending is not None:
                 self.ledger.update_screen_status(self._screen_pending, "已被新截图替代")
             self._screen_pending = self.ledger.store_screen_capture(packet, identity[0], turn_id or "")
+            upload = getattr(self.provider, "upload_images", None)
+            if callable(upload):
+                upload([{"type": "image", "data": item["base64"], "mime_type": item["mime_type"],
+                         "attachment_id": item["attachment_id"]} for item in packet["attachments"]])
             self._wake("SCREEN_CAPTURE_READY")
         except (Exception, asyncio.TimeoutError) as exc:
             if (self.closed or self.input_scope_closed or generation != service.generation

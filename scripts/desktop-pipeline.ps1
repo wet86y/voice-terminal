@@ -1,5 +1,11 @@
 ﻿# Desktop pipeline（桌面构建流水线）：进程内嵌套复用，同一仓库的其它进程立即拒绝并发覆盖。
 . (Join-Path $PSScriptRoot 'local-context.ps1')
+function Get-DesktopRustFlags {
+  param([string]$Existing='')
+  # 只归一化本项目追加的独立参数，保留调用方的其它编译选项及引号。
+  $Other=[regex]::Replace($Existing,'(?<!\S)(?:-C\s*|--codegen(?:=|\s+))target-feature=\+crt-static(?!\S)\s*','').Trim()
+  return ($Other+' -C target-feature=+crt-static').Trim()
+}
 function Enter-DesktopPipeline {
   $Root=Get-ProjectRoot
   if ($global:VoiceTerminalDesktopPipeline) {
