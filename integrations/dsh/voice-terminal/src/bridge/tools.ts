@@ -12,7 +12,7 @@ import type { Binding } from './contracts.js'
 import { freshFrames, frameKey, imageContent, prepareContextImages, rememberFrames } from './images.js'
 import { record as importRecord } from '../shared/json-record.js'
 import { installObservationTools } from './observation-tools.js'
-import { contextHeading } from './context-rendering.js'
+import { contextHeading } from '../shared/voice-context-rendering.js'
 
 function toolOutput() {
   return {

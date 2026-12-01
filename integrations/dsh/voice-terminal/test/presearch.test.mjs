@@ -12,6 +12,35 @@ const { VoiceSessionContexts } = await import(new URL('shared/voice-session-cont
 const { ResearchFiles } = await import(new URL('presearch/files.js', build))
 const { PresearchService } = await import(new URL('presearch/service.js', build))
 const { apply: applyPresearch } = await import(new URL('presearch/plugin.js', build))
+const { publishResearchAgent, researchAgentOptions } = await import(new URL('presearch/agent-view.js', build))
+const discoveryProjections = { snapshot(session) { return { values: session.nativeViews } } }
+function discoveryAgent(id, parentSession, depth = 0) {
+  const values = { subagent: null, subagentCatalog: [] }, events = []
+  return { id, options: { subagentDepth: depth }, projections: { values }, session: {
+    header: { id, parentSession, delegationDepth: depth, createdAt: 1 }, nativeViews: values,
+    append(type, data) {
+      events.push({ type, data })
+      if (type === 'subagent/descriptor') values.subagent = data
+      if (type === 'subagent/catalog') values.subagentCatalog.push({ id: data.childId })
+    }, snapshotEvents() { return events },
+  } }
+}
+
+test('原生研究树：监控与卡片逐级发现，恢复不重复登记，不把异父会话挂入当前树', () => {
+  const root = discoveryAgent('root'), monitor = discoveryAgent('monitor', 'root', 1), card = discoveryAgent('card', 'monitor', 2)
+  for (let i = 0; i < 2; i++) {
+    publishResearchAgent(discoveryProjections, root, monitor, '预调研监控')
+    publishResearchAgent(discoveryProjections, monitor, card, '调研卡片 · 定义')
+  }
+  assert.deepEqual(root.projections.values.subagentCatalog.map(entry => entry.id), ['monitor'])
+  assert.deepEqual(monitor.projections.values.subagentCatalog.map(entry => entry.id), ['card'])
+  assert.equal(card.projections.values.subagent.mode, 'one-shot', '原生页面只读，冷恢复仍由研究模块负责')
+  assert.equal(card.session.snapshotEvents().filter(event => event.type === 'subagent/descriptor').length, 1)
+  assert.throws(() => publishResearchAgent(discoveryProjections, root, card, '错误挂靠'), /父会话/u)
+  assert.equal(researchAgentOptions(root, { model: 'monitor' }).subagentDepth, 1)
+  assert.deepEqual(researchAgentOptions(monitor, { model: 'worker', maxTokens: 8192 }), { model: 'worker', maxTokens: 8192, subagentDepth: 2 })
+  assert.equal(researchAgentOptions({ ...monitor, options: { subagentDepth: 0 } }, {}).subagentDepth, 2, '恢复不能把父会话已持久化的深度降为根')
+})
 const job = (extra = {}) => ({ id: 'job', workspace: 'w', root: 'r', epoch: 1, title: '测试', query: '问题', files: [],
   kind: 'temporary', deep: false, status: 'queued', session: '', card: '', error: '', ...extra })
 const events = [
@@ -450,6 +479,58 @@ test('公开生命周期：扩展关闭先结算，普通根身份不可被扩�
   assert.deepEqual(seen, ['opened', 'closed']); assert.equal(service.current().length, 0)
 })
 
+test('根重置同步清空监控上下文和旧机会，单纯执行作用域替换保留对话与卡片代理', async () => {
+  const store = new ResearchStore(':memory:')
+  let cancelled = 0, disposed = 0, oldToolsRemoved = 0, installed = 0
+  const handle = { agent: { id: 'private-monitor', session: { header: { parentSession: 'r' } },
+    cancel() { cancelled++ }, async whenIdle() {} }, async dispose() { disposed++ } }
+  const worker = { ...handle, agent: { ...handle.agent, id: 'private-worker' } }
+  const controller = new AbortController()
+  const rootCtx = { systemPrompt: { section() { installed++; return () => {} } },
+    tools: { register() { installed++; return () => {} } } }
+  const context = { rootId: 'r', root: { id: 'r', session: {}, ctx: rootCtx, options: {} }, voiceSessionId: 'old', epoch: 1, workspaceId: 'w', cwd: 'D:\\w' }
+  const service = new PresearchService({ sessionProjections: { snapshot: () => ({ values: {
+    subagent: {}, subagentCatalog: [{ id: 'private-monitor' }],
+  } }) } }, store, new ResearchAdapter('https://api.deepseek.com', async () => 'test'),
+    'https://api.deepseek.com', async () => 'test')
+  service.publishCatalog = () => {}
+  const resets = []
+  service.clearWorker = async (target, notice) => { resets.push({ target, notice }) }
+  const runtime = { context, monitor: handle, workers: new Map([['job', worker]]), cardAgents: new Map(),
+    running: new Map(), controllers: new Map([['job', controller]]), disposeTools: [() => { oldToolsRemoved++ }],
+    closing: false, detached: false, busy: false, pending: 3, evaluated: 1, silent: true, predictionPending: true, predictionAllowed: true }
+  service.roots.set('r', runtime)
+  try {
+    await service.closing(context, 'reset')
+    await service.closing(context, 'reset')
+    await service.closing(context, 'replace')
+    assert.equal(oldToolsRemoved, 1)
+    assert.equal(cancelled, 1); assert.equal(disposed, 0); assert.equal(controller.signal.aborted, false)
+    assert.equal(resets.length, 1, '同一根重置只清理一次监控，保留卡片代理')
+    assert.equal(runtime.evaluated, runtime.pending)
+    assert.equal(runtime.silent, false)
+    assert.equal(runtime.predictionPending, false)
+    assert.equal(store.state('pending:r'), false)
+    assert.throws(() => service.root('r', 1), /失效/u, '换绑期间拒绝旧根的新操作')
+    const next = { ...context, root: { id: 'r', session: {}, ctx: rootCtx, options: {} }, voiceSessionId: 'new', epoch: 2 }
+    await service.opened(next)
+    assert.equal(service.root('r', 2).monitor, handle)
+    assert.equal(runtime.workers.get('job'), worker)
+    assert.equal(runtime.context, next)
+    assert.equal(runtime.detached, false)
+    assert.equal(installed, 3)
+    assert.equal(cancelled, 1); assert.equal(disposed, 0)
+    assert.equal(resets.length, 1)
+    await service.closing(next, 'replace')
+    await service.opened({ ...next, root: { ...next.root } })
+    assert.equal(resets.length, 1, '同一语音代次的普通执行作用域替换不重复清理上下文')
+    assert.throws(() => service.root('r', 1), /失效/u)
+    await service.closing(next, 'unload')
+    assert.equal(cancelled, 3, '插件卸载仍按所有权收尾全部私有代理')
+    assert.equal(disposed, 1)
+  } finally { store.close() }
+})
+
 test('运行时关闭：撤销研究接纳后等待原在途opened，迟到监控句柄只回收一次', async () => {
   const store = new ResearchStore(':memory:')
   let begin, release, cancelled = 0, disposed = 0, removedTools = 0
@@ -463,7 +544,7 @@ test('运行时关闭：撤销研究接纳后等待原在途opened，迟到监�
     sessionTitle: { rename() { assert.fail('关闭后不能发布迟到监控身份') } } }
   const service = new PresearchService(ctx, store, new ResearchAdapter('https://api.deepseek.com', async () => 'test'),
     'https://api.deepseek.com', async () => 'test')
-  const context = { rootId: 'late-root', root: { ctx: rootCtx, options: {} }, voiceSessionId: 'voice', epoch: 1, workspaceId: 'w', cwd: 'D:\\w' }
+  const context = { rootId: 'late-root', root: { ...discoveryAgent('late-root'), ctx: rootCtx }, voiceSessionId: 'voice', epoch: 1, workspaceId: 'w', cwd: 'D:\\w' }
   const opening = service.opened(context)
   await started
   let finished = false
@@ -492,15 +573,16 @@ test('实时开关on/off/on：旧opened未完成也不阻塞普通根关闭，�
   const started = new Promise(resolve => { begin = resolve })
   const held = new Promise(resolve => { release = resolve })
   const rootCtx = { systemPrompt: { section() { return () => {} } }, tools: { register() { return () => {} } } }
-  const root = id => ({ rootId: id, root: { ctx: rootCtx, options: {} }, voiceSessionId: id, epoch: 1, workspaceId: 'w', cwd: home })
-  const ctx = { voiceSessionContexts: contexts, on(name, listener) { listeners.set(name, listener) },
+  const root = id => ({ rootId: id, root: { ...discoveryAgent(id), ctx: rootCtx }, voiceSessionId: id, epoch: 1, workspaceId: 'w', cwd: home })
+  const ctx = { voiceSessionContexts: contexts, sessionProjections: discoveryProjections, on(name, listener) { listeners.set(name, listener) },
     effect(setup) { effects.push(setup()) }, webServer: { register() { return () => {} } },
     llm: { registerAdapter(_providers, adapter) { adapters.add(adapter); maxAdapters = Math.max(maxAdapters, adapters.size); return () => adapters.delete(adapter) } },
     credentials: { async resolve() { return { value: 'isolated-test' } } },
     sessionPersistence: { async stat() { return undefined } }, sessionTitle: { rename() { renamed++ } },
     agents: { async create(options) {
       const row = { cancelled: 0, disposed: 0 }
-      const handle = { agent: { id: String(options.sessionId), session: {}, cancel() { row.cancelled++ }, async whenIdle() {} }, async dispose() { row.disposed++ } }
+      const handle = { agent: { ...discoveryAgent(String(options.sessionId), options.meta.parentSession, options.meta.delegationDepth),
+        cancel() { row.cancelled++ }, async whenIdle() {} }, async dispose() { row.disposed++ } }
       handles.push(row)
       if (handles.length === 1) { begin(); await held }
       return handle

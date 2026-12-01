@@ -224,6 +224,30 @@ def test_monitor_snapshot_bypasses_root_visibility_gate():
     assert [frame.content for frame in fresh.frames[1:]] == ["事实1", "事实2", "事实3"]
 
 
+def test_monitor_and_root_share_committed_semantic_source_and_current_environment():
+    from voice_terminal.dsh.bridge import DshShadowAgentSession
+    from voice_terminal.session.ledger import SessionLedger
+
+    ledger = SessionLedger()
+    ledger.commit_input('turn-first', '核查官方接口')
+    projector = ShadowContextProjector(ledger, user_profile='旧资料')
+    projector.set_gate_enabled(True)
+    visible = projector.shadow_context_snapshot()
+    ledger.update_input_refinement('turn-first', '核查官方接口是否支持联网')
+    ledger.commit_input('turn-second', '保留新的限定条件')
+    projector.set_product_context('', [])
+    committed = ledger.shadow_context_snapshot()
+    monitor = projector.research_context_snapshot()
+    assert projector.shadow_context_snapshot().revision == visible.revision
+    assert monitor.frames[1:] == committed.frames, '监控复用根代理的同一事实生产者，保留尚未侧载的精修及新条件'
+    assert monitor.frames[0].content['user_profile'] == ''
+    assert any(frame.kind == 'asr_refinement' for frame in monitor.frames)
+    port = SimpleNamespace(context_source=projector)
+    response = DshShadowAgentSession.research_context(port)
+    assert response['epoch'] == monitor.epoch and response['revision'] == committed.revision
+    assert [frame['kind'] for frame in response['frames']] == [frame.kind for frame in monitor.frames]
+
+
 def test_research_transport_uses_independent_formal_route(monkeypatch):
     received = []
 

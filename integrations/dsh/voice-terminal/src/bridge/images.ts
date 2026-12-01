@@ -11,7 +11,7 @@ import type { Binding } from './contracts.js'
 import type { Context } from '../shared/services.js'
 import { LlmError, IMAGE_OFFLOAD_REQUIRED_CODE } from '@deepseek-ai/dsh-llm'
 import { observationReference, parseObservationReference, OBSERVATION_PROVIDER } from './observation-reference.js'
-import { renderContextFrame } from './context-rendering.js'
+import { renderContextFrame } from '../shared/voice-context-rendering.js'
 
 const hasObservation = (part: ContentBlock) => part.type === 'text' && parseObservationReference(part.text) !== undefined
 

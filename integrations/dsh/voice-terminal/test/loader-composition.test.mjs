@@ -18,7 +18,7 @@ test('真实 Loader（加载器）组合：单包、预设、工具、界面及�
   assert.match(output, /LOADER_COMPOSITION_PASSED/u)
 })
 
-test('真实 Loader（加载器）启用研究：私有分支、托管适配、卡片提交及根退役', { timeout: 90_000 }, async () => {
+test('真实 Loader（加载器）启用研究：原生研究树、托管适配、卡片提交及根退役', { timeout: 90_000 }, async () => {
   const script = fileURLToPath(new URL('./fixtures/loader-run.mjs', import.meta.url))
   const child = spawn(process.execPath, [script], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, TEST_PRESEARCH: '1' } })
   let output = ''

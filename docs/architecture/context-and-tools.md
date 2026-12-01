@@ -123,7 +123,7 @@ VOICE AUTHORITATIVE CONTEXT r7 (delta)
 用户[原轮次标识]："用户原话。"
 ```
 
-`r7` 表示桥接上下文修订号，供补读时的 `since_revision` 使用；用户引用保留原 `turn_id`（轮次标识），不会将上下文修订误作新用户轮次，也不另建引用映射。渲染实现见[语义文本渲染](../../integrations/dsh/voice-terminal/src/bridge/context-rendering.ts)，合并和精修边界见[上下文回归](../../integrations/dsh/voice-terminal/test/bridge/context-merge.test.mjs)。原生图片块和观察引用仍在原位置交付，既有 DSH 消息不因新格式回写。
+`r7` 表示桥接上下文修订号，供补读时的 `since_revision` 使用；用户引用保留原 `turn_id`（轮次标识），不会将上下文修订误作新用户轮次，也不另建引用映射。渲染实现见[语义文本渲染](../../integrations/dsh/voice-terminal/src/shared/voice-context-rendering.ts)，合并和精修边界见[上下文回归](../../integrations/dsh/voice-terminal/test/bridge/context-merge.test.mjs)。原生图片块和观察引用仍在原位置交付，既有 DSH 消息不因新格式回写。
 
 ## DeepSeek Responses API 上下文约束
 

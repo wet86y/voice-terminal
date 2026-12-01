@@ -11,7 +11,7 @@ import { createBridgeUserMessage } from './messages.js'
 import type { Binding, PendingContext } from './contracts.js'
 import { frameKey, freshFrames, imageContent, rememberFrames, prepareContextImages } from './images.js'
 import { digest } from '../shared/protocol.js'
-import { contextHeading } from './context-rendering.js'
+import { contextHeading } from '../shared/voice-context-rendering.js'
 
 function contextMessage(binding: Binding, pending: PendingContext): UserMessage {
   const prefix = pending.activationId ? [

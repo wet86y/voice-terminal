@@ -41,6 +41,15 @@ let finalizationCalls = 0, timedStreamsCancelled = 0, monitorStartQuery = ''
 let rejectHosted = false
 let workerMerge = undefined
 const heldHosted = new Map()
+const researchFrames = [
+  { revision: 0, origin: 'runtime', kind: 'session_environment', content: { date: '2026-12-01' } },
+  { revision: 1, origin: 'user', kind: 'user_input', content: { turn_id: 'research-turn', transcript: '研究测试的最新权威上下文',
+    transcript_updates: [{ kind: 'asr_final', source: 'paraformer', text: '研究测试的最新权威上下文', revision: 1 }], speaker_summary: {} } },
+  { revision: 2, origin: 'user', kind: 'asr_refinement', content: { turn_id: 'research-turn', refined_text: '核查当前官方能力' } },
+  { revision: 3, origin: 'main_agent', kind: 'delivered_speech', content: { speech_id: 'hidden-transport-speech-id', text: '已收到查询' } },
+  { revision: 4, origin: 'runtime', kind: 'product_settings', content: { user_profile: '', custom_instructions: [] } },
+  { revision: 12, origin: 'external_system', kind: 'future_voice_fact', content: { clue: '保留未知事实' } },
+]
 const callback = createServer(async (req, res) => {
   assert.equal(req.headers.authorization, `Bearer ${token}`)
   const chunks = []
@@ -49,7 +58,7 @@ const callback = createServer(async (req, res) => {
   received.push({ path: req.url, body })
   res.setHeader('content-type', 'application/json')
   res.end(JSON.stringify(req.url.endsWith('/research.context.read') ? {
-    result: 'accepted', epoch: body.epoch, revision: 12, frames: [{ kind: 'transcript', content: '研究测试的最新权威上下文' }],
+    result: 'accepted', epoch: body.epoch, revision: 12, frames: researchFrames,
   } : { result: 'accepted', message_id: 'test-receipt' }))
 })
 let booted
@@ -221,6 +230,16 @@ try {
         assert.deepEqual(options.tools.map(tool => tool.name).sort(), ['research_cards', 'research_tasks'])
         const snapshotText = options.messages.flatMap(message => message.content).findLast(block => block.type === 'text' && block.text.startsWith('研究监控权威快照（本步最新'))?.text
         const allowNewTasks = snapshotText && JSON.parse(snapshotText.slice(snapshotText.indexOf('\n') + 1)).allow_new_tasks === true
+        assert.equal(Object.hasOwn(JSON.parse(snapshotText.slice(snapshotText.indexOf('\n') + 1)), 'voice'), false, '回执信封和原始语音帧不重复进入监控模型')
+        const fresh = options.messages.findLast(message => message.content.some(block => block.type === 'text' && block.text === snapshotText))
+        const voiceText = fresh.content.slice(1).map(block => block.text).join('\n')
+        assert.match(voiceText, /VOICE AUTHORITATIVE CONTEXT r12 \(snapshot\)/u)
+        assert.equal(voiceText.split('研究测试的最新权威上下文').length - 1, 1, '与根代理相同的转写镜像只保留一份')
+        assert.match(voiceText, /识别精修\[research-turn\]："核查当前官方能力"/u)
+        assert.match(voiceText, /已播报："已收到查询"/u)
+        assert.doesNotMatch(voiceText, /hidden-transport-speech-id/u)
+        assert.match(voiceText, /空值表示清除/u)
+        assert.match(voiceText, /保留未知事实/u)
         if (monitorStartQuery && allowNewTasks) {
           const query = monitorStartQuery; monitorStartQuery = ''
           const id = llm.ToolCallId(randomUUID()), args = JSON.stringify({ input: JSON.stringify({ action: 'start', title: query, query }) })
@@ -300,6 +319,13 @@ try {
     assert.equal(contexts.length, 1)
     const monitor = ctx.agents.list().find(child => researchChildOf(child.id, agent))
     assert.ok(monitor, '插件创建真实私有监控子代理')
+    assert.equal(monitor.session.header.parentSession, agent.id)
+    assert.equal(monitor.session.header.delegationDepth, 1)
+    assert.equal(monitor.options.subagentDepth, 1)
+    assert.equal(ctx.sessionProjections.snapshot(monitor.session, ['subagent']).values.subagent.mode, 'one-shot', '默认子会话历史地址能读取模块管理的监控记录')
+    let researchTree = await ctx.subagents.listDescendants(agent.id)
+    assert.ok(researchTree.some(entry => entry.kind === 'child' && entry.id === monitor.id
+      && entry.parentId === agent.id && entry.depth === 1 && entry.mode === 'one-shot'), '默认子代理目录可发现监控，且保持模块管理的只读原生会话')
     const prompt = await monitor.ctx.systemPrompt.assemble(assembleContextFor(monitor))
     assert.deepEqual(prompt.sections.map(section => section.name), ['voice-research-monitor'], '监控仅有专用完整提示，普通根代理提示不被污染')
     assert.equal(monitorCalls, 0, '初次创建不空转调用模型')
@@ -349,6 +375,19 @@ try {
     }
     const firstWorker = ctx.agents.list().find(child => researchChildOf(child.id, monitor))
     assert.ok(firstWorker, '卡片完成后保留绑定代理以便直接续接')
+    assert.equal(firstWorker.session.header.parentSession, monitor.id)
+    assert.equal(firstWorker.session.header.delegationDepth, 2)
+    assert.equal(firstWorker.options.subagentDepth, 2)
+    assert.equal(ctx.sessionProjections.snapshot(firstWorker.session, ['subagent']).values.subagent.mode, 'one-shot')
+    researchTree = await ctx.subagents.listDescendants(agent.id)
+    assert.ok(researchTree.some(entry => entry.kind === 'child' && entry.id === firstWorker.id
+      && entry.parentId === monitor.id && entry.depth === 2 && entry.mode === 'one-shot'), '卡片研究出现在监控之下，不与监控并列')
+    assert.equal(ctx.sessionProjections.snapshot(agent.session, ['subagentCatalog']).values.subagentCatalog.some(entry => entry.id === firstWorker.id), false)
+    const childAddress = { kind: 'subagent', parentSessionId: monitor.id, childSessionId: firstWorker.id, mode: 'one-shot' }
+    const childPage = await ctx.sessionController.events({ address: childAddress }, new AbortController().signal)
+    assert.ok(childPage.records.some(record => record.type === 'event' && record.event.type === 'assistant/message'), '默认对话与轨迹入口可读取卡片代理的真实结果')
+    await assert.rejects(ctx.sessionController.events({ address: { ...childAddress, parentSessionId: agent.id } }, new AbortController().signal),
+      error => error.code === 'subagent/unauthorized', '原生阅读入口也拒绝把卡片当成根的直接子代理')
     const workerPrompt = await firstWorker.ctx.systemPrompt.assemble(assembleContextFor(firstWorker))
     assert.deepEqual(workerPrompt.tools.map(tool => tool.name), ['research_cards'])
     const deniedCreate = await executeTool(firstWorker.ctx.tools, { callId: llm.ToolCallId(randomUUID()), signal: new AbortController().signal,
@@ -480,6 +519,10 @@ try {
     const resumedWorker = ctx.agents.get(firstWorker.id)
     assert.ok(resumedWorker, '回收后使用原有持久会话恢复代理')
     assert.notEqual(resumedWorker, firstWorker)
+    assert.equal(resumedWorker.options.subagentDepth, 2, '空闲句柄回收后恢复原卡片代理深度')
+    researchTree = await ctx.subagents.listDescendants(agent.id)
+    assert.equal(researchTree.filter(entry => entry.id === firstWorker.id).length, 1, '恢复不重复插入原生子代理目录')
+    assert.equal(resumedWorker.session.snapshotEvents().filter(event => event.type === 'subagent/descriptor').length, 1)
     const { DatabaseSync } = await import('node:sqlite')
     const bindingDb = new DatabaseSync(join(process.env.DSH_HOME, 'storages/voice-terminal-presearch.sqlite'), { readOnly: true })
     let sourceSession
@@ -583,14 +626,40 @@ try {
   await preparedAgent.whenIdle()
   assert.equal(requests, 1, '归档准备期间的迟到通知不能启动旧上下文推理')
   await api(prefix + 'session.export', persistent({ export_id: 'persistent-previous-segment' }))
+  const resetMonitor = researchEnabled && ctx.agents.list().find(child => researchChildOf(child.id, preparedAgent))
+  const monitorCallsBeforeReset = monitorCalls
+  if (resetMonitor) {
+    resetMonitor.session.append('user/message', { id: 'monitor-old-message', role: 'user', source: { kind: 'user' },
+      content: [{ type: 'text', text: '监控重置前的旧对话标记' }] }, { surfaceOp: 'append' })
+    resetMonitor.inject({ id: 'monitor-old-inbox', role: 'user', source: { kind: 'user' },
+      content: [{ type: 'text', text: '监控旧代次未领取输入' }] })
+  }
   const reset = persistent({ target_voice_session_id: 'voice-persistent-next', target_epoch: 2 })
   assert.equal((await api(prefix + 'session.reset', reset)).result, 'accepted')
   persistentAgent = ctx.agents.get('dsh-persistent-test')
   assert.equal(persistentAgent.id, 'dsh-persistent-test', '释放旧执行作用域后仍恢复同一持久会话编号')
   assert.ok(!JSON.stringify(persistentAgent.session.deriveMessages()).includes('重置前的真实历史标记'))
   assert.ok(JSON.stringify(persistentAgent.session.snapshotEvents()).includes('重置前的真实历史标记'))
+  if (resetMonitor) {
+    assert.equal(ctx.agents.get(resetMonitor.id), resetMonitor, '根重置清理监控模型上下文，保留原生层级和持久监控身份')
+    assert.equal(resetMonitor.inbox.nextTurn.length + resetMonitor.inbox.nextStep.length, 0, '监控旧收件箱随根重置清空')
+    assert.doesNotMatch(JSON.stringify(resetMonitor.session.deriveMessages()), /监控重置前的旧对话标记|监控旧代次未领取输入/u)
+    assert.match(JSON.stringify(resetMonitor.session.snapshotEvents()), /监控重置前的旧对话标记/u, '原始监控审计记录保留')
+    assert.equal(monitorCalls, monitorCallsBeforeReset, '联动重置不发起监控模型请求')
+    resetMonitor.session.append('user/message', { id: 'monitor-new-message', role: 'user', source: { kind: 'user' },
+      content: [{ type: 'text', text: '监控新代次已同步标记' }] }, { surfaceOp: 'append' })
+  }
   assert.equal((await api(prefix + 'session.reset', reset)).result, 'duplicate')
+  if (resetMonitor) assert.match(JSON.stringify(resetMonitor.session.deriveMessages()), /监控新代次已同步标记/u, '重复根重置回执不再次清除新监控对话')
   const next = extra => persistent({ voice_session_id: 'voice-persistent-next', epoch: 2, ...extra })
+  if (resetMonitor) {
+    await api('/api/voice-terminal-presearch/v1/opportunity', { ...next(), reason: 'test_new_voice_boundary' })
+    await resetMonitor.whenIdle()
+    assert.equal(monitorCalls, monitorCallsBeforeReset + 1)
+    const contextRead = received.findLast(entry => entry.path.endsWith('/research.context.read'))
+    assert.equal(contextRead.body.epoch, 2)
+    assert.equal(contextRead.body.voice_session_id, 'voice-persistent-next', '重置后监控只读取新语音身份的权威快照')
+  }
   const segment = await api(prefix + 'session.export', next({ export_id: 'persistent-segment' }))
   assert.ok(segment.record_start > 0)
   assert.ok(!JSON.stringify(segment.records).includes('重置前的真实历史标记'))

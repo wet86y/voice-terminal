@@ -1,6 +1,6 @@
 /** 模型可见语义投影；原始帧、身份、摘要及同步水位仍由桥接持有。 */
-import type { Json } from '../shared/protocol.js'
-import { record } from '../shared/json-record.js'
+import type { Json } from './protocol.js'
+import { record } from './json-record.js'
 
 export function contextHeading(revision: unknown, update: unknown): string {
   return `VOICE AUTHORITATIVE CONTEXT r${revision ?? 0} (${update})`

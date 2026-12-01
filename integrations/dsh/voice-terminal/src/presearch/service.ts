@@ -19,6 +19,8 @@ import { ResearchFiles } from './files.js'
 import { INPUT_MARKER, RESEARCH_EFFORT, RESEARCH_PROVIDER, SEARCH_LIMIT_MS, ResearchAdapter } from './adapter.js'
 import type { ResearchInput } from './adapter.js'
 import { researchResult } from './result.js'
+import { publishResearchAgent, researchAgentOptions } from './agent-view.js'
+import { contextHeading, renderContextFrame } from '../shared/voice-context-rendering.js'
 
 const kind = z.enum(['temporary', 'detailed', 'wiki'])
 declare module '@deepseek-ai/dsh-llm' {
@@ -52,7 +54,7 @@ interface CardAgent {
   used: number // used（最后使用时刻，用于回收空闲句柄）。
 }
 interface RootRuntime {
-  context: VoiceSessionContext // context（不可变根身份）。
+  context: VoiceSessionContext // context（当前绑定的不可变根身份快照）。
   monitor: AgentHandle | undefined // monitor（模块私有监控句柄）。
   workers: Map<string, AgentHandle> // workers（研究执行句柄）。
   cardAgents: Map<string, CardAgent> // cardAgents（卡片绑定代理，运行完成后仍可复用）。
@@ -60,6 +62,7 @@ interface RootRuntime {
   controllers: Map<string, AbortController> // controllers（任务取消信号）。
   disposeTools: Array<() => void> // disposeTools（根工具卸载回调）。
   closing: boolean // closing（关闭期间禁止新工作）。
+  detached: boolean // detached（根作用域换入期间暂不接纳旧身份的新操作，保留私有代理）。
   busy: boolean // busy（监控代理单飞标记）。
   pending: number // pending（待评估机会水位）。
   evaluated: number // evaluated（已经评估水位）。
@@ -72,8 +75,11 @@ interface RootRuntime {
   catalogPending?: Record<string, Json> | undefined
   catalogSnapshot?: string | undefined
   settling: Promise<void> | undefined // settling（幂等关闭任务）。
+  monitorReset?: Promise<void> | undefined // monitorReset（当前根重置对应的监控清理，重复交接共用）。
 }
 const message = (text: string) => createUserMessage({ source: { kind: 'plugin:voice-terminal-presearch' }, content: [{ type: 'text', text }] })
+const sameVoiceContext = (left: VoiceSessionContext, right: VoiceSessionContext) => left.rootId === right.rootId
+  && left.voiceSessionId === right.voiceSessionId && left.epoch === right.epoch
 export class PresearchService implements VoiceContextListener {
   private readonly roots = new Map<string, RootRuntime>()
   private readonly shutdown = new AbortController()
@@ -91,12 +97,32 @@ export class PresearchService implements VoiceContextListener {
     return task
   }
   private async openRoot(context: VoiceSessionContext): Promise<void> {
-    if (this.closed || this.roots.has(context.rootId)) return
-    const previous = this.store.state<{ epoch: number; workspace: string }>(`boundary:${context.rootId}`)
-    if (previous && previous.epoch !== context.epoch) this.store.transaction(() => this.store.archiveTemporary(previous.workspace))
+    if (this.closed) return
+    const retained = this.roots.get(context.rootId)
+    if (retained) {
+      if (retained.closing || !retained.detached && retained.context.root === context.root
+        && retained.context.epoch === context.epoch) return
+      if (retained.context.epoch !== context.epoch || retained.context.voiceSessionId !== context.voiceSessionId) {
+        retained.detached = true
+        await this.resetMonitor(retained)
+        if (this.closed || retained.closing) return
+      }
+      for (const dispose of retained.disposeTools.splice(0)) dispose()
+      retained.context = context
+      this.installTools(context.root.ctx, context.root, retained, true)
+      if (retained.monitor) publishResearchAgent(this.ctx.sessionProjections, context.root, retained.monitor.agent, '预调研监控')
+      retained.detached = false
+      retained.monitorReset = undefined
+      this.store.put(`boundary:${context.rootId}`, { epoch: context.epoch, workspace: context.workspaceId })
+      this.store.put(`monitor-epoch:${context.rootId}`, context.epoch)
+      this.publishCatalog(context.workspaceId)
+      if (retained.pending) void this.evaluate(retained).catch(error =>
+        console.error('[voice-presearch] 监控换绑后恢复失败：', redactSensitive(String(error))))
+      return
+    }
     this.store.put(`boundary:${context.rootId}`, { epoch: context.epoch, workspace: context.workspaceId })
     const rt: RootRuntime = { context, monitor: undefined, workers: new Map(), cardAgents: new Map(), running: new Map(), controllers: new Map(),
-      disposeTools: [], closing: false, busy: false, pending: this.store.state<boolean>(`pending:${context.rootId}`) ? 1 : 0, evaluated: 0,
+      disposeTools: [], closing: false, detached: false, busy: false, pending: this.store.state<boolean>(`pending:${context.rootId}`) ? 1 : 0, evaluated: 0,
       silent: this.store.state<boolean>(`silent:${context.rootId}`) ?? false, snapshotFailed: false, snapshotSteps: 0,
       predictionPending: this.store.state<boolean>(`prediction-pending:${context.rootId}`) ?? false, predictionAllowed: false, settling: undefined }
     this.roots.set(context.rootId, rt)
@@ -119,24 +145,29 @@ export class PresearchService implements VoiceContextListener {
           '研究工作代理有官方托管网页搜索、读取链接、插件预读的指定文件和受限已有卡片工具，不能创建卡片或发起其他研究，没有终端、目录扫描、动态文件读取、设备操作或运行时工具目录接口。files（文件列表）只能填写已知存在于本步workspace_directory（工作区目录）内的具体普通文件，不能填目录或工作区外路径；没有明确文件时省略files。失败原因是能力或路径不符时不要原样retry（重试）；retry只接受id（失败任务或卡片编号），调整同一事实方向或文件用continue（同卡继续），其他新事实才用start（首次研究）。' +
           '卡片只保存可复用的自包含结论或已有证据，不创建研究计划、进行中、待结果等占位卡片，不把主模型自述升级成独立核实事实。临时卡片软上限6，必要时合并归档；并发5，余项先进先出。结果完成只唤醒你；不要向根代理推送信息，根代理通过任务状态主动取用。静默时不得新增预测研究。重启中断任务须判断是否值得付费重试。无需研究时直接结束。' })
         agentCtx.on('agent/pre-step', async (payload, next) => {
-          if (rt.closing || this.closed) return { kind: 'reject' as const }
+          if (rt.closing || rt.detached || this.closed) return { kind: 'reject' as const }
+          const owner = rt.context
           try {
             const snapshot = await callback('/api/internal/dsh-bridge/research.context.read', {
-              request_id: randomUUID(), voice_session_id: rt.context.voiceSessionId, dsh_session_id: rt.context.rootId, epoch: rt.context.epoch,
+              request_id: randomUUID(), voice_session_id: owner.voiceSessionId, dsh_session_id: owner.rootId, epoch: owner.epoch,
             }, payload.signal)
-            if (snapshot.result !== 'accepted' || snapshot.epoch !== rt.context.epoch
+            if (snapshot.result !== 'accepted' || snapshot.epoch !== owner.epoch || !sameVoiceContext(rt.context, owner) || rt.detached || rt.closing || this.closed
               || !Number.isSafeInteger(snapshot.revision) || !Array.isArray(snapshot.frames)) throw new Error('研究权威快照版本或代次无效。')
             const decision = await next()
             if (decision.kind === 'reject') return decision
+            // 根重置会保留监控代理；快照读取和后续钩子让出期间的旧身份不能进入新请求。
+            if (rt.closing || rt.detached || this.closed || !sameVoiceContext(rt.context, owner)) throw new Error('研究快照读取期间语音绑定已切换，保留机会读取新快照。')
             const fresh = message(`研究监控权威快照（本步最新，完整历史压缩后仍以本快照为准）\n${JSON.stringify({
-              voice: snapshot, research: this.catalog(rt), tasks: this.publicJobs(rt), silent: rt.silent,
-              workspace_directory: rt.context.cwd, // workspace_directory（允许指定具体预读文件的工作区真实目录）。
+              research: this.catalog(rt), tasks: this.publicJobs(rt), silent: rt.silent,
+              workspace_directory: owner.cwd, // workspace_directory（允许指定具体预读文件的工作区真实目录）。
               current_time_utc: new Date().toISOString(), // current_time_utc（当前实际协调世界时）。
               allow_new_tasks: rt.predictionAllowed, // allow_new_tasks（外部机会允许开题，结果通知只整理）。
             })}`)
+            const content = [...fresh.content, { type: 'text' as const, text: contextHeading(snapshot.revision, 'snapshot') },
+              ...snapshot.frames.map(frame => ({ type: 'text' as const, text: renderContextFrame(frame) }))]
             // decision.messages（本步消息）由官方循环持久写入，无需旁路追加同一消息。
             rt.snapshotSteps++
-            return { ...decision, messages: [...decision.messages, fresh] }
+            return { ...decision, messages: [...decision.messages, { ...fresh, content }] }
           } catch (error) {
             rt.snapshotFailed = true
             this.store.put(`pending:${context.rootId}`, true)
@@ -145,10 +176,13 @@ export class PresearchService implements VoiceContextListener {
           }
         })
       }
-      const existing = saved && await this.ctx.sessionPersistence.stat(SessionId(saved))
+      const stored = saved && await this.ctx.sessionPersistence.stat(SessionId(saved))
+      const existing = stored && stored.header.parentSession === context.root.id
+      const monitorEpoch = this.store.state<number>(`monitor-epoch:${context.rootId}`)
+      const agentOptions = researchAgentOptions(context.root, context.root.options)
       const monitor = existing ? await this.ctx.agents.resume({ resumeSessionId: SessionId(saved!),
-        agentOptions: context.root.options, setup }) : await this.ctx.agents.create({ sessionId: SessionId(randomUUID()),
-        meta: { cwd: context.cwd, parentSession: SessionId(context.rootId), origin: 'subagent' }, agentOptions: context.root.options, setup })
+        agentOptions, setup }) : await this.ctx.agents.create({ sessionId: SessionId(randomUUID()),
+        meta: { cwd: context.cwd, parentSession: context.root.id, origin: 'subagent', delegationDepth: agentOptions.subagentDepth }, agentOptions, setup })
       if (this.closed || rt.closing) {
         monitor.agent.cancel({ kind: 'hook', reason: 'research-owner-closed' }, { keepInbox: false })
         await monitor.agent.whenIdle()
@@ -156,12 +190,17 @@ export class PresearchService implements VoiceContextListener {
         return
       }
       rt.monitor = monitor
-      this.store.put(`monitor:${context.rootId}`, String(rt.monitor.agent.id))
-      if (existing && this.store.state<number>(`monitor-epoch:${context.rootId}`) !== context.epoch) {
-        await this.clearWorker(rt.monitor, '监控上下文已重置；旧上下文仅保留在完整审计日志。后续以本代次权威快照为准。')
+      if (existing && monitorEpoch !== rt.context.epoch) {
+        rt.detached = true
+        await this.resetMonitor(rt)
+        if (this.closed || rt.closing) return
+        rt.detached = false
+        rt.monitorReset = undefined
       }
-      this.store.put(`monitor-epoch:${context.rootId}`, context.epoch)
-      this.ctx.sessionTitle.rename(rt.monitor.agent.session, '研究监控 · 私有')
+      if (!rt.detached) publishResearchAgent(this.ctx.sessionProjections, rt.context.root, monitor.agent, '预调研监控')
+      this.store.put(`monitor:${context.rootId}`, String(rt.monitor.agent.id))
+      this.store.put(`monitor-epoch:${context.rootId}`, rt.context.epoch)
+      this.ctx.sessionTitle.rename(rt.monitor.agent.session, '预调研监控')
       await this.archiveSessions(rt)
       // 新启用不空转；恢复队列或持久机会存在时，先让监控代理核对最新状态。
       if (this.store.jobs(context.rootId).some(job => ['queued', 'paused', 'interrupted'].includes(job.status))) rt.pending++
@@ -170,7 +209,7 @@ export class PresearchService implements VoiceContextListener {
   }
   private root(root: string, epoch?: number): RootRuntime {
     const rt = this.roots.get(root)
-    if (!rt || rt.closing || this.closed || epoch !== undefined && rt.context.epoch !== epoch) throw new Error('研究模块未启用或会话代次已失效。')
+    if (!rt || rt.closing || rt.detached || this.closed || epoch !== undefined && rt.context.epoch !== epoch) throw new Error('研究模块未启用或会话代次已失效。')
     return rt
   }
   catalog(rt: RootRuntime): Record<string, Json> {
@@ -223,10 +262,11 @@ export class PresearchService implements VoiceContextListener {
     return fresh
   }
   private async evaluate(rt: RootRuntime): Promise<void> {
-    if (rt.busy || rt.closing || !rt.monitor || rt.pending <= rt.evaluated) return
+    if (rt.busy || rt.closing || rt.detached || !rt.monitor || rt.pending <= rt.evaluated) return
     rt.busy = true
     const through = rt.pending
     const predictionOpportunity = rt.predictionPending
+    const owner = rt.context
     rt.predictionPending = false
     rt.predictionAllowed = predictionOpportunity
     rt.snapshotFailed = false
@@ -237,7 +277,7 @@ export class PresearchService implements VoiceContextListener {
       await rt.monitor.agent.whenIdle()
       const end = rt.monitor.agent.session.snapshotEvents().findLast(event => event.type === 'turn/end')
       const success = !rt.snapshotFailed && rt.snapshotSteps > steps && record(record(end?.data).reason).kind === 'completed'
-      if (success && !rt.closing) {
+      if (success && !rt.closing && !rt.detached && sameVoiceContext(rt.context, owner)) {
         rt.evaluated = through
         this.store.put(`pending:${rt.context.rootId}`, rt.pending > through)
         for (const job of this.store.jobs(rt.context.rootId)) {
@@ -247,7 +287,7 @@ export class PresearchService implements VoiceContextListener {
         this.pump(rt)
       }
     } finally {
-      if (rt.snapshotFailed && predictionOpportunity) {
+      if (rt.snapshotFailed && predictionOpportunity && !rt.closing && !rt.detached && sameVoiceContext(rt.context, owner)) {
         rt.predictionPending = true
         this.store.put(`prediction-pending:${rt.context.rootId}`, true)
       }
@@ -411,7 +451,7 @@ export class PresearchService implements VoiceContextListener {
     return value
   }
   private pump(rt: RootRuntime): void {
-    if (rt.closing || this.closed) return
+    if (rt.closing || rt.detached || this.closed) return
     for (const job of this.store.jobs(rt.context.rootId)) {
       if (rt.running.size >= 5) break
       if (job.status !== 'queued' || job.epoch !== rt.context.epoch || rt.running.has(job.id)) continue
@@ -458,20 +498,23 @@ export class PresearchService implements VoiceContextListener {
     // 旧卡片没有私有绑定时，优先接续旧任务的正式 DSH 会话。
     const legacy = !saved ? this.store.jobs(job.root).findLast(item => item.card === job.card && item.session) : undefined
     const candidate = saved?.root === job.root && saved.epoch === job.epoch ? saved.session : legacy?.session
-    const existing = candidate && !this.ctx.workspaceRegistry.archivedSessionIds.includes(SessionId(candidate))
+    const stored = candidate && !this.ctx.workspaceRegistry.archivedSessionIds.includes(SessionId(candidate))
       && await this.ctx.sessionPersistence.stat(SessionId(candidate))
+    const parent = rt.monitor!.agent
+    const existing = stored && stored.header.parentSession === parent.id
     const setup = async (agentCtx: Context, agent: Agent) => {
       markPrivateResearchAgent(agent)
       agentCtx.tools.restrict({ allow: [] })
       agentCtx.systemPrompt.suppressRuntimeContext()
       this.installWorkerTools(agentCtx, agent, rt, job.card)
     }
-    const options = { provider: RESEARCH_PROVIDER, model: 'deepseek-flash', maxTokens: 8192 }
+    const options = researchAgentOptions(parent, { provider: RESEARCH_PROVIDER, model: 'deepseek-flash', maxTokens: 8192 })
     const handle = existing ? await this.ctx.agents.resume({ resumeSessionId: SessionId(candidate!),
       agentOptions: options, setup, signal }) : await this.ctx.agents.create({ sessionId: SessionId(randomUUID()),
-      meta: { cwd: rt.context.cwd, parentSession: SessionId(String(rt.monitor!.agent.id)), origin: 'subagent' }, agentOptions: options, setup, signal })
+      meta: { cwd: rt.context.cwd, parentSession: parent.id, origin: 'subagent', delegationDepth: options.subagentDepth }, agentOptions: options, setup, signal })
     const bound: CardAgent = { handle, disposePrompt: undefined, used: Date.now() }
     rt.cardAgents.set(job.card, bound)
+    publishResearchAgent(this.ctx.sessionProjections, parent, handle.agent, `调研卡片 · ${job.title}`)
     this.adapter.sessions.add(String(handle.agent.id))
     if (existing && saved?.active_since !== undefined) await this.clearWorker(handle, '上次研究未提交，保留历史审计，按现有卡片及本次方向重新执行。', saved.active_since)
     this.store.bind(job.card, { version: 1, root: job.root, epoch: job.epoch, session: String(handle.agent.id) })
@@ -658,28 +701,54 @@ export class PresearchService implements VoiceContextListener {
       if (!await this.ctx.sessions.flush(handle.agent.session)) throw new Error('研究阶段切换未落盘。')
     })
   }
+  private resetMonitor(rt: RootRuntime): Promise<void> {
+    if (rt.monitorReset) return rt.monitorReset
+    const reset = (async () => {
+      if (rt.monitor) {
+        rt.monitor.agent.cancel({ kind: 'hook', reason: 'research-context-reset' }, { keepInbox: false })
+        await rt.monitor.agent.whenIdle()
+        if (this.closed || rt.closing) return
+        await this.clearWorker(rt.monitor, '监控上下文已随根会话重置；旧上下文仅保留在完整审计日志。后续仅根据新语音代次的权威快照处理研究。')
+      }
+      rt.evaluated = rt.pending
+      rt.predictionPending = rt.predictionAllowed = false
+      rt.silent = false
+      this.store.put(`pending:${rt.context.rootId}`, false)
+      this.store.put(`prediction-pending:${rt.context.rootId}`, false)
+      this.store.put(`silent:${rt.context.rootId}`, false)
+    })().catch(error => { if (rt.monitorReset === reset) rt.monitorReset = undefined; throw error })
+    rt.monitorReset = reset
+    return reset
+  }
   async closing(context: VoiceSessionContext, reason: VoiceContextReason): Promise<void> {
     const rt = this.roots.get(context.rootId)
     if (!rt) return
     if (rt.settling) return rt.settling
+    if (reason === 'reset' || reason === 'replace') {
+      // 执行作用域替换仅换绑；语音根重置同时清理监控的旧输入和模型表面，卡片仍由模块持有。
+      rt.detached = true
+      for (const dispose of rt.disposeTools.splice(0)) dispose()
+      if (reason === 'reset') await this.resetMonitor(rt)
+      return
+    }
     rt.closing = true
     this.publishCatalog(rt.context.workspaceId)
-    rt.settling = this.closeRoot(rt, reason)
+    rt.settling = this.closeRoot(rt)
     return rt.settling
   }
-  private async closeRoot(rt: RootRuntime, reason: VoiceContextReason): Promise<void> {
+  private async closeRoot(rt: RootRuntime): Promise<void> {
     const context = rt.context
     for (const dispose of rt.disposeTools.splice(0)) dispose()
     for (const job of this.store.jobs(context.rootId)) {
-      if (job.status === 'queued') this.store.saveJob({ ...job, status: reason === 'reset' ? 'cancelled' : 'paused' })
+      if (job.status === 'queued') this.store.saveJob({ ...job, status: 'paused' })
       if (['preparing', 'running'].includes(job.status)) this.store.saveJob({ ...job, status: 'interrupted', error: '模块或根会话执行作用域关闭。' })
     }
     for (const controller of rt.controllers.values()) controller.abort()
     for (const handle of [...rt.workers.values(), ...(rt.monitor ? [rt.monitor] : [])]) handle.agent.cancel({ kind: 'hook', reason: 'research-owner-closed' }, { keepInbox: false })
     await Promise.allSettled(rt.running.values())
+    await rt.monitorReset
     for (const card of [...rt.cardAgents.keys()]) await this.releaseCardAgent(rt, card)
     if (rt.monitor) { await rt.monitor.agent.whenIdle(); await rt.monitor.dispose() }
-    if (reason === 'reset') this.store.transaction(() => this.store.archiveTemporary(context.workspaceId))
     await rt.catalogPublishing
     this.roots.delete(context.rootId)
   }
