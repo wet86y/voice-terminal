@@ -9,7 +9,7 @@ import pytest
 from voice_terminal.agent.decision_schema import decision_schema
 from voice_terminal.agent.episode import AgentEpisodeRuntime, RecoverySignal
 from voice_terminal.agent.options import AgentOptions
-from voice_terminal.agent.prompts import SPEECH_QUEUE_DECISION_PROMPT
+from voice_terminal.agent.prompts import CONVERSATION_BEHAVIOR_PROMPT, SPEECH_QUEUE_DECISION_PROMPT
 from voice_terminal.providers.deepseek import DeepSeekClient
 from voice_terminal.session.context import (
     CURRENT_USER_INPUT_TYPE, FINAL_OUTPUT_CONSTRAINT, SPEECH_QUEUE_TASK,
@@ -588,6 +588,9 @@ def test_queue_policy_survives_context_fit_and_is_last_before_output_guard(promp
         schema_name="voice_decision_v06", reasoning_effort="low", max_output_tokens=100,
     )
     assert SPEECH_QUEUE_DECISION_PROMPT in payload["instructions"]
+    # 节奏提示曾在精简时清空；在裁剪、恢复与各类评估中都应完整保留一份。
+    assert CONVERSATION_BEHAVIOR_PROMPT.strip()
+    assert payload["instructions"].count(CONVERSATION_BEHAVIOR_PROMPT) == 1
     packet_item = next(item for item in payload["input"]
                        if VOICE_REQUEST_CONTEXT_TYPE in item["content"][0]["text"])
     packet = json.loads(packet_item["content"][0]["text"])
