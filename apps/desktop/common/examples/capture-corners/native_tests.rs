@@ -27,7 +27,7 @@ fn capture_corners_real_backends() {
         .map_err(|e| e.to_string())?;
         let read = || -> Result<(usize, usize), String> {
             let mut source = DesktopCapture::bind(Some(&display.id), Some(region))?;
-            let frame = source.capture()?;
+            let frame = source.capture()?.ok_or("桌面复制没有返回采样帧")?;
             let backend = source.describe();
             if backend["capture_engine"] != "desktop_duplication" {
                 return Err(format!("本机没有使用桌面复制后端：{backend}"));
@@ -253,8 +253,12 @@ fn capture_indicator_product_routes() {
     )
     .unwrap();
     assert_eq!(rectangles().len(), 4, "截图应重用观察中的四角窗口");
-    std::thread::sleep(Duration::from_millis(850));
+    // 静态夹具超过旧两秒取帧期限仍保留原窗口会话及采集提示。
+    std::thread::sleep(Duration::from_millis(2500));
     assert_eq!(rectangles().len(), 4);
+    let idle = control("status");
+    assert_eq!(idle["state"], "running");
+    assert!(idle["error"].is_null(), "静态窗口不应报取帧超时：{idle}");
     let left = before.iter().map(|r| r[0]).min().unwrap();
     let top = before.iter().map(|r| r[1]).min().unwrap();
     assert_ne!(

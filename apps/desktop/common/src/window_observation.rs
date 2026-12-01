@@ -70,17 +70,19 @@ impl WindowSource {
 }
 
 impl CaptureSource for WindowSource {
-    fn capture(&mut self) -> Result<ObservationFrame, String> {
+    fn capture(&mut self) -> Result<Option<ObservationFrame>, String> {
         let _dpi = native_screen::observation_dpi_scope()?;
         // 移动或缩放期间丢弃几何不一致的帧，在原周期内重建所需的捕获资源。
         let mut remaining = 4;
         let (frame, device_time_us) = loop {
             let bounds = self.bounds()?;
             if self.session.is_none() { self.open()?; }
-            let result = self.session.as_ref().unwrap().next(bounds, true);
+            self.indicator.update(crate::capture_indicator::Selection::Window { id: self.target.window_id, region: self.region });
+            let result = self.session.as_ref().unwrap().next(bounds, false);
             let changed = self.bounds()? != bounds;
             match result {
-                Ok(pair) if !changed => break pair,
+                Ok(Some(pair)) if !changed => break pair,
+                Ok(None) if !changed => return Ok(None),
                 Err(error) if !changed && error.code() != windows::Win32::Graphics::Dxgi::DXGI_ERROR_MORE_DATA =>
                     return Err(error.to_string()),
                 _ if remaining == 0 => return Err("窗口尺寸或位置持续变化，无法稳定定位选区".into()),
@@ -88,17 +90,16 @@ impl CaptureSource for WindowSource {
             }
         };
         let crop = match self.region { Some(r) => r.bounds(frame.rect)?, None => frame.rect };
-        self.indicator.update(crate::capture_indicator::Selection::Window { id: self.target.window_id, region: self.region });
         let now = crate::wasapi_capture::monotonic_device_time_us()?;
         let age = now.checked_sub(device_time_us).filter(|age| *age <= 2_000_000).ok_or("窗口画面时间已过期")?;
         let wall = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| "窗口采集墙钟无效")?;
-        Ok(ObservationFrame {
+        Ok(Some(ObservationFrame {
             rgb: canvas(&frame, crop),
             captured_at: wall.as_secs_f64() - age as f64 / 1e6,
             device_time_us,
             monitor_key: format!("window:{}:{}x{}", self.target.window_id, frame.width, frame.height),
             monitor_bounds: crop,
-        })
+        }))
     }
     fn suspend(&mut self) { self.indicator.suspend(); self.session = None; }
     fn describe(&self) -> Value {

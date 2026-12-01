@@ -77,7 +77,6 @@ impl Detector {
         selected
     }
 
-    #[cfg(test)]
     pub fn finish(&mut self) -> Vec<Selected> {
         let mut selected = Vec::new();
         while let Some(front) = self.queue.front() {

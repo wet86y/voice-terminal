@@ -65,6 +65,12 @@ impl NativeWorker {
         Ok(packets)
     }
 
+    /// 沿既有空闲封图时机确认剩余候选，时间和像素仍来自原采集帧。
+    pub fn flush_pending(&mut self) -> Result<Vec<WorkerPacket>, String> {
+        self.core.flush_pending()?;
+        Ok(self.core.drain_ready())
+    }
+
     pub fn request(&mut self, header: Value, data: &[u8]) -> Result<Vec<WorkerPacket>, String> {
         let mut packets = Vec::new();
         self.request_with(header, data, |packet| {

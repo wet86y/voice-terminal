@@ -1,5 +1,5 @@
 //! 观察队列与批次事务：筛帧不受冻结、确认和消费频率影响。
-use super::{detector::Detector, image, Frame, WorkerPacket};
+use super::{detector::{Detector, Selected}, image, Frame, WorkerPacket};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -45,6 +45,40 @@ mod tests {
         assert_eq!(retry.data, original);
         assert_eq!(retry.metadata, identity);
         assert!(core.acknowledge("same"));
+        assert_eq!(core.status()["bytes"], 0);
+    }
+    #[test]
+    fn idle_flush_confirms_single_candidate_once_with_original_time_and_coverage() {
+        let mut core = ObservationCore::new("idle", 64, 36, 64 * 1024 * 1024).unwrap();
+        core.push(Frame {
+            rgb: vec![91; 64 * 36 * 3],
+            t: 1.25,
+            captured_at: 1_700_000_001.25,
+            device_time_us: 1_250_000,
+            monitor_bounds: json!([10, 20, 74, 56]),
+        }).unwrap();
+        assert!(core.drain_ready().is_empty());
+        assert_eq!(core.status()["sequence"], 0);
+
+        core.flush_pending().unwrap();
+        let ready = core.drain_ready();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].header["captured_at"], 1_700_000_001.25);
+        let asset = &core.freeze("first", None).unwrap().assets[0];
+        assert_eq!(asset.metadata["frames"][0]["t"], 1.25);
+        assert_eq!(asset.metadata["frames"][0]["device_time_us"], 1_250_000u64);
+        assert_eq!(asset.metadata["frames"][0]["monitor_bounds"], json!([10, 20, 74, 56]));
+        assert_eq!(asset.metadata["from"], 1_700_000_001.25);
+        assert_eq!(asset.metadata["to"], 1_700_000_001.25);
+        assert_eq!(asset.metadata["coverage_window"], json!({"device_from_us": 1_250_000u64,
+            "device_to_us": 1_250_000u64}));
+        assert!(core.acknowledge("first"));
+
+        core.flush_pending().unwrap();
+        core.flush_pending().unwrap();
+        assert!(core.drain_ready().is_empty());
+        assert_eq!(core.status()["sequence"], 1);
+        assert!(core.freeze("again", None).unwrap().assets.is_empty());
         assert_eq!(core.status()["bytes"], 0);
     }
     #[test]
@@ -161,12 +195,25 @@ impl ObservationCore {
             return Err("采集时间或RGB（红绿蓝）帧无效".into());
         }
         self.last_t = frame.t;
-        for selected in self
+        let selected = self
             .detector
             .as_mut()
             .ok_or("观察检测器已关闭")?
-            .push(frame)
-        {
+            .push(frame);
+        self.accept_selected(selected)
+    }
+
+    /// 空闲时仅确认已经采集的候选，不生成新帧或延长原采集覆盖。
+    pub fn flush_pending(&mut self) -> Result<(), String> {
+        if self.closed || self.pause_reason.is_some() {
+            return Ok(());
+        }
+        let selected = self.detector.as_mut().ok_or("观察检测器已关闭")?.finish();
+        self.accept_selected(selected)
+    }
+
+    fn accept_selected(&mut self, selected: Vec<Selected>) -> Result<(), String> {
+        for selected in selected {
             let frame = selected.frame;
             let png = image::encode(&frame.rgb, self.width, self.height)?;
             self.sequence = self.sequence.checked_add(1).ok_or("观察帧序号耗尽")?;

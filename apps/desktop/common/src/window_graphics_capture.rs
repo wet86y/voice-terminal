@@ -52,8 +52,24 @@ impl Drop for FrameScope { fn drop(&mut self) { let _ = self.0.Close(); } }
 
 fn failure(message: &str) -> Error { Error::new(HRESULT(0x80004005u32 as i32), message) }
 
+fn next_available_frame<T>(wait_for_frame: bool, mut take: impl FnMut() -> WinResult<T>) -> WinResult<Option<T>> {
+    let start = Instant::now();
+    loop {
+        match take() {
+            Ok(frame) => return Ok(Some(frame)),
+            // 空接口表示暂无更新；持续观察沿原采样节奏再取，不关闭会话或强制重绘。
+            Err(error) if error.code() != Error::empty().code() => return Err(error),
+            Err(_) if !wait_for_frame => return Ok(None),
+            Err(_) => (),
+        }
+        if start.elapsed() >= Duration::from_secs(2) { return Err(failure("等待目标窗口新图形帧超时")); }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 pub(crate) fn capture(hwnd: usize, window_rect: [i32; 4]) -> Result<WindowFrame, CaptureError> {
-    WindowSession::open(hwnd).and_then(|session| session.next(window_rect, false).map(|(frame, _)| frame)).map_err(|error| {
+    WindowSession::open(hwnd).and_then(|session| session.next(window_rect, true)?
+        .map(|(frame, _)| frame).ok_or_else(|| failure("未取得目标窗口图形帧"))).map_err(|error| {
         let message = format!("Windows 图形捕获失败：{error}");
         if error.code().0 as u32 == 0x80070005 { CaptureError::Denied(message) }
         else { CaptureError::Unavailable(message) }
@@ -104,38 +120,23 @@ impl WindowSession {
         Ok(Self { scope, device, context, hwnd, size: (size.Width, size.Height), _apartment })
     }
 
-    pub(crate) fn next(&self, window_rect: [i32; 4], refresh_if_idle: bool) -> WinResult<(WindowFrame, u64)> {
-        let start = Instant::now();
-        let mut requested_paint = false;
+    pub(crate) fn next(&self, window_rect: [i32; 4], wait_for_frame: bool) -> WinResult<Option<(WindowFrame, u64)>> {
+        // 帧池最多两张；持续采集只排空本次可能积压的帧，不在采样内等新帧。
+        let mut remaining = 2;
         let (frame, device_us) = loop {
-            match self.scope.pool.TryGetNextFrame() {
-                Ok(value) => {
-                    let frame = FrameScope(value);
-                    let time = frame.0.SystemRelativeTime()?.Duration;
-                    let stamp = u64::try_from(time).map_err(|_| failure("窗口采样时钟无效"))? / 10;
-                    if !refresh_if_idle { break (frame, stamp); }
-                    // 取出并释放积压帧。合成器也可能用下一显示时刻标记帧，等到该时刻再移交。
-                    let now = crate::wasapi_capture::monotonic_device_time_us().map_err(|e| failure(&e))?;
-                    if now.saturating_sub(stamp) <= 2_000_000 && stamp.saturating_sub(now) <= 100_000 {
-                        if stamp > now { std::thread::sleep(Duration::from_micros(stamp - now)); }
-                        break (frame, stamp);
-                    }
-                }
-                // 系统成功但返回空接口表示此刻无新帧。权限、会话及设备错误应立即交给上层。
-                Err(error) if error.code() != Error::empty().code() => return Err(error),
-                Err(_) => (),
+            let Some(value) = next_available_frame(wait_for_frame, || self.scope.pool.TryGetNextFrame())? else { return Ok(None); };
+            let frame = FrameScope(value);
+            let time = frame.0.SystemRelativeTime()?.Duration;
+            let stamp = u64::try_from(time).map_err(|_| failure("窗口采样时钟无效"))? / 10;
+            if wait_for_frame { break (frame, stamp); }
+            // 取出并释放积压帧。合成器也可能用下一显示时刻标记帧，等到该时刻再移交。
+            let now = crate::wasapi_capture::monotonic_device_time_us().map_err(|e| failure(&e))?;
+            if now.saturating_sub(stamp) <= 2_000_000 && stamp.saturating_sub(now) <= 100_000 {
+                if stamp > now { std::thread::sleep(Duration::from_micros(stamp - now)); }
+                break (frame, stamp);
             }
-            if start.elapsed() >= Duration::from_secs(2) { return Err(failure("等待目标窗口新图形帧超时")); }
-            if refresh_if_idle && !requested_paint && start.elapsed() >= Duration::from_millis(500) {
-                // 被完全盖住的静态窗口可能长期没有提交新帧。请求目标及子控件重绘客户区，
-                // 不清背景、不切前台；交付的像素和时钟仍须来自真正的新合成器帧。
-                unsafe { windows_sys::Win32::Graphics::Gdi::RedrawWindow(
-                    self.hwnd as _, std::ptr::null(), std::ptr::null_mut(),
-                    windows_sys::Win32::Graphics::Gdi::RDW_INVALIDATE
-                        | windows_sys::Win32::Graphics::Gdi::RDW_ALLCHILDREN); }
-                requested_paint = true;
-            }
-            std::thread::sleep(Duration::from_millis(10));
+            remaining -= 1;
+            if remaining == 0 { return Ok(None); }
         };
         let content = frame.0.ContentSize()?;
         if (content.Width, content.Height) != self.size { return Err(Error::new(windows::Win32::Graphics::Dxgi::DXGI_ERROR_MORE_DATA, "捕获期间窗口尺寸变化")); }
@@ -163,8 +164,8 @@ impl WindowSession {
         // SAFETY: 已映射资源至少包含 ContentSize（有效内容尺寸），逐行只复制有效像素，不返回填充区域。
         let pixels = unsafe { copy_mapped_rows(mapped.pData.cast(), mapped.RowPitch as usize, content.Width, content.Height) };
         unsafe { self.context.Unmap(&staging, 0); }
-        Ok((WindowFrame { pixels: pixels?, width: content.Width, height: content.Height, rect,
-            method: "windows_graphics_capture", fallback_reason: String::new() }, device_us))
+        Ok(Some((WindowFrame { pixels: pixels?, width: content.Width, height: content.Height, rect,
+            method: "windows_graphics_capture", fallback_reason: String::new() }, device_us)))
     }
 }
 
@@ -203,6 +204,27 @@ fn select_rect(width: i32, height: i32, outer: [i32; 4], visible: Option<[i32; 4
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn continuous_empty_frame_pool_is_idle_and_real_failures_propagate() {
+        // 任意多次空池读取都立即返回；只有一次性截图才在调用内有界等帧。
+        for _ in 0..10_000 {
+            let mut reads = 0;
+            let frame: Option<()> = next_available_frame(false, || { reads += 1; Err(Error::empty()) }).unwrap();
+            assert!(frame.is_none());
+            assert_eq!(reads, 1);
+        }
+        assert_eq!(next_available_frame(false, || Ok(42)).unwrap(), Some(42));
+        let denied = HRESULT(0x80070005u32 as i32);
+        let error = next_available_frame::<()>(false, || Err(Error::new(denied, "拒绝捕获"))).unwrap_err();
+        assert_eq!(error.code(), denied);
+        let mut reads = 0;
+        assert_eq!(next_available_frame(true, || {
+            reads += 1;
+            if reads == 1 { Err(Error::empty()) } else { Ok(42) }
+        }).unwrap(), Some(42));
+        assert_eq!(reads, 2);
+    }
+
     #[test]
     fn frame_bounds_account_for_invisible_window_borders_without_guessing() {
         let outer = [100, 200, 900, 800];

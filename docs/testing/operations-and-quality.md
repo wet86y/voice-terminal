@@ -42,6 +42,8 @@ npm run desktop:test:native -- -Package voice-desktop-common -Lib -Filter device
 
 仅修改观察核心的代表帧选择、拼图内容或冻结租约时，可先运行 `node --test modules/screen-observation/core.test.mjs`。它直接加载 JavaScript 源码，不启动浏览器或原生宿主；采集、宿主适配及真实像素变化再选择相应专项。
 
+窗口持续观察的无新帧、单帧封定和错误恢复，按 `observation_client::tests`、`screen_observation::core::tests` 与 `window_graphics_capture::tests` 筛选原生回归；状态接收侧使用 `tests/test_observation_coordinator.py`。覆盖静止期间保留会话、不重复材料、候选按原采集时间封定、恢复后清除错误及保留真实缺口。模拟采样时间跳跃不代表已执行同等时长的真实浏览器观察。
+
 截图与观察四角动效使用 `capture_indicator`（动画、亚像素运动、非等待投递和撤销生命周期）及 `observation_client::tests`（观察回归）筛选。需要实屏验收时，在 Windows 交互桌面分别执行下列入口。实屏用例临时创建夹具窗口并读取像素，验收角线的鼠标穿透、遮挡、缩放、截屏排除和回收行为。
 
 ```powershell
@@ -49,7 +51,7 @@ npm run desktop:test:native -- -Filter capture_corners_real_backends -Ignored
 npm run desktop:test:native -- -Filter capture_indicator_product_routes -Ignored
 ```
 
-`capture_corners_real_backends` 对照 GDI、DXGI 和 WGC 成图。`capture_indicator_product_routes` 覆盖本机短截图进程返回后继续播放、观察中截图复用四角、窗口及选区跟随、暂停恢复、停止和连接代次结束。局域网成品验收还需在实际客户端触发采集，确认角线显示在目标设备，并检查网络延迟期间命令与动效各自推进。
+`capture_corners_real_backends` 对照 GDI、DXGI 和 WGC 成图。`capture_indicator_product_routes` 覆盖本机短截图进程返回后继续播放、观察中截图复用四角、静态窗口超过两秒仍运行且无取帧超时错误、窗口及选区跟随、暂停恢复、停止和连接代次结束。真实浏览器长时间静止及切换标签页需在原场景复测；局域网成品验收还需在实际客户端触发采集，确认角线显示在目标设备，并检查网络延迟期间命令与动效各自推进。
 
 | 命令 | 实际范围 |
 | --- | --- |

@@ -153,7 +153,7 @@ impl DesktopCapture {
 }
 
 impl CaptureSource for DesktopCapture {
-    fn capture(&mut self) -> Result<ObservationFrame, String> {
+    fn capture(&mut self) -> Result<Option<ObservationFrame>, String> {
         let target = native_screen::bound_monitor(self.monitor_id.as_deref())?;
         self.monitor_id.get_or_insert_with(|| target.1.clone());
         let crop = match self.region { Some(r) => r.bounds(target.0)?, None => target.0 };
@@ -181,13 +181,13 @@ impl CaptureSource for DesktopCapture {
                         return Err("采集期间焦点显示器已变化".into());
                     }
                     self.indicator.update(crate::capture_indicator::Selection::Screen(crop));
-                    return Ok(ObservationFrame {
+                    return Ok(Some(ObservationFrame {
                         rgb,
                         captured_at,
                         device_time_us,
                         monitor_key: format!("{}:{}x{}:desktop_duplication", target.1, crop[2] - crop[0], crop[3] - crop[1]),
                         monitor_bounds: crop,
-                    });
+                    }));
                 }
                 Err(reason) => {
                     self.duplication = None;
@@ -206,7 +206,7 @@ impl CaptureSource for DesktopCapture {
         }
         frame.monitor_key.push_str(&format!(":{}x{}:gdi", crop[2] - crop[0], crop[3] - crop[1]));
         self.indicator.update(crate::capture_indicator::Selection::Screen(crop));
-        Ok(frame)
+        Ok(Some(frame))
     }
 
     fn suspend(&mut self) {
@@ -232,7 +232,7 @@ mod tests {
     #[ignore = "实屏专项：仅显式运行时捕获，不保存像素"]
     fn real_native_desktop_capture_and_gdi_preserve_focus_bounds() {
         let mut source = DesktopCapture::default();
-        let first = source.capture().unwrap();
+        let first = source.capture().unwrap().unwrap();
         let facts = source.describe();
         println!("整屏采集状态：{facts}");
         assert_eq!(
@@ -250,12 +250,12 @@ mod tests {
         // 模拟已选用回退后端，验证它能继续同屏采样，并在恢复时重新选择。
         source.duplication = None;
         source.fallback = Some("专项强制传统采集".into());
-        let next = source.capture().unwrap();
+        let next = source.capture().unwrap().unwrap();
         assert_eq!(source.describe()["capture_engine"], "gdi");
         assert_eq!(first.monitor_bounds, next.monitor_bounds);
         assert!(first.device_time_us < next.device_time_us);
         source.suspend();
         assert!(source.target.is_none() && source.duplication.is_none());
-        assert!(source.capture().unwrap().device_time_us > next.device_time_us);
+        assert!(source.capture().unwrap().unwrap().device_time_us > next.device_time_us);
     }
 }

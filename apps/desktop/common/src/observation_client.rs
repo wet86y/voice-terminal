@@ -3,7 +3,7 @@ use crate::{
     desktop_capture::DesktopCapture,
     native_screen::ObservationFrame,
     observation_audio::{AudioQueue, ObservationAudio},
-    screen_observation::{Frame, NativeWorker},
+    screen_observation::{Frame, NativeWorker, WorkerPacket},
     window_observation::WindowTarget,
 };
 use serde_json::{json, Value};
@@ -76,7 +76,8 @@ impl CaptureRegion {
 }
 
 pub(crate) trait CaptureSource {
-    fn capture(&mut self) -> Result<ObservationFrame, String>;
+    /// None 表示暂无新帧，保留采集会话且不生成新材料。
+    fn capture(&mut self) -> Result<Option<ObservationFrame>, String>;
     fn suspend(&mut self) {}
     fn describe(&self) -> Value {
         json!({"capture_engine":"synthetic"})
@@ -287,8 +288,8 @@ impl ObservationClient {
     ) -> Result<Self, String> {
         struct Synthetic<F>(F);
         impl<F: FnMut() -> Result<ObservationFrame, String>> CaptureSource for Synthetic<F> {
-            fn capture(&mut self) -> Result<ObservationFrame, String> {
-                (self.0)()
+            fn capture(&mut self) -> Result<Option<ObservationFrame>, String> {
+                (self.0)().map(Some)
             }
         }
         Self::start_with_factory(root, cycle, false, None, move || Ok(Synthetic(capture)))
@@ -389,15 +390,23 @@ impl ObservationClient {
                         break;
                     }
                     match source.capture() {
-                        Ok(frame) => match sender.try_send((frame, epoch)) {
-                            Ok(()) => capture_shared.update(|s| capture_gap(s, None)),
+                        Ok(Some(frame)) => match sender.try_send((frame, epoch)) {
+                            Ok(()) => capture_shared.update(|s| {
+                                // 显式空值沿原状态合并清除客户端及服务端的旧捕获错误。
+                                s["error"] = Value::Null;
+                                capture_gap(s, None);
+                            }),
                             Err(mpsc::TrySendError::Full(_)) => {
                                 epoch += 1;
-                                capture_shared
-                                    .update(|s| capture_gap(s, Some("image_processing_capacity")));
+                                capture_shared.update(|s| {
+                                    s["error"] = Value::Null;
+                                    capture_gap(s, Some("image_processing_capacity"));
+                                });
                             }
                             Err(mpsc::TrySendError::Disconnected(_)) => break,
                         },
+                        // 不给旧像素添加新时间；下一有效帧另起采集段，覆盖不跨无帧区间。
+                        Ok(None) => epoch += 1,
                         Err(error) => {
                             epoch += 1;
                             source.suspend();
@@ -532,16 +541,20 @@ fn produce_images(
     let mut epoch = None;
     let mut monitor = String::new();
     let mut pending_since = None;
+    let mut last_frame_at = None;
     let mut serial = 0;
     while !shared.stop.load(Ordering::Acquire) {
-        let wait = pending_since
+        let wait = [pending_since, last_frame_at].into_iter().flatten()
             .map(|at: Instant| Duration::from_millis(400).saturating_sub(at.elapsed()))
+            .min()
             .unwrap_or(Duration::from_millis(400));
         match frames.recv_timeout(wait) {
             Ok((frame, frame_epoch)) => {
                 if epoch != Some(frame_epoch) || monitor != frame.monitor_key {
                     // 先封旧段，覆盖范围不能跨越暂停、丢帧或目标切换。
+                    publish_ready(shared, algorithm.flush_pending()?, &mut pending_since);
                     seal_images(shared, &mut algorithm, &mut serial)?;
+                    pending_since = None;
                     algorithm.request(json!({"operation":"segment"}), &[])?;
                     origin = frame.device_time_us;
                     epoch = Some(frame_epoch);
@@ -554,22 +567,20 @@ fn produce_images(
                     device_time_us: frame.device_time_us,
                     monitor_bounds: json!(frame.monitor_bounds),
                 })?;
-                shared.update(|s| {
-                    for packet in packets {
-                        if packet.header["event"] == "ready" {
-                            if pending_since.is_none() {
-                                pending_since = Some(Instant::now());
-                            }
-                            s["sequence"] = packet.header["sequence"].clone();
-                            if packet.header["major"] == true {
-                                s["major_through"] = packet.header["sequence"].clone();
-                            }
-                        }
-                    }
-                });
+                last_frame_at = Some(Instant::now());
+                publish_ready(shared, packets, &mut pending_since);
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => (),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if last_frame_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(400)) {
+                    // 静态窗口可能只提交一帧。沿既有封图窗口确认已持有的候选，
+                    // 不等待下一次画面变化，也不复制旧像素充当后继采样。
+                    publish_ready(shared, algorithm.flush_pending()?, &mut pending_since);
+                    seal_images(shared, &mut algorithm, &mut serial)?;
+                    pending_since = None;
+                    last_frame_at = None;
+                }
+            }
         }
         if pending_since.is_some_and(|at| at.elapsed() >= Duration::from_millis(400)) {
             seal_images(shared, &mut algorithm, &mut serial)?;
@@ -577,6 +588,20 @@ fn produce_images(
         }
     }
     Ok(())
+}
+fn publish_ready(shared: &Shared, packets: Vec<WorkerPacket>, pending_since: &mut Option<Instant>) {
+    if packets.is_empty() { return; }
+    shared.update(|s| {
+        for packet in packets {
+            if packet.header["event"] == "ready" {
+                pending_since.get_or_insert_with(Instant::now);
+                s["sequence"] = packet.header["sequence"].clone();
+                if packet.header["major"] == true {
+                    s["major_through"] = packet.header["sequence"].clone();
+                }
+            }
+        }
+    });
 }
 fn seal_images(
     shared: &Shared,
@@ -987,6 +1012,80 @@ mod tests {
     use super::*;
     use crate::native_screen::{OBSERVATION_HEIGHT, OBSERVATION_WIDTH};
     use std::fs;
+
+    #[test]
+    fn idle_capture_keeps_session_and_recovery_clears_error_without_replaying_frames() {
+        struct Source {
+            input: mpsc::Receiver<Result<Option<ObservationFrame>, String>>,
+            suspended: Arc<AtomicU64>,
+        }
+        impl CaptureSource for Source {
+            fn capture(&mut self) -> Result<Option<ObservationFrame>, String> {
+                self.input.try_recv().unwrap_or(Ok(None))
+            }
+            fn suspend(&mut self) { self.suspended.fetch_add(1, Ordering::Relaxed); }
+        }
+        fn wait_for(client: &ObservationClient, check: impl Fn(&Value) -> bool) -> Value {
+            let until = Instant::now() + Duration::from_secs(5);
+            loop {
+                let state = client.shared.status(0).unwrap();
+                if check(&state) { return state; }
+                assert!(Instant::now() < until, "观察状态未达到预期：{state}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let (input, received) = mpsc::channel();
+        let suspended = Arc::new(AtomicU64::new(0));
+        let source_suspended = suspended.clone();
+        let mut client = ObservationClient::start_with_factory(Path::new("unused"), "idle", false, None,
+            move || Ok(Source { input: received, suspended: source_suspended })).unwrap();
+        // 超过原两秒超时仍无新帧：会话持续、无错误、无伪造材料或采集水位。
+        std::thread::sleep(Duration::from_millis(2200));
+        let state = client.shared.status(0).unwrap();
+        assert_eq!(state["state"], "running");
+        assert!(state["error"].is_null());
+        assert_eq!(state["sequence"], 0);
+        assert_eq!(suspended.load(Ordering::Relaxed), 0);
+        assert!(client.shared.delivery.lock().unwrap().images.is_empty());
+        let frame = |time| ObservationFrame {
+            rgb: vec![30; OBSERVATION_WIDTH * OBSERVATION_HEIGHT * 3],
+            captured_at: 1_700_000_000. + time as f64 / 1_000_000.,
+            device_time_us: time, monitor_key: "same-window".into(), monitor_bounds: [0, 0, 1050, 600],
+        };
+        input.send(Ok(Some(frame(1_000_000)))).unwrap();
+        wait_for(&client, |s| s["sequence"].as_u64().unwrap() == 1 && s["pending_image_bytes"].as_u64().unwrap() > 0);
+        input.send(Err("捕获设备失效".into())).unwrap();
+        wait_for(&client, |s| s["error"] == "捕获设备失效");
+        assert_eq!(suspended.load(Ordering::Relaxed), 1);
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(client.shared.status(0).unwrap()["sequence"], 1);
+        input.send(Ok(Some(frame(90_000_000)))).unwrap();
+        let recovered = wait_for(&client, |s| s["sequence"] == 2 && s["error"].is_null()
+            && client.shared.delivery.lock().unwrap().images.len() == 2);
+        assert!(recovered.as_object().unwrap().contains_key("error"), "恢复必须传显式空值清理接收端旧错误");
+        assert_eq!(recovered["gap_ranges"][0]["reason"], "capture_unavailable");
+        assert!(recovered["gap_ranges"][0]["to"].is_number());
+        let delivery = client.shared.delivery.lock().unwrap();
+        let before = &delivery.images[0].metadata;
+        let after = &delivery.images[1].metadata;
+        assert_ne!(before["segment_id"], after["segment_id"]);
+        assert_eq!(after["coverage_window"]["device_from_us"], 90_000_000u64);
+        assert_eq!(after["coverage_window"]["device_to_us"], 90_000_000u64);
+        drop(delivery);
+        // 恢复后静止也不重新投递旧图，不再触发 suspend。
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(client.shared.status(0).unwrap()["sequence"], 2);
+        assert_eq!(suspended.load(Ordering::Relaxed), 1);
+        input.send(Ok(Some(frame(120_000_000)))).unwrap();
+        wait_for(&client, |s| s["sequence"] == 3 && client.shared.delivery.lock().unwrap().images.len() == 3);
+        let delivery = client.shared.delivery.lock().unwrap();
+        let resumed = &delivery.images[2].metadata;
+        assert_ne!(resumed["segment_id"], delivery.images[1].metadata["segment_id"]);
+        assert_eq!(resumed["coverage_window"]["device_from_us"], 120_000_000u64);
+        assert_eq!(resumed["coverage_window"]["device_to_us"], 120_000_000u64);
+        drop(delivery);
+        client.stop();
+    }
 
     #[test]
     fn large_image_chunks_alternate_with_program_audio_without_waiting_for_the_image() {

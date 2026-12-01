@@ -425,7 +425,7 @@ impl FfmpegCapture {
 }
 
 impl CaptureSource for FfmpegCapture {
-    fn capture(&mut self) -> Result<ObservationFrame, String> {
+    fn capture(&mut self) -> Result<Option<ObservationFrame>, String> {
         let target = match native_screen::observation_target() {
             Ok(t) => t,
             Err(e) => {
@@ -493,13 +493,13 @@ impl CaptureSource for FfmpegCapture {
             return Err("采集时钟发生跳变或画面过期，已重建采集段".into());
         }
         self.target = Some(target.clone());
-        Ok(ObservationFrame {
+        Ok(Some(ObservationFrame {
             rgb: sample.rgb,
             captured_at: sample.wall_us as f64 / 1e6,
             device_time_us,
             monitor_key: format!("{}:{}", target.1, self.engine),
             monitor_bounds: target.0,
-        })
+        }))
     }
     fn suspend(&mut self) {
         self.process.take();
@@ -758,13 +758,13 @@ mod tests {
             engine: "pending",
             fallback: None,
         };
-        let a = source.capture().unwrap();
+        let a = source.capture().unwrap().unwrap();
         assert_eq!(a.rgb.len(), FRAME_BYTES);
         assert_eq!(
             a.monitor_bounds,
             native_screen::observation_target().unwrap().0
         );
-        let b = source.capture().unwrap();
+        let b = source.capture().unwrap().unwrap();
         assert!(b.device_time_us > a.device_time_us);
         assert!(b.captured_at > a.captured_at);
         let first_id = source.process.as_ref().unwrap().child.id();
@@ -775,7 +775,7 @@ mod tests {
         );
         source.suspend();
         assert!(source.process.is_none());
-        let c = source.capture().unwrap();
+        let c = source.capture().unwrap().unwrap();
         assert!(c.device_time_us > b.device_time_us);
         assert_ne!(first_id, source.process.as_ref().unwrap().child.id());
         println!(

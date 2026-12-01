@@ -156,6 +156,32 @@ def test_gap_increment_updates_open_range_and_preserves_previous_ranges(tmp_path
     asyncio.run(run())
 
 
+def test_stream_capture_recovery_clears_error_and_preserves_gap_history(tmp_path):
+    async def run():
+        ledger, transport = SessionLedger(), Transport()
+        cycle = ObservationCycle(tmp_path, transport, ledger.secondary_mailbox,
+                                 device_id="local", cycle_id="cycle")
+        await cycle.start()
+        try:
+            gap = {"gap_id": 1, "from": 2., "to": None, "reason": "capture_unavailable"}
+            await transport.ingest({"kind": "state", "state": {
+                "cycle_id": "cycle", "state": "running", "error": "目标窗口捕获失败",
+                "gap_ranges": [gap], "gaps": 1}})
+            assert transport.state["error"] == cycle.status()["error"] == "目标窗口捕获失败"
+
+            await transport.ingest({"kind": "state", "state": {
+                "cycle_id": "cycle", "state": "running", "error": None,
+                "gap_ranges": [{**gap, "to": 3.}], "gaps": 1}})
+            assert transport.state["error"] is None and cycle.status()["error"] is None
+            assert cycle.status()["state"] == "running"
+            assert cycle.query(start=1., end=4.)["capture_gaps"] == [{**gap, "to": 3.}]
+            assert cycle.sequence == cycle.received_through == cycle.ready_through == 0
+            assert cycle.archive.status()["assets"] == 0 and not ledger.secondary_mailbox.snapshot()
+        finally:
+            await cycle.close()
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("retry_sequence", [1,2])
 def test_unreceived_material_cannot_advance_watermark_on_capacity_failure(tmp_path,retry_sequence):
     async def run():
