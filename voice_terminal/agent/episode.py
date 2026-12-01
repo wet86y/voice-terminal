@@ -2481,7 +2481,7 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
             return False
         if candidate is not None and prompt_kind == "secondary_mailbox" and (
             self.user_speaking is True or not self._secondary_snapshot()
-            or self.scheduler.final_pending or not self.scheduler.armed
+            or not self.scheduler.secondary_active
             or self._system_check_is_stale(dispatch_context)
         ):
             # 日志和界面回调会让出执行权，派发前必须再次确认讲话、信箱及最终期限。
@@ -2575,10 +2575,11 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
             # 使用回调实际到达时间；暂停后直接跨到当前检查点，不能重放旧二等请求。
             heartbeat_at = max(heartbeat_at, delivered_at)
         previous_window = self.scheduler.window_index
+        previous_secondary_window = self.scheduler.secondary_window_index
         was_final_pending = self.scheduler.final_pending
         candidate = self.scheduler.heartbeat(heartbeat_at)
         current_window = self.scheduler.window_index
-        secondary_due = self.scheduler.secondary_due(previous_window)
+        secondary_due = self.scheduler.secondary_due(previous_secondary_window)
         if pulse is not None:
             delivered_at = time.monotonic() if delivered_at is None else delivered_at
             delivery_delay_ms = max(0.0, (delivered_at - pulse.scheduled_at) * 1000)
@@ -2712,19 +2713,19 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
         if self.user_speaking is True:
             self._secondary_skipped_speaking += 1
             await self.log("SECONDARY_MAILBOX_SKIPPED", reason="user_speaking",
-                           window_index=current_window, pending_count=len(self._secondary_snapshot()))
+                           window_index=self.scheduler.secondary_window_index, pending_count=len(self._secondary_snapshot()))
             return
         if not self._dispatch_allowed():
             self._secondary_skipped_busy += 1
             await self.log("SECONDARY_MAILBOX_SKIPPED", reason=self._busy_reason(),
-                           window_index=current_window, pending_count=len(self._secondary_snapshot()))
+                           window_index=self.scheduler.secondary_window_index, pending_count=len(self._secondary_snapshot()))
             return
         secondary_candidate = self.scheduler.secondary_candidate(now=heartbeat_at)
         if secondary_candidate is not None and await self._start_dispatch(
             {"SYSTEM_CHECK"}, candidate=secondary_candidate,
         ):
             self._secondary_dispatched += 1
-            await self.log("SECONDARY_MAILBOX_DISPATCHED", window_index=current_window,
+            await self.log("SECONDARY_MAILBOX_DISPATCHED", window_index=secondary_candidate["window_index"],
                            pending_count=len(self._secondary_snapshot()),
                            system_check_id=self.active_dispatch_context.get("system_check_id"))
 

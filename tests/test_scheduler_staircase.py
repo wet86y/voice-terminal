@@ -524,6 +524,90 @@ def test_deferred_scheduler_activates_same_generation_from_later_playback():
     assert candidate["anchor_source"] == "tts_playback_completed"
 
 
+def test_secondary_checkpoints_continue_before_and_after_playback_settlement():
+    value = scheduler()
+    generation = value.defer(0.0, wall_time=100.0, turn_id="turn-a")
+    value.advance(4.0)
+    assert value.secondary_due(0) is True
+    candidate = value.secondary_candidate(now=4.0)
+    assert candidate["speech_turn_id"] == "turn-a"
+    assert candidate["generation"] == generation
+    assert value.forced_due(now=4.0) is None
+
+    # A late secondary checkpoint can share the final window's number without
+    # ending the deferred ladder while the original speech is still playing.
+    value.advance(30.0)
+    candidate = value.secondary_candidate(now=30.0)
+    assert candidate["window_index"] == value.FINAL_WINDOW
+    value.mark_forced_dispatched(candidate, now=30.0)
+    assert value.is_deferred(generation)
+    assert value.final_dispatched is False
+
+    value.activate_deferred(30.5, wall_time=130.5, turn_id="turn-a",
+                            generation=generation, anchor_source="tts_playback_completed")
+    value.advance(31.6)
+    assert value.secondary_due(75) is False
+    value.advance(32.0)
+    assert value.secondary_due(79) is True
+    assert value.secondary_candidate(now=32.0)["speech_turn_id"] == "turn-a"
+    assert value.forced_due(now=32.0) is None
+    value.advance(60.5)
+    final = value.forced_due(now=60.5)
+    assert final["prompt_kind"] == "final_silence"
+    assert final["silence_elapsed_ms"] == 30000
+    assert value.secondary_candidate(now=60.5) is None
+
+
+def test_secondary_mailbox_dispatches_during_deferred_tts_playback():
+    async def scenario():
+        provider = _BlockingProvider()
+        runtime = _speaking_runtime(provider, defer_silence_until_output=True)
+        runtime.scheduler.start_heartbeat(0.0)
+        runtime.scheduler.defer(0.0, turn_id="turn-a")
+        runtime.output.active = runtime.output.busy = True
+        runtime.output.status = "SPEAKING"
+        runtime.output.speak_snapshot = {"queue_status": "speaking", "locked_text": "正在播报"}
+        try:
+            await _shadow_progress(runtime, "播放期间的新进度", "progress-1")
+            await runtime._on_heartbeat(3.6)
+            assert provider.calls == 0
+            await runtime._on_heartbeat(4.0)
+            for _ in range(10):
+                if provider.calls:
+                    break
+                await asyncio.sleep(0)
+            assert provider.calls == 1
+            assert runtime.active_dispatch_context["prompt_kind"] == "secondary_mailbox"
+            assert runtime.active_dispatch_context["speech_turn_id"] == "turn-a"
+            assert runtime._secondary_pending == {}
+            assert runtime.scheduler.armed is False
+            assert runtime.scheduler.final_pending is False
+            assert runtime.output.active and runtime.output.busy
+
+            await _shadow_progress(runtime, "下一份进度", "progress-2")
+            await runtime._on_heartbeat(8.0)
+            assert provider.calls == 1, "播放期间仍只允许一个活动模型请求"
+            assert runtime._secondary_pending
+            await _finish_blocking_request(runtime, provider)
+            runtime.user_speaking = True
+            await runtime._on_heartbeat(12.0)
+            assert provider.calls == 1
+            assert runtime._secondary_pending, "用户讲话时继续保留待评估条目"
+            runtime.user_speaking = False
+            await runtime._on_heartbeat(16.0)
+            for _ in range(10):
+                if provider.calls == 2:
+                    break
+                await asyncio.sleep(0)
+            assert provider.calls == 2
+            assert runtime.output.active and runtime.output.busy
+            await _finish_blocking_request(runtime, provider)
+        finally:
+            await runtime.stop()
+
+    asyncio.run(scenario())
+
+
 def test_deferred_runtime_uses_user_silence_when_playback_completed_earlier():
     async def scenario():
         runtime = _speaking_runtime(

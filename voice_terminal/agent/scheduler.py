@@ -42,6 +42,8 @@ class AgentDecisionScheduler:
         self.anchor_turn_id: str | None = None
         self.anchor_source: str | None = None
         self.window_index = 0
+        self._secondary_anchor: dict | None = None
+        self.secondary_window_index = 0
         self.armed = False
         self.final_pending = False
         self.final_pending_since: float | None = None
@@ -146,6 +148,16 @@ class AgentDecisionScheduler:
         self._reset_ladder()
         self.armed = True
 
+    def _start_secondary(self, now, *, wall_time=None, turn_id=None, anchor_source=None):
+        # 二等检查沿有效输入推进，不随最终静默等待播放或重新起算。
+        self._secondary_anchor = {
+            "monotonic": now,
+            "wall_time": time.time() if wall_time is None else float(wall_time),
+            "turn_id": turn_id,
+            "source": anchor_source,
+        }
+        self.secondary_window_index = 0
+
     def arm(self, now=None, *, wall_time=None, turn_id=None, anchor_source=None):
         """Arm a new ladder from a meaningful finalized/refined input."""
 
@@ -154,6 +166,10 @@ class AgentDecisionScheduler:
         self._set_anchor(
             now, wall_time=wall_time, turn_id=turn_id,
             anchor_source=anchor_source,
+        )
+        self._start_secondary(
+            self.anchor_monotonic, wall_time=self.anchor_wall_time,
+            turn_id=turn_id, anchor_source=anchor_source,
         )
         return self.generation
 
@@ -166,10 +182,9 @@ class AgentDecisionScheduler:
         runtime supplies the authoritative playback/settlement timestamp.
         """
 
-        # ``now`` is accepted for symmetry with ``arm`` and to make callers'
-        # event timestamps explicit, but the deferred state intentionally has
-        # no active monotonic anchor yet.
-        _ = time.monotonic() if now is None else float(now)
+        now = time.monotonic() if now is None else float(now)
+        self._start_secondary(now, wall_time=wall_time, turn_id=turn_id,
+                              anchor_source="user_input")
         self._reset_ladder()
         self.armed = False
         self.anchor_monotonic = None
@@ -209,9 +224,14 @@ class AgentDecisionScheduler:
         The final window remains pending until an idle dispatch can consume it.
         """
 
+        now = time.monotonic() if now is None else float(now)
+        if self._secondary_anchor is not None:
+            elapsed = max(0.0, now - self._secondary_anchor["monotonic"])
+            self.secondary_window_index = max(
+                self.secondary_window_index, int(math.floor((elapsed + 1e-9) / self.interval)),
+            )
         if not self.armed or self.anchor_monotonic is None:
             return None
-        now = time.monotonic() if now is None else float(now)
         elapsed = max(0.0, now - self.anchor_monotonic)
         target = max(0, int(math.floor((elapsed + 1e-9) / self.interval)))
         if target <= self.window_index:
@@ -223,21 +243,24 @@ class AgentDecisionScheduler:
             self.final_pending = True
         return self.forced_due(now=now)
 
+    @property
+    def secondary_active(self) -> bool:
+        return self._secondary_anchor is not None and not self.final_pending and not self.final_dispatched
+
     def secondary_due(self, previous_window: int) -> bool:
-        """活跃静默窗口跨过一个 4 秒检查点；暂停后只评估当前状态，不补发。"""
+        """输入后的独立计时跨过4秒检查点；暂停后只评估当前状态，不补发。"""
         return bool(
-            self.armed and not self.final_pending
-            and self.window_index < self.FINAL_WINDOW
-            and self.window_index // self.secondary_interval_windows
+            self.secondary_active
+            and self.secondary_window_index // self.secondary_interval_windows
             > previous_window // self.secondary_interval_windows
         )
 
     def secondary_candidate(self, *, now=None):
         """构建 secondary_mailbox（二等信箱评估）候选；最终静默优先。"""
-        if not self.armed or self.final_pending or self.window_index >= self.FINAL_WINDOW:
+        if not self.secondary_active:
             return None
         return self._descriptor(
-            "secondary_mailbox", self.window_index,
+            "secondary_mailbox", self.secondary_window_index,
             time.monotonic() if now is None else float(now),
         )
 
@@ -270,7 +293,7 @@ class AgentDecisionScheduler:
         window = int(candidate.get("window_index") or 0)
         prompt_kind = candidate.get("prompt_kind")
         at = time.monotonic() if now is None else float(now)
-        if prompt_kind == "final_silence" or window == self.FINAL_WINDOW:
+        if prompt_kind == "final_silence" or (prompt_kind is None and window == self.FINAL_WINDOW):
             self.final_pending = False
             self.final_pending_since = None
             self.final_dispatched = True
@@ -310,6 +333,8 @@ class AgentDecisionScheduler:
         self.anchor_wall_time = None
         self.anchor_turn_id = None
         self.anchor_source = None
+        self._secondary_anchor = None
+        self.secondary_window_index = 0
         self.final_pending = False
         self.final_pending_since = None
         self.final_dispatched = final_dispatched
@@ -323,22 +348,28 @@ class AgentDecisionScheduler:
             self.last_resolution = None
 
     def _descriptor(self, prompt_kind, window_index, now):
+        anchor = self._secondary_anchor if prompt_kind == "secondary_mailbox" else {
+            "monotonic": self.anchor_monotonic,
+            "wall_time": self.anchor_wall_time,
+            "turn_id": self.anchor_turn_id,
+            "source": self.anchor_source,
+        }
         elapsed = 0.0
-        if self.anchor_monotonic is not None:
-            elapsed = max(0.0, now - self.anchor_monotonic)
+        if anchor["monotonic"] is not None:
+            elapsed = max(0.0, now - anchor["monotonic"])
         descriptor = {
             "prompt_kind": prompt_kind,
             "dispatch_kind": prompt_kind,
             "window_index": int(window_index),
             "silence_elapsed_ms": int(round(elapsed * 1000)),
-            "anchor_wall_time": self.anchor_wall_time,
+            "anchor_wall_time": anchor["wall_time"],
             "generation": self.generation,
         }
-        if self.anchor_source is not None:
-            descriptor["anchor_source"] = self.anchor_source
-        if self.anchor_turn_id is not None:
-            descriptor["anchor_turn_id"] = self.anchor_turn_id
-            descriptor["speech_turn_id"] = self.anchor_turn_id
+        if anchor["source"] is not None:
+            descriptor["anchor_source"] = anchor["source"]
+        if anchor["turn_id"] is not None:
+            descriptor["anchor_turn_id"] = anchor["turn_id"]
+            descriptor["speech_turn_id"] = anchor["turn_id"]
         return descriptor
 
     def snapshot(self, now=None):
