@@ -225,20 +225,23 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
           bindings.set(binding.dshSessionId, binding)
           registerVoiceScope(handle.agent, binding)
           const contexts = ctx.voiceSessionContexts
-          if (body.archive_only !== true && contexts) {
+          if (contexts) {
             binding.contextPort = {
-              async opened() {
+              async opened(strict = false) {
                 // 使用根会话持久工作目录；设置变更不能把旧根的研究资料改挂到另一个工作区。
                 const cwd = binding.handle!.agent.session.header.cwd
                 const workspace = cwd ? await ctx.workspaceRegistry.resolveByPath(cwd) : undefined
-                if (!workspace) { console.error('[voice-session-context] 根会话缺少已登记工作区，研究分支未开启。'); return }
+                if (!workspace) {
+                  if (strict) throw new Error('根会话工作区不可用，无法确认所有代理上下文重置。')
+                  console.error('[voice-session-context] 根会话缺少已登记工作区，研究分支未开启。'); return
+                }
                 const workspaceId = String(workspace.id)
                 await contexts.open({ root: binding.handle!.agent, rootId: binding.dshSessionId,
-                  voiceSessionId: binding.voiceSessionId, epoch: binding.epoch, workspaceId, cwd: workspace.path })
+                  voiceSessionId: binding.voiceSessionId, epoch: binding.epoch, workspaceId, cwd: workspace.path }, strict)
               },
               closing: reason => contexts.close(binding.dshSessionId, reason),
             }
-            await binding.contextPort.opened()
+            if (body.archive_only !== true) await binding.contextPort.opened()
           }
           const voiceLabel = binding.voiceSessionId.replace(/^conversation[-_]/, '').slice(0, 8)
           ctx.sessionTitle.rename(handle.agent.session, `Voice Shadow · ${voiceLabel} · epoch ${binding.epoch}`)
@@ -411,7 +414,7 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
           if (body.release_runtime === true) {
             await existing.callbacks?.dispose()
             try {
-              await reopenVoiceRuntime(existing)
+              await reopenVoiceRuntime(ctx, existing)
             } catch (error) {
               const unavailable = await sessionUnavailable(ctx, body.dsh_session_id)
               if (!unavailable) throw error
@@ -436,6 +439,8 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
           existing.exportSnapshot = undefined
           const voiceLabel = existing.voiceSessionId.replace(/^conversation[-_]/, '').slice(0, 8)
           ctx.sessionTitle.rename(existing.handle!.agent.session, `Voice Shadow · ${voiceLabel} · epoch ${existing.epoch} · retired`)
+          // 旧事务的独立会话退役后同步退出普通列表，完整持久记录由原生归档保留。
+          await ctx.workspaceRegistry.archiveSession(SessionId(existing.dshSessionId), { stopActivity: true })
           retiredBindings.set(existing.dshSessionId, {
             voiceSessionId: existing.voiceSessionId, dshSessionId: existing.dshSessionId,
             epoch: existing.epoch, requestId: body.request_id, digest: bodyDigest,

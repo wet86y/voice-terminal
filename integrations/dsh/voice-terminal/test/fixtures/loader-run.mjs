@@ -610,6 +610,13 @@ try {
     voice_session_id: 'voice-persistent', dsh_session_id: 'dsh-persistent-test', epoch: 1, ...extra })
   await api(prefix + 'session.open', persistent())
   let persistentAgent = ctx.agents.get('dsh-persistent-test')
+  const ordinaryChild = await persistentAgent.ctx.agents.create({ sessionId: 'dsh-reset-ordinary-child',
+    meta: { cwd: temporary, parentSession: persistentAgent.id, origin: 'subagent' }, agentOptions: persistentAgent.options })
+  ordinaryChild.agent.session.append('subagent/descriptor', { version: 1, mode: 'one-shot', provider: 'reset-test', label: '重置子代理' })
+  persistentAgent.session.append('subagent/catalog', { version: 1, childId: ordinaryChild.agent.id,
+    childCreatedAt: ordinaryChild.agent.session.header.createdAt, mode: 'one-shot', label: '重置子代理' })
+  const privateChild = await ctx.agents.create({ sessionId: 'dsh-reset-plugin-owned-child',
+    meta: { cwd: temporary, parentSession: persistentAgent.id, origin: 'subagent' }, agentOptions: persistentAgent.options })
   persistentAgent.session.append('user/message', { id: 'persistent-old-message', role: 'user', source: { kind: 'user' },
     content: [{ type: 'text', text: '重置前的真实历史标记' }] }, { surfaceOp: 'append' })
   let settleBackground, backgroundCancelled = false
@@ -618,6 +625,9 @@ try {
     run: () => ({ done: backgroundDone, cancel() { backgroundCancelled = true; settleBackground({ status: 'killed' }) } }) })
   assert.equal((await api(prefix + 'session.state', persistent())).ready_for_handoff, false, '后台作业尚未结束时不进行静默交接')
   await api(prefix + 'session.cancel', persistent({ release_runtime: true }))
+  assert.equal(ctx.agents.get(ordinaryChild.agent.id), undefined, '归档前释放普通子代理的执行作用域')
+  assert.ok(ctx.workspaceRegistry.archivedSessionIds.includes(ordinaryChild.agent.id), '旧普通子会话归档后不能带旧上下文接续新根')
+  assert.equal(ctx.agents.get(privateChild.agent.id), privateChild.agent, '其他插件独立作用域不随根重建销毁')
   assert.ok(backgroundCancelled, '归档前结算旧执行作用域的后台作业')
   assert.equal(ctx.jobs.list('dsh-persistent-test').filter(job => job.owner === 'dsh-persistent-test').length, 0)
   const preparedAgent = ctx.agents.get('dsh-persistent-test')
@@ -638,6 +648,8 @@ try {
   assert.equal((await api(prefix + 'session.reset', reset)).result, 'accepted')
   persistentAgent = ctx.agents.get('dsh-persistent-test')
   assert.equal(persistentAgent.id, 'dsh-persistent-test', '释放旧执行作用域后仍恢复同一持久会话编号')
+  assert.equal(ctx.agents.get(privateChild.agent.id), privateChild.agent)
+  await privateChild.dispose()
   assert.ok(!JSON.stringify(persistentAgent.session.deriveMessages()).includes('重置前的真实历史标记'))
   assert.ok(JSON.stringify(persistentAgent.session.snapshotEvents()).includes('重置前的真实历史标记'))
   if (resetMonitor) {

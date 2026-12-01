@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { createRequire } from 'node:module'
 const build = new URL('../../../../.local/build/dsh/bundles/voice-terminal-test/lib/', import.meta.url)
 const { ResearchStore } = await import(new URL('presearch/store.js', build))
 const { researchResult } = await import(new URL('presearch/result.js', build))
@@ -13,6 +14,9 @@ const { ResearchFiles } = await import(new URL('presearch/files.js', build))
 const { PresearchService } = await import(new URL('presearch/service.js', build))
 const { apply: applyPresearch } = await import(new URL('presearch/plugin.js', build))
 const { publishResearchAgent, researchAgentOptions } = await import(new URL('presearch/agent-view.js', build))
+const hostRequire = createRequire(new URL('../../../../.local/build/dsh/source/apps/cli/package.json', import.meta.url))
+const { Session, SessionId } = hostRequire('@deepseek-ai/dsh-session')
+const { voiceBoundaryProjection } = await import(new URL('bridge/session-lifecycle.js', build))
 const discoveryProjections = { snapshot(session) { return { values: session.nativeViews } } }
 function discoveryAgent(id, parentSession, depth = 0) {
   const values = { subagent: null, subagentCatalog: [] }, events = []
@@ -495,18 +499,20 @@ test('根重置同步清空监控上下文和旧机会，单纯执行作用域�
     'https://api.deepseek.com', async () => 'test')
   service.publishCatalog = () => {}
   const resets = []
-  service.clearWorker = async (target, notice) => { resets.push({ target, notice }) }
+  service.clearWorker = async (target, notice, _after, context) => { resets.push({ target, notice, context }) }
   const runtime = { context, monitor: handle, workers: new Map([['job', worker]]), cardAgents: new Map(),
     running: new Map(), controllers: new Map([['job', controller]]), disposeTools: [() => { oldToolsRemoved++ }],
     closing: false, detached: false, busy: false, pending: 3, evaluated: 1, silent: true, predictionPending: true, predictionAllowed: true }
   service.roots.set('r', runtime)
+  store.saveJob(job({ status: 'queued' }))
   try {
     await service.closing(context, 'reset')
     await service.closing(context, 'reset')
     await service.closing(context, 'replace')
     assert.equal(oldToolsRemoved, 1)
-    assert.equal(cancelled, 1); assert.equal(disposed, 0); assert.equal(controller.signal.aborted, false)
-    assert.equal(resets.length, 1, '同一根重置只清理一次监控，保留卡片代理')
+    assert.equal(cancelled, 2); assert.equal(disposed, 0); assert.equal(controller.signal.aborted, true)
+    assert.equal(resets.length, 0, '关闭阶段先结算，拿到新根代次后再统一提交上下文')
+    assert.equal(store.job('job').status, 'cancelled')
     assert.equal(runtime.evaluated, runtime.pending)
     assert.equal(runtime.silent, false)
     assert.equal(runtime.predictionPending, false)
@@ -519,15 +525,45 @@ test('根重置同步清空监控上下文和旧机会，单纯执行作用域�
     assert.equal(runtime.context, next)
     assert.equal(runtime.detached, false)
     assert.equal(installed, 3)
-    assert.equal(cancelled, 1); assert.equal(disposed, 0)
-    assert.equal(resets.length, 1)
+    assert.equal(cancelled, 2); assert.equal(disposed, 0)
+    assert.equal(resets.length, 2)
+    assert.deepEqual(new Set(resets.map(item => item.target)), new Set([handle, worker]))
+    assert.ok(resets.every(item => item.context.epoch === 2 && item.context.voiceSessionId === 'new'))
     await service.closing(next, 'replace')
     await service.opened({ ...next, root: { ...next.root } })
-    assert.equal(resets.length, 1, '同一语音代次的普通执行作用域替换不重复清理上下文')
+    assert.equal(resets.length, 2, '同一语音代次的普通执行作用域替换不重复清理上下文')
     assert.throws(() => service.root('r', 1), /失效/u)
     await service.closing(next, 'unload')
-    assert.equal(cancelled, 3, '插件卸载仍按所有权收尾全部私有代理')
+    assert.equal(cancelled, 4, '根重置结算全部私有代理，插件卸载仍按所有权收尾')
     assert.equal(disposed, 1)
+  } finally { store.close() }
+})
+
+test('私有代理在同一语音边界替换真实模型表面，落盘失败重试不重复清除', async () => {
+  const store = new ResearchStore(':memory:')
+  const session = Session.create(SessionId('monitor-reset'))
+  session.append('system/message', { turn: 1, step: 1, message: { id: 'system', role: 'system',
+    source: { kind: 'system-prompt' }, content: [{ type: 'text', text: '保留监控系统角色' }] } }, { surfaceOp: 'append' })
+  session.append('user/message', { id: 'old', role: 'user', source: { kind: 'user' },
+    content: [{ type: 'text', text: '监控旧上下文唯一标记' }] }, { surfaceOp: 'append' })
+  let flush = false
+  const readBoundary = () => session.snapshotEvents().reduce((state, event) => voiceBoundaryProjection.apply(state, event), null)
+  const service = new PresearchService({ sessions: { flush: async () => flush },
+    sessionProjections: { snapshot: () => ({ values: { voiceSessionBoundary: readBoundary() } }) } },
+    store, new ResearchAdapter('https://api.deepseek.com', async () => 'test'), 'https://api.deepseek.com', async () => 'test')
+  const handle = { agent: { id: session.id, session, runMaintenance: async run => run() } }
+  const context = { rootId: 'root', voiceSessionId: 'voice-new', epoch: 2 }
+  try {
+    await assert.rejects(service.clearWorker(handle, '仅处理新代次上下文', -1, context), /未落盘/u)
+    const seq = session.seq
+    flush = true
+    await service.clearWorker(handle, '仅处理新代次上下文', -1, context)
+    assert.equal(session.seq, seq)
+    assert.equal(readBoundary().epoch, 2)
+    assert.equal(readBoundary().voice_session_id, 'voice-new')
+    assert.ok(!JSON.stringify(session.deriveMessages()).includes('监控旧上下文唯一标记'))
+    assert.ok(JSON.stringify(session.deriveMessages()).includes('保留监控系统角色'))
+    assert.ok(JSON.stringify(session.snapshotEvents()).includes('监控旧上下文唯一标记'))
   } finally { store.close() }
 })
 

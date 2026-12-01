@@ -9,6 +9,7 @@ import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
 import type { Context } from '../shared/services.js'
 import type { VoiceContextListener, VoiceContextReason, VoiceSessionContext } from '../shared/voice-session-context.js'
 import { markPrivateResearchAgent } from '../shared/voice-session-context.js'
+import type { VoiceSessionBoundary } from '../shared/voice-session-boundary.js'
 import { callback } from '../shared/callback.js'
 import { record } from '../shared/json-record.js'
 import { digest, redactSensitive } from '../shared/protocol.js'
@@ -26,7 +27,7 @@ const kind = z.enum(['temporary', 'detailed', 'wiki'])
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
     /** plugin:voice-terminal-presearch（模块持久消息来源）。 */
-    'plugin:voice-terminal-presearch': { kind: 'plugin:voice-terminal-presearch' }
+    'plugin:voice-terminal-presearch': { kind: 'plugin:voice-terminal-presearch'; voice_session_boundary?: VoiceSessionBoundary }
   }
 }
 const operation = z.object({
@@ -105,6 +106,7 @@ export class PresearchService implements VoiceContextListener {
       if (retained.context.epoch !== context.epoch || retained.context.voiceSessionId !== context.voiceSessionId) {
         retained.detached = true
         await this.resetMonitor(retained)
+        await this.resetResearchContexts(retained, context)
         if (this.closed || retained.closing) return
       }
       for (const dispose of retained.disposeTools.splice(0)) dispose()
@@ -193,6 +195,7 @@ export class PresearchService implements VoiceContextListener {
       if (existing && monitorEpoch !== rt.context.epoch) {
         rt.detached = true
         await this.resetMonitor(rt)
+        await this.resetResearchContexts(rt, rt.context)
         if (this.closed || rt.closing) return
         rt.detached = false
         rt.monitorReset = undefined
@@ -673,7 +676,7 @@ export class PresearchService implements VoiceContextListener {
         handle.agent.cancel({ kind: 'hook', reason: 'research-completed' }, { keepInbox: false })
         await handle.agent.whenIdle()
         try {
-          if (baseline >= 0 && !rt.closing && this.store.job(job.id).status !== 'completed') await this.clearWorker(handle,
+          if (baseline >= 0 && !rt.closing && !rt.monitorReset && this.store.job(job.id).status !== 'completed') await this.clearWorker(handle,
             '本轮研究未提交；旧卡片和来源保持不变，后续按最新卡片与新指令继续。', baseline)
           if (!rt.closing) {
             if (!await this.ctx.sessions.flush(handle.agent.session)) throw new Error('卡片会话保存失败。')
@@ -692,24 +695,50 @@ export class PresearchService implements VoiceContextListener {
       for (const [card] of idle.slice(0, Math.max(0, idle.length - 5))) await this.releaseCardAgent(rt, card)
     }
   }
-  private async clearWorker(handle: AgentHandle, notice = '研究阶段切换：前阶段结果不作为最终卡片，以下一条版本化输入为准。', after = -1): Promise<void> {
+  private async clearWorker(handle: AgentHandle, notice = '研究阶段切换：前阶段结果不作为最终卡片，以下一条版本化输入为准。', after = -1,
+    context?: VoiceSessionContext): Promise<void> {
     await handle.agent.runMaintenance(async () => {
-      const nodes = [...handle.agent.session.surface.nodes].filter(seq => seq > after)
-      if (nodes.length && handle.agent.session.eventAt(nodes[0]!)?.type === 'system/message') nodes.shift()
-      handle.agent.session.append('user/message', message(notice),
+      const session = handle.agent.session
+      const previous = context ? this.ctx.sessionProjections.snapshot(session, ['voiceSessionBoundary']).values.voiceSessionBoundary : undefined
+      if (previous?.epoch === context?.epoch && previous?.voice_session_id === context?.voiceSessionId && context) {
+        if (!await this.ctx.sessions.flush(session)) throw new Error('研究上下文重置落盘未确认。')
+        return
+      }
+      const nodes = [...session.surface.nodes].filter(seq => seq > after)
+      if (nodes.length && session.eventAt(nodes[0]!)?.type === 'system/message') nodes.shift()
+      const input = message(notice)
+      const boundary: VoiceSessionBoundary | undefined = context && {
+        voice_session_id: context.voiceSessionId, epoch: context.epoch,
+        previous_voice_session_id: previous?.voice_session_id ?? '', previous_epoch: previous?.epoch ?? 0,
+        request_id: `research-context-reset:${handle.agent.id}:${context.voiceSessionId}:${context.epoch}`,
+        request_digest: '', record_start: Number(session.seq),
+      }
+      session.append('user/message', boundary ? { ...input,
+        source: { kind: 'plugin:voice-terminal-presearch', voice_session_boundary: boundary } } : input,
         nodes.length ? { surfaceOp: { op: 'replace', startSeq: nodes[0]!, endSeq: nodes.at(-1)! }, sourceEventSeqs: nodes } : { surfaceOp: 'append' })
-      if (!await this.ctx.sessions.flush(handle.agent.session)) throw new Error('研究阶段切换未落盘。')
+      if (!await this.ctx.sessions.flush(session)) throw new Error('研究阶段切换未落盘。')
     })
+  }
+  private async resetResearchContexts(rt: RootRuntime, context: VoiceSessionContext): Promise<void> {
+    const handles = new Set([...rt.workers.values(), ...[...rt.cardAgents.values()].map(card => card.handle),
+      ...(rt.monitor ? [rt.monitor] : [])])
+    for (const handle of handles) await this.clearWorker(handle,
+      '研究上下文已随根会话重置；后续仅根据同一语音代次的权威快照处理研究。', -1, context)
   }
   private resetMonitor(rt: RootRuntime): Promise<void> {
     if (rt.monitorReset) return rt.monitorReset
+    const handles = new Set([...rt.workers.values(), ...[...rt.cardAgents.values()].map(card => card.handle),
+      ...(rt.monitor ? [rt.monitor] : [])])
+    for (const job of this.store.jobs(rt.context.rootId)) {
+      if (['queued', 'paused', 'interrupted', 'preparing', 'running'].includes(job.status))
+        this.store.saveJob({ ...job, status: 'cancelled', error: '根语音会话上下文已重置。' })
+    }
+    for (const controller of rt.controllers.values()) controller.abort()
+    for (const handle of handles) handle.agent.cancel({ kind: 'hook', reason: 'research-context-reset' }, { keepInbox: false })
     const reset = (async () => {
-      if (rt.monitor) {
-        rt.monitor.agent.cancel({ kind: 'hook', reason: 'research-context-reset' }, { keepInbox: false })
-        await rt.monitor.agent.whenIdle()
-        if (this.closed || rt.closing) return
-        await this.clearWorker(rt.monitor, '监控上下文已随根会话重置；旧上下文仅保留在完整审计日志。后续仅根据新语音代次的权威快照处理研究。')
-      }
+      const results = await Promise.allSettled([...rt.running.values(), ...[...handles].map(handle => handle.agent.whenIdle())])
+      const failures = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected')
+      if (failures.length) throw new AggregateError(failures.map(result => result.reason), '研究代理重置结算失败。')
       rt.evaluated = rt.pending
       rt.predictionPending = rt.predictionAllowed = false
       rt.silent = false

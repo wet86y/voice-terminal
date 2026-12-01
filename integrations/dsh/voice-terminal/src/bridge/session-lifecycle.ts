@@ -1,6 +1,7 @@
 /** Session lifecycle（会话生命周期）：稳定绑定、持久上下文边界及失效识别。 */
 import { z } from 'zod'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import { WorkspaceUnknownSessionError } from '@deepseek-ai/dsh-workspace'
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
 import type { Context } from '../shared/services.js'
 import type { Binding } from './contracts.js'
@@ -12,6 +13,8 @@ import { stopRuntimeReminder } from './context.js'
 import { stopRuntimeActivity } from './events.js'
 import { CallbackScope } from '../shared/callback.js'
 import { registerVoiceScope } from '../shared/voice-scope.js'
+import type { VoiceSessionBoundary as VoiceBoundary } from '../shared/voice-session-boundary.js'
+import { isPrivateResearchAgent } from '../shared/voice-session-context.js'
 
 const boundarySchema = z.object({
   voice_session_id: z.string().min(1), // voice_session_id（本轮语音身份）。
@@ -22,18 +25,15 @@ const boundarySchema = z.object({
   request_digest: z.string(), // request_digest（重置请求摘要）。
   record_start: z.number().int().nonnegative(), // record_start（本轮完整历史的起始水位）。
 })
-type VoiceBoundary = z.infer<typeof boundarySchema>
-
-declare module '@deepseek-ai/dsh-session-projection/types' {
-  interface SessionProjectionStateMap {
-    /** voiceSessionBoundary（当前上下文边界）：从官方完整历史重建，压缩不改变它。 */
-    voiceSessionBoundary: VoiceBoundary | null
-  }
-}
-
 export const voiceBoundaryProjection = {
-  key: 'voiceSessionBoundary', stateVersion: 1, stateSchema: boundarySchema.nullable(),
+  key: 'voiceSessionBoundary', stateVersion: 2, stateSchema: boundarySchema.nullable(),
   init: (): VoiceBoundary | null => null,
+  wire: {
+    viewSchema: boundarySchema.pick({ voice_session_id: true, epoch: true, record_start: true }).nullable(),
+    view: (state: VoiceBoundary | null) => state && ({ voice_session_id: state.voice_session_id,
+      epoch: state.epoch, record_start: state.record_start }),
+    summary: false,
+  },
   apply(state, event) {
     if (event.type !== 'user/message') return state
     const parsed = boundarySchema.safeParse(record(event.data.source).voice_session_boundary)
@@ -75,12 +75,23 @@ export async function releaseVoiceBinding(binding: Binding): Promise<void> {
 }
 
 /** reopenVoiceRuntime（重建执行作用域）：后台任务和作业由官方所有者取消、结算并释放，持久编号不变。 */
-export async function reopenVoiceRuntime(binding: Binding): Promise<void> {
+export async function reopenVoiceRuntime(ctx: Context, binding: Binding): Promise<void> {
   if (!binding.reopenHandle) throw new Error('session resume capability unavailable（同会话恢复能力不可用）')
   binding.runtimePrepared = false
   binding.runtimeReopening = true
+  const descendants = await ctx.get('subagents')?.listDescendants(SessionId(binding.dshSessionId)) ?? []
+  const privateIds = new Set(descendants.filter(child => {
+    const agent = ctx.agents.get(child.id)
+    return agent && isPrivateResearchAgent(agent)
+  }).map(child => child.id))
   await binding.contextPort?.closing('replace')
   await binding.handle!.dispose()
+  // 普通旧子会话不再作为新代次的可继续执行上下文；插件私有分支由其生命周期统一重置。
+  for (const child of descendants) {
+    if (privateIds.has(child.id)) continue
+    try { await ctx.workspaceRegistry.archiveSession(child.id, { stopActivity: true }) }
+    catch (error) { if (!(error instanceof WorkspaceUnknownSessionError)) throw error }
+  }
   binding.handle = await binding.reopenHandle()
   registerVoiceScope(binding.handle.agent, binding)
   binding.runtimePrepared = true
@@ -95,7 +106,7 @@ function adoptBoundary(binding: Binding, boundary: VoiceBoundary): void {
   binding.epoch = boundary.epoch
   binding.archiveStart = boundary.record_start
   binding.revision = 0
-  binding.state = 'active'
+  binding.state = 'resetting'
   binding.contextDigest = undefined
   binding.activationId = undefined
   binding.terminalActivationId = undefined
@@ -137,7 +148,8 @@ export async function resetSessionContext(ctx: Context, binding: Binding, body: 
     if (!await ctx.sessions.flush(binding.handle!.agent.session)) throw new Error('context reset persistence failed（上下文重置落盘失败）')
     if (binding.state !== 'active' || binding.voiceSessionId !== previous.voice_session_id || binding.epoch !== previous.epoch) {
       adoptBoundary(binding, previous)
-      await binding.contextPort?.opened()
+      await binding.contextPort?.opened(true)
+      binding.state = 'active'
     }
     return { result: 'duplicate', dsh_session_id: binding.dshSessionId, record_start: previous.record_start }
   }
@@ -154,7 +166,7 @@ export async function resetSessionContext(ctx: Context, binding: Binding, body: 
   await binding.callbacks?.dispose()
   let unavailableDuringReset: 'session_missing' | 'session_archived' | undefined // unavailableDuringReset（结算期间发生的外部移除）。
   // 官方执行作用域负责子代理和作业的停止、等待与通知释放；新执行实例继续使用相同持久会话编号。
-  if (!binding.runtimePrepared) await reopenVoiceRuntime(binding)
+  if (!binding.runtimePrepared) await reopenVoiceRuntime(ctx, binding)
   await binding.handle!.agent.runMaintenance(async () => {
     const unavailable = await sessionUnavailable(ctx, binding.dshSessionId)
     if (unavailable) { unavailableDuringReset = unavailable; return }
@@ -177,6 +189,7 @@ export async function resetSessionContext(ctx: Context, binding: Binding, body: 
     adoptBoundary(binding, boundary)
   })
   if (unavailableDuringReset) return { result: 'not_found', reason: unavailableDuringReset }
-  await binding.contextPort?.opened()
+  await binding.contextPort?.opened(true)
+  binding.state = 'active'
   return { result: 'accepted', dsh_session_id: binding.dshSessionId, record_start: binding.archiveStart ?? 0 }
 }

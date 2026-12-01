@@ -60,7 +60,7 @@ export type RuntimeActivity =
 
 export interface Binding {
   /** contextPort（公开生命周期端口）：独立组件在根执行作用域释放前完成结算。 */
-  contextPort?: { opened(): Promise<void>; closing(reason: import('../shared/voice-session-context.js').VoiceContextReason): Promise<void> }
+  contextPort?: { opened(strict?: boolean): Promise<void>; closing(reason: import('../shared/voice-session-context.js').VoiceContextReason): Promise<void> }
   /** attachments（官方附件服务）：沿用默认持久存储。 */
   attachments?: AttachmentStore | undefined
   /** imageAttachments（已收纳图片）：语音附件标识到原生引用的映射。 */

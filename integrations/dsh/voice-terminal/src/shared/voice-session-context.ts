@@ -28,13 +28,16 @@ export class VoiceSessionContexts {
     catch (error) { this.listeners.delete(listener); throw error }
     return () => this.listeners.delete(listener)
   }
-  async open(context: VoiceSessionContext): Promise<void> {
+  async open(context: VoiceSessionContext, strict = false): Promise<void> {
     const snapshot = Object.freeze({ ...context })
     this.roots.set(context.rootId, snapshot)
     // 独立组件开启失败不破坏已建立的普通根会话；监听器负责回收自身半开作用域。
     for (const listener of this.listeners) {
       try { await listener.opened(snapshot) }
-      catch (error) { console.error('[voice-session-context] 扩展组件开启失败：', redactSensitive(String(error))) }
+      catch (error) {
+        console.error('[voice-session-context] 扩展组件开启失败：', redactSensitive(String(error)))
+        if (strict) throw error
+      }
     }
   }
   async close(rootId: string, reason: VoiceContextReason): Promise<void> {

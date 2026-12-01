@@ -11,6 +11,7 @@ const { Session, SessionId } = require('@deepseek-ai/dsh-session')
 const { createBridgeRoute } = await import(`${build}/lib/bridge/http.js`)
 const { voiceBoundaryProjection } = await import(`${build}/lib/bridge/session-lifecycle.js`)
 const { voiceScope } = await import(`${build}/lib/shared/voice-scope.js`)
+const { markPrivateResearchAgent } = await import(`${build}/lib/shared/voice-session-context.js`)
 const { TOKEN } = await import(`${build}/lib/shared/protocol.js`)
 
 function fixture() {
@@ -18,7 +19,8 @@ function fixture() {
   session.append('system/message', { turn: 1, step: 1, message: {
     id: 'system', role: 'system', source: { kind: 'system-prompt' }, content: [{ type: 'text', text: '保留系统指令' }],
   } }, { surfaceOp: 'append' })
-  let flush = true, missing = false, statError, creates = 0, beforeMaintenance, disposed = 0, resumeError
+  let flush = true, missing = false, statError, creates = 0, beforeMaintenance, disposed = 0, resumeError, descendants = []
+  const agentsById = new Map()
   const archived = [], bindings = new Map()
   const agent = { get session() { return session }, status: 'idle',
     inject(message) { session.append('user/message', message, { surfaceOp: 'append' }) },
@@ -30,7 +32,7 @@ function fixture() {
   const handle = { agent, async dispose() { disposed++ } }
   const workspace = { id: 'workspace', path: process.cwd(), status: async () => 'ok', attachSession: async () => {} }
   const ctx = {
-    agents: { create: async () => { creates++; return handle }, resume: async () => {
+    agents: { get: id => agentsById.get(id), create: async () => { creates++; return handle }, resume: async () => {
       if (resumeError) throw resumeError
       return handle
     } },
@@ -38,8 +40,9 @@ function fixture() {
     agentDefaultModel: { currentSelection: () => ({ provider: 'test', model: 'test' }) },
     sessionTitle: { rename() {} }, sessions: { flush: async () => flush },
     voiceProjections: { boundary: { stateOf: () => session.snapshotEvents().reduce((state, event) => voiceBoundaryProjection.apply(state, event), null) } },
-    workspaceRegistry: { archivedSessionIds: archived, resolveByPath: async () => workspace },
-    get: key => key === 'sessionPersistence' ? { stat: async () => {
+    workspaceRegistry: { archivedSessionIds: archived, resolveByPath: async () => workspace,
+      archiveSession: async id => { if (!archived.includes(id)) archived.push(id) } },
+    get: key => key === 'subagents' ? { listDescendants: async () => descendants } : key === 'sessionPersistence' ? { stat: async () => {
       if (statError) throw statError
       return missing ? undefined : { header: session.header }
     } } : undefined,
@@ -60,6 +63,8 @@ function fixture() {
     setFlush(value) { flush = value }, setMissing() { missing = true }, setStatError(error) { statError = error },
     beforeMaintenance(action) { beforeMaintenance = action },
     setResumeError(error) { resumeError = error },
+    setDescendants(value) { descendants = value },
+    addAgent(value) { agentsById.set(value.id, value) },
     restore() { session = Session.create(session.id, JSON.parse(JSON.stringify(session.snapshotEvents())), session.header) } }
 }
 
@@ -76,6 +81,11 @@ test('同会话重置持久替换模型上下文，原始证据保留并按新�
   assert.ok(JSON.stringify(f.agent.session.snapshotEvents()).includes('旧正文唯一标记'))
   assert.ok(!JSON.stringify(f.agent.session.deriveMessages()).includes('旧正文唯一标记'))
   assert.ok(JSON.stringify(f.agent.session.deriveMessages()).includes('保留系统指令'))
+  const boundary = f.agent.session.snapshotEvents().reduce((state, event) => voiceBoundaryProjection.apply(state, event), null)
+  assert.deepEqual(voiceBoundaryProjection.wire.view(boundary), {
+    voice_session_id: 'voice-new', epoch: 2, record_start: boundary.record_start,
+  }, '沿原生投影发布界面重置边界，不暴露请求摘要')
+  assert.equal(voiceBoundaryProjection.wire.summary, false, '边界不进入普通会话列表摘要')
   assert.deepEqual(oldScope, { voice_session_id: 'voice-old', epoch: 1 })
   assert.deepEqual(voiceScope(f.agent), { voice_session_id: 'voice-new', epoch: 2 })
   const current = extra => f.envelope({ voice_session_id: 'voice-new', epoch: 2, ...extra })
@@ -89,6 +99,36 @@ test('同会话重置持久替换模型上下文，原始证据保留并按新�
   assert.equal((await f.call('session.resume', current())).body.result, 'accepted')
   assert.ok(!JSON.stringify(f.agent.session.deriveMessages()).includes('旧正文唯一标记'))
   assert.equal((await f.call('session.export', current({ export_id: 'restored-segment' }))).body.record_start, exported.body.record_start)
+})
+
+test('普通旧子会话原生归档，插件持有的私有代理由生命周期统一重置', async () => {
+  const f = fixture()
+  await f.call('session.open')
+  const monitor = { id: 'monitor-child' }
+  markPrivateResearchAgent(monitor)
+  f.addAgent(monitor)
+  f.setDescendants([{ kind: 'child', id: 'ordinary-child' }, { kind: 'child', id: monitor.id }])
+  const result = await f.call('session.reset', f.envelope({ target_voice_session_id: 'voice-new', target_epoch: 2 }))
+  assert.equal(result.body.result, 'accepted')
+  assert.deepEqual(f.archived, ['ordinary-child'])
+})
+
+test('扩展代理未确认上下文重置时不确认成功，同一边界可继续提交', async () => {
+  const f = fixture()
+  await f.call('session.open')
+  let fail = true, opened = 0
+  f.bindings.get('dsh').contextPort = { closing: async () => {}, opened: async strict => {
+    assert.equal(strict, true); opened++
+    if (fail) throw new Error('监控上下文落盘未确认')
+  } }
+  const body = f.envelope({ target_voice_session_id: 'voice-new', target_epoch: 2 })
+  assert.equal((await f.call('session.reset', body)).statusCode, 400)
+  assert.equal(f.bindings.get('dsh').state, 'resetting')
+  fail = false
+  assert.equal((await f.call('session.reset', body)).body.result, 'duplicate')
+  assert.equal(f.bindings.get('dsh').state, 'active')
+  assert.equal(opened, 2)
+  assert.equal(f.agent.session.snapshotEvents().filter(event => event.data?.source?.voice_session_boundary).length, 1)
 })
 
 test('上下文替换落盘失败后可重试，同一边界只写一次且重复回执不清除新运行', async () => {

@@ -16,7 +16,7 @@ function deferred() {
 }
 
 function fixture() {
-  const bindings = new Map(), retired = new Map(), followups = [], events = []
+  const bindings = new Map(), retired = new Map(), followups = [], events = [], archived = []
   let createGate, flushGate, creates = 0
   const handle = { agent: { session: { id: 'dsh', snapshotEvents: () => events }, status: 'idle',
     inject() {}, followup(message) {
@@ -30,7 +30,8 @@ function fixture() {
     agentPresets: { resolve: async () => ({ id: 'shadow-agent' }) },
     agentDefaultModel: { currentSelection: () => ({ provider: 'test', model: 'test' }) },
     agents: { create: async () => { creates++; if (createGate) await createGate; return handle } },
-    workspaceRegistry: { resolveByPath: async () => workspace },
+    workspaceRegistry: { resolveByPath: async () => workspace,
+      archiveSession: async (id, options) => { assert.deepEqual(options, { stopActivity: true }); archived.push(id) } },
     sessionTitle: { rename() {} }, sessions: { flush: async () => { if (flushGate) await flushGate; return true } },
     get: () => undefined,
   }
@@ -71,7 +72,7 @@ function fixture() {
       }))).body.result,
     }
   }
-  return { bindings, retired, followups, events, handle, envelope, call, approvalFixture,
+  return { bindings, retired, followups, events, archived, handle, envelope, call, approvalFixture,
     createGate(value) { createGate = value }, flushGate(value) { flushGate = value }, creates: () => creates }
 }
 
@@ -272,6 +273,7 @@ test('退役开始即停止新工作准入，收尾失败后可重试完成', as
   assert.equal((await f.call('session.retire', body)).body.result, 'accepted')
   assert.equal(f.bindings.size, 0)
   assert.equal(f.retired.size, 1)
+  assert.deepEqual(f.archived, ['dsh'], '退役确认包含原生归档，旧会话退出普通列表')
 })
 
 test('会话恢复后依据官方收件箱与历史身份去重，不重复投递或接受异正文', async () => {

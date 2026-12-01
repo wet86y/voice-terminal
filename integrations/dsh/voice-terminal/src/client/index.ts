@@ -9,6 +9,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-chat/client'
 import { VoiceTerminalSettingsPage, type VoiceTerminalSettingsInjected } from './VoiceTerminalSettingsTab.tsx'
 import { registerVoiceTerminalContextNode } from './voice-terminal-context.js'
 import { VoiceTerminalContextNodeView } from './VoiceTerminalContextNodeView.tsx'
+import { registerVoiceSessionHistoryBoundary } from './VoiceSessionHistoryBoundary.js'
 import { en, zh, type VoiceTerminalLocaleKey } from './locales.js'
 import type { VoiceTerminalSettings } from '../shared/settings-contract.js'
 import { VOICE_TERMINAL_SETTINGS_NAMESPACE, DSH_GLOBAL_MODEL_NAMESPACE } from '../shared/settings-contract.js'
@@ -24,12 +25,13 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 }
 
 /** Browser services required by the dedicated plugin settings page（插件设置页）. */
-export const inject = ['slots', 'locale', 'configForms', 'remote', 'remote.session', 'workspaces', 'uiConversation']
+export const inject = ['slots', 'locale', 'configForms', 'remote', 'remote.session', 'workspaces', 'sessions', 'uiConversation']
 
 /** Register Voice Terminal as an independent DSH settings page（独立设置页面）. */
 export function apply(ctx: ClientContext): void {
   ctx.effect(() => ctx.locale.register('settings.voiceTerminal', { zh, en }), 'voice-terminal: settings dictionaries')
   ctx.effect(() => registerVoiceTerminalContextNode(ctx), 'voice-terminal: visible DSH injections')
+  ctx.effect(() => registerVoiceSessionHistoryBoundary(ctx), 'voice-terminal: current voice conversation')
 
   const settings = ctx.configForms.get<VoiceTerminalSettings>(VOICE_TERMINAL_SETTINGS_NAMESPACE)
   const globalModel = ctx.configForms.get<Awaited<ReturnType<VoiceTerminalSettingsInjected['modelCatalog']>>['default']>(DSH_GLOBAL_MODEL_NAMESPACE)
