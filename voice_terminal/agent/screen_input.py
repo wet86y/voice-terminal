@@ -14,9 +14,7 @@ class ScreenInputMixin:
         import hashlib
         import json
         query_id = hashlib.sha256((identity[1] + action.name + json.dumps(action.arguments, sort_keys=True)).encode()).hexdigest()
-        if any(entry.kind == "event" and isinstance(entry.content, dict)
-               and (entry.metadata.get("query_id") or entry.content.get("query_id")) == query_id
-               for entry in self.ledger.entries):
+        if self.ledger.has_observation_query(query_id):
             return
         try:
             if action.name == "screen_companion":

@@ -107,12 +107,14 @@ class SessionJournal:
         kind = str(raw.get("kind", "")) if isinstance(raw, dict) else ""
         metadata = raw.get("metadata", {}) if isinstance(raw, dict) else {}
         identity = str(metadata.get("turn_id") or metadata.get("speech_id") or "")
+        pending_row = (body, value, kind, identity)
+        pending_size = self._pending_size(key, pending_row)
         with self._lock:
             old = self.pending.get(key)
             if old:
                 self.pending_bytes -= self._pending_sizes[key]
-            self.pending[key] = (body, value, kind, identity)
-            self._pending_sizes[key] = self._pending_size(key, self.pending[key])
+            self.pending[key] = pending_row
+            self._pending_sizes[key] = pending_size
             self.pending_bytes += self._pending_sizes[key]
             old_cache = self.cache.pop(key, None)
             if old_cache:
@@ -159,17 +161,20 @@ class SessionJournal:
                 try:
                     connection.executemany("INSERT INTO records VALUES(?,?,?,?,?) ON CONFLICT(bucket, position) "
                                            "DO UPDATE SET body=excluded.body, kind=excluded.kind, identity=excluded.identity",
-                                           [(*item_key, item[0] if item[0] is not None else self._encode_image(item[1]), item[2], item[3])
+                                           [(*item_key, item[0] if item[0] is not None else
+                                             self._encode(item[1]) if item_key == self.STATE_KEY else self._encode_image(item[1]), item[2], item[3])
                                             for item_key, item in batch.items()])
                     connection.commit()
                     committed = True
+                    sizes = {item_key: object_size(item[1]) + object_size(item_key) + 96
+                             for item_key, item in batch.items()}
                     with self._lock:
                         for item_key, item in batch.items():
                             latest = self.pending.get(item_key)
                             if latest is item:
                                 self.pending.pop(item_key)
                                 self.pending_bytes -= self._pending_sizes.pop(item_key)
-                                self._remember(item_key, latest[1], object_size(latest[1]) + object_size(item_key) + 96)
+                                self._remember(item_key, latest[1], sizes[item_key])
                         if not self.pending:
                             self.error = None
                 except (sqlite3.Error, OSError, TypeError, ValueError) as exc:
@@ -229,6 +234,20 @@ class SessionJournal:
             row = self._reader.execute("SELECT position FROM records WHERE bucket=? AND kind=? AND identity=? ORDER BY position DESC LIMIT 1",
                                        (bucket, kind, identity)).fetchone()
             return row[0] if row else None
+
+    def select_kinds(self, bucket, kinds, decode):
+        """恢复节点读取所需身份所属的记录；不逐条污染正文读取缓存。"""
+        kinds = tuple(kinds)
+        with self._lock:
+            rows = self._reader.execute(
+                f"SELECT position, body FROM records WHERE bucket=? AND kind IN ({','.join('?' for _ in kinds)})",
+                (bucket, *kinds)).fetchall()
+            pending = {position: value for (source, position), (_, value, kind, _) in self.pending.items()
+                       if source == bucket and kind in kinds}
+        for position, body in rows:
+            if position not in pending:
+                yield decode(json.loads(body))
+        yield from pending.values()
 
     def flush(self, timeout: float = 5) -> bool:
         # 写入失败的数据仍在 pending（待写记录），可由旧行为继续读取、归档。
@@ -337,6 +356,9 @@ class StoredSequence(Sequence):
     def find(self, kind, identity):
         index = self.journal.find(self.bucket, kind, identity)
         return self[index] if index is not None else None
+
+    def select_kinds(self, kinds):
+        return self.journal.select_kinds(self.bucket, kinds, self.decode)
 
     def __eq__(self, other):
         return list(self) == list(other)

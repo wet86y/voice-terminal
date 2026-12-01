@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from bisect import bisect_right
 
 from dataclasses import replace
 from ..session.context_compaction import summary_chunks, summary_messages
@@ -13,22 +14,27 @@ def start_compaction(runtime, source_turn_id, *, force=False):
     manager = getattr(runtime.ledger, "_model_generation", None)
     if manager is None or not callable(summarize) or not manager.items:
         return False
+    tokens = max(runtime.context_token_estimate, manager.TRIGGER_TOKENS) if force else runtime.context_token_estimate
+    # 软预算只决定是否安排后台工作，未达线或已有产物时不准备历史。
+    if (tokens < manager.TRIGGER_TOKENS or manager.pending_result is not None
+            or (manager.task is not None and not manager.task.done())):
+        return False
     through = manager.items[-1].sequence
     # 最新当前轮次的输入还可能接收播报/精修，不跨越这一未闭合事务。
     if source_turn_id not in getattr(runtime, "_closed_model_turns", set()):
-        for index, entry in enumerate(runtime.ledger.entries):
-            if entry.kind == "input" and entry.metadata.get("turn_id") == source_turn_id:
-                through = index
-                break
-    candidates = [row.sequence for row in manager.items if row.sequence <= through]
-    if not candidates:
+        sequence = manager.input_sequences.get(source_turn_id)
+        if sequence is not None:
+            through = sequence - 1
+    end = bisect_right(manager.items, through, key=lambda row: row.sequence)
+    if not end:
         return False
     async def compact(source):
         result = {"interaction_summary": source.interaction_summary,
                   "observation_summary": source.observation_summary}
-        for chunk in summary_chunks(source):
+        chunks = iter(summary_chunks(source))
+        while (chunk := await asyncio.to_thread(next, chunks, None)) is not None:
             # 前片结果参与下一片归纳；只有整份冻结来源成功后才能提交新代次。
-            messages = summary_messages(replace(chunk, **result))
+            messages = await asyncio.to_thread(summary_messages, replace(chunk, **result))
             for attempt in range(3):
                 try:
                     result = await summarize(messages)
@@ -43,8 +49,7 @@ def start_compaction(runtime, source_turn_id, *, force=False):
                     await asyncio.sleep(.8 * (2 ** attempt))
         return result
     manager.defer_publish = True
-    started = manager.maybe_compact(max(runtime.context_token_estimate, manager.TRIGGER_TOKENS) if force
-                                    else runtime.context_token_estimate, candidates[-1], compact)
+    started = manager.maybe_compact(tokens, manager.items[end - 1].sequence, compact)
     if started:
         runtime._compaction_provider = provider
         runtime._background_tools.add(manager.task)

@@ -8,6 +8,7 @@ import time
 from collections import deque
 from dataclasses import asdict, dataclass, field
 from html import escape
+from functools import wraps
 from typing import Any
 from pathlib import Path
 from weakref import WeakValueDictionary
@@ -56,6 +57,21 @@ class InputRecord:
 class _ScreenPacket(dict):
     """活动截图所有者；入账状态留在内存，不进入历史或持久化合同。"""
     entry = None
+
+
+def _checkpoint_batch(method):
+    """同一同步提交只准备最终检查点，正文仍沿原日志顺序入队。"""
+    @wraps(method)
+    def commit(self, *args, **kwargs):
+        self._checkpoint_depth += 1
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            self._checkpoint_depth -= 1
+            if not self._checkpoint_depth and self._checkpoint_dirty:
+                self._checkpoint_dirty = False
+                self.persist_state()
+    return commit
 
 
 class SessionLedger:
@@ -111,6 +127,9 @@ class SessionLedger:
         self._model_entry_cursor = 0
         self.screen_observation = None  # screen_observation（周期观察服务，图片不写入台账）。
         self._storage_restoring = False
+        self._checkpoint_depth = 0
+        self._checkpoint_dirty = False
+        self._semantic_entry_keys: set[tuple] = set()  # 仅身份；正文仍由台账唯一持有。
         if storage_dir is not None:
             self.attach_storage(storage_dir, cache_bytes)
 
@@ -155,11 +174,17 @@ class SessionLedger:
                         sequence.add(value)
                     else:
                         sequence.append(value)
+            semantic_keys = set(self._semantic_entry_keys)
+            if state:
+                # 恢复阶段一次准备身份索引；普通冻结和查询不再冷读全历史。
+                for entry in prepared["entries"].select_kinds(("screen_observation", "observation_note", "event")):
+                    semantic_keys.update(self._entry_keys(entry))
         except Exception:
             self._storage_restoring = False
             journal.close(export_document=False)
             raise
         self.journal = journal
+        self._semantic_entry_keys = semantic_keys
         self.image_cache_dir = directory / "screen-images"
         for name, sequence in prepared.items():
             setattr(self, name, sequence)
@@ -183,9 +208,14 @@ class SessionLedger:
 
     def persist_state(self, *, context_checkpoint=None) -> None:
         """persist_state（保存恢复检查点）：正文保留在日志，仅复制有界界面与身份状态。"""
+        if self._storage_restoring:
+            return
         if context_checkpoint is not None:
             self.session_state["context_generation"] = context_checkpoint
-        elif self._model_generation is not None:
+        if self._checkpoint_depth:
+            self._checkpoint_dirty = True
+            return
+        if context_checkpoint is None and self._model_generation is not None:
             self.session_state["context_generation"] = self._model_generation.checkpoint()
         if self.journal is None or self._storage_restoring:
             return
@@ -203,7 +233,29 @@ class SessionLedger:
             "committed_shadow_event_ids": list(self._committed_shadow_event_order),  # 后台回传去重窗口。
             "shadow_user_input_required": self.shadow_user_input_required,  # 等待用户状态。
             "session_state": self.session_state,  # 语音身份与固定环境。
-        })
+        }, defer_encoding=True)
+
+    @staticmethod
+    def _entry_keys(entry):
+        metadata = entry.metadata
+        if entry.kind == "screen_observation":
+            return (("screen_observation", metadata.get("request_id")),)
+        if entry.kind == "observation_note":
+            keys = [("observation_note", metadata.get("request_id"), metadata.get("source_cycle_id"))]
+            if metadata.get("material_identity"):
+                keys.append(("observation_material", metadata["material_identity"]))
+            return keys
+        if entry.kind == "event" and isinstance(entry.content, dict):
+            query_id = metadata.get("query_id") or entry.content.get("query_id")
+            return (("query", query_id),) if query_id else ()
+        return ()
+
+    def _append_entry(self, entry):
+        self.entries.append(entry)
+        self._semantic_entry_keys.update(self._entry_keys(entry))
+
+    def has_observation_query(self, query_id):
+        return ("query", query_id) in self._semantic_entry_keys
 
     def _find_entry(self, kind: str, identity: str):
         if isinstance(self.entries, StoredSequence):
@@ -249,7 +301,7 @@ class SessionLedger:
                 "speech_id": packet["capture_id"], "source": "screen_capture",
                 "occurred_at": datetime.fromtimestamp(packet["captured_at"], timezone.utc).isoformat()})
             position = len(self.entries)
-            self.entries.append(entry)
+            self._append_entry(entry)
             if live is not None:
                 live.entry = entry
                 self._screen_entries[position] = live
@@ -259,14 +311,14 @@ class SessionLedger:
         self.persist_state()
         return True
 
+    @_checkpoint_batch
     def commit_screen_observation(self, batch):
         """只保存身份和采集时间；周期结束或进程恢复后不复活临时图片。"""
         from datetime import datetime, timezone
         request_id = batch["request_id"]
-        if any(entry.kind == "screen_observation" and entry.metadata.get("request_id") == request_id
-               for entry in self.entries):
+        if ("screen_observation", request_id) in self._semantic_entry_keys:
             return False
-        self.entries.append(SessionLedgerEntry("screen_observation", batch["assets"],
+        self._append_entry(SessionLedgerEntry("screen_observation", batch["assets"],
             {"request_id": request_id, "cycle_id": batch["cycle_id"],
              "occurred_at": datetime.fromtimestamp(min((row["from"] for row in batch["assets"]),
                                                        default=time.time()), timezone.utc).isoformat()}))
@@ -274,6 +326,7 @@ class SessionLedger:
         self.persist_state()
         return True
 
+    @_checkpoint_batch
     def commit_observation_note(self, request_id, note, cycle_id, sources, focus, *, reference_sources=()):
         """只保留有来源的关注发现；空记录、重试和原图不扩张模型历史。"""
         from ..screen_observation.attention import full_time
@@ -283,11 +336,8 @@ class SessionLedger:
             {key: row.get(key) for key in ("asset_id", "device_id", "capture_cycle_id", "from", "to", "audio_transcripts")}
             for row in delivered.values()], key=lambda row: row["asset_id"])}, ensure_ascii=False, sort_keys=True)
         identity = hashlib.sha256(identity.encode('utf8')).hexdigest()
-        # 复用原请求幂等扫描，同时核对材料正文；不为新去重再遍历一次台账。
-        if any(entry.kind == "observation_note" and
-               ((entry.metadata.get("request_id") == request_id and entry.metadata.get("source_cycle_id") == cycle_id)
-                or entry.metadata.get("material_identity") == identity)
-               for entry in self.entries):
+        if (("observation_note", request_id, cycle_id) in self._semantic_entry_keys
+                or ("observation_material", identity) in self._semantic_entry_keys):
             return False
         evidence = {"from": full_time(min(row["from"] for row in sources)),
                     "to": full_time(max(row["to"] for row in sources))}
@@ -308,7 +358,7 @@ class SessionLedger:
         content = "观察过程记录（模型观察，按采集时间衔接，不是用户陈述）：" + json.dumps({
             "focus（关注目标）": focus, "finding（发现）": note, "sources（采集时间）": evidence,
             "recorded_at（记录生成时间）": full_time(utc_now_iso())}, ensure_ascii=False)
-        self.entries.append(SessionLedgerEntry("observation_note", content, {
+        self._append_entry(SessionLedgerEntry("observation_note", content, {
             "request_id": request_id, "source_cycle_id": cycle_id,
             "material_identity": identity,
             "occurred_at": anchor, "capture_sort_at": capture_sort_at, "capture_sequence": capture_sequence}))
@@ -371,6 +421,7 @@ class SessionLedger:
         self._screen_attachments = WeakValueDictionary()
         self._screen_entries = WeakValueDictionary()
         self.entries.clear()
+        self._semantic_entry_keys.clear()
         self.records.clear()
         self.delivery_records.clear()
         self.conversation.reset()
@@ -632,6 +683,7 @@ class SessionLedger:
         updates.sort(key=lambda item: int(item.get("revision") or 0))
         metadata["transcript_updates"] = updates
 
+    @_checkpoint_batch
     def commit_input(self, turn_id: str, text: str, *, details: dict[str, Any] | None = None) -> None:
         value = str(text or "").strip()
         if not value or self.has_input(turn_id):
@@ -659,9 +711,9 @@ class SessionLedger:
         # projected into main-model HISTORY.  Refinements that arrive later
         # continue to update metadata, but never this frozen model text.
         self._freeze_input_history(entry)
-        self.entries.append(entry)
+        self._append_entry(entry)
         if metadata.get("speaker_summary"):
-            self.entries.append(SessionLedgerEntry("speaker_annotation", dict(metadata["speaker_summary"]), {"turn_id": turn_id}))
+            self._append_entry(SessionLedgerEntry("speaker_annotation", dict(metadata["speaker_summary"]), {"turn_id": turn_id}))
         self._commit_shadow_input("user", "user_input", {
             "turn_id": turn_id, "transcript": value,
             "transcript_updates": metadata.get("transcript_updates", []),
@@ -814,6 +866,7 @@ class SessionLedger:
             + "</voice_delivery>"
         )
 
+    @_checkpoint_batch
     def commit_delivery(self, speech_id: str, text: str, delivery: DeliveryReport,
                         *, metadata: dict[str, Any] | None = None) -> bool:
         if not speech_id or speech_id in self._committed_delivery_ids:
@@ -836,7 +889,7 @@ class SessionLedger:
         if delivery.status == "unknown":
             heard = ""  # Keep the uncertainty in a notice, never a delivered assistant terminal.
         if heard:
-            self.entries.append(SessionLedgerEntry("speech", heard, {
+            self._append_entry(SessionLedgerEntry("speech", heard, {
                 "speech_id": speech_id,
                 "occurred_at": (metadata or {}).get("occurred_at") or utc_now_iso(),
                 "model_history_format": "voice_delivery_v1",
@@ -856,21 +909,23 @@ class SessionLedger:
             # the system notice only when nothing was heard and therefore no
             # assistant HISTORY frame exists.
             if not heard:
-                self.entries.append(SessionLedgerEntry("delivery_notice", notice, {
+                self._append_entry(SessionLedgerEntry("delivery_notice", notice, {
                     "occurred_at": (metadata or {}).get("occurred_at") or utc_now_iso(),
                 }))
             self._commit_shadow_input("runtime", "delivery_interruption", notice)
         return bool(heard)
 
+    @_checkpoint_batch
     def commit_tool(self, exchange: ToolExchange) -> None:
         payload = exchange.context_payload()
-        self.entries.append(SessionLedgerEntry("tool", payload, {"occurred_at": exchange.executed_at}))
+        self._append_entry(SessionLedgerEntry("tool", payload, {"occurred_at": exchange.executed_at}))
         self._commit_shadow_input("external_system", "confirmed_tool_result", payload)
 
+    @_checkpoint_batch
     def commit_semantic_event(self, kind: str, content: dict[str, Any] | None = None, *, metadata=None) -> None:
         """Persist only conversation-meaningful events, never runtime diagnostics."""
         payload = {"kind": kind, **(content or {})}
-        self.entries.append(SessionLedgerEntry("event", payload, {**(metadata or {}), "occurred_at": utc_now_iso()}))
+        self._append_entry(SessionLedgerEntry("event", payload, {**(metadata or {}), "occurred_at": utc_now_iso()}))
         self._commit_shadow_input("external_system", "semantic_event", payload)
 
     def commit_shadow_event(self, event: ShadowEvent) -> bool:
@@ -947,7 +1002,7 @@ class SessionLedger:
         if event.kind == "no_action":
             self.persist_state()
             return True
-        self.entries.append(SessionLedgerEntry("shadow_event", {
+        self._append_entry(SessionLedgerEntry("shadow_event", {
             "event_id": event.event_id, "kind": event.kind, "text": str(event.text)[:8000],
             "options": list(event.options), "failure_code": event.failure_code,
             "infrastructure": event.infrastructure,

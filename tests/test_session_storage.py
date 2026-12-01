@@ -317,3 +317,113 @@ def test_same_dsh_session_different_segments_keep_repeated_text_and_absolute_ran
     merged = store.organizer_material(archives)
     assert len(merged.dsh_records) == 2
     assert all(item["record"]["data"]["content"] == "相同的本轮请求" for item in merged.dsh_records)
+
+
+def test_semantic_identity_preparation_survives_cold_restore_and_reset(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from voice_terminal.agent.screen_input import ScreenInputMixin
+
+    async def scenario():
+        ledger = SessionLedger()
+        ledger.attach_storage(tmp_path, cache_bytes=0, resume=True)
+        batch = {'request_id': 'batch', 'cycle_id': 'cycle', 'assets': []}
+        source = {'asset_id': 'asset', 'from': 1., 'to': 2.}
+        assert ledger.commit_screen_observation(batch)
+        assert ledger.commit_observation_note('note', '观察发现', 'cycle', [source], '')
+        ledger.commit_semantic_event('查询', {'query_id': 'old-content-query'})
+        ledger.commit_semantic_event('查询', {}, metadata={'query_id': 'old-metadata-query'})
+        assert ledger.close_storage()
+        restored = SessionLedger()
+        restored.attach_storage(tmp_path, cache_bytes=0, resume=True)
+        try:
+            calls = []
+
+            async def control(*_args, **_kwargs):
+                calls.append('control')
+                return {'state': 'ready'}
+
+            restored.screen_observation = SimpleNamespace(control=control)
+            runtime = SimpleNamespace(ledger=restored, closed=False, input_scope_closed=False,
+                episode_id='session', _wake=lambda _kind: None)
+            action = SimpleNamespace(name='screen_companion', arguments={'operation': 'status'})
+            with monkeypatch.context() as guard:
+                guard.setattr(restored.journal, 'read', lambda *_args: pytest.fail('实时去重不得冷读台账'))
+                assert not restored.commit_screen_observation(batch)
+                assert not restored.commit_observation_note('retry', '观察发现', 'cycle', [source], '')
+                assert not restored.commit_observation_note('note', '不同的文字', 'cycle', [source], '')
+                assert restored.has_observation_query('old-content-query')
+                assert restored.has_observation_query('old-metadata-query')
+                assert restored.commit_screen_observation({**batch, 'request_id': 'new-batch'})
+                assert restored.commit_observation_note('correction', '更正发现', 'cycle', [source], '')
+                late = {**source, 'audio_transcripts': [{'text': '迟到字幕'}]}
+                assert restored.commit_observation_note('late', '观察发现', 'cycle', [late], '')
+                for _ in range(2):
+                    await ScreenInputMixin._execute_observation_query(runtime, ('session', 'query'), action)
+                assert calls == ['control']
+                restored.reset()
+                assert restored.commit_screen_observation(batch)
+                assert restored.commit_observation_note('note', '观察发现', 'cycle', [source], '')
+                assert not restored.has_observation_query('old-content-query')
+        finally:
+            assert restored.close_storage()
+
+    asyncio.run(scenario())
+
+
+def test_checkpoint_encoding_is_background_and_each_commit_prepares_one_state(tmp_path, monkeypatch):
+    async def scenario():
+        ledger = SessionLedger(storage_dir=tmp_path)
+        assert await asyncio.to_thread(ledger.journal.flush)
+        journal = ledger.journal
+        entered, release = Event(), Event()
+        encode, write = journal._encode, journal.write
+        loop_thread = get_ident()
+        states = []
+
+        def delayed(value):
+            if isinstance(value, dict) and value.get('schema_version') == 1:
+                assert get_ident() != loop_thread
+                entered.set()
+                assert release.wait(5)
+            return encode(value)
+
+        def record(key, value, **kwargs):
+            if key == journal.STATE_KEY:
+                states.append(value)
+            return write(key, value, **kwargs)
+
+        monkeypatch.setattr(journal, '_encode', delayed)
+        monkeypatch.setattr(journal, 'write', record)
+        try:
+            ledger.commit_input('first', '完整原文', details={'speaker_summary': {'identity': 'speaker'}})
+            assert len(states) == 1
+            assert await asyncio.to_thread(entered.wait, 5)
+            ledger.model_context_messages()
+            manager = ledger._model_generation
+            source = manager.freeze(1)
+            previous_callback = manager.on_publish
+
+            def published(candidate):
+                assert manager.epoch == candidate['epoch'] and manager.through_seq == candidate['through_seq']
+                previous_callback(candidate)
+
+            manager.on_publish = published
+            assert manager.publish(source, {'interaction_summary': '就绪摘要', 'observation_summary': ''})
+            assert '就绪摘要' in str(ledger.model_context_messages())
+            count = len(states)
+            ledger.commit_semantic_event('新事实', {'text': '写入器慢时仍可提交'})
+            assert len(states) == count + 1
+            count = len(states)
+            ledger.commit_delivery('speech', '实际交付', DeliveryReport(
+                status='full', termination='completed', heard_text='实际交付'))
+            assert len(states) == count + 1
+            assert not release.is_set(), '所有业务动作都必须在慢编码完成之前返回'
+        finally:
+            release.set()
+            assert await asyncio.to_thread(ledger.close_storage)
+        with sqlite3.connect(journal.path) as connection:
+            saved = json.loads(connection.execute('SELECT body FROM records WHERE bucket=?', (journal.STATE_KEY[0],)).fetchone()[0])
+            assert saved['session_state']['context_generation']['through_seq'] == 1
+            assert saved['sequences']['entries']['count'] == len(ledger.entries)
+
+    asyncio.run(scenario())

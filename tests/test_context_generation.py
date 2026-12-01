@@ -183,3 +183,30 @@ def test_capture_order_preserves_submillisecond_time_and_source_sequence():
         capture_sort_at=100.1239,capture_sequence=15))
     assert [frame['content'].split('] ')[-1] for frame in manager.project()]==[
         '迟到的较早材料','同时间较早采集序号','实际较晚']
+
+
+def test_multimodal_projection_does_not_recopy_compacted_originals(monkeypatch):
+    from voice_terminal.session import context_generation as module
+    manager = ContextGeneration()
+    for index in range(100):
+        manager.append(HistoryItem(index + 1, 'user', f'原文{index}'))
+    manager.through_seq = 99
+    manager.interaction_summary = '旧前缀摘要'
+    manager.items[-1] = replace(manager.items[-1], parts=({'type': 'image', 'data': 'ready'},))
+    deepcopy = module.deepcopy
+
+    def no_old_history(value):
+        if isinstance(value, HistoryItem):
+            assert value.sequence > manager.through_seq
+        if isinstance(value, (tuple, list)):
+            assert not any(isinstance(row, HistoryItem) and row.sequence <= manager.through_seq for row in value)
+        return deepcopy(value)
+
+    monkeypatch.setattr(module, 'deepcopy', no_old_history)
+    manager.project()
+    manager.append(HistoryItem(101, 'assistant', '增量交付'))
+    frames = manager.project()
+    frames[1]['content'][1]['data'] = '调用者修改'
+    assert manager.project()[1]['content'][1]['data'] == 'ready'
+    assert len(manager._projection_items) == 2
+    assert len(manager.original_items(limit=32)) == 32

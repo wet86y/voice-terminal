@@ -1,4 +1,7 @@
 import asyncio
+import json
+from dataclasses import replace
+from threading import Event, get_ident
 from types import SimpleNamespace
 from unittest.mock import patch
 from unittest.mock import AsyncMock
@@ -7,6 +10,7 @@ import pytest
 
 from voice_terminal.agent.context_compaction import start_compaction
 from voice_terminal.session.ledger import SessionLedger
+from voice_terminal.session.context_generation import ContextGeneration, HistoryItem
 
 
 def test_actual_ledger_projection_recovers_summary_and_clean_tail(tmp_path):
@@ -166,4 +170,150 @@ def test_chunk_failure_keeps_whole_old_generation_and_originals():
         assert manager.pending_result is None and manager.epoch == 1
         assert ledger.model_context_messages() == before
         assert ''.join(row['text'] for row in manager.original_items()) == '完整原文' * 30
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('stage', ['freeze', '_prepare_compaction'])
+def test_slow_compaction_preparation_does_not_gate_main_request(monkeypatch, stage):
+    from tests.main_voice_support import main_voice
+    from voice_terminal.agent import context_compaction
+
+    async def scenario():
+        entered, release = Event(), Event()
+        loop_thread = get_ident()
+        original = getattr(ContextGeneration, stage)
+        chunks, messages = context_compaction.summary_chunks, context_compaction.summary_messages
+
+        def delayed(manager, *args):
+            assert get_ident() != loop_thread
+            entered.set()
+            assert release.wait(5)
+            return original(manager, *args)
+
+        def background_chunks(source):
+            assert get_ident() != loop_thread
+            yield from chunks(source)
+
+        def background_messages(source):
+            assert get_ident() != loop_thread
+            return messages(source)
+
+        monkeypatch.setattr(ContextGeneration, stage, delayed)
+        monkeypatch.setattr(context_compaction, 'summary_chunks', background_chunks)
+        monkeypatch.setattr(context_compaction, 'summary_messages', background_messages)
+
+        class Provider:
+            transport = 'responses'
+            sent = None
+
+            async def summarize_context(self, _messages):
+                return {'interaction_summary': '后台候选摘要', 'observation_summary': ''}
+
+            async def stream_events(self, frames, **_kwargs):
+                self.sent = frames
+                yield {'type': 'content', 'text': json.dumps({
+                    'speak': {'state': 'wait', 'text': '', 'controls': []}, 'actions': []})}
+                yield {'type': 'usage', 'usage': {'prompt_tokens': 100}}
+                yield {'type': 'finish', 'reason': 'stop'}
+
+        ledger = SessionLedger()
+        ledger.commit_input('old', '旧前缀原文')
+        ledger.commit_input('current', '当前原文')
+        ledger.model_context_messages()
+        runtime, _ = main_voice(Provider(), ledger)
+        runtime.context_token_estimate = 300000  # 超软上限也不能等待准备。
+        manager = ledger._model_generation
+        assert start_compaction(runtime, 'current')
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            ledger.commit_input('new', '准备期间的新原文')
+            runtime.last_turn_id = 'new'
+            runtime.inputs['new'] = {'text': '准备期间的新原文', 'final': True}
+            assert await asyncio.wait_for(runtime._step(
+                (runtime.episode_id, 'during-prepare'), {'USER_INPUT_FINALIZED'}), 2) == 'completed'
+            assert not manager.task.done() and manager.pending_result is None
+            assert '旧前缀原文' in str(runtime.provider.sent)
+            assert '准备期间的新原文' in str(runtime.provider.sent)
+            assert '后台候选摘要' not in str(runtime.provider.sent)
+        finally:
+            release.set()
+            await manager.task
+        ready = manager.pending_result
+        assert ready is not None
+        # 候选已经完成后仍可追加；发布只接管缓存，不把旧输入索引或版本写回。
+        ledger.commit_input('late', '就绪后新到的原文')
+        ledger.model_context_messages()
+        versions = (manager.interaction_version, manager.observation_version)
+        assert manager.publish_pending()
+        assert manager._projection_partition is ready.projection._projection_partition
+        assert manager.interaction_version == versions[0]
+        assert manager.observation_version == versions[1] + 1
+        frames = ledger.model_context_messages()
+        assert '后台候选摘要' in str(frames) and '旧前缀原文' not in str(frames)
+        assert all(text in str(frames) for text in ('当前原文', '准备期间的新原文', '就绪后新到的原文'))
+        assert manager.input_sequences['late'] == 4
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('change', ['replace', 'parts', 'types', 'epoch'])
+def test_ready_compaction_rejects_source_changes_before_request_boundary(change):
+    async def scenario():
+        manager = ContextGeneration()
+        manager.defer_publish = True
+        manager.append(HistoryItem(1, 'user', '原始材料', observation=True, cycle_id='cycle',
+            parts=({'type': 'image', 'data': 'old', 'width': 1},)))
+
+        async def summarize(_source):
+            return {'interaction_summary': '不得发布的旧摘要', 'observation_summary': ''}
+
+        assert manager.maybe_compact(244800, 1, summarize)
+        await manager.task
+        assert manager.pending_result is not None
+        if change == 'replace':
+            manager.items[0] = replace(manager.items[0], text='替换后的材料')
+        elif change == 'parts':
+            manager.items[0].parts[0]['data'] = 'changed'
+        elif change == 'types':
+            manager.items[0].parts[0]['width'] = True
+        else:
+            manager.expire_cycle('cycle')
+        assert not manager.publish_pending()
+        assert manager.through_seq == 0 and not manager.interaction_summary
+
+    asyncio.run(scenario())
+
+
+def test_reset_during_compaction_preparation_cannot_publish_or_persist_old_result(monkeypatch):
+    async def scenario():
+        ledger = SessionLedger()
+        ledger.commit_input('old', '旧会话')
+        ledger.model_context_messages()
+        manager = ledger._model_generation
+        entered, release = Event(), Event()
+        prepare = ContextGeneration._prepare_compaction
+
+        def delayed(view, *args):
+            entered.set()
+            assert release.wait(5)
+            return prepare(view, *args)
+
+        monkeypatch.setattr(ContextGeneration, '_prepare_compaction', delayed)
+
+        async def summarize(_source):
+            return {'interaction_summary': '旧摘要', 'observation_summary': ''}
+
+        assert manager.maybe_compact(244800, 1, summarize)
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            ledger.reset()
+            ledger.commit_input('new', '新会话')
+            assert '新会话' in str(ledger.model_context_messages())
+        finally:
+            release.set()
+            await asyncio.gather(manager.task, return_exceptions=True)
+        assert ledger._model_generation is not manager
+        assert '旧摘要' not in str(ledger.session_state)
+        assert '旧会话' not in str(ledger.model_context_messages())
+
     asyncio.run(scenario())
