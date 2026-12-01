@@ -49,7 +49,8 @@ def test_finalization_releases_hold_only_on_known_silence(reason, speaking, rele
 def test_legacy_candidate_configuration_still_loads_without_delaying_vad_end():
     options = InputOptions.from_mapping({"candidate_ms": 5000, "recheck_ms": 1000}, Path.cwd())
     assert options.candidate_ms == 5000
-    assert options.hard_silence_ms == 1400
+    assert options.hard_silence_ms == 1000
+    assert InputOptions.from_mapping({"hard_silence_ms": 1400}, Path.cwd()).hard_silence_ms == 1400
     assert options.tts_hold_fallback_ms == 2000
     assert InputOptions.from_mapping({"tts_hold_fallback_ms": 2500}, Path.cwd()).tts_hold_fallback_ms == 2500
     try:
@@ -88,9 +89,11 @@ def test_vad_end_starts_one_check_without_candidate_wait_and_hard_silence_recove
                             speech_start_sample=None, is_speech=False),
             SimpleNamespace(speech_started=False, speech_ended=False, speech_end_sample=None,
                             speech_start_sample=None, is_speech=False),
+            SimpleNamespace(speech_started=False, speech_ended=False, speech_end_sample=None,
+                            speech_start_sample=None, is_speech=False),
         ]
         controller = object.__new__(RealtimeController)
-        controller.options = InputOptions(smart_turn=True, candidate_ms=5000, hard_silence_ms=1400)
+        controller.options = InputOptions(smart_turn=True, candidate_ms=5000)
         controller.barge_in_gate = BargeInGate()
         controller.analysis = Analysis()
         controller.workspace = TurnWorkspace("turn-a", started_at=1.0)
@@ -140,7 +143,9 @@ def test_vad_end_starts_one_check_without_candidate_wait_and_hard_silence_recove
         assert len(controller.analysis.calls) == 2
         assert len(controller.analysis.calls[1]) == 3840 * 2  # Previous audio was retained.
 
-        await controller.handle_frame(AudioFrame(b"\0\0" * 22400, 3840, 2.64))
+        await controller.handle_frame(AudioFrame(b"\0\0" * 15664, 3840, 2.219))
+        assert freezes == []  # 999 ms silence must not close the input.
+        await controller.handle_frame(AudioFrame(b"\0\0" * 16, 19504, 2.22))
         assert freezes == ["hard_silence"]
         assert hold_events == ["silence", "speech", "silence"]
 

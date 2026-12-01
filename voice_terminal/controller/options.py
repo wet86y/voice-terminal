@@ -15,7 +15,7 @@ class InputOptions:
     candidate_ms: int = 500
     recheck_ms: int = 200
     smart_timeout_ms: int = 300
-    hard_silence_ms: int = 1400
+    hard_silence_ms: int = 1000
     tts_hold_fallback_ms: int = 2000  # 待播 TTS 队列在 VAD 静默后等待 SmartTurn 的兜底释放时限，毫秒。
     refine_timeout_ms: int = 3000
     min_segment_chars: int = 6

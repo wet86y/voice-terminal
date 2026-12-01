@@ -20,7 +20,7 @@ export const DEFAULT_SETTINGS: ProductSettingsSnapshot = {
   inference: { backend: 'deepseek' },
   tts: { backend: 'minimax', speech_control_enabled: true, local_model: 'minimax-female-shaonv-zh', online_model: 'speech-2.8-hd', online_voice_id: 'female-shaonv', gpu_max_performance: false, aniflive_chunk_optimization: true, aniflive_first_audio_wait_ms: 0 },
   wake: { enabled: false, keyword: 'hei claw', keyword_label: '', keywords: ['hei claw'], sensitivity: 75 },
-  silence: { seconds: 30, smart_turn_hard_silence_ms: 1400 },
+  silence: { seconds: 30, smart_turn_hard_silence_ms: 1000 },
   quiet_hours: { enabled: false, start: '23:00', end: '07:00' },
   shadow: { experimental_context_gate_enabled: false },
   speaker: { ...SPEAKER_DEFAULTS, mode: 'off', confirm_threshold: 0.6, continuity_threshold: 0.5, continuity_relaxation: 0.1, owner_only_barge_in: false },
@@ -115,7 +115,7 @@ export function normalizeSettings(value: unknown): ProductSettingsSnapshot {
     silence: {
       seconds: typeof silence.seconds === 'number' ? silence.seconds : 30,
       smart_turn_hard_silence_ms: typeof silence.smart_turn_hard_silence_ms === 'number'
-        ? silence.smart_turn_hard_silence_ms : 1400,
+        ? silence.smart_turn_hard_silence_ms : 1000,
     },
     shadow: {
       experimental_context_gate_enabled: shadow.experimental_context_gate_enabled === true,

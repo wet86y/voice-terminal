@@ -113,7 +113,7 @@ def _default_settings(config: AppConfig) -> dict[str, Any]:
         },
         "silence": {
             "seconds": max(MIN_SILENCE_SECONDS, min(MAX_SILENCE_SECONDS, round(final_silence_ms / 1000))),
-            "smart_turn_hard_silence_ms": int(getattr(config.smart_turn, "hard_silence_ms", 1400)),
+            "smart_turn_hard_silence_ms": int(getattr(config.smart_turn, "hard_silence_ms", 1000)),
         },
         "shadow": {
             "experimental_context_gate_enabled": bool(
@@ -1152,7 +1152,7 @@ class ProductSettingsStore:
         previous = self._settings["silence"]
         self._settings["silence"] = {
             "seconds": seconds,
-            "smart_turn_hard_silence_ms": int(getattr(self.config.smart_turn, "hard_silence_ms", 1400)),
+            "smart_turn_hard_silence_ms": int(getattr(self.config.smart_turn, "hard_silence_ms", 1000)),
         }
         try:
             self._save_settings()
