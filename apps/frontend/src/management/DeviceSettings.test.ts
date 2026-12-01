@@ -139,7 +139,8 @@ describe('DeviceSettings（设备设置）', () => {
         credential_ref: 'VoiceTerminal/device/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
       }
       currentStatus = makeConfig('remote', false)
-      currentStatus.device_config = { ...saved, mode: 'remote', desired_role: 'remote_client', paired_host: paired }
+      currentStatus.device_config = { ...saved, mode: 'remote', desired_role: 'remote_client', paired_host: paired,
+        reconnect_suspended_reason: null }
       return {
         state: 'paired', device_id: saved.device_id, host_id: hostId, display_name: foundHost.display_name,
         ssh_port: 22, address: foundHost.addresses[0], connected: true, connection_error: null, fields: {},
@@ -518,7 +519,7 @@ describe('DeviceSettings（设备设置）', () => {
     expect(nativeDeviceApi.pairWithDiscoveredDevice).not.toHaveBeenCalled()
   })
 
-  it('零组件远程客户端可直接搜索，并在搜索前保存远程模式', async () => {
+  it('零组件远程客户端可直接预览和搜索，搜索不保存运行模式', async () => {
     currentStatus = { ...makeConfig('remote', false), local_core_available: false,
       runtime: { ...makeConfig('remote', false).runtime, config_state: 'missing', device_id: null }, device_config: null }
     wrapper = mount(DeviceSettings)
@@ -529,11 +530,185 @@ describe('DeviceSettings（设备设置）', () => {
     await search!.trigger('click')
     await flushPromises()
 
-    expect(nativeDeviceApi.saveDeviceConfig).toHaveBeenCalledWith(expect.objectContaining({
-      mode: 'remote', desired_role: 'remote_client', paired_host: null,
-    }), false)
+    expect(nativeDeviceApi.saveDeviceConfig).not.toHaveBeenCalled()
     expect(nativeDeviceApi.searchDevices).toHaveBeenCalledWith(3000)
     expect(wrapper.text()).toContain('服务端 A')
+  })
+
+  it('本地运行时立即预览远程设置，保留编辑和搜索结果，保存后统一配对并启动通道', async () => {
+    vi.useFakeTimers()
+    currentStatus = makeConfig('local', true)
+    vi.mocked(nativeDeviceApi.searchDevices).mockResolvedValue({ protocol_version: 1, fields: {}, devices: [
+      { ...foundHost, host_id: 'device-a', display_name: '本机广播' }, foundHost,
+    ] })
+    wrapper = mount(DeviceSettings)
+    await flushPromises()
+    const local = () => wrapper!.get('[aria-label="运行模式"] button:first-child')
+    const remote = () => wrapper!.get('[aria-label="运行模式"] button:last-child')
+    await remote().trigger('click')
+    expect(wrapper.find('.remote-pairing-card').exists()).toBe(true)
+    expect(wrapper.find('.client-name-card').exists()).toBe(true)
+    expect(wrapper.find('.inbound-clients-card').exists()).toBe(false)
+    expect(wrapper.get('.device-mode-card [role="status"]').text()).toContain('当前生效：本地运行')
+    await wrapper.get('input[aria-label="在线语音在本机合成并播放"]').setValue(false)
+    await wrapper.get('input[aria-label="压缩远程音频"]').setValue(true)
+    await wrapper.get('.remote-pairing-card header button').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('select[aria-label="选择服务端"]').findAll('option').map(option => option.attributes('value')))
+      .toEqual([foundHost.host_id])
+    await wrapper.get('input[aria-label="六位配对码"]').setValue('000042')
+    expect(wrapper.get('.pairing-submit-row button').text()).toBe('保存并连接')
+    await wrapper.get('.client-name-card button').trigger('click')
+    expect(wrapper.get('[role="dialog"] label').text()).toBe('客户端名称')
+    await wrapper.get('#device-server-name').setValue('客厅终端')
+    await wrapper.get('[role="dialog"]').findAll('button').find(button => button.text() === '保存名称')!.trigger('click')
+
+    await local().trigger('click')
+    expect(wrapper.find('.remote-pairing-card').exists()).toBe(false)
+    expect(wrapper.get('input[aria-label="广播并接受配对"]').element).toHaveProperty('checked', true)
+    await remote().trigger('click')
+    await vi.advanceTimersByTimeAsync(10000)
+    await wrapper.get('.remote-channel-status header button').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('input[aria-label="在线语音在本机合成并播放"]').element).toHaveProperty('checked', false)
+    expect(wrapper.get('input[aria-label="压缩远程音频"]').element).toHaveProperty('checked', true)
+    expect(wrapper.get('input[aria-label="六位配对码"]').element).toHaveProperty('value', '000042')
+    expect(wrapper.get('select[aria-label="选择服务端"]').element).toHaveProperty('value', foundHost.host_id)
+    expect(wrapper.get('.client-name-card').text()).toContain('客厅终端')
+    expect(currentStatus.device_config?.mode).toBe('local')
+    expect(nativeDeviceApi.saveDeviceConfig).not.toHaveBeenCalled()
+    expect(nativeDeviceApi.pairWithDiscoveredDevice).not.toHaveBeenCalled()
+    expect(nativeDeviceApi.connectSshHost).not.toHaveBeenCalled()
+    expect(nativeDeviceApi.disconnectSshHost).not.toHaveBeenCalled()
+    expect(nativeDeviceApi.openSshServerStatus).not.toHaveBeenCalled()
+    expect(nativeDeviceApi.remoteTaskChannel).not.toHaveBeenCalledWith('start')
+    expect(nativeDeviceApi.remoteMediaChannel).not.toHaveBeenCalledWith('start')
+
+    await wrapper.get('.device-mode-card .save-button').trigger('click')
+    await flushPromises()
+    expect(nativeDeviceApi.saveDeviceConfig).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      mode: 'remote', desired_role: 'remote_client', broadcast_enabled: false, server_name: '客厅终端',
+      client_online_tts_local: false, audio_compression: true, audio_mode: 'opus_experimental',
+    }), false)
+    expect(nativeDeviceApi.pairWithDiscoveredDevice).toHaveBeenCalledExactlyOnceWith(foundHost.host_id, '000042')
+    expect(vi.mocked(nativeDeviceApi.saveDeviceConfig).mock.invocationCallOrder[0]!)
+      .toBeLessThan(vi.mocked(nativeDeviceApi.pairWithDiscoveredDevice).mock.invocationCallOrder[0]!)
+    expect(nativeDeviceApi.remoteTaskChannel).toHaveBeenCalledWith('start')
+    expect(nativeDeviceApi.remoteMediaChannel).toHaveBeenCalledWith('start')
+    expect(wrapper.get('.device-mode-card [role="status"]').text()).toBe('当前生效：远程配对')
+    expect(wrapper.text()).not.toContain('当前仅预览和编辑设置')
+    expect(wrapper.get('.device-mode-card .save-button').attributes('disabled')).toBeDefined()
+  })
+
+  it('远程连接中可预览编辑本地广播，切换查看和补查不应用，保存后按本地草稿启动', async () => {
+    vi.useFakeTimers()
+    prepareRemoteHost()
+    wrapper = mount(DeviceSettings)
+    await flushPromises()
+    await wrapper.get('[aria-label="运行模式"] button:first-child').trigger('click')
+    expect(wrapper.find('.inbound-clients-card').exists()).toBe(true)
+    expect(wrapper.find('.remote-channel-status').exists()).toBe(false)
+    expect(wrapper.get('.device-mode-card [role="status"]').text()).toContain('当前生效：远程配对')
+    expect(wrapper.findAll('button').find(button => button.text() === '检查 SSH 服务')!.attributes('disabled')).toBeDefined()
+    await wrapper.get('input[aria-label="广播并接受配对"]').setValue(true)
+    await wrapper.get('[aria-label="运行模式"] button:last-child').trigger('click')
+    expect(wrapper.get('.server-connection-row').text()).toContain('已连接')
+    await wrapper.get('[aria-label="运行模式"] button:first-child').trigger('click')
+    await vi.advanceTimersByTimeAsync(10000)
+    await wrapper.get('.inbound-clients-card header button').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('input[aria-label="广播并接受配对"]').element).toHaveProperty('checked', true)
+    expect(nativeDeviceApi.saveDeviceConfig).not.toHaveBeenCalled()
+    expect(nativeDeviceApi.disconnectSshHost).not.toHaveBeenCalled()
+    expect(nativeDeviceApi.openSshServerStatus).not.toHaveBeenCalled()
+    expect(currentStatus.device_config?.mode).toBe('remote')
+
+    await wrapper.get('.device-mode-card .save-button').trigger('click')
+    await flushPromises()
+    expect(nativeDeviceApi.saveDeviceConfig).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      mode: 'local', desired_role: 'shared_host', broadcast_enabled: true,
+      paired_host: expect.objectContaining({ host_id: foundHost.host_id }),
+    }), false)
+    expect(nativeDeviceApi.openSshServerStatus).toHaveBeenCalledExactlyOnceWith(true)
+    expect(wrapper.get('.device-mode-card [role="status"]').text()).toBe('当前生效：本地运行')
+    expect(wrapper.get('.broadcast-status').text()).toBe('广播正常')
+  })
+
+  it('本地设置独立保存时不夹带远程预览草稿，重新查看仍可继续编辑', async () => {
+    wrapper = mount(DeviceSettings)
+    await flushPromises()
+    await wrapper.get('[aria-label="运行模式"] button:last-child').trigger('click')
+    await wrapper.get('input[aria-label="在线语音在本机合成并播放"]').setValue(false)
+    await wrapper.get('input[aria-label="压缩远程音频"]').setValue(true)
+    await wrapper.get('.client-name-card button').trigger('click')
+    await wrapper.get('#device-server-name').setValue('预览名称')
+    await wrapper.get('[role="dialog"]').findAll('button').find(button => button.text() === '保存名称')!.trigger('click')
+    await wrapper.get('[aria-label="运行模式"] button:first-child').trigger('click')
+    await wrapper.get('input[aria-label="广播并接受配对"]').setValue(true)
+    await flushPromises()
+    expect(nativeDeviceApi.saveDeviceConfig).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      mode: 'local', broadcast_enabled: true, server_name: '',
+      client_online_tts_local: true, audio_compression: false, audio_mode: 'pcm',
+    }), false)
+    await wrapper.findAll('button').find(button => button.text() === '重命名')!.trigger('click')
+    await wrapper.get('#device-server-name').setValue('本机终端')
+    await wrapper.get('[role="dialog"]').findAll('button').find(button => button.text() === '保存名称')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.server-name-display').text()).toContain('本机终端')
+    await wrapper.get('[aria-label="运行模式"] button:last-child').trigger('click')
+    expect(wrapper.get('.client-name-card').text()).toContain('本机终端')
+    expect(wrapper.get('input[aria-label="在线语音在本机合成并播放"]').element).toHaveProperty('checked', false)
+    expect(wrapper.get('input[aria-label="压缩远程音频"]').element).toHaveProperty('checked', true)
+  })
+
+  it('模式保存未完成或失败时显示原生效模式，保留目标与编辑供重试', async () => {
+    wrapper = mount(DeviceSettings)
+    await flushPromises()
+    await wrapper.get('[aria-label="运行模式"] button:last-child').trigger('click')
+    await wrapper.get('input[aria-label="压缩远程音频"]').setValue(true)
+    let rejectSave!: (failure: Error) => void
+    vi.mocked(nativeDeviceApi.saveDeviceConfig).mockImplementationOnce(() => new Promise((_, reject) => { rejectSave = reject }))
+    await wrapper.get('.device-mode-card .save-button').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.device-mode-card [role="status"]').text()).toContain('当前生效：本地运行')
+    expect(wrapper.get('fieldset').attributes('disabled')).toBeDefined()
+    rejectSave(new Error('模式切换未能保存'))
+    await flushPromises()
+    expect(wrapper.get('[aria-label="运行模式"] button:last-child').attributes('aria-pressed')).toBe('true')
+    expect(wrapper.get('.device-mode-card [role="status"]').text()).toContain('当前生效：本地运行')
+    expect(wrapper.get('input[aria-label="压缩远程音频"]').element).toHaveProperty('checked', true)
+    expect(wrapper.get('[role="alert"]').text()).toContain('模式切换未能保存')
+    expect(wrapper.get('.device-mode-card .save-button').attributes('disabled')).toBeUndefined()
+    expect(nativeDeviceApi.pairWithDiscoveredDevice).not.toHaveBeenCalled()
+    await wrapper.get('.device-mode-card .save-button').trigger('click')
+    await flushPromises()
+    expect(currentStatus.device_config).toMatchObject({ mode: 'remote', audio_compression: true })
+    expect(wrapper.get('.device-mode-card [role="status"]').text()).toBe('当前生效：远程配对')
+  })
+
+  it.each([false, true])('保存远程模式后复用已有配对连接，新配对时暂停旧目标自动重连（新配对：%s）', async pairing => {
+    prepareRemoteHost()
+    const pairedHost = currentStatus.device_config!.paired_host
+    currentStatus = makeConfig('local', false)
+    currentStatus.device_config!.paired_host = pairedHost
+    sshConnected = false
+    wrapper = mount(DeviceSettings)
+    await flushPromises()
+    await wrapper.get('[aria-label="运行模式"] button:last-child').trigger('click')
+    if (pairing) {
+      await wrapper.get('.remote-pairing-card header button').trigger('click')
+      await flushPromises()
+      await wrapper.get('input[aria-label="六位配对码"]').setValue('000042')
+    }
+    await wrapper.get('.device-mode-card .save-button').trigger('click')
+    await flushPromises()
+    expect(nativeDeviceApi.saveDeviceConfig).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      mode: 'remote', paired_host: pairedHost, reconnect_suspended_reason: pairing ? 'user_disconnected' : null,
+    }), false)
+    if (pairing) expect(nativeDeviceApi.pairWithDiscoveredDevice).toHaveBeenCalledExactlyOnceWith(foundHost.host_id, '000042')
+    else expect(nativeDeviceApi.connectSshHost).toHaveBeenCalledOnce()
+    expect(nativeDeviceApi.remoteTaskChannel).toHaveBeenCalledWith('start')
+    expect(nativeDeviceApi.remoteMediaChannel).toHaveBeenCalledWith('start')
   })
 
   it.each([true, false])('零组件客户端能保存本地管理模式，广播保持关闭（已有配置：%s）', async existing => {

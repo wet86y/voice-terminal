@@ -46,6 +46,7 @@ function closeDeviceDialog() {
 const status = ref<DeviceConfigStatus | null>(null)
 const mode = ref<DeviceConfig['mode']>('local')
 const modeDraft = ref<DeviceConfig['mode']>('local') // modeDraft（待保存的运行模式，不影响当前连接）。
+const pendingServerName = ref<string | null>(null) // pendingServerName（预览模式中暂存的设备名称）。
 const serverNameDraft = ref('') // serverNameDraft（待保存的中文服务端名称）。
 const renameOpen = ref(false) // renameOpen（服务端重命名弹窗状态）。
 const renameError = ref('') // renameError（重命名校验或保存错误）。
@@ -54,7 +55,7 @@ const clientOnlineTtsLocal = ref(true)
 const audioCompression = ref(false)
 const deviceId = ref('')
 const defaultServerName = computed(() => deviceDisplayName('', status.value?.device_config?.device_id || deviceId.value))
-const serverDisplayName = computed(() => status.value?.device_config?.server_name || defaultServerName.value)
+const serverDisplayName = computed(() => (pendingServerName.value ?? status.value?.device_config?.server_name) || defaultServerName.value)
 const serverNameChanged = computed(() => (serverNameDraft.value.trim() || defaultServerName.value) !== serverDisplayName.value)
 const pairingCode = ref('')
 const pairingCodeInput = ref('')
@@ -160,6 +161,17 @@ const remoteOpenSshJobCreatedAt = computed(() => {
   return createdAt === undefined ? null : new Date(createdAt)
 }) // remoteOpenSshJobCreatedAt（服务端任务创建时间；旧服务端未提供时不推测日期）。
 const isRemote = computed(() => mode.value === 'remote')
+const previewRemote = computed(() => modeDraft.value === 'remote')
+const previewOnly = computed(() => modeDraft.value !== mode.value || !status.value?.device_config)
+const configDraftChanged = computed(() => {
+  const saved = status.value?.device_config
+  return !saved || modeDraft.value !== saved.mode
+    || (pendingServerName.value !== null && pendingServerName.value !== (saved.server_name || ''))
+    || (previewRemote.value
+      ? clientOnlineTtsLocal.value !== saved.client_online_tts_local || audioCompression.value !== saved.audio_compression
+      : broadcastEnabled.value !== saved.broadcast_enabled)
+})
+const pairingReady = computed(() => previewRemote.value && !!selectedHostId.value && /^[0-9]{6}$/.test(pairingCodeInput.value))
 watch([mode, () => status.value?.device_config?.paired_host?.host_id], () => {
   pairedDiscoveryGeneration++
   pairedHostDiscovery.value = null
@@ -302,9 +314,7 @@ async function refresh() {
   try {
     const connectionState = await refreshRemoteConnection()
     const next = connectionState.local
-    const keepModeDraft = modeDraft.value !== mode.value
-    const keepServerNameDraft = renameOpen.value
-    status.value = next
+    applyConfigStatus(next)
     const saved = next.device_config
     const nextRemoteHostId = next.runtime.mode === 'remote' && saved?.mode === 'remote'
       ? saved.paired_host?.host_id ?? null : null
@@ -314,21 +324,6 @@ async function refresh() {
       remoteOpenSshHostId.value = null
       remoteOpenSshError.value = ''
     }
-    if (saved) {
-      mode.value = saved.mode
-      broadcastEnabled.value = saved.broadcast_enabled
-      clientOnlineTtsLocal.value = saved.client_online_tts_local
-      audioCompression.value = saved.audio_compression
-      deviceId.value = saved.device_id
-      if (!keepServerNameDraft) serverNameDraft.value = saved.server_name || ''
-    } else if (next.runtime.config_state === 'missing') {
-      if (!deviceId.value) deviceId.value = newDeviceId()
-      mode.value = next.local_core_available === false ? 'remote' : 'local'
-      broadcastEnabled.value = false
-      clientOnlineTtsLocal.value = true
-      audioCompression.value = false
-    }
-    if (!keepModeDraft) modeDraft.value = mode.value
     if (mode.value === 'local') {
       clearRemoteOpenSshSnapshot()
       // 进入页面和普通刷新只接续任务，不主动查询 Windows（操作系统）功能。
@@ -352,10 +347,34 @@ async function refresh() {
   }
 }
 
+/** applyConfigStatus（回填权威状态）：已有补查只同步未编辑字段，保留另一模式的设置草稿。 */
+function applyConfigStatus(next: DeviceConfigStatus) {
+  const previous = status.value?.device_config
+  const keepModeDraft = modeDraft.value !== mode.value
+  const keepBroadcastDraft = broadcastEnabled.value !== (previous?.broadcast_enabled ?? false)
+  const keepClientTtsDraft = clientOnlineTtsLocal.value !== (previous?.client_online_tts_local ?? true)
+  const keepCompressionDraft = audioCompression.value !== (previous?.audio_compression ?? false)
+  status.value = next
+  const saved = next.device_config
+  if (saved) {
+    mode.value = saved.mode
+    deviceId.value = saved.device_id
+    if (pendingServerName.value === (saved.server_name || '')) pendingServerName.value = null
+  } else if (next.runtime.config_state === 'missing') {
+    if (!deviceId.value) deviceId.value = newDeviceId()
+    mode.value = next.local_core_available === false ? 'remote' : 'local'
+  }
+  if (!keepModeDraft) modeDraft.value = mode.value
+  if (!keepBroadcastDraft) broadcastEnabled.value = saved?.broadcast_enabled ?? false
+  if (!keepClientTtsDraft) clientOnlineTtsLocal.value = saved?.client_online_tts_local ?? true
+  if (!keepCompressionDraft) audioCompression.value = saved?.audio_compression ?? false
+  if (!renameOpen.value) serverNameDraft.value = serverDisplayName.value
+}
+
 /** applyPairedDiscovery（同步配对显示）：发现只更新同编号设备的名称与可用性，不写入配对信任资料。 */
 function applyPairedDiscovery(devices: DiscoveredDevice[]) {
   const hostId = status.value?.device_config?.paired_host?.host_id
-  if (disposed || !isRemote.value || !hostId) return
+  if (disposed || (!isRemote.value && !previewRemote.value) || !hostId) return
   const found = devices.find(device => device.host_id === hostId)
   pairedAvailability.value = !found || found.state === 'unavailable' ? 'missing'
     : !found.compatible ? 'incompatible' : found.state === 'ready' ? 'available' : 'starting'
@@ -433,16 +452,7 @@ function scheduleRuntimeStatusWatch() {
       if ((next.device_runtime?.revision ?? 0) < (status.value?.device_runtime?.revision ?? 0)) return
       if ((next.device_runtime?.operation?.state_revision ?? 0) < (status.value?.device_runtime?.operation?.state_revision ?? 0)) return
       if (!busy.value && !loading.value && !deviceSettingsOperation.active) {
-        const keepServerNameDraft = renameOpen.value
-        status.value = { ...next }
-        if (next.device_config) {
-          if (modeDraft.value === mode.value) modeDraft.value = next.device_config.mode
-          if (!keepServerNameDraft) serverNameDraft.value = next.device_config.server_name || ''
-          mode.value = next.device_config.mode
-          broadcastEnabled.value = next.device_config.broadcast_enabled
-          clientOnlineTtsLocal.value = next.device_config.client_online_tts_local
-          audioCompression.value = next.device_config.audio_compression
-        }
+        applyConfigStatus({ ...next })
       } else if (status.value) {
         status.value = { ...status.value, device_runtime: next.device_runtime }
       }
@@ -805,11 +815,12 @@ async function closePairingWindow() {
   finally { busy.value = false; activityPhase.value = '' }
 }
 
-async function saveConfig(preserveInvalid = false, serverName?: string): Promise<boolean> {
+async function saveConfig(preserveInvalid = false, serverName?: string, targetMode = mode.value, preparingPairing = false): Promise<boolean> {
   if (busy.value || !canSave.value) return false
   if (status.value?.runtime.config_state === 'invalid' && !preserveInvalid) return false
   const savedConfig = status.value?.device_config
-  const nextAudioMode: DeviceConfig['audio_mode'] = audioCompression.value ? 'opus_experimental' : 'pcm'
+  const nextCompression = targetMode === 'remote' ? audioCompression.value : savedConfig?.audio_compression ?? false
+  const nextAudioMode: DeviceConfig['audio_mode'] = nextCompression ? 'opus_experimental' : 'pcm'
   if (mediaChannel.value === 'running' && savedConfig && nextAudioMode !== savedConfig.audio_mode) {
     error.value = '更改音频传输模式前，请先停止当前远端语音媒体通道。'
     return false
@@ -826,12 +837,14 @@ async function saveConfig(preserveInvalid = false, serverName?: string): Promise
       schema_version: 3,
       device_id: deviceId.value.trim() || newDeviceId(),
       server_name: serverName ?? savedConfig?.server_name ?? '',
-      mode: mode.value,
-      broadcast_enabled: mode.value === 'local' && broadcastEnabled.value,
-      client_online_tts_local: clientOnlineTtsLocal.value,
-      audio_compression: audioCompression.value,
-      reconnect_suspended_reason: mode.value === savedConfig?.mode ? savedConfig.reconnect_suspended_reason : null,
-      desired_role: mode.value === 'remote' ? 'remote_client' : broadcastEnabled.value ? 'shared_host' : 'standalone',
+      mode: targetMode,
+      broadcast_enabled: targetMode === 'local' && broadcastEnabled.value,
+      client_online_tts_local: targetMode === 'remote' ? clientOnlineTtsLocal.value : savedConfig?.client_online_tts_local ?? true,
+      audio_compression: nextCompression,
+      // 保存后将立即验证新的配对目标，保留旧信任但暂停旧目标自动重连，避免抢先连接。
+      reconnect_suspended_reason: preparingPairing && savedConfig?.paired_host ? 'user_disconnected'
+        : targetMode === savedConfig?.mode ? savedConfig.reconnect_suspended_reason : null,
+      desired_role: targetMode === 'remote' ? 'remote_client' : broadcastEnabled.value ? 'shared_host' : 'standalone',
       audio_mode: nextAudioMode,
       paired_host: savedConfig?.paired_host ?? savedConfig?.host ?? null,
     }
@@ -855,7 +868,7 @@ async function saveConfig(preserveInvalid = false, serverName?: string): Promise
 }
 
 async function onRemotePreferenceChanged() {
-  if (busy.value || loading.value || !isRemote.value) return
+  if (busy.value || loading.value || previewOnly.value || !isRemote.value) return
   const saved = status.value?.device_config
   if (!saved || saved.mode !== 'remote') return
 
@@ -884,11 +897,9 @@ async function onRemotePreferenceChanged() {
     try {
       const connectionState = await refreshRemoteConnection()
       const next = connectionState.local
-      status.value = next
-      if (next.device_config) {
-        clientOnlineTtsLocal.value = next.device_config.client_online_tts_local
-        audioCompression.value = next.device_config.audio_compression
-      }
+      applyConfigStatus(next)
+      clientOnlineTtsLocal.value = next.device_config?.client_online_tts_local ?? true
+      audioCompression.value = next.device_config?.audio_compression ?? false
       applyRemoteConnection(connectionState)
     } catch (failure) {
       if (!error.value) error.value = failure instanceof Error ? failure.message : String(failure)
@@ -904,12 +915,11 @@ async function onModeChanged() {
 }
 
 async function changeMode() {
-  const savedMode = status.value?.device_config?.mode
-  if (!status.value || savedMode === modeDraft.value) return
-  mode.value = modeDraft.value
-  if (mode.value === 'local' && savedMode !== 'local') broadcastEnabled.value = false
-  if (!await saveConfig()) mode.value = savedMode || (localCoreAvailable.value ? 'local' : 'remote')
-  modeDraft.value = mode.value
+  if (!status.value) return
+  if (configDraftChanged.value && !await saveConfig(false, pendingServerName.value ?? undefined, modeDraft.value, pairingReady.value)) return
+  if (!isRemote.value || disposed) return
+  if (pairingReady.value) await pairWithSelectedDevice()
+  else if (status.value.device_config?.paired_host && !pairingNeedsRepair.value) await connectHost(false)
 }
 
 function openRenameDialog() {
@@ -929,7 +939,13 @@ async function saveServerName() {
   if (!renameOpen.value || loading.value || busy.value || deviceOperationPending.value || !status.value || !serverNameChanged.value) return
   const name = serverNameDraft.value.trim()
   if (Array.from(name).length > 32 || /[\u0000-\u001f\u007f-\u009f]/u.test(name)) {
-    renameError.value = `${isRemote.value ? '客户端' : '服务端'}名称最多 32 个字符，不能包含控制字符。`
+    renameError.value = `${previewRemote.value ? '客户端' : '服务端'}名称最多 32 个字符，不能包含控制字符。`
+    return
+  }
+  if (previewOnly.value) {
+    pendingServerName.value = name
+    renameOpen.value = false
+    notify('设备名称已暂存，保存运行模式后生效。')
     return
   }
   await runDeviceSettingsOperation(async () => {
@@ -941,6 +957,7 @@ async function saveServerName() {
     renameError.value = ''; notify('')
     try {
       await nativeDeviceApi.saveDeviceConfig({ ...status.value!.device_config!, server_name: name })
+      pendingServerName.value = null
       serverNameDraft.value = name
       await refresh()
       renameOpen.value = false
@@ -953,6 +970,7 @@ async function saveServerName() {
 }
 
 async function onBroadcastChanged() {
+  if (previewOnly.value) return
   await runDeviceSettingsOperation(changeBroadcast)
 }
 
@@ -968,22 +986,21 @@ async function changeBroadcast() {
 }
 
 async function searchForDevices() {
-  if (busy.value || searchingDevices.value || !isRemote.value) return
+  if (busy.value || searchingDevices.value || !previewRemote.value) return
   searchingDevices.value = true; error.value = ''; notify('')
   try {
     await pairedDiscoveryRequest
-    if (status.value?.device_config?.mode !== 'remote') {
-      if (!await saveConfig()) throw new Error(error.value || '无法保存远程配对模式。')
-    }
     const generation = pairedDiscoveryGeneration
     const result = await nativeDeviceApi.searchDevices(3000)
-    if (disposed || !isRemote.value || generation !== pairedDiscoveryGeneration) return
-    discoveredDevices.value = result.devices
+    if (disposed || !previewRemote.value || generation !== pairedDiscoveryGeneration) return
+    // 本地广播在预览时仍然运行，只排除本工作区自身；同机其他工作区仍可选择。
+    const devices = result.devices.filter(device => device.host_id !== deviceId.value)
+    discoveredDevices.value = devices
     applyPairedDiscovery(result.devices)
-    selectedHostId.value = result.devices.find(device => device.compatible && device.state !== 'unavailable')?.host_id || ''
-    notify(result.devices.length === 0
+    selectedHostId.value = devices.find(device => device.compatible && device.state !== 'unavailable')?.host_id || ''
+    notify(devices.length === 0
       ? '没有发现可配对服务端。请确认服务端已开启本地广播。'
-      : `搜索到 ${result.devices.length} 台服务端设备。`)
+      : `搜索到 ${devices.length} 台服务端设备。`)
   } catch (failure) { error.value = failure instanceof Error ? failure.message : String(failure) }
   finally { searchingDevices.value = false }
 }
@@ -1203,7 +1220,7 @@ onUnmounted(() => {
     <ManagedResourceProgress v-if="deviceProgress" :job="deviceProgress" label="设备连接" />
     <p v-if="deviceOperationError" class="device-message error" role="alert">{{ deviceOperationError }}</p>
     <p v-if="status?.runtime.error" class="device-message warning">{{ status.runtime.error }} 原文件已保留，未自动覆盖。</p>
-    <p v-if="!localCoreAvailable && mode === 'local'" class="small-text">本机组件尚未完备，可在组件设置中下载或导入；准备好后再开启广播。</p>
+    <p v-if="!localCoreAvailable && !previewRemote" class="small-text">本机组件尚未完备，可在组件设置中下载或导入；准备好后再开启广播。</p>
 
     <fieldset class="device-mode-card" :disabled="controlsLocked">
       <div class="device-save-row">
@@ -1213,11 +1230,13 @@ onUnmounted(() => {
             <button type="button" :class="{ selected: modeDraft === 'remote' }" :aria-pressed="modeDraft === 'remote'" @click="modeDraft = 'remote'">远程配对</button>
           </div>
         </div>
-        <button type="button" class="save-button" :disabled="!canSave || (modeDraft === mode && !!status?.device_config)" @click="onModeChanged">保存运行模式</button>
+        <button type="button" class="save-button" :disabled="!canSave || (!configDraftChanged && !pairingReady)" @click="onModeChanged">保存运行模式</button>
       </div>
-      <p class="small-text">当前生效：{{ mode === 'local' ? '本地运行' : '远程配对' }}<template v-if="modeDraft !== mode"> · 保存后切换</template></p>
+      <p class="small-text" role="status">当前生效：{{ mode === 'local' ? '本地运行' : '远程配对' }}<template v-if="modeDraft !== mode"> · 保存后切换</template></p>
+      <p v-if="previewOnly" class="small-text">当前仅预览和编辑设置，保存运行模式后应用并启动。</p>
+      <p v-else-if="configDraftChanged" class="small-text">有未保存的设置，保存运行模式后生效。</p>
     </fieldset>
-    <section v-if="mode === 'local'" class="device-card">
+    <section v-if="!previewRemote" class="device-card">
       <header class="device-card-heading"><h3>局域网连接</h3>
         <span class="connection-state broadcast-status" role="status" :data-state="broadcastRuntimeError ? 'error' : status?.device_runtime?.broadcast_actual ? 'connected' : 'disconnected'">{{ broadcastPhaseLabel }}</span>
       </header>
@@ -1236,7 +1255,7 @@ onUnmounted(() => {
         <div class="setting-content"><span>SSH（安全外壳协议）</span>
         <span class="connection-state" role="status" :data-state="localSshLabel === '正常' ? 'connected' : localSshLabel.includes('异常') ? 'error' : 'disconnected'">{{ localSshLabel }}</span>
         </div>
-        <button type="button" class="outline-button" :disabled="controlsLocked || openSshStatusLoading" @click="checkOpenSshServer">检查 SSH 服务</button>
+        <button type="button" class="outline-button" :disabled="controlsLocked || isRemote || openSshStatusLoading" @click="checkOpenSshServer">检查 SSH 服务</button>
       </div>
       <details v-if="openSshStatus?.existing_ssh_inbound_rules.length" class="device-message warning ssh-rule-details">
         <summary>其他入站规则：{{ openSshStatus.existing_ssh_inbound_rules.length }} 条</summary>
@@ -1255,7 +1274,7 @@ onUnmounted(() => {
       </div>
     </section>
 
-    <section v-if="isRemote" class="device-card remote-pairing-card">
+    <section v-if="previewRemote" class="device-card remote-pairing-card">
       <header class="device-card-heading"><h3>远程配对</h3>
         <button type="button" class="outline-button" :disabled="controlsLocked || searchingDevices" @click="searchForDevices">{{ searchingDevices ? '正在搜索…' : '搜索设备' }}</button>
       </header>
@@ -1271,7 +1290,7 @@ onUnmounted(() => {
         <label>六位配对码
           <input v-model="pairingCodeInput" aria-label="六位配对码" :disabled="controlsLocked" autocomplete="one-time-code" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" placeholder="输入服务端显示的配对码" @input="pairingCodeInput = pairingCodeInput.replace(/[^0-9]/g, '').slice(0, 6)" />
         </label>
-        <button type="button" class="save-button" :disabled="controlsLocked || !/^[0-9]{6}$/.test(pairingCodeInput)" @click="pairWithSelectedDevice">连接</button>
+        <button type="button" class="save-button" :disabled="controlsLocked || !pairingReady" @click="previewOnly ? onModeChanged() : pairWithSelectedDevice()">{{ previewOnly ? '保存并连接' : '连接' }}</button>
       </div>
       <p v-if="discoveredDevices.some(device => !device.compatible)" class="device-message warning">列表中有服务端使用不兼容的发现协议，请更新其中一端。</p>
 
@@ -1322,7 +1341,7 @@ onUnmounted(() => {
       <p v-if="audioCompression" class="small-text">Opus 双向压缩仍需完成真实音质及识别对照。</p>
     </section>
 
-    <section v-if="mode === 'local'" class="device-card inbound-clients-card" aria-label="入站客户端">
+    <section v-if="!previewRemote" class="device-card inbound-clients-card" aria-label="入站客户端">
       <header class="device-card-heading"><h3>入站客户端</h3>
         <button type="button" class="quiet-button" :disabled="loading || busy" @click="refresh">刷新</button>
       </header>
@@ -1340,7 +1359,7 @@ onUnmounted(() => {
       </article>
     </section>
 
-    <section v-if="isRemote" class="device-card remote-channel-status">
+    <section v-if="previewRemote" class="device-card remote-channel-status">
       <header class="device-card-heading"><h3>服务端连接状态</h3>
         <button type="button" class="quiet-button" :disabled="loading || busy" @click="refresh">刷新</button>
       </header>
@@ -1368,20 +1387,20 @@ onUnmounted(() => {
         </div>
         <div class="server-connection-actions">
           <button v-if="canDisconnect" type="button" class="quiet-button" :disabled="controlsLocked" @click="disconnectHost">断开</button>
-          <button v-else type="button" class="outline-button" :disabled="controlsLocked || !status || status.runtime.config_state === 'invalid'" @click="connectHost(false)">{{ pairingNeedsRepair ? '重新配对' : '连接' }}</button>
-          <button v-if="!canDisconnect" type="button" class="quiet-button remove-host-button" :disabled="controlsLocked" @click="removeHost">移除</button>
+          <button v-else type="button" class="outline-button" :disabled="controlsLocked || !status || status.runtime.config_state === 'invalid'" @click="previewOnly ? onModeChanged() : connectHost(false)">{{ previewOnly ? '保存并连接' : pairingNeedsRepair ? '重新配对' : '连接' }}</button>
+          <button v-if="!previewOnly && !canDisconnect" type="button" class="quiet-button remove-host-button" :disabled="controlsLocked" @click="removeHost">移除</button>
         </div>
       </article>
       <p v-else class="small-text">等待配对</p>
     </section>
 
     <footer v-if="status?.runtime.config_state === 'invalid'" class="device-footer">
-        <button v-if="status?.runtime.config_state === 'invalid'" class="outline-button" :disabled="!canSave || busy" @click="saveConfig(true)">归档原件并修复</button>
+        <button v-if="status?.runtime.config_state === 'invalid'" class="outline-button" :disabled="!canSave || busy" @click="saveConfig(true, pendingServerName ?? undefined, modeDraft)">归档原件并修复</button>
     </footer>
 
-    <UiDialog :open="renameOpen" :title="isRemote ? '重命名客户端' : '重命名服务端'" kicker="设备显示名称" :busy="busy" @close="closeRenameDialog">
+    <UiDialog :open="renameOpen" :title="previewRemote ? '重命名客户端' : '重命名服务端'" kicker="设备显示名称" :busy="busy" @close="closeRenameDialog">
       <form id="rename-server-form" class="rename-server-form" @submit.prevent="saveServerName">
-        <label for="device-server-name">{{ isRemote ? '客户端名称' : '服务端名称' }}
+        <label for="device-server-name">{{ previewRemote ? '客户端名称' : '服务端名称' }}
           <input id="device-server-name" v-model="serverNameDraft" maxlength="64" autocomplete="off" :placeholder="defaultServerName" :disabled="busy" aria-describedby="server-name-hint" />
         </label>
         <p id="server-name-hint" class="small-text">支持中文，最多 32 个字符。留空恢复默认名称；同名设备在连接列表中自动编号。</p>

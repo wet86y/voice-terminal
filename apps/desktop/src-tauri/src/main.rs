@@ -2290,7 +2290,7 @@ async fn device_inbound_control(
     { let _ = (expected_host_id, device_id, expected_record_token, action); Err("当前程序未包含入站连接管理能力。".into()) }
 }
 
-/// device_discovery_search（搜索局域网服务端）：只读 mDNS 发现，不排除同机不同工作区。
+/// device_discovery_search（搜索局域网服务端）：设置预览可只读搜索，不切换运行模式或改写配对。
 #[tauri::command]
 async fn device_discovery_search(
     window: WebviewWindow,
@@ -2302,12 +2302,10 @@ async fn device_discovery_search(
         return Err("当前应用状态不能搜索局域网设备。".into());
     }
     let context = state.context().ok_or("缺少正式工作区")?;
-    match voice_desktop_common::device_config::load_from_root(&context.data) {
-        voice_desktop_common::device_config::LoadResult::Valid(config)
-            if config.mode == voice_desktop_common::device_config::RunMode::Remote => {}
-        voice_desktop_common::device_config::LoadResult::Missing if !context.python.is_file() => {}
-        voice_desktop_common::device_config::LoadResult::Invalid(error) => return Err(error),
-        _ => return Err("请先切换到“远程配对”模式，再搜索局域网服务端。".into()),
+    if let voice_desktop_common::device_config::LoadResult::Invalid(error) =
+        voice_desktop_common::device_config::load_from_root(&context.data)
+    {
+        return Err(error);
     }
     #[cfg(feature = "ssh-device")]
     {
@@ -2674,7 +2672,7 @@ async fn device_pairing_connect(
                 return Err("请先切换到远程配对模式。".into())
             }
             voice_desktop_common::device_config::LoadResult::Missing => {
-                return Err("请先保存远程配对模式，再搜索服务端。".into())
+                return Err("请先保存远程配对模式，再连接服务端。".into())
             },
             voice_desktop_common::device_config::LoadResult::Invalid(error) => return Err(error),
         };
