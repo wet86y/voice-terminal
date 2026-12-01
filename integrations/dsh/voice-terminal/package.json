@@ -27,7 +27,9 @@
   "scripts": {
     "typecheck": "node typecheck.mjs",
     "build": "node build.mjs",
-    "test": "node test-runner.mjs",
+    "test": "node test-source.mjs",
+    "test:source": "node test-source.mjs",
+    "test:package": "node test-runner.mjs",
     "test:computer:local": "node test/fixtures/computer-local-run.mjs"
   },
   "dsh": {

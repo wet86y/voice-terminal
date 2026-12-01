@@ -4,13 +4,45 @@ import { approvalHarness } from './approval-harness.mjs'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdir, mkdtemp, readFile, writeFile, unlink } from 'node:fs/promises'
-import { createRequire } from 'node:module'
-import { join, resolve } from 'node:path'
+import { mkdir, mkdtemp, open, readFile, writeFile, unlink } from 'node:fs/promises'
+import { join } from 'node:path'
 import { createInterface } from 'node:readline'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
+import { parseArgs } from 'node:util'
+
+const scenarioNames = new Map([
+  ['devices', '设备、窗口、应用、进程、显示器和光标'],
+  ['controls', '控件观察、真实输入、独立读回、点击及原任务查询'],
+  ['batch', '同窗批量操作共用一次审批，窗口独立确认输入及按钮计数'],
+  ['table', '表格语义读取'],
+  ['occluded-capture', '完全遮盖的窗口截图仍包含窗口自身的绿色标记'],
+  ['canvas', '画布的自然观察'],
+  ['visual-actions', '控件树不可用时标尺截图、同帧原图、视觉点击、过时引用'],
+  ['latency', '连续取帧与热运行耗时（七轮）'],
+  ['terminal-files', '受限终端全程与小文件双向传输'],
+  ['file-receipt', '大文件经真实附件库存取，丢弃写入回执后按本机原号查证'],
+  ['clipboard', '独立窗口站的系统剪贴板读写'],
+  ['pending-approval', '真实观察在桌面操作待批期间继续，重复决定只执行一次'],
+  ['notify-process', '正式审批后提交固定测试通知并终止本轮独立子进程'],
+  ['denied-approval', '拒绝授权的点击、剪贴板写入、通知和进程终止均不派发'],
+])
+const { values: options } = parseArgs({ options: {
+  scenario: { type: 'string', multiple: true }, benchmark: { type: 'boolean' },
+  list: { type: 'boolean' }, help: { type: 'boolean' },
+} })
+if (options.help || options.list) {
+  console.log('本机真实夹具：默认执行全部功能场景；--scenario table 可重复选择；--benchmark 单独执行七轮性能采样，或与 --scenario 组合。插件直接加载源码，原生夹具由 Cargo 增量构建。\n' +
+    [...scenarioNames].map(([id, name]) => `${id}: ${name}`).join('\n'))
+  process.exit(0)
+}
+const functionalScenarios = [...scenarioNames.keys()].filter(id => id !== 'latency')
+const selected = new Set(options.scenario?.length ? options.scenario : options.benchmark ? ['latency'] : functionalScenarios)
+if (options.benchmark) selected.add('latency')
+for (const id of selected) if (!scenarioNames.has(id)) throw new Error(`未知场景：${id}；使用 --list 查看可选场景。`)
+const complete = functionalScenarios.every(id => selected.has(id))
 if (process.platform !== 'win32') throw new Error('需要本机 Windows 交互式会话')
+await import('../source-register.mjs')
 const root = fileURLToPath(new URL('../../../../../', import.meta.url))
 const local = join(root, '.local'), plugin = join(root, 'integrations/dsh/voice-terminal')
 const work = await mkdtemp(join(local, 'tmp/computer-local-'))
@@ -26,30 +58,37 @@ for (const key of Object.keys(env)) {
   if (/^VOICE_|^DSH_(?!HOME$)|^PYTHONPATH$|^PYTHONHOME$|^CARGO_ENCODED_RUSTFLAGS$/i.test(key)) delete env[key]
 }
 env.PATH = join(env.CARGO_HOME, 'bin') + ';' + process.env.PATH
-const bundle = join(local, 'build/dsh/bundles/voice-terminal-computer-local')
-env.VOXLOCK_FIXTURE_DEVICE_HELPER = join(bundle, 'native/win32/device-helper.ps1')
+env.VOXLOCK_FIXTURE_DEVICE_HELPER = join(plugin, 'native/win32/device-helper.ps1')
 env.VOXLOCK_FIXTURE_CONTENTION_DIR = work
 env.VOXLOCK_FIXTURE_CLIPBOARD = 'VoxLock-' + work.split(/[\\/]/u).at(-1)
-function build(exe, args) {
-  const result = spawnSync(exe, args, { cwd: root, env, stdio: 'inherit', windowsHide: true })
-  if (result.error || result.status !== 0) throw result.error ?? new Error('夹具构建失败')
+const preparation = {}
+async function build(exe, args) {
+  const start = performance.now()
+  const log = join(reportDir, 'native-build.log')
+  const handle = await open(log, 'w')
+  let result
+  try { result = spawnSync(exe, args, { cwd: root, env, stdio: ['ignore', handle.fd, handle.fd], windowsHide: true }) }
+  finally { await handle.close() }
+  preparation.native_build_ms = Math.round(performance.now() - start)
+  if (result.error || result.status !== 0) throw result.error ?? new Error(`夹具构建失败；日志：${log}。软件源配置由 scripts/test-native.ps1 维护，缺少时请通过正式原生入口准备。`)
+  console.log(`原生夹具增量构建：${preparation.native_build_ms} 毫秒；日志：${log}`)
 }
-build(process.execPath, [join(plugin, 'build.mjs'), bundle, '--test'])
-build(join(env.CARGO_HOME, 'bin/cargo.exe'), ['build', '--locked', '--offline', '--release', '--manifest-path', 'apps/desktop/Cargo.toml',
-  '-p', 'voice-desktop-common', '--features', 'ssh-device,native-audio', '--example', 'computer-fixture'])
-const { ApprovalJobs } = await import(pathToFileURL(join(bundle, 'lib/bridge/approval-jobs.js')).href)
+const moduleStart = performance.now()
+const { ApprovalJobs } = await import('../../src/bridge/approval-jobs.ts')
 const native = join(env.CARGO_TARGET_DIR, 'release/examples/computer-fixture.exe')
-const source = resolve(root, '.local/build/dsh/source')
-const require = createRequire(join(bundle, 'package.json'))
-const toolRequire = createRequire(join(source, 'packages/core/tools/package.json'))
-const load = (resolveWith, name) => import(pathToFileURL(resolveWith.resolve('@deepseek-ai/' + name)).href)
+const load = name => import('@deepseek-ai/' + name)
 const [{ Context }, { default: SystemPrompt }, { default: Tools }, { default: Attachments }, devicePlugin] = await Promise.all([
-  load(require, 'cordis'), load(toolRequire, 'dsh-system-prompt'), load(require, 'dsh-tools'), load(require, 'dsh-attachment-local'),
-  import(pathToFileURL(join(bundle, 'lib/device-control/plugin.js')).href),
+  load('cordis'), load('dsh-system-prompt'), load('dsh-tools'), load('dsh-attachment-local'),
+  import('../../src/device-control/plugin.ts'),
 ])
+preparation.source_modules_ms = Math.round(performance.now() - moduleStart)
+// 先加载当前源码；语法/依赖错误无需等原生编译。复用正式软件源身份及 target。
+await build(join(env.CARGO_HOME, 'bin/cargo.exe'), ['--config', join(local, 'cache/cargo/source.toml'), 'build', '--locked', '--offline', '--release', '--manifest-path', 'apps/desktop/Cargo.toml',
+  '-p', 'voice-desktop-common', '--features', 'ssh-device,native-audio', '--example', 'computer-fixture'])
 const ctx = new Context()
+const fixtureStart = performance.now()
 const child = spawn(join(local, 'runtimes/python/python.exe'), ['-I', '-B', '-X', 'utf8', join(plugin, 'test/fixtures/computer-local-bridge.py'),
-  work, native, bundle], { env, cwd: root, windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] })
+  work, native, plugin], { env, cwd: root, windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] })
 const exited = once(child, 'exit')
 const reader = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
 async function line() {
@@ -70,19 +109,22 @@ async function rpc(request) {
 }
 const cases = [], measurements = [], operations = [], approvals = [], latency = {}
 let allow = true, holdApproval = false, dropFinishedWrite = false
-async function scenario(name, run) {
+async function scenario(id, run) {
+  if (!selected.has(id)) return
+  const name = scenarioNames.get(id)
   const start = performance.now()
-  try { await run(); cases.push({ name, passed: true }) }
-  catch (e) { cases.push({ name, passed: false, error: e.message }); process.exitCode = 1 }
+  try { await run(); cases.push({ id, name, passed: true }) }
+  catch (e) { cases.push({ id, name, passed: false, error: e.message }); process.exitCode = 1 }
   cases.at(-1).ms = Math.round(performance.now() - start)
   console.log(JSON.stringify(cases.at(-1)))
 }
 try {
   const ready = await line()
+  preparation.fixture_start_ms = Math.round(performance.now() - fixtureStart)
   assert.equal(ready.ready, true)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(Tools)
-  await ctx.plugin(await load(toolRequire, 'dsh-tool-executor-native'))
+  await ctx.plugin(await load('dsh-tool-executor-native'))
   await ctx.plugin(Attachments, { dshHome: join(work, 'dsh') })
   await ctx.plugin(devicePlugin)
   const agent = { id: 'fixture-root', options: {}, model: { current: () => ({ provider: 'fixture', model: 'fixture' }) },
@@ -100,17 +142,17 @@ try {
     }
     return response.result
   }, async (path, body, consume, signal) => {
-    const { AttachmentBody } = await import(pathToFileURL(join(bundle, 'lib/shared/attachment-transport.js')).href)
+    const { AttachmentBody } = await import('../../src/shared/attachment-transport.ts')
     const response = await rpc({ path, body })
     operations.push(...response.native)
     const contents = new AttachmentBody(new Response(Buffer.from(response.result.stream, 'base64')).body.getReader())
     try { return await consume(contents, signal) } finally { await contents.close() }
   }, approvalJobs.submit)
   let sequence = 0
-  async function dispatch(name, args, expectedError) {
+  async function dispatch(name, args, expectedError, { waitForApproval = true } = {}) {
     const begin = performance.now(), cursor = operations.length
     let result = await executeTool(ctx.tools, { callId: 'local-' + (++sequence), name, arguments: args, agent, signal: AbortSignal.timeout(55000) })
-    if (!result.isError && result.value?.job_id) {
+    if (waitForApproval && !result.isError && result.value?.job_id) {
       try {
         await approvalJobs.finish(result.value, { agent, signal: AbortSignal.timeout(55000) })
         const completed = await executeTool(ctx.tools, { callId: 'result-' + sequence, name: 'approval_job_result',
@@ -118,7 +160,8 @@ try {
         result = { ...completed, value: completed.value?.outcome }
       } catch (error) { result = { ...result, isError: true, content: [{ type: 'text', text: String(error) }] } }
     }
-    measurements.push({ tool: name, ms: Math.round(performance.now()-begin), native: operations.slice(cursor), failed: result.isError })
+    measurements.push({ tool: name, ms: Math.round(performance.now()-begin), native: operations.slice(cursor), failed: result.isError,
+      ...(!waitForApproval && result.value?.job_id ? { waiting_approval: true } : {}) })
     if (expectedError) {
       assert.ok(result.isError, '预期拒绝却成功')
       assert.match(JSON.stringify(result.content), expectedError)
@@ -147,7 +190,7 @@ try {
     assert.ok(item, '缺少控件 ' + name + '，实际控件：' + JSON.stringify(view.value.controls)?.slice(0,1400))
     return item.ref
   }
-  await scenario('设备、窗口、应用、进程、显示器和光标', async () => {
+  await scenario('devices', async () => {
     const devices = await call('device_list', {})
     assert.ok(devices.devices.some(d => d.device_id === 'local' && d.connected))
     const list = await call('device_windows', localDevice)
@@ -186,7 +229,7 @@ try {
     assert.ok(displays.data.some(({rect}) => x >= rect.x && x < rect.x + rect.width
       && y >= rect.y && y < rect.y + rect.height))
   })
-  await scenario('控件观察、真实输入、独立读回、点击及原任务查询', async () => {
+  await scenario('controls', async () => {
     const v = await view('form')
     assert.equal(v.value.image.style, '标尺图')
     assert.equal(v.content.filter(block => block.type === 'image').length, 1)
@@ -204,7 +247,7 @@ try {
     await call('device_control', { target: control(v, 'Fixture check'), action: 'toggle' })
     await evidence(/flag=checked/)
   })
-  await scenario('同窗批量操作共用一次审批，窗口独立确认输入及按钮计数', async () => {
+  await scenario('batch', async () => {
     const v = await view('form')
     const before = (await readFile(join(work,'window-events.txt'),'utf8').catch(()=>'' )).split('button=clicked').length
     const approved = approvals.length
@@ -215,7 +258,7 @@ try {
     await evidence(/text=batch-2718/)
     await evidence(new RegExp('(?:button=clicked[\\s\\S]*?){'+before+'}'))
   })
-  await scenario('表格语义读取', async () => {
+  await scenario('table', async () => {
     const v = await view('form')
     const result = await call('device_read_table', { target: control(v, 'Fixture table') })
     assert.equal(result.status, 'succeeded')
@@ -223,7 +266,7 @@ try {
     assert.equal(result.data.columnCount, 2)
     assert.ok(JSON.stringify(result.data.cells).includes('Harbor'), JSON.stringify(result.data).slice(0,550))
   })
-  await scenario('完全遮盖的窗口截图仍包含窗口自身的绿色标记', async () => {
+  await scenario('occluded-capture', async () => {
     const list = await call('device_windows', localDevice)
     const win = list.windows.find(w => w.title === 'VoxLock canvas ' + ready.pid)
     assert.ok(win)
@@ -244,12 +287,12 @@ try {
       assert.ok(point.x >= 72 && point.x < 154 && point.y >= 42 && point.y < 96)
     } finally { await unlink(request) }
   })
-  await scenario('画布的自然观察', async () => {
+  await scenario('canvas', async () => {
     const v = await view('canvas')
     const visual = v.content.find(b => b.type === 'image')
     assert.ok(visual, '纯绘制窗口只返回结构外壳，未显示标尺图：' + JSON.stringify(v.value).slice(0,750))
   })
-  await scenario('控件树不可用时标尺截图、同帧原图、视觉点击、过时引用', async () => {
+  await scenario('visual-actions', async () => {
     await rpc({ fixture: 'structure', empty: true })
     try {
       const v = await view('canvas')
@@ -276,7 +319,7 @@ try {
       await dispatch('device_control', { target, action:{ click:{ x:point.x+1, y:point.y } } }, /失效|变化/)
     } finally { await rpc({ fixture:'structure', empty:false }) }
   })
-  await scenario('连续取帧与热运行耗时（七轮）', async () => {
+  await scenario('latency', async () => {
     const samples = { overview: [], controls: [], visual: [] }
     for (let i=0; i<7; i++) {
       let start = performance.now()
@@ -297,7 +340,7 @@ try {
       latency[label] = { n:values.length, median_ms:Math.round(values[3]), max_ms:Math.round(values.at(-1)) }
     }
   })
-  await scenario('受限终端全程与小文件双向传输', async () => {
+  await scenario('terminal-files', async () => {
     const created = await call('device_terminal', { ...localDevice, action:'create' })
     const session = { ...localDevice, terminal_id:created.terminal_id }
     try {
@@ -320,7 +363,7 @@ try {
     assert.equal(written.status,'succeeded')
     assert.deepEqual(await readFile(out),bytes)
   })
-  await scenario('大文件经真实附件库存取，丢弃写入回执后按本机原号查证', async () => {
+  await scenario('file-receipt', async () => {
     const bytes = Buffer.alloc(256 * 1024)
     for(let i=0;i<bytes.length;i++) bytes[i] = i % 251
     const source = join(files,'larger.bin'), out = join(files,'larger-copy.bin')
@@ -334,7 +377,7 @@ try {
     const status = await call('device_task_query',{...localDevice,task_id:write.task_id})
     assert.equal(status.status, 'succeeded', '写入完成后按成功回执中的原任务编号查询')
   })
-  await scenario('独立窗口站的系统剪贴板读写', async () => {
+  await scenario('clipboard', async () => {
     const text = env.VOXLOCK_FIXTURE_CLIPBOARD
     const read = () => call('device_clipboard', { ...localDevice, action:'get' })
     const empty = await read()
@@ -362,13 +405,12 @@ try {
     assert.equal(result.status, 'succeeded')
     assert.equal(result.data.text, text)
   })
-  await scenario('真实观察在桌面操作待批期间继续，重复决定只执行一次', async () => {
+  await scenario('pending-approval', async () => {
     const v = await view('form')
     holdApproval = true
     const args = { target: control(v, 'Fixture note'), action: { type: '待批后执行-73' } }
     try {
-      const pending = await executeTool(ctx.tools, { callId: 'pending-live', name: 'device_control', arguments: args,
-        agent, signal: AbortSignal.timeout(55000) })
+      const pending = await dispatch('device_control', args, undefined, { waitForApproval: false })
       assert.equal(pending.isError, false)
       assert.equal(pending.value.status, 'waiting_approval')
       const start = operations.length
@@ -390,14 +432,14 @@ try {
       await call('screen_companion', { operation: 'stop' })
     }
   })
-  await scenario('正式审批后提交固定测试通知并终止本轮独立子进程', async () => {
+  await scenario('notify-process', async () => {
     const notice = await call('device_notify', { ...localDevice, title: 'Desktop merge fixture', message: 'Controlled notification acceptance' })
     assert.equal(notice.status, 'succeeded')
     const killed = await call('device_process', { ...localDevice, action: 'kill', pid: ready.kill_pid, force: true })
     assert.equal(killed.status, 'succeeded')
     assert.ok(killed.data.killedPids.includes(ready.kill_pid))
   })
-  await scenario('拒绝授权的点击、剪贴板写入、通知和进程终止均不派发', async () => {
+  await scenario('denied-approval', async () => {
     const v = await view('form'), start = operations.length, approvalsBefore = approvals.length
     allow = false
     try {
@@ -419,12 +461,17 @@ finally {
   }
   await ctx.fiber.dispose()
   const used = new Set(measurements.map(r => r.tool))
-  if (used.size !== 18) { cases.push({ name:'正式工具入口覆盖', passed:false, error:'实际覆盖 ' + used.size + '/18' }); process.exitCode = 1 }
+  const executed = new Set(cases.filter(row => row.id).map(row => row.id))
+  if (complete && used.size !== 18) { cases.push({ name:'正式工具入口覆盖', passed:false, error:'实际覆盖 ' + used.size + '/18' }); process.exitCode = 1 }
   const report = { 说明:'本机测试专用窗体，真实插件调度、接口、台账、原生截图及设备执行器；审批响应和控件树失败可控注入。耗时单位为毫秒。',
-    字段说明: {name:'场景名称', passed:'是否通过', error:'失败原因', tool:'插件工具', ms:'耗时（毫秒）',
+    模式: complete ? '完整功能' : '定向场景', 选择场景: [...selected], 已执行场景: [...executed], 未执行场景: [...selected].filter(id => !executed.has(id)),
+    性能采样: selected.has('latency'), 准备耗时: preparation,
+    字段说明: {id:'场景编号', name:'场景名称', passed:'是否通过', error:'失败原因', tool:'插件工具', ms:'耗时（毫秒）',
+      native_build_ms:'原生夹具增量构建毫秒', source_modules_ms:'源码模块加载毫秒', fixture_start_ms:'隔离夹具启动毫秒',
       native:'本次调度的原生操作', failed:'工具是否返回错误，预期拒绝在所属场景单独断言', overview:'设备窗口概况',
+      waiting_approval:'此调用耗时止于待批响应；获批后恢复执行由所属场景断言',
       controls:'结构化窗体观察', visual:'纯绘制画布观察及标尺图', n:'采样次数', median_ms:'中位耗时（毫秒）', max_ms:'最大耗时（毫秒）'},
-    结果: cases, 覆盖工具数: used.size, 热运行耗时: latency, 调用: measurements, 审批: approvals, 工作目录: work }
+    结果: cases, 覆盖工具数: used.size, 覆盖工具: [...used].sort(), 热运行耗时: latency, 调用: measurements, 审批: approvals, 工作目录: work }
   await writeFile(join(reportDir,'report.json'), JSON.stringify(report,null,2))
   console.log('本机测试报告 ' + join(reportDir,'report.json'))
 }

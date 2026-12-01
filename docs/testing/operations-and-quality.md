@@ -23,16 +23,24 @@
 
 ## 命令范围与定向示例
 
-在仓库根目录执行。后端测试使用项目正式 Python（后端运行环境）及轻量测试工具，参数透传给 pytest（测试执行器）；成功后自动回收临时夹具。以下示例分别对应不同改动，按需选择：
+在仓库根目录执行。日常后端、前端与 DSH 业务测试直接加载当前工作区源码，不要求先构建桌面、发布前端或插件安装包。TypeScript / Vue 使用已有执行器按需转换；锁定宿主与第三方依赖复用现有环境。后端参数透传给 pytest（测试执行器），成功后自动回收临时夹具。以下示例分别对应不同改动，按需选择：
 
 ```powershell
 # 后端：选择相关文件，还可用 -k 或用例节点进一步筛选。
 .\.local\runtimes\python\python.exe -B -X utf8 scripts/test-backend.py -q tests/test_product_api.py
 # 前端：-- 后的路径相对 apps/frontend，只运行指定 Vitest 测试。
 npm run test --workspace @voice-terminal/frontend -- src/interface/UiDialog.test.ts
-# 原生：筛选执行的测试名称；当前脚本仍编译工作区正式特性组合。
-npm run desktop:test:native -- -Filter device_config
+# DSH：默认执行插件源码，-- 后可传文件和 Node 用例筛选参数。
+npm --prefix integrations/dsh/voice-terminal test -- test/bridge/session-settings.test.mjs
+# 原生：选择包、库及名称；复用正式特性与现有增量缓存。
+npm run desktop:test:native -- -Package voice-desktop-common -Lib -Filter device_config
 ```
+
+真实弹窗布局检查 `npm run frontend:check-layout` 同样从正式组件源码按需加载，不生成夹具发布包。Rust 源码测试仍需按变更增量编译测试目标；原生行为、真实插件安装包、加载器组合及发布内容的验收按实际影响单独选择，不能用源码用例通过替代。`npm run dev` 使用源码前端和 Python，但真实 DSH 宿主仍消费已有插件包；修改 DSH TypeScript 后，不能仅凭启动开发模式就认定新插件代码已生效。
+
+局部布局可使用 `npm run frontend:check-layout -- --scene=history --viewport=390x600 --screenshots=failures`；`--list` 列出现有场景，场景与视口均可重复选择。默认保留全部布局及截图；定向结果明确记录范围，不能当作全部页面通过。原有动画等待与布局断言保留，报告分别记录检查、收尾及包含收尾的总耗时。
+
+仅修改观察核心的代表帧选择、拼图内容或冻结租约时，可先运行 `node --test modules/screen-observation/core.test.mjs`。它直接加载 JavaScript 源码，不启动浏览器或原生宿主；采集、宿主适配及真实像素变化再选择相应专项。
 
 截图与观察四角动效使用 `capture_indicator`（动画、亚像素运动、非等待投递和撤销生命周期）及 `observation_client::tests`（观察回归）筛选。需要实屏验收时，在 Windows 交互桌面分别执行下列入口。实屏用例临时创建夹具窗口并读取像素，验收角线的鼠标穿透、遮挡、缩放、截屏排除和回收行为。
 
@@ -45,17 +53,43 @@ npm run desktop:test:native -- -Filter capture_indicator_product_routes -Ignored
 
 | 命令 | 实际范围 |
 | --- | --- |
-| `npm test` | 全部前端 Vitest 测试、开发入口和代理调用 Node 测试，以及 Edge（浏览器）真实弹窗布局检查。不是单页 UI 检查入口，也不包含后端全量。 |
+| `npm test` | 全部前端 Vitest 与开发入口、代理调用及测试反馈 Node 用例；不自动启动 Edge 或构建发布包。单页仍使用文件参数。 |
+| `npm run test:node` | 上述 Node 范围，默认简要输出，完整日志保存在 `.local/cache/reports/node-tests-latest.json`。 |
+| `npm run test:dsh-entry` | 源码加载器、独立报告与观察专项入口的实际回归，需要现有锁定 DSH 开发环境；单独选择，不作为普通前端或 Node 回归的前置。 |
+| `npm run test:all` | 保留原前端组合：`npm test` 加完整真实浏览器布局；不代表后端、DSH 或原生全仓通过。 |
 | `npm run typecheck` | 前端类型检查。`frontend:build` 已包含同一检查，无需紧接着重复运行。 |
 | `npm run frontend:build` | 前端类型检查及 Vite（前端打包器）构建，不构建原生宿主。 |
 | `npm run build` / `npm run desktop:build` | 桌面产品构建，包含按输入状态复用或构建前端与原生产物；不作为普通 UI 修订的默认验证。 |
-| `scripts/test-backend.py -q` | 未指定文件或用例时执行后端全量。 |
-| `npm run desktop:test:native` | 工作区原生测试，带正式音频与 SSH（安全远程连接）特性；`-Filter` 筛选测试，`-NoRun` 只编译。 |
-| `npm --prefix integrations/dsh/voice-terminal test` | 插件测试包构建、类型与依赖检查及全部插件组合测试；当前入口不提供文件筛选参数。 |
+| `scripts/test-backend.py -q` | 未指定文件或用例时执行后端全量；优先指定文件/节点，单独 `-k` 仍需要全仓收集。默认终端摘要，完整输出、失败及耗时一起保存。 |
+| `npm run desktop:test:native` | 缺省保留工作区及正式音频、SSH 特性；`-Package` 选包，`-Lib` 或 `-Example` 选目标，`-Filter` 选名称，`-NoRun` 只编译。不跳过 Cargo 的当前源码判定。 |
+| `npm --prefix integrations/dsh/voice-terminal test` / `run test:source` | 直接加载插件 `src` 的行为与观察测试，复用现有依赖，不构建插件、浏览器或桌面；可传具体文件及 `--test-name-pattern=...`。默认摘要，`--full-output` 显示过程。不包含读取/安装功能包的加载器及唤醒任务共存验收。 |
+| `npm --prefix integrations/dsh/voice-terminal run test:package` | 原完整入口：插件测试包构建、类型与依赖检查及全部插件组合测试。用于安装包、预设、加载器或宿主组合受影响的修订。 |
 
 更新或验收正式程序包时，固定文件校验使用 `.local/Verify-Package.ps1`（正式包逐文件校验）。自动化检查不替代麦克风、真实供应商或干净设备验收；仅在相应行为或交付范围受影响时安排这些现场检查。
 
 屏幕抓取与多模态用例需要 Pillow（Python 图片处理库）。项目运行依赖见 `apps/server/requirements.txt`（服务依赖清单），具体版本以运行锁为准；优先使用项目私有解释器及已有测试工具，避免为验证复制环境或无关安装依赖。
+
+### 结果反馈与复查
+
+后端默认结果为 `.local/cache/reports/backend-suite-latest.json`，DSH 源码结果为 `.local/cache/reports/dsh-source-latest.json`。每份结果包含本轮标识、选择范围、计数、失败、耗时及完整输出；结果与日志合在一个文件原子发布，避免并行写入时摘要与日志错配。固定摘要覆盖更新，不积累成功现场。报告写入失败提示并保留已有证据，不把已通过的业务断言改判失败。
+
+后端 `--full-output` 同时显示原始输出，`--report-file <工作区内JSON路径>` 为并行任务选择独立报告，缺少路径会在启动测试前退出。终端显示最多三条有界失败原因，结果保留阶段、文件及行号；慢节点拆分 setup（准备）、call（执行）、teardown（收尾）耗时，避免将夹具关闭误归为业务计算。`--rerun-failed` 只复查该报告的失败节点；若上一轮收集失败，先显示对应文件和原因，再由调用者显式选择文件复跑。无失败时不启动、不回落全量；失败复查不能当作原范围完整通过。pytest 缓存、数据库和事件循环仍每轮隔离。
+
+DSH 并行任务可用 `VOICE_TEST_REPORT` 指定各自结果文件，建议使用绝对路径；显式 `--test-reporter=...` 可使用 Node 原生报告方式，此时不生成默认摘要。`node scripts/test-dsh-observation.mjs` 复用同一源码执行器，默认仅选择四个观察测试文件，宿主依赖与普通源码测试都使用锁定的已安装包；该专项不构建插件或宿主。
+
+`scripts/test-native-observation.ps1` 默认仅执行常规原生及运行时契约；`-Reference`、`-Stress`、`-LegacyCapture` 和 `-RealCapture` 分别选择 JavaScript 对照、压力、旧采集和实屏。`-Ffmpeg` 也会显式选择旧采集；压力不再随普通契约默认执行。测试沿现有正式 Cargo 源配置和唯一目标缓存运行，所选范围写入本轮报告。
+
+`npm --prefix integrations/dsh/voice-terminal run test:computer:local -- --scenario table` 可选择真实本机夹具场景，`--list` 列出稳定编号；`--benchmark` 显式执行七轮取帧采样。默认完整功能范围仍保留全部工具覆盖断言，定向范围只报告实际执行项。插件直接加载源码，原生夹具仍由 Cargo 按变更构建；准备、模块加载、夹具启动与业务耗时分别记录，不将构建时间算成业务延迟。
+
+### 模拟恢复与固定夹具
+
+付费模拟先用少量能区分候选的反例，再按实际问题扩大场景与重复次数。能从已保存输出重新判断的格式或语义问题先离线重判；新输入或新模型仍需相应实测。格式、业务状态、模型语义和实际设备结果分别记录，不能用格式通过替代语义通过。
+
+`scripts/simulation_results.py` 提供测试驱动可复用的请求身份、完成结果恢复和离线重判，不调用模型。身份包含准备发送的无凭据正文、Schema、模型选项及驱动版本；端点默认识别明确的 API 版本键及凭据键，其他查询参数由测试驱动显式声明为非秘密行为参数或凭据。未分类参数在本地计划装配阶段报错，避免不同路由误复用；不记录凭据或未知查询值，也不为分类增加模型请求。同一用例名不足以复用，失败与部分输出不计为完成。请求结果先保存，再关闭连接；关闭失败另记清理诊断并仍报告异常，已完成响应不会因此变为待请求。
+
+重判保留原始响应与原预期，另存当前预期、预期版本及判定版本；缺少源记录时报告未能执行。历史无身份结果只能显式离线评估，不自动升级为可恢复请求。本机日志场景仍需要人工语义判断，当前 `--reassess` 明确输出格式检查结果及 `semantic.status=not_evaluated`（语义未评估），不将 Schema 通过计为业务语义通过。
+
+既有本机 `observation-prompt-systematic/run.py` 已接入上述工具，新记录写入 `identified-v1`，旧报告原位保留。它支持 `--list`、`--case`、`--arm`、`--format`、`--repeats`、`--dry-run` 与 `--reassess`；CLI 初筛默认每组合一次，先查看计划的待请求数量，少量通过不能证明稳定成功率。该脚本与历史材料留在 Git 外；跨检出所需的小型输入、场景辅助及来源说明随实际消费方维护，参见[夹具说明](../../tests/fixtures/README.md)。
 
 ## 手动隔离验收
 
@@ -96,20 +130,21 @@ git diff --check
 | Product UI（产品界面）与空输入展示 | `apps/frontend/src/product/useProductAdapter.test.ts`、`apps/frontend/src/conversation-log.test.ts`，按受影响组件选择；界面检查见[UI 验收与维护](../development/ui-standards.md#验收与后续维护) |
 | 组件内存、进程显存与设备环境 | `tests/test_gpu_environment.py`、`tests/test_runtime_resources.py`、`tests/test_application_host.py`、`tests/test_product_api.py`、`apps/frontend/src/product/ProductApp.test.ts` |
 | 唤醒任务归档删除与旧任务迁移 | `tests/test_wake_task_api.py`、`integrations/dsh/voice-terminal/test/wake-tasks/task-service.test.mjs`、`apps/frontend/src/product/ProductApp.test.ts` |
-| DSH 统一插件、组件依赖与加载生命周期 | `npm --prefix integrations/dsh/voice-terminal test`、`tests/test_dsh_profile.py`、`tests/test_dsh_setup_backup.py`；维护要求见[DSH 插件维护手册](../guides/dsh-plugin-maintenance.md) |
+| DSH 统一插件、组件依赖与加载生命周期 | `npm --prefix integrations/dsh/voice-terminal run test:package`、`tests/test_dsh_profile.py`、`tests/test_dsh_setup_backup.py`；维护要求见[DSH 插件维护手册](../guides/dsh-plugin-maintenance.md) |
 | 快速／深度模式与策略归档 | `tests/test_reasoning_modes.py`、`tests/test_reasoning_policy.py`、`apps/frontend/src/composables/useVoiceTerminal.test.ts`、`apps/frontend/src/ui-demo/UiDemoApp.test.ts` |
 
 ## DSH 插件专项回归
 
-修改插件时，按受影响的桥接、预设、调研卡片或唤醒任务选择相关测试。下列命令是各子域的候选入口，不因同属插件而全部执行；涉及宿主加载或插件组合时使用完整插件测试：
+修改插件时，按受影响的桥接、预设、调研卡片或唤醒任务选择相关源码测试。默认入口沿用既有断言，将原测试包的模块导入解析到当前 `src`，提示与版本直接读取当前配置及包清单，不读取旧插件编译模块或执行构建；正式构建入口保持原有检查。下列命令是各子域的候选入口，不因同属插件而全部执行；涉及宿主加载或插件组合时使用完整包测试：
 
 ```powershell
-npm --prefix integrations/dsh/voice-terminal test
+npm --prefix integrations/dsh/voice-terminal test -- test/bridge/session-settings.test.mjs
+npm --prefix integrations/dsh/voice-terminal run test:package
 .local/runtimes/python/python.exe -B -X utf8 scripts/test-backend.py -q tests/test_dsh_profile.py tests/test_dsh_preset.py tests/test_dsh_runtime.py tests/test_dsh_setup_backup.py
 .local/runtimes/python/python.exe -B -X utf8 scripts/test-backend.py -q tests/test_presearch.py tests/test_dsh_bridge.py tests/test_wake_task_api.py
 ```
 
-插件测试覆盖宿主和浏览器类型检查、组件与依赖检查、官方浏览器构建、桥接及任务回归，以及真实官方加载器的隔离组合测试。组合测试使用独占临时数据目录、随机回环端口和本地模型替身，不访问真实模型供应方，也不读写生产任务；测试产物位于 `.local/build/dsh/bundles/voice-terminal-test`（隔离测试包），正式构建不包含测试专用依赖链接。回归需验证行为边界，不能只用字符串匹配代替执行测试，也不能用手工上下文组合替代真实加载器测试。加载器测试应覆盖唯一安装包、完整预设、浏览器模块唯一注册和组件卸载清理。
+完整包测试覆盖宿主和浏览器类型检查、组件与依赖检查、官方浏览器构建、桥接及任务回归，以及真实官方加载器的隔离组合测试。组合测试使用独占临时数据目录、随机回环端口和本地模型替身，不访问真实模型供应方，也不读写生产任务；测试产物位于 `.local/build/dsh/bundles/voice-terminal-test`（隔离测试包），正式构建不包含测试专用依赖链接。回归需验证行为边界，不能只用字符串匹配代替执行测试，也不能用手工上下文组合替代真实加载器测试。加载器测试应覆盖唯一安装包、完整预设、浏览器模块唯一注册和组件卸载清理。
 
 修改执行审批时，覆盖[执行审批验收](#执行审批验收)中受改动影响的路径。
 
@@ -125,7 +160,7 @@ npm --prefix integrations/dsh/voice-terminal test
 
 `tests/test_dsh_profile.py` 的本地功能包安装回归复用已安装的锁定宿主，在独占 profile 中经官方插件入口离线添加一个本地测试包，覆盖旧版本依赖迁移、正常与冻结重装、丢失链接后的强制重建、安装失败及搬迁后的重新接入。用户配置和其他插件选择必须保留，不允许回到注册表下载项目私有包；宿主尚未安装时跳过该项实际安装回归，不把跳过记为通过。
 
-需要单独验证已安装 DSH 与项目插件的组合时，可为现有插件测试设置 `VOICE_DSH_TEST_RUNTIME`，指向本仓库 `.local/runtimes/dsh`；同一测试仍创建独立数据目录、使用本地模型替身并检查锁定版本，不启动语音服务，也不需要完整桌面构建。启动就绪耗时、本机接口响应耗时和模型耗时应分开记录；该隔离结果不代表正式程序已经更新。运行记录与耗时留在 Git 外，按[写入与保留](../development/documentation.md#写入与保留)管理。
+需要单独验证已安装 DSH 与项目插件的组合时，可为 `test:package`（完整包测试）设置 `VOICE_DSH_TEST_RUNTIME`，指向本仓库 `.local/runtimes/dsh`；同一测试仍创建独立数据目录、使用本地模型替身并检查锁定版本，不启动语音服务，也不需要完整桌面构建。启动就绪耗时、本机接口响应耗时和模型耗时应分开记录；该隔离结果不代表正式程序已经更新。运行记录与耗时留在 Git 外，按[写入与保留](../development/documentation.md#写入与保留)管理。
 
 ## 执行审批验收
 

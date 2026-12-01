@@ -3,7 +3,9 @@ import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 
-const helper = fileURLToPath(new URL('../../../../../.local/build/dsh/bundles/voice-terminal-test/native/win32/device-helper.ps1', import.meta.url))
+const helper = fileURLToPath(new URL(process.env.VOICE_DSH_SOURCE_TEST === '1'
+  ? '../../native/win32/device-helper.ps1'
+  : '../../../../../.local/build/dsh/bundles/voice-terminal-test/native/win32/device-helper.ps1', import.meta.url))
 
 function frame(value) {
   const payload = Buffer.from(JSON.stringify(value), 'utf8')

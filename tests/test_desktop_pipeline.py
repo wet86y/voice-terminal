@@ -264,6 +264,39 @@ def test_install_failure_releases_lock_and_progress_is_captured(pipeline_root):
     assert recovered.returncode == 0, recovered.stdout + recovered.stderr
 
 
+@pytest.mark.parametrize('options,package,target', [
+    ('', None, None),
+    ('-Package voice-desktop-common -Lib -Filter device_config', 'voice-desktop-common', '--lib'),
+    ('-Package voice-desktop-common -Example computer-fixture -NoRun', 'voice-desktop-common', '--example'),
+])
+def test_native_test_entry_selects_package_and_target_without_losing_product_features(pipeline_root, options, package, target):
+    root = pipeline_root
+    shutil.copy2(ROOT / 'scripts/test-native.ps1', root / 'scripts/test-native.ps1')
+    (root / 'scripts/download-sources.ps1').write_text(textwrap.dedent("""
+        function Invoke-SourceCargo {
+            param($Executable, $Arguments)
+            @{executable=$Executable;arguments=$Arguments;target=$env:CARGO_TARGET_DIR;flags=$env:RUSTFLAGS} |
+                ConvertTo-Json -Depth 4 | Set-Content (Join-Path (Get-ProjectRoot) '.local/native-test-arguments.json') -Encoding UTF8
+        }
+        """), encoding='utf-8-sig')
+    result = ps(root, f'& ./scripts/test-native.ps1 {options}')
+    assert result.returncode == 0, result.stdout + result.stderr
+    call = json.loads((root / '.local/native-test-arguments.json').read_text('utf-8-sig'))
+    args = call['arguments']
+    assert args[:4] == ['test', '--locked', '--manifest-path', 'apps/desktop/Cargo.toml']
+    assert ('--workspace' in args) is (package is None)
+    owner = 'voice-terminal-desktop' if package is None else 'voice-desktop-common'
+    assert args[args.index('--features') + 1] == f'{owner}/native-audio,{owner}/ssh-device'
+    assert Path(call['target']) == root / '.local/build/desktop/product'
+    assert '-C target-feature=+crt-static' in call['flags']
+    if package:
+        assert args[args.index('--package') + 1] == package
+    if target == '--lib':
+        assert '--lib' in args and args[-1] == 'device_config'
+    if target == '--example':
+        assert args[args.index('--example') + 1] == 'computer-fixture' and '--no-run' in args
+
+
 def test_native_argument_quoting_preserves_quotes_and_trailing_backslash(pipeline_root):
     root = pipeline_root
     shutil.copy2(ROOT / 'scripts/desktop-pipeline.ps1', root / 'scripts/desktop-pipeline.ps1')

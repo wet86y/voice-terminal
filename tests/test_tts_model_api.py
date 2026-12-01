@@ -4,6 +4,7 @@ import json
 import httpx
 import pytest
 from dataclasses import replace
+from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from voice_terminal.config import AppConfig
@@ -29,6 +30,7 @@ def test_invalid_optional_registry_does_not_block_online_tts_startup(tmp_path, d
     async def scenario():
         runtime = SessionRuntime(AppConfig(), runtime_data_dir=tmp_path / 'data')
         path = runtime._local_tts_registry.path
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(damaged_registry), encoding='utf-8')
         runtime._api_key = lambda _name: 'test-key'
         runtime._ensure_player = lambda: None  # This regression tests startup selection, not a physical device.
@@ -44,7 +46,7 @@ def test_invalid_optional_registry_does_not_block_online_tts_startup(tmp_path, d
 
 
 @pytest.mark.parametrize('damaged_entry', [[], None, 1])
-def test_invalid_model_entry_is_unavailable_without_hiding_other_models(tmp_path, damaged_entry):
+def test_invalid_model_entry_is_unavailable_without_hiding_other_models(tmp_path, damaged_entry, registered_model_fixtures):
     async def scenario():
         runtime = SessionRuntime(AppConfig(), runtime_data_dir=tmp_path / 'data')
         registry = runtime._local_tts_registry
@@ -66,7 +68,7 @@ def test_invalid_model_entry_is_unavailable_without_hiding_other_models(tmp_path
 @pytest.mark.parametrize('damaged_field', [
     'versions', 'identity', 'identity.source', 'manifest', 'receipt', 'validation', 'file_row',
 ])
-def test_invalid_package_metadata_only_marks_its_model_unavailable(tmp_path, damaged_field):
+def test_invalid_package_metadata_only_marks_its_model_unavailable(tmp_path, damaged_field, registered_model_fixtures):
     async def scenario():
         runtime = SessionRuntime(AppConfig(), runtime_data_dir=tmp_path / 'data')
         registry = runtime._local_tts_registry
@@ -108,7 +110,7 @@ def test_invalid_package_metadata_only_marks_its_model_unavailable(tmp_path, dam
     asyncio.run(scenario())
 
 
-def test_live_tts_status_uses_committed_inventory_and_voice_index_without_io(tmp_path, monkeypatch):
+def test_live_tts_status_uses_committed_inventory_and_voice_index_without_io(tmp_path, monkeypatch, registered_model_fixtures):
     from pathlib import Path
     from voice_terminal.providers.aniflive_server import AnifLiveTtsServer
     from voice_terminal.providers.aniflive_tts import AnifLiveTtsClient
@@ -159,7 +161,7 @@ def test_live_tts_status_uses_committed_inventory_and_voice_index_without_io(tmp
     asyncio.run(scenario())
 
 
-def test_slow_inventory_and_voice_writer_do_not_block_live_snapshot_or_input(tmp_path, monkeypatch):
+def test_slow_inventory_and_voice_writer_do_not_block_live_snapshot_or_input(tmp_path, monkeypatch, registered_model_fixtures):
     import threading
     from tests.test_realtime_input_concurrency import _controller, _feed, _stop
 
@@ -199,7 +201,7 @@ def test_slow_inventory_and_voice_writer_do_not_block_live_snapshot_or_input(tmp
     asyncio.run(scenario())
 
 
-def test_formal_model_rename_updates_only_the_committed_status_view(tmp_path, monkeypatch):
+def test_formal_model_rename_updates_only_the_committed_status_view(tmp_path, monkeypatch, registered_model_fixtures):
     async def scenario():
         runtime = SessionRuntime(AppConfig(), runtime_data_dir=tmp_path / 'data')
         await runtime.refresh_local_tts_status_view()
@@ -232,9 +234,11 @@ def test_formal_model_rename_updates_only_the_committed_status_view(tmp_path, mo
     asyncio.run(scenario())
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 def registered_model_fixtures(tmp_path):
     import hashlib
+    from tests.aniflive_fixtures import build_identity
+    source_identity = build_identity()
     entries = {}
     for index, model in enumerate(("minimax-female-shaonv-zh", "tangyuge-v2pp-d78cf598")):
         revision = str(index + 1) * 24
@@ -244,8 +248,7 @@ def registered_model_fixtures(tmp_path):
         (folder / "manifest.json").write_text(json.dumps({"format": "aniflive-tts-model-package", "model_id": model,
             "model_family": "gsv-v2proplus", "backend": "TensorRT-11"}), encoding="utf-8")
         (folder / "checksums.json").write_text('{}', encoding='utf-8')
-        from tests.aniflive_fixtures import build_identity
-        identity = {**build_identity(), "fixture": model}
+        identity = {**deepcopy(source_identity), "fixture": model}
         (folder / "application-receipt.json").write_text(json.dumps({"identity": identity,
             "validation": {"enqueue_verified": True, "engine_count": 9}, "streaming_verified": True,
             "files": [{"path": p.name, "size": p.stat().st_size, "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
@@ -257,7 +260,7 @@ def registered_model_fixtures(tmp_path):
     path.write_text(json.dumps({"schema": 1, "models": entries}), encoding="utf-8")
 
 
-def test_scoped_voice_api_and_settings_projection(tmp_path):
+def test_scoped_voice_api_and_settings_projection(tmp_path, registered_model_fixtures):
     async def scenario():
         config = AppConfig()
         store = ProductSettingsStore(path=tmp_path / "data/config/product-settings.json", config=config)
@@ -294,7 +297,7 @@ def test_scoped_voice_api_and_settings_projection(tmp_path):
     asyncio.run(scenario())
 
 
-def test_default_reference_api_is_versioned_and_keeps_independent_audio(tmp_path):
+def test_default_reference_api_is_versioned_and_keeps_independent_audio(tmp_path, registered_model_fixtures):
     async def scenario():
         runtime = SessionRuntime(AppConfig(), runtime_data_dir=tmp_path / 'data')
         library = runtime.voice_library.for_model('aniflive')
@@ -323,7 +326,7 @@ def test_default_reference_api_is_versioned_and_keeps_independent_audio(tmp_path
     asyncio.run(scenario())
 
 
-def test_startup_selection_persists_exact_registered_revision(tmp_path):
+def test_startup_selection_persists_exact_registered_revision(tmp_path, registered_model_fixtures):
     import subprocess
     import sys
     from pathlib import Path
@@ -631,7 +634,7 @@ def test_online_tts_voice_validation_failure_does_not_save_or_apply(tmp_path, mo
     asyncio.run(scenario())
 
 
-def test_asset_file_missing_returns_not_found(tmp_path):
+def test_asset_file_missing_returns_not_found(tmp_path, registered_model_fixtures):
     async def scenario():
         runtime = SessionRuntime(AppConfig(), runtime_data_dir=tmp_path / "data")
         library = runtime.voice_library.for_model("aniflive")
@@ -643,7 +646,7 @@ def test_asset_file_missing_returns_not_found(tmp_path):
     asyncio.run(scenario())
 
 
-def test_long_source_can_be_played_and_cropped_without_losing_original(tmp_path):
+def test_long_source_can_be_played_and_cropped_without_losing_original(tmp_path, registered_model_fixtures):
     async def scenario():
         runtime = SessionRuntime(AppConfig(), runtime_data_dir=tmp_path / 'data')
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(runtime)), base_url='http://test') as client:
@@ -659,7 +662,7 @@ def test_long_source_can_be_played_and_cropped_without_losing_original(tmp_path)
     asyncio.run(scenario())
 
 
-def test_legacy_empty_transcript_can_be_corrected_without_replacing_clone_audio(tmp_path):
+def test_legacy_empty_transcript_can_be_corrected_without_replacing_clone_audio(tmp_path, registered_model_fixtures):
     async def scenario():
         runtime = SessionRuntime(AppConfig(), runtime_data_dir=tmp_path / "data")
         library = runtime.voice_library.for_model("aniflive")
@@ -682,7 +685,7 @@ def test_legacy_empty_transcript_can_be_corrected_without_replacing_clone_audio(
     asyncio.run(scenario())
 
 
-def test_sequential_selection_waits_for_readiness_and_respects_explicit_stop(tmp_path):
+def test_sequential_selection_waits_for_readiness_and_respects_explicit_stop(tmp_path, registered_model_fixtures):
     async def scenario():
         config = AppConfig()
         store = ProductSettingsStore(path=tmp_path / "data/config/product-settings.json", config=config)
@@ -728,7 +731,7 @@ def test_sequential_selection_waits_for_readiness_and_respects_explicit_stop(tmp
     asyncio.run(scenario())
 
 
-def test_online_tts_switch_pauses_then_waits_for_output_and_resumes(tmp_path, monkeypatch):
+def test_online_tts_switch_pauses_then_waits_for_output_and_resumes(tmp_path, monkeypatch, registered_model_fixtures):
     async def scenario():
         config = AppConfig()
         store = ProductSettingsStore(path=tmp_path / "data/config/product-settings.json", config=config)
@@ -788,7 +791,7 @@ def test_online_tts_switch_pauses_then_waits_for_output_and_resumes(tmp_path, mo
     asyncio.run(scenario())
 
 
-def test_backend_switch_restores_online_clock_and_preserves_player_instance(tmp_path):
+def test_backend_switch_restores_online_clock_and_preserves_player_instance(tmp_path, registered_model_fixtures):
     async def scenario():
         runtime = SessionRuntime(AppConfig(), runtime_data_dir=tmp_path / "data")
         old = runtime.tts = SimpleNamespace(shutdown=AsyncMock())

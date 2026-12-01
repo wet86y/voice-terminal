@@ -71,6 +71,8 @@ def _output_harness(scheduling, admission_lead_ms):
             # closed by ``finish``.
             self.audio_plan = []
             self.audio_delay = 0.02
+            self.first_audio_delay = None
+            self.first_audio_returned = asyncio.Event()
             self.finish_requested = asyncio.Event()
 
         async def start(self):
@@ -80,10 +82,16 @@ def _output_harness(scheduling, admission_lead_ms):
             self.sent.append(text)
 
         async def audio_chunks(self):
+            first = True
             while self.audio_plan:
-                await asyncio.sleep(self.audio_delay)
+                delay = self.first_audio_delay if first and self.first_audio_delay is not None else self.audio_delay
+                if delay:
+                    await asyncio.sleep(delay)
                 size = self.audio_plan.pop(0)
                 self.received_bytes += size
+                if first:
+                    self.first_audio_returned.set()
+                    first = False
                 yield b"\x00" * min(size, 2048)
             await self.finish_requested.wait()
 
@@ -209,20 +217,24 @@ def test_window_stays_closed_until_the_provider_answers():
         # slow so an unguarded sender would release several frames during the
         # stale window.
         session.audio_plan = [10000] * 20
-        session.audio_delay = 0.2
+        session.first_audio_delay = 0.2
+        session.audio_delay = 0
         frames = 10
+        producer_done = asyncio.Event()
 
         async def deltas():
             for index in range(frames):
                 yield f"第{index}段"
                 await asyncio.sleep(0.04)
             yield None
+            producer_done.set()
 
         running = asyncio.create_task(
             output._play_stream(handle.workspace, handle.workspace.token, deltas(),
                                 speech_id=handle.speech_id, handle=handle)
         )
-        await asyncio.sleep(0.6)
+        await asyncio.wait_for(producer_done.wait(), timeout=2.5)
+        await asyncio.wait_for(session.first_audio_returned.wait(), timeout=2.5)
         # Playback has not advanced, so only the frame whose audio is already
         # outstanding may have been released.
         assert session.sent == ["第0段"], session.sent
@@ -246,19 +258,23 @@ def test_staged_text_never_blocks_the_producer():
         frames = 40
         session.received_bytes = 20000
         consumed = []
+        producer_done = asyncio.Event()
 
         async def deltas():
             for index in range(frames):
                 consumed.append(index)
                 yield f"第{index}段"
-                await asyncio.sleep(0.04)
+                # 显式刷新分块，40 帧不再依赖合并器的 30 毫秒定时器。
+                yield None
+                await asyncio.sleep(0)
+            producer_done.set()
             yield None
 
         running = asyncio.create_task(
             output._play_stream(handle.workspace, handle.workspace.token, deltas(),
                                 speech_id=handle.speech_id, handle=handle)
         )
-        await asyncio.sleep(2.5)
+        await asyncio.wait_for(producer_done.wait(), timeout=2.5)
         # Every delta was accepted even though the admission window never
         # opened: staging must not propagate the playback clock back into the
         # LLM reader.

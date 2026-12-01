@@ -21,7 +21,7 @@ BASE, TANG = 'minimax-female-shaonv-zh', 'tangyuge-v2pp-d78cf598'
     ('aniflive', BASE, [BASE, TANG], True, True), ('aniflive', TANG, [], True, False),
     ('minimax', TANG, [BASE], True, True),
 ])
-def test_startup_preserves_explicit_tts_selection(tmp_path, backend, selected, available, online, ready):
+def test_startup_preserves_explicit_tts_selection(tmp_path, backend, selected, available, online, ready, registered_model_fixtures):
     registry = AnifLiveModelRegistry(tmp_path)
     for model in (BASE, TANG):
         if model not in available:
@@ -38,7 +38,7 @@ def test_startup_preserves_explicit_tts_selection(tmp_path, backend, selected, a
     assert (runtime.config.tts.backend, runtime.config.tts.local_model) == (backend, selected)
 
 
-def test_missing_online_credentials_do_not_trigger_local_fallback(tmp_path):
+def test_missing_online_credentials_do_not_trigger_local_fallback(tmp_path, registered_model_fixtures):
     runtime = SessionRuntime(AppConfig(), runtime_data_dir=tmp_path / 'data')
     runtime._api_key = lambda _: ''
     with pytest.raises(RuntimeError, match='填写密钥或显式选择'):
@@ -47,7 +47,7 @@ def test_missing_online_credentials_do_not_trigger_local_fallback(tmp_path):
 
 
 @pytest.mark.parametrize('damage', [b'wrong-size', b''])
-def test_corrupt_model_cannot_spawn_managed_service(tmp_path, monkeypatch, damage):
+def test_corrupt_model_cannot_spawn_managed_service(tmp_path, monkeypatch, damage, registered_model_fixtures):
     registry = AnifLiveModelRegistry(tmp_path)
     package, revision, _ = registry.resolve(BASE)
     (package / 'fixture.engine').write_bytes(damage)
@@ -61,7 +61,7 @@ def test_corrupt_model_cannot_spawn_managed_service(tmp_path, monkeypatch, damag
 
 
 @pytest.mark.parametrize('field', ['runtime_contract', 'source'])
-def test_self_consistent_outdated_build_is_unavailable(tmp_path, field):
+def test_self_consistent_outdated_build_is_unavailable(tmp_path, field, registered_model_fixtures):
     registry = AnifLiveModelRegistry(tmp_path)
     package, revision, _ = registry.resolve(BASE)
     record = registry.read()
@@ -80,7 +80,7 @@ def test_self_consistent_outdated_build_is_unavailable(tmp_path, field):
     assert next(row for row in registry.models() if row['id'] == TANG)['available']
 
 
-def test_unlisted_installer_receipt_is_rejected(tmp_path):
+def test_unlisted_installer_receipt_is_rejected(tmp_path, registered_model_fixtures):
     registry = AnifLiveModelRegistry(tmp_path)
     package, _, _ = registry.resolve(BASE)
     (package / 'resource-install.json').write_text('{}', encoding='utf-8')
@@ -113,7 +113,7 @@ def test_catalog_pins_inputs_and_seed_instead_of_device_engines():
     assert seed['text'] and seed['language'] == 'zh'
 
 
-def test_old_recordings_are_preserved_without_initializing_old_libraries(tmp_path):
+def test_old_recordings_are_preserved_without_initializing_old_libraries(tmp_path, registered_model_fixtures):
     originals = {}
     for model in ('voxcpm1', 'voxcpm2'):
         folder = tmp_path / 'data/tts' / model / 'voices'; folder.mkdir(parents=True)

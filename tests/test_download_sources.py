@@ -38,7 +38,8 @@ def server():
             self.wfile.write(body)
 
     http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=http.serve_forever, daemon=True)
+    # 仅缩短本机夹具的停止轮询；保留真实 HTTP 与每个用例独立请求记录。
+    thread = threading.Thread(target=http.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
     thread.start()
     yield f"http://127.0.0.1:{http.server_port}", requests
     http.shutdown()

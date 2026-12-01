@@ -1165,136 +1165,17 @@ def test_lifecycle_cancel_clears_preplayback_hold_and_player_key():
 
 
 def test_tts_session_started_before_first_pcm_waits_for_user_release():
-    async def scenario():
-        class Session:
-            bidi = False
-            reusable = True
-            generation_finished = True
-            received_bytes = 0
-
-            def __init__(self):
-                self.started = asyncio.Event()
-                self.start_release = asyncio.Event()
-                self.audio_requested = asyncio.Event()
-                self.sent = []
-
-            async def start(self):
-                self.started.set()
-                await self.start_release.wait()
-
-            async def send_text(self, text):
-                self.sent.append(text)
-
-            async def audio_chunks(self):
-                self.audio_requested.set()
-                yield b"\x01\x00"
-
-            async def finish(self):
-                return
-
-            async def close(self):
-                return
-
-        class Tts:
-            transport = "websocket"
-            effective_scheduling = "direct"
-
-            def __init__(self):
-                self.session_instance = Session()
-
-            def session(self, fresh=False):
-                return self.session_instance
-
-        class Player:
-            sample_rate = 1000
-            channels = 1
-            buffered_ms = 0
-
-            def __init__(self):
-                self.held = []
-                self.resumed = []
-                self.enqueued = []
-
-            def allow(self, key): pass
-
-            def hold(self, key):
-                self.held.append(key)
-                return True
-
-            def resume(self, key):
-                self.resumed.append(key)
-                return True
-
-            def enqueue(self, key, pcm):
-                self.enqueued.append((key, pcm))
-
-            def progress(self, key):
-                return {
-                    "key": key, "enqueued_ms": 0, "played_ms": 0,
-                    "buffered_ms": 0, "started": False,
-                    "output_estimated_ms": 0, "device_output_time": None,
-                }
-
-            async def wait_until_output_complete(self, timeout_seconds=10):
-                return
-
-        async def emit(*_args): pass
-        async def log(*_args, **_kwargs): pass
-
-        tts = Tts()
-        player = Player()
-        runtime = SimpleNamespace(
-            gate=lambda _identity: None,
-            emit=emit,
-            log=log,
-            user_speaking=False,
-            closed=False,
-            request_started_at=None,
-        )
-        controller = SimpleNamespace(
-            tts=tts,
-            player=player,
-            options=SimpleNamespace(tts_pacing=False, tts_lead_ms=1, tts_local_buffer_ms=1),
-            bridge_options={},
-            _turn_timings={},
-            _track=lambda task: task,
-        )
-        output = EpisodeSpeechOutput(controller)
-        output.runtime = runtime
-        output.loop = asyncio.get_running_loop()
-        handle = SpeechHandle(output, ("episode", "request"), "turn", 0, "calm")
-        handle.task = asyncio.current_task()
-        output.handle = handle
-        output._handles_by_token[handle.workspace.token] = handle
-
-        async def deltas():
-            yield "测试"
-            yield None
-
-        running = asyncio.create_task(
-            output._play_stream(handle.workspace, handle.workspace.token, deltas(), speech_id=handle.speech_id)
-        )
-        await tts.session_instance.started.wait()
-        runtime.user_speaking = True
-        assert output.hold_unplayed() == handle.speech_id
-        tts.session_instance.start_release.set()
-        await asyncio.sleep(0)
-        await asyncio.sleep(.02)
-        assert tts.session_instance.sent == ["测试"]
-        assert not tts.session_instance.audio_requested.is_set()
-        assert player.enqueued == []
-
-        runtime.user_speaking = False
-        output.release_held()
-        await running
-        await asyncio.sleep(0)
-        assert tts.session_instance.sent == ["测试"]
-        assert tts.session_instance.audio_requested.is_set()
-        assert player.enqueued == [(handle.workspace.playback_key, b"\x01\x00")]
-        assert player.held == [handle.workspace.playback_key]
-        assert player.resumed == [handle.workspace.playback_key]
-
-    asyncio.run(scenario())
+    from tests.tts_hold_support import tts_hold_before_first_pcm
+    outcome = asyncio.run(tts_hold_before_first_pcm())
+    assert outcome.held_speech_id == outcome.speech_id
+    assert outcome.before.sent == ["测试"]
+    assert not outcome.before.audio_requested
+    assert outcome.before.enqueued == []
+    assert outcome.sent == ["测试"]
+    assert outcome.audio_requested
+    assert outcome.enqueued == [(outcome.playback_key, b"\x01\x00")]
+    assert outcome.held == [outcome.playback_key]
+    assert outcome.resumed == [outcome.playback_key]
 
 
 @pytest.mark.parametrize("display_state", ["untouched", "show", "invalid", "inactive", "stale"])

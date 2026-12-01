@@ -1,4 +1,10 @@
-param([switch]$NoRun,[string]$Filter='',[switch]$Release,[switch]$Ignored) # NoRun（只编译测试）；Filter（测试名称筛选）。
+[CmdletBinding(DefaultParameterSetName='AllTargets')]
+param(
+  [switch]$NoRun,[string]$Filter='',[switch]$Release,[switch]$Ignored,
+  [string]$Package='', # Package（只编译并测试所选工作区包）；缺省保留完整工作区。
+  [Parameter(ParameterSetName='Library')][switch]$Lib,
+  [Parameter(ParameterSetName='Example')][string]$Example=''
+)
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'desktop-pipeline.ps1')
 . (Join-Path $PSScriptRoot 'download-sources.ps1')
@@ -16,7 +22,13 @@ try {
   $env:CARGO_ENCODED_RUSTFLAGS=$null
   Push-Location $NativeTestRoot
   try {
-    $TestArgs=@('test','--locked','--manifest-path','apps/desktop/Cargo.toml','--workspace','--features','voice-terminal-desktop/native-audio,voice-terminal-desktop/ssh-device')
+    $TestArgs=@('test','--locked','--manifest-path','apps/desktop/Cargo.toml')
+    if ($Package) {$TestArgs+=@('--package',$Package)} else {$TestArgs+='--workspace'}
+    # 单包仍启用正式音频与 SSH（安全远程连接）组合；依赖特性由 Cargo 统一解析。
+    $FeatureOwner=if ($Package -and $Package -ne 'voice-terminal-desktop') {'voice-desktop-common'} else {'voice-terminal-desktop'}
+    $TestArgs+=@('--features',($FeatureOwner+'/native-audio,'+$FeatureOwner+'/ssh-device'))
+    if ($Lib) {$TestArgs+='--lib'}
+    if ($Example) {$TestArgs+=@('--example',$Example)}
     if ($NoRun) {$TestArgs+='--no-run'}
     if ($Release) {$TestArgs+='--release'}
     if ($Filter) {$TestArgs+=$Filter}

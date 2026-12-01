@@ -11,7 +11,15 @@
 - `lib/client.js`：官方浏览器模块闭包（设置页与消息渲染）。
 - `cordis.patch.yml`：四个宿主组件及 `preset-shadow-agent`（影子代理预设）的组合补丁，由构建生成。
 
-在插件目录运行 `npm test`：执行类型检查、组件依赖检查、官方浏览器构建和回归测试。项目安装使用 `scripts/setup-dsh.ps1`；已有锁定宿主可使用 `-Offline -SkipInstall`（离线且跳过宿主依赖安装），最后用 `-Offline -ValidateOnly`（离线只校验）。
+在插件目录运行 `npm test`（或 `npm run test:source`）：直接加载当前 `src`，使用已有 tsx（TypeScript 执行器）按需转换，复用锁定宿主依赖；不先构建插件、浏览器或桌面。`npm test -- test/bridge/session-settings.test.mjs` 可选文件，`npm test -- --test-name-pattern=... test/bridge/session-settings.test.mjs` 可进一步选择用例。沿用现有测试断言，原测试包导入只在源码测试进程内解析到源码；提示与版本从当前配置及清单读取。宿主路径配置仅在首次需要宿主别名时解析，复用现有轻量解析依赖，不加载整个 TypeScript 编译库。
+
+默认终端仅显示计数、失败及耗时，完整输出与范围原子保存到 `.local/cache/reports/dsh-source-latest.json`。`--full-output` 显示完整过程，显式 `--test-reporter=...` 沿用 Node 报告器。源码入口接受具体文件，不将目录或通配符误展开成包验收。
+
+修改源码加载器、范围选择或观察专项包装时，在仓库根运行 `npm run test:dsh-entry` 验证实际入口。它使用现有锁定 DSH 开发环境，与普通前端及 Node 默认测试分开执行。
+
+安装包、预设、加载器或宿主组合变化时，运行 `npm run test:package`：保留原有类型检查、组件依赖检查、官方浏览器构建、全部回归及真实加载器和唤醒任务共存验收。源码测试不代表安装包验收。项目安装使用 `scripts/setup-dsh.ps1`；已有锁定宿主可使用 `-Offline -SkipInstall`（离线且跳过宿主依赖安装），最后用 `-Offline -ValidateOnly`（离线只校验）。
+
+`npm run test:computer:local -- --list` 列出真实本机夹具场景，`--scenario table` 可定向执行，`--benchmark` 显式选择七轮采样。默认完整功能仍核对全部工具覆盖，定向结果声明实际范围。插件使用当前源码，原生测试程序复用正式 Cargo 配置及增量缓存；该入口会创建独立测试窗口与材料，不应把它作为普通桥接单元测试的前置。
 
 项目唤醒任务使用 `storages/voice-terminal-wake-tasks.json`（任务存储），与官方 `schedule_*`（会话调度工具）独立。已有官方 Automation（自动化）功能包选择会保留。冻结参考上下文只在 `read_wake_reference`（读取任务参考）调用时读取，不自动注入模型。
 

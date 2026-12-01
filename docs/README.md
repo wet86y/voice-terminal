@@ -97,6 +97,7 @@
 ## 测试
 
 - [测试、启动与现场验收入口](testing/operations-and-quality.md)
+- [固定夹具与场景复用](../tests/fixtures/README.md)
 - [桌面现场验收](testing/desktop-acceptance.md)
 - [验证报告、档案与已知问题的保存规则](development/documentation.md#写入与保留)
 

@@ -4,15 +4,38 @@ import { spawn } from 'node:child_process'
 import { access, mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
-import { extname, join, resolve } from 'node:path'
+import { join, relative } from 'node:path'
+import { parseArgs } from 'node:util'
 import { setTimeout as delay } from 'node:timers/promises'
-import { build } from 'vite'
+import { createServer as createViteServer, normalizePath } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import { projectRoot } from './project-root.mjs'
+import { LayoutBrowserClient, closeLayoutResources } from './layout-browser-client.mjs'
 
 const root = projectRoot(import.meta.url) // root（源码根目录）。
+const sceneNames = { history: '版本日志', resource: '资源清单', hotword: '热词编辑器', workspace: '工作区清理', sync: '版本同步', image: '图片查看器', long: '长说明' }
+const { values } = parseArgs({ options: {
+  scene: { type: 'string', multiple: true }, viewport: { type: 'string', multiple: true },
+  screenshots: { type: 'string', default: 'all' }, list: { type: 'boolean' }, help: { type: 'boolean' },
+} })
+if (values.help || values.list) {
+  console.log(values.help
+    ? '源码布局验收：--scene=history,resource --viewport=390x600 --screenshots=all|failures；可重复传入场景与视口。--list 列出场景。默认保留原完整范围及截图。'
+    : JSON.stringify({ scenes: sceneNames, viewports: ['1200x900', '960x720（版本日志）', '390x600', '800x360'] }, null, 2))
+  process.exit(0)
+}
+const selectedScenes = [...new Set(values.scene?.flatMap(value => value.split(',')) ?? Object.keys(sceneNames))]
+for (const scene of selectedScenes) assert.ok(Object.hasOwn(sceneNames, scene), `未知布局场景：${scene}；使用 --list 查看。`)
+assert.ok(['all', 'failures'].includes(values.screenshots), '--screenshots 使用 all 或 failures。')
+const selectedViewports = values.viewport && [...new Set(values.viewport.flatMap(value => value.split(',')))].map(value => {
+  assert.match(value, /^[1-9]\d*x[1-9]\d*$/u, '视口格式为宽x高，例如 390x600。')
+  return value.split('x').map(Number)
+})
+const viewports = defaults => selectedViewports ?? defaults
+const started = performance.now(), timings = {}, screenshots = []
 const report = join(root, '.local/cache/reports/frontend-dialog-layout') // report（固定验收报告目录）。
-const output = join(report, 'render') // output（固定夹具构建目录，文件名固定覆盖）。
+const frontend = join(root, 'apps/frontend')
+const fixture = join(root, 'tests/fixtures/ui-dialog-layout.mjs')
 const profile = join(root, '.local/cache/frontend-dialog-layout-browser') // profile（独立的浏览器渲染缓存）。
 const candidates = [process.env.VOICE_TERMINAL_LAYOUT_BROWSER,
   join(process.env['PROGRAMFILES(X86)'] || 'C:/Program Files (x86)', 'Microsoft/Edge/Application/msedge.exe'),
@@ -21,39 +44,34 @@ const candidates = [process.env.VOICE_TERMINAL_LAYOUT_BROWSER,
 let executable
 for (const candidate of candidates) { try { await access(candidate); executable = candidate; break } catch {} }
 assert.ok(executable, '未找到渲染浏览器，请设置 VOICE_TERMINAL_LAYOUT_BROWSER（渲染引擎路径）。')
-await mkdir(output, { recursive: true }); await mkdir(profile, { recursive: true })
-await build({
-  configFile: false, root: join(root, 'apps/frontend'), logLevel: 'error', plugins: [vue()],
-  build: { outDir: output, emptyOutDir: false, rollupOptions: {
-    input: join(root, 'tests/fixtures/ui-dialog-layout.mjs'),
-    output: { entryFileNames: 'fixture.js', chunkFileNames: '[name].js', assetFileNames: '[name][extname]' },
-  } },
+await mkdir(report, { recursive: true }); await mkdir(profile, { recursive: true })
+// 与桌面开发入口相同，按需转换正式组件源码；不生成夹具发布包。
+const vite = await createViteServer({
+  configFile: false, root: frontend, logLevel: 'error', plugins: [vue()], appType: 'custom',
+  cacheDir: join(root, '.local/cache/vitest/layout'),
+  optimizeDeps: { entries: [normalizePath(relative(frontend, fixture))] },
+  server: { middlewareMode: true, hmr: false, watch: null, cors: false, fs: { allow: [root] } },
 })
-await writeFile(join(output, 'index.html'), `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/ui-dialog-layout.css"><style>.layout-fixture{height:100%;overflow:auto;padding:24px}</style><div id="app"></div><script type="module" src="/fixture.js"></script></html>`)
+timings.source_ready_ms = performance.now() - started
+const html = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>.layout-fixture{height:100%;overflow:auto;padding:24px}</style><div id="app"></div><script type="module" src="/@fs/${normalizePath(fixture)}"></script></html>`
 const expectedVersions = (await readdir(join(root, 'docs/releases'))).filter(name => /^v\d+\.\d+\.\d+\.md$/.test(name)).length // expectedVersions（随包版本日志数量）。
 const server = createServer(async (request, response) => {
   try {
-    const relative = decodeURIComponent(new URL(request.url, 'http://localhost').pathname).slice(1) || 'index.html'
-    const file = resolve(output, relative)
-    assert.ok(file.startsWith(output + '/') || file.startsWith(output + '\\'))
-    response.setHeader('Content-Type', ({ '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' })[extname(file)] || 'application/octet-stream')
-    response.end(await readFile(file))
-  } catch { response.writeHead(404); response.end() }
+    response.setHeader('Cache-Control', 'no-store')
+    const pathname = new URL(request.url, 'http://localhost').pathname
+    if (pathname === '/' || pathname === '/index.html') {
+      response.setHeader('Content-Type', 'text/html; charset=utf-8')
+      response.end(await vite.transformIndexHtml(pathname, html))
+    } else vite.middlewares(request, response, () => { response.writeHead(404); response.end() })
+  } catch (error) { response.writeHead(500); response.end(String(error)) }
 })
 server.listen(0, '127.0.0.1'); await once(server, 'listening')
 const origin = `http://127.0.0.1:${server.address().port}` // origin（隔离页面地址，仅监听本机）。
 const browser = spawn(executable, ['--headless=new', '--no-first-run', '--disable-background-networking', '--disable-sync',
   '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank'], { windowsHide: true, stdio: 'ignore' })
-let socket, sequence = 0
-const pending = new Map(), checks = [], errors = [] // pending（待回执调用）、checks（验收结果）、errors（页面异常）。
-const sceneNames = { resource: '资源清单', hotword: '热词编辑器', workspace: '工作区清理', sync: '版本同步', image: '图片查看器', long: '长说明' } // sceneNames（场景中文名称）。
-function call(method, params = {}) {
-  const id = ++sequence
-  return new Promise((done, fail) => {
-    const timer = setTimeout(() => { pending.delete(id); fail(new Error(`渲染调用超时：${method}`)) }, 15000)
-    pending.set(id, { done, fail, timer }); socket.send(JSON.stringify({ id, method, params }))
-  })
-}
+let socket, client, failure, cleanupError
+const checks = [], errors = [] // checks（验收结果）、errors（页面异常）。
+const call = (method, params = {}) => client.call(method, params)
 async function evaluate(expression) {
   const result = await call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })
   if (result.exceptionDetails) throw new Error(JSON.stringify(result.exceptionDetails))
@@ -70,7 +88,12 @@ async function pressEscape() {
   for (const type of ['keyDown', 'keyUp']) await call('Input.dispatchKeyEvent', { type, key: 'Escape', windowsVirtualKeyCode: 27 })
   await delay(100)
 }
-async function screenshot(name) { const result = await call('Page.captureScreenshot', { format: 'png' }); await writeFile(join(report, name), Buffer.from(result.data, 'base64')) }
+async function screenshot(name) {
+  if (values.screenshots === 'failures' && name !== 'failure.png') return
+  const result = await call('Page.captureScreenshot', { format: 'png' })
+  await writeFile(join(report, name), Buffer.from(result.data, 'base64'))
+  screenshots.push(name)
+}
 async function viewport(width, height) { await call('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false }); await delay(180) }
 async function show(scene) { await evaluate(`window.__UI_LAYOUT__.show(${JSON.stringify(scene)})`); await delay(180) }
 async function dialogBounds() {
@@ -97,19 +120,18 @@ try {
   }
   assert.ok(targets?.some(target => target.type === 'page'), '隔离渲染引擎未就绪。')
   socket = new WebSocket(targets.find(target => target.type === 'page').webSocketDebuggerUrl)
-  socket.addEventListener('message', event => {
-    const message = JSON.parse(String(event.data))
+  client = new LayoutBrowserClient(socket, message => {
     if (message.method === 'Runtime.exceptionThrown') errors.push(message.params.exceptionDetails.text)
-    const item = pending.get(message.id)
-    if (item) { clearTimeout(item.timer); pending.delete(message.id); message.error ? item.fail(new Error(message.error.message)) : item.done(message.result) }
   })
   await once(socket, 'open'); await call('Runtime.enable'); await call('Page.enable')
   await call('Emulation.setFocusEmulationEnabled', { enabled: true }); await viewport(1200, 900)
   await call('Page.navigate', { url: origin })
   for (let count = 0; count < 100 && !await evaluate('window.__UI_LAYOUT__?.ready'); count++) await delay(100)
   assert.ok(await evaluate('window.__UI_LAYOUT__?.ready'))
-  await click('text=更新日志')
-  for (const [width, height] of [[1200, 900], [960, 720], [390, 600], [800, 360]]) {
+  timings.browser_ready_ms = performance.now() - started - timings.source_ready_ms
+  const checksStarted = performance.now()
+  if (selectedScenes.includes('history')) await click('text=更新日志')
+  for (const [width, height] of selectedScenes.includes('history') ? viewports([[1200, 900], [960, 720], [390, 600], [800, 360]]) : []) {
     await viewport(width, height)
     await evaluate('document.querySelector(".dialog-body").scrollTop=0')
     await listGeometry('.release-history-entry', expectedVersions)
@@ -133,9 +155,10 @@ try {
     ['image', '.capture-thumbnail', null, 0],
     ['long', null, '.dialog-body>p', 60],
   ]) {
+    if (!selectedScenes.includes(scene)) continue
     await viewport(1200, 900); await show(scene)
     if (open) await click(open)
-    for (const [width, height] of [[1200, 900], [390, 600], [800, 360]]) {
+    for (const [width, height] of viewports([[1200, 900], [390, 600], [800, 360]])) {
       await viewport(width, height)
       if (scene === 'workspace') {
         assert.equal(await evaluate('Boolean(document.querySelector("dialog:modal"))'), false, '本机空间管理应在页内展开。')
@@ -158,14 +181,26 @@ try {
   await pressEscape()
   assert.deepEqual(await evaluate('window.__UI_LAYOUT__.blocked'), [])
   assert.deepEqual(errors, [])
-  await writeFile(join(report, 'result.json'), JSON.stringify({ 结果: '通过', 检查数量: checks.length, 检查: checks, 页面异常: errors }, null, 2))
-  console.log(`真实弹窗布局回归通过：${checks.length} 项；报告：${report}`)
+  timings.checks_ms = performance.now() - checksStarted
 } catch (error) {
+  failure = error
   try { await screenshot('failure.png') } catch {}
-  await writeFile(join(report, 'result.json'), JSON.stringify({ 结果: '失败', 原因: error.stack, 已完成检查: checks, 页面异常: errors }, null, 2))
-  throw error
 } finally {
-  try { await call('Browser.close') } catch {}
-  socket?.close(); server.closeAllConnections(); await new Promise(done => server.close(done))
-  if (browser.exitCode === null) await Promise.race([once(browser, 'exit'), delay(5000)])
+  const cleanupStarted = performance.now()
+  try {
+    await closeLayoutResources({ call, socket, vite, server, browser })
+  } catch (error) { cleanupError = error }
+  timings.cleanup_ms = performance.now() - cleanupStarted
+  timings.total_ms = performance.now() - started
+  const error = failure ?? cleanupError
+  await writeFile(join(report, 'result.json'), JSON.stringify({
+    结果: error ? '失败' : '通过',
+    范围: { scenes: selectedScenes, viewports: selectedViewports ?? '默认视口', screenshots: values.screenshots },
+    ...(error ? { 原因: error.stack, 已完成检查: checks } : { 检查数量: checks.length, 检查: checks }),
+    ...(failure && cleanupError ? { 收尾异常: cleanupError.stack } : {}),
+    页面异常: errors, 本轮截图: screenshots, 耗时: timings,
+  }, null, 2))
 }
+if (failure) throw failure
+if (cleanupError) throw cleanupError
+console.log(`真实弹窗布局回归通过：${checks.length} 项；报告：${report}`)

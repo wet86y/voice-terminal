@@ -7,7 +7,9 @@ import { prepareContextImages, freshFrames, installImageCapabilityGuard, frameKe
 import { enqueueAuthoritativeContext } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/bridge/context.js'
 import { voiceContextProjection } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/bridge/image-history.js'
 import { installRootTools } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/bridge/tools.js'
-const { LlmError } = createRequire(new URL('../../../../../.local/build/dsh/bundles/voice-terminal-test/package.json', import.meta.url))('@deepseek-ai/dsh-llm')
+const { LlmError } = createRequire(new URL(process.env.VOICE_DSH_SOURCE_TEST === '1'
+  ? '../../../../../.local/build/dsh/source/apps/cli/package.json'
+  : '../../../../../.local/build/dsh/bundles/voice-terminal-test/package.json', import.meta.url))('@deepseek-ai/dsh-llm')
 
 function fixture() {
   const queue = [], history = [], saved = [], reads = []

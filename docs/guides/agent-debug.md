@@ -110,22 +110,38 @@ if ($LASTEXITCODE) { throw '调试传输未完整结束，请查询业务状态�
 ```powershell
 @'
 import { AgentClient } from './scripts/agent-call.mjs'
+import { mkdir } from 'node:fs/promises'
+import { createWriteStream } from 'node:fs'
+import { finished } from 'node:stream/promises'
+await mkdir('.local/cache/reports/agent-debug', { recursive: true })
+const log = createWriteStream('.local/cache/reports/agent-debug/session.jsonl')
+const saved = finished(log)
+saved.catch(() => {}) // 文件失败由收尾等待报告，避免异步未处理拒绝。
 const client = new AgentClient({ timeoutMs: 45000 }) // timeoutMs（等待毫秒数）。
-client.on('notification', event => console.log(JSON.stringify(event)))
+client.on('notification', event => log.write(JSON.stringify({ notification: event }) + '\n'))
 try {
   const subscription = await client.request('trace.subscribe')
+  log.write(JSON.stringify(subscription) + '\n')
   if (subscription.error) throw new Error(subscription.error.message)
   const replies = await Promise.all([
     client.request('ui.snapshot', { window: 'main' }),
     client.request('module.list'),
   ])
   for (const reply of replies) {
-    if (reply.error) throw new Error(reply.error.message)
-    console.log(JSON.stringify(reply))
+    log.write(JSON.stringify(reply) + '\n')
+    console.log(JSON.stringify({ id: reply.id, error: reply.error,
+      result_fields: Object.keys(reply.result ?? {}) }))
   }
-} finally { await client.close() }
+  const failed = replies.find(reply => reply.error)
+  if (failed) throw new Error(failed.error.message)
+} finally {
+  try { await client.close() }
+  finally { log.end(); await saved }
+}
 '@ | node --input-type=module
 ```
+
+示例把完整通知和回执写入 JSONL（逐行结构化日志），终端只显示请求编号、错误及返回字段；按问题从文件读取必要证据，避免反复展开整份控件树和事件流。并行任务使用各自日志路径。单次调用可直接用 `--output` 保存原始回执。
 
 独立订阅在操作及观察期间保留客户端，最后关闭；关闭输入会结束订阅。`trace.lagged`（订阅积压提示）的 `count`（遗漏事件数）表示缓冲溢出，应重新查询状态；不能把缺少事件解释为业务没有执行。
 

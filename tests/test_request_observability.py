@@ -343,9 +343,9 @@ def test_control_only_user_request_does_not_reuse_prior_model_or_audio_times():
 
 
 def test_main_voice_keeps_prepare_phases_and_official_usage_distinct_from_estimates(tmp_path, caplog):
-    from tests.test_observation_main_voice_requests import test_main_voice_uses_ready_images_across_followup_requests
+    from tests.main_voice_support import ready_images_followup
     caplog.set_level(logging.INFO, logger=request_audit.logger.name)
-    test_main_voice_uses_ready_images_across_followup_requests(tmp_path, failed_reference_upload=False, include_display=False)
+    asyncio.run(ready_images_followup(tmp_path))
     metrics = records(caplog, "request_metrics")
     usages = records(caplog, "request_usage")
     assert len(metrics) == len(usages) == 2
@@ -405,10 +405,10 @@ _stop_context_audit()
 
 
 def test_actual_tts_submission_records_counts_without_saving_the_text(caplog):
-    from tests.test_v06_contracts import test_tts_session_started_before_first_pcm_waits_for_user_release
+    from tests.tts_hold_support import tts_hold_before_first_pcm
     caplog.set_level(logging.INFO, logger=request_audit.logger.name)
     # 使用真实语音管线与独立的内存音频夹具，不连接在线服务或播放声音。
-    test_tts_session_started_before_first_pcm_waits_for_user_release()
+    asyncio.run(tts_hold_before_first_pcm())
     row, = records(caplog, "tts_submission")
     assert row["status"] == "submitted" and row["provider"] == "minimax"
     assert row["unicode_chars"] == row["han_chars"] == 2

@@ -5,7 +5,8 @@ import { randomUUID } from 'node:crypto'
 
 process.env.VOICE_DSH_BRIDGE_TOKEN = 'isolated-persistent-session'
 const build = '../../../../../.local/build/dsh/bundles/voice-terminal-test'
-const require = createRequire(new URL(`${build}/package.json`, import.meta.url))
+const require = createRequire(new URL(process.env.VOICE_DSH_SOURCE_TEST === '1'
+  ? '../../../../../.local/build/dsh/source/apps/cli/package.json' : `${build}/package.json`, import.meta.url))
 const { Session, SessionId } = require('@deepseek-ai/dsh-session')
 const { createBridgeRoute } = await import(`${build}/lib/bridge/http.js`)
 const { voiceBoundaryProjection } = await import(`${build}/lib/bridge/session-lifecycle.js`)
