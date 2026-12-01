@@ -104,6 +104,20 @@ Shadow 使用独立的 `ShadowContextProjector`，来源仍是 `SessionLedger`�
 
 排除：主模型 reasoning、未播放 speak、TTS/播放器机械状态、主动作 schema、Shadow 自己的 progress/status/result 和已经存在于 Shadow trace 的输出。
 
+DSH 插件将桥接原始帧投影为模型可见语义文本，普通推送、图文混排和 `get_latest_context`（补读上下文）复用同一渲染入口。每批只标记权威来源、最新修订及快照／增量类型；用户原话与已播报正文保留原顺序，转写校正沿用原轮次引用。同一用户帧内省略转写的重复镜像、没有文本变化的连续修订和已经呈现过的原始识别参照；后续精修改回旧文本仍保留，不合并不同用户轮次。字符串按 JSON 引用，正文中的换行和标签不成为新记录边界。
+
+模型正文省略播报标识、空说话人对象和重复的结构字段；原始帧、同步代次、接收摘要、幂等及恢复元数据继续按桥接合同处理。不同的识别原文、精修、说话人参考及附加事实保留；打断仍区分已听、不确定和未听，设置修订中的空列表与空资料仍表示清除，外部工具和观察资料保留来源与时间边界。未知帧沿用原始 JSON 表示，不因精简而丢弃内容。此投影不新增模型调用、网络往返、等待或持久映射；字符缩减不等同于 token 或端到端耗时降幅。
+
+模型可见格式示例：
+
+```text
+VOICE AUTHORITATIVE CONTEXT r7 (delta)
+已播报："已确认播报的文字。"
+用户[原轮次标识]："用户原话。"
+```
+
+`r7` 表示桥接上下文修订号，供补读时的 `since_revision` 使用；用户引用保留原 `turn_id`（轮次标识），不会将上下文修订误作新用户轮次，也不另建引用映射。渲染实现见[语义文本渲染](../../integrations/dsh/voice-terminal/src/bridge/context-rendering.ts)，合并和精修边界见[上下文回归](../../integrations/dsh/voice-terminal/test/bridge/context-merge.test.mjs)。原生图片块和观察引用仍在原位置交付，既有 DSH 消息不因新格式回写。
+
 ## DeepSeek Responses API 上下文约束
 
 DeepSeek Responses API（响应接口）是无状态接口；每次多轮请求都须在 `input`（输入字段）中发送本次需要的完整对话历史。`instructions`（系统指令字段）会作为首条 system（系统角色）消息加入上下文。当前实现按稳定指令、历史消息、当前请求尾部构造输入，未依赖服务端保存上一轮响应。`input` 与 `instructions` 至少提供其一。

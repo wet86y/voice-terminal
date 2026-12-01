@@ -11,6 +11,7 @@ import type { Binding } from './contracts.js'
 import type { Context } from '../shared/services.js'
 import { LlmError, IMAGE_OFFLOAD_REQUIRED_CODE } from '@deepseek-ai/dsh-llm'
 import { observationReference, parseObservationReference, OBSERVATION_PROVIDER } from './observation-reference.js'
+import { renderContextFrame } from './context-rendering.js'
 
 const hasObservation = (part: ContentBlock) => part.type === 'text' && parseObservationReference(part.text) !== undefined
 
@@ -140,7 +141,7 @@ export function imageContent(binding: Binding, frames: Json[]): ContentBlock[] {
       result.push(observationReference(value.content as Json)); continue
     }
     if (value.kind !== 'observation' || !Array.isArray(content.parts)) {
-      result.push({ type: 'text', text: JSON.stringify(frame) }); continue
+      result.push({ type: 'text', text: renderContextFrame(frame) }); continue
     }
     result.push(...renderImageParts(binding, content.parts))
   }

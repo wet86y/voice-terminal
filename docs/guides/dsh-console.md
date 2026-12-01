@@ -170,8 +170,9 @@ ObserverSnapshot 读取已提交事件，不接收 reasoning、流式草稿、�
 触发一次可合并的 Voice LLM 调度，只在该 logical request（逻辑请求）的 `runtime.shadow.information`
 中可见；它不追加为长期语义历史，也不会伪装成 `result` 或其他终态事件。
 
-正式 Session 在官方 DSH UI 中显示完整 Voice 权威上下文，并标记 `Source: Voice Terminal`、epoch、
-revision 和 snapshot/delta。reset 会取消旧 Turn、把旧 Session 标记 retired 并保留在 UI中，再为
+正式 Session 在官方 DSH UI 中显示 Voice 权威上下文的精简语义文本，消息头采用
+`VOICE AUTHORITATIVE CONTEXT r<revision> (snapshot|delta)`；角色、校正和事实边界见[Shadow 上下文投影](../architecture/context-and-tools.md#shadow)。
+reset 会取消旧 Turn、把旧 Session 标记 retired 并保留在 UI中，再为
 新 epoch 创建全新 Session；旧 activation 的迟到事件永久拒绝。
 
 ## 故障边界

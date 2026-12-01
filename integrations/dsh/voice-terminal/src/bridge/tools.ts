@@ -12,6 +12,7 @@ import type { Binding } from './contracts.js'
 import { freshFrames, frameKey, imageContent, prepareContextImages, rememberFrames } from './images.js'
 import { record as importRecord } from '../shared/json-record.js'
 import { installObservationTools } from './observation-tools.js'
+import { contextHeading } from './context-rendering.js'
 
 function toolOutput() {
   return {
@@ -87,9 +88,18 @@ export function installRootTools(agentCtx: Context, binding: Binding): void {
     parameters: { since_revision: { type: 'integer', description: '已读取的 Voice 上下文修订号；读取其后的增量。', required: true } },
     output: { schema: { type: 'object', additionalProperties: true },
       presentationMeta: (_args: unknown, value: Record<string, Json>) => ({ voice_context: value.voice_context ?? null }),
-      render: (_args: unknown, value: Record<string, Json>) => Array.isArray(value.visual_frames)
-        ? [{ type: 'text' as const, text: JSON.stringify({ ...value, frames: [], visual_frames: [] }) }, ...imageContent(binding, value.visual_frames)]
-        : [{ type: 'text' as const, text: JSON.stringify(value) }] },
+      render: (_args: unknown, value: Record<string, Json>) => {
+        const frames = Array.isArray(value.visual_frames) ? value.visual_frames : Array.isArray(value.frames) ? value.frames : []
+        const extra = Object.fromEntries(Object.entries(value).filter(([key]) => ![
+          'protocol_version', 'epoch', 'revision', 'from_revision', 'mode', 'frames', 'visual_frames', 'voice_context',
+          ...(value.result === 'accepted' ? ['result'] : []),
+        ].includes(key)))
+        return [
+          { type: 'text' as const, text: contextHeading(value.revision, value.mode === 'update' ? 'delta' : value.mode ?? 'delta') },
+          ...imageContent(binding, frames),
+          ...(Object.keys(extra).length ? [{ type: 'text' as const, text: JSON.stringify(extra) }] : []),
+        ]
+      } },
     async execute(args, exec: ToolRunContext) {
       assertArgs(args, ['since_revision'])
       if (!Number.isSafeInteger(args.since_revision) || Number(args.since_revision) < 0) throw new Error('since_revision must be a non-negative integer')

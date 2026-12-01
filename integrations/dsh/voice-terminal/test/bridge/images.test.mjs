@@ -157,3 +157,59 @@ test('最新上下文工具自动返回原生图片，持久工具元数据恢�
   delete f.binding.contextFrames; delete f.binding.imageAttachments
   assert.deepEqual(freshFrames(f.binding, [frame]), [])
 })
+
+test('纯文本推送、图文混排和补读工具共用精简语义，保留原位置及原始回调数据', async () => {
+  const f = fixture(), tools = new Map()
+  const primary = '请看刚才的画面。'
+  const user = { revision: 1, origin: 'user', kind: 'user_input', content: {
+    turn_id: 'same-turn', transcript: primary,
+    transcript_updates: [{ kind: 'asr_final', source: 'paraformer', revision: 1, text: primary, raw_text: primary }],
+    speaker_summary: {},
+  } }
+  const refinement = { revision: 3, origin: 'user', kind: 'asr_refinement', content: { turn_id: 'same-turn', refined_text: '看画面里的日报。' } }
+  const capture = f.frame(2, 'mixed-capture'), frames = [user, capture, refinement]
+  await prepareContextImages(f.binding, [capture])
+  enqueueAuthoritativeContext(f.binding, f.body(3, frames), 'snapshot')
+  const mixed = f.queue.shift().content
+  const lastImage = mixed.findLastIndex(part => part.type === 'image')
+  assert.match(mixed[1].text, /用户\[same-turn\]/)
+  assert.ok(lastImage > 1)
+  assert.match(mixed[lastImage + 1].text, /识别精修\[same-turn\].*看画面里的日报/)
+  const plain = fixture()
+  enqueueAuthoritativeContext(plain.binding, plain.body(1, [user]), 'snapshot')
+  assert.equal(plain.queue[0].content[1].text, mixed[1].text)
+
+  f.binding.activationId = 'activation'; f.binding.handle.agent.id = 'agent'
+  const response = { result: 'accepted', protocol_version: '2.0', epoch: 1, mode: 'snapshot', revision: 3, frames }
+  const original = structuredClone(response)
+  f.binding.callbacks.send = async () => response
+  installRootTools({ tools: { register(tool) { tools.set(tool.name, tool) } } }, f.binding)
+  // 使用独立接收身份模拟首次补读，避免已投递材料被既有去重合同省略。
+  delete f.binding.contextFrames; delete f.binding.pendingContext
+  const tool = tools.get('get_latest_context'), args = { since_revision: 0 }
+  const value = await tool.execute(args, { agent: { id: 'agent' } })
+  assert.deepEqual(tool.output.render(args, value), mixed)
+  assert.deepEqual(response, original)
+  assert.equal(value.visual_frames[0].content.transcript_updates.length, 1)
+})
+
+test('纯文本补读不暴露桥接包装，无更新和异常说明仍可读取', async () => {
+  const f = fixture(), tools = new Map()
+  const frame = { revision: 4, origin: 'user', kind: 'user_input', content: {
+    turn_id: 'turn-4', transcript: '取消上一步。', speaker_summary: {},
+  } }
+  f.binding.activationId = 'activation'; f.binding.handle.agent.id = 'agent'
+  f.binding.callbacks.send = async () => ({ result: 'accepted', protocol_version: '2.0', epoch: 1,
+    revision: 4, from_revision: 3, mode: 'update', frames: [frame] })
+  installRootTools({ tools: { register(tool) { tools.set(tool.name, tool) } } }, f.binding)
+  const tool = tools.get('get_latest_context'), args = { since_revision: 3 }
+  const value = await tool.execute(args, { agent: { id: 'agent' } })
+  assert.deepEqual(value.frames, [frame])
+  const rendered = tool.output.render(args, value).map(part => part.text).join('\n')
+  assert.match(rendered, /VOICE AUTHORITATIVE CONTEXT r4 \(delta\)/)
+  assert.match(rendered, /用户\[turn-4\]："取消上一步。"/)
+  assert.doesNotMatch(rendered, /protocol_version|from_revision|speaker_summary|"epoch"|"frames"/)
+  assert.match(tool.output.render(args, { mode: 'unchanged', revision: 4, frames: [] })[0].text, /r4 \(unchanged\)/)
+  const failure = tool.output.render(args, { result: 'conflict', message: '仍需同步' })
+  assert.match(JSON.stringify(failure), /conflict.*仍需同步/)
+})

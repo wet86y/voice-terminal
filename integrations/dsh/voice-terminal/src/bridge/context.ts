@@ -11,19 +11,7 @@ import { createBridgeUserMessage } from './messages.js'
 import type { Binding, PendingContext } from './contracts.js'
 import { frameKey, freshFrames, imageContent, rememberFrames, prepareContextImages } from './images.js'
 import { digest } from '../shared/protocol.js'
-function publicContextMessage(body: Envelope, update: 'snapshot' | 'delta'): string {
-  const frames = Array.isArray(body.frames) ? body.frames : []
-  return [
-    'VOICE AUTHORITATIVE CONTEXT',
-    `Voice Session: ${body.voice_session_id.slice(0, 12)}`,
-    `Epoch: ${body.epoch}`,
-    `Revision: ${body.context_revision ?? 0}`,
-    `Update: ${update}`,
-    'Source: Voice Terminal',
-    '',
-    JSON.stringify(frames),
-  ].join('\n')
-}
+import { contextHeading } from './context-rendering.js'
 
 function contextMessage(binding: Binding, pending: PendingContext): UserMessage {
   const prefix = pending.activationId ? [
@@ -35,20 +23,10 @@ function contextMessage(binding: Binding, pending: PendingContext): UserMessage 
     `VOICE GATE DEFERRED CONTEXT: revisions through ${pending.deferredThrough ?? pending.revision} were delayed to this next turn.`,
     '',
   ].join('\n') : ''
-  const mixed = pending.frames.some(frame => ['observation', 'screen_observation'].includes(String(record(frame).kind)))
   const message = createBridgeUserMessage([{
     type: 'text',
-    text: prefix + publicContextMessage({
-      protocol_version: BRIDGE_PROTOCOL_VERSION,
-      request_id: 'merged-context',
-      voice_session_id: binding.voiceSessionId,
-      dsh_session_id: binding.dshSessionId,
-      epoch: binding.epoch,
-      context_revision: pending.revision,
-      from_revision: pending.fromRevision,
-      frames: mixed ? [] : pending.frames,
-    }, pending.update),
-  }, ...(mixed ? imageContent(binding, pending.frames) : [])], pending.messageId)
+    text: prefix + contextHeading(pending.revision, pending.update),
+  }, ...imageContent(binding, pending.frames)], pending.messageId)
   const keys: Record<string, string> = {}  // 仅本批身份；完整追加日志投影负责恢复，避免逐条复制累计索引。
   for (const frame of pending.frames) keys[frameKey(binding, frame)] = digest(frame)
   return { ...message, source: { kind: 'plugin:voice-terminal-shadow-bridge', voice_context: { epoch: binding.epoch, voice_session_id: binding.voiceSessionId, frames: keys } } }
