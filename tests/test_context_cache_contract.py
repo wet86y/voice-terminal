@@ -68,6 +68,57 @@ def test_pending_material_reminder_is_transient_and_never_enters_history_or_wake
     assert 'pending_context' not in str(ledger.model_context_messages()) and not runtime.pending
 
 
+def test_dsh_five_slot_observation_only_changes_the_wire_request_tail():
+    from voice_terminal.dsh.activity_observation import DshActivityObservation
+
+    observation = DshActivityObservation()
+    current = {"activation_id": "active-dsh", "text": observation.progress("第一阶段正在核对")}
+    ledger = SessionLedger()
+    ledger.commit_input("turn-a", "现在进行到哪里？")
+    ledger.set_shadow_runtime_state(available=True, active=True, activation_id=current["activation_id"])
+    registry = SimpleNamespace(action_definitions=lambda: [], shadow_observation_snapshot=lambda: dict(current))
+    runtime = AgentEpisodeRuntime(None, registry,
+        SimpleNamespace(speak_snapshot={"queue_status": "empty", "text_only_queue": True}),
+        lambda *_: None, ledger=ledger, conversation=ConversationRuntime())
+    runtime.last_turn_id = "turn-a"
+    before_entries = list(ledger.entries)
+    before_frames = list(ledger._shadow_frames)
+    first = runtime.messages({"USER_INPUT_FINALIZED"})
+    static_digest, history_digest = runtime.static_context_digest, runtime.history_context_digest
+    frozen = dict(current)
+    current["text"] = observation.progress("第二阶段开始验证")
+    second = runtime.messages({"USER_INPUT_FINALIZED"})
+    assert _request_packet(first)["shadow"]["activity_observation"] == frozen["text"]
+    assert _request_packet(second)["shadow"]["activity_observation"] == current["text"]
+    assert "不进入主语音对话历史" in current["text"]
+    assert ledger.entries == before_entries and ledger._shadow_frames == before_frames
+    assert "第二阶段开始验证" not in str(ledger.model_context_messages())
+    assert runtime.static_context_digest == static_digest and runtime.history_context_digest == history_digest
+    wire = []
+    for frames in (first, second):
+        payload = DeepSeekClient._responses_payload(frames, model="deepseek", schema=decision_schema([]),
+            schema_name="decision", reasoning_effort="none", max_output_tokens=100)
+        serialized = json.dumps(payload, ensure_ascii=False)
+        expected = "第一阶段正在核对" if frames is first else "第二阶段开始验证"
+        assert serialized.count(expected) == 1
+        assert expected not in payload["instructions"]
+        assert "active-dsh" not in serialized
+        assert ContextFrame.kind_of(frames[-1]) == "output_constraint"
+        wire.append(payload)
+    assert wire[0]["instructions"] == wire[1]["instructions"]
+    assert wire[0]["text"] == wire[1]["text"], "动态观察不改变输出 Schema"
+    stable_count = sum(ContextFrame.lane_of(frame) in {ContextLane.SUMMARY, ContextLane.HISTORY} for frame in first)
+    assert stable_count > 0
+    assert wire[0]["input"][:stable_count] == wire[1]["input"][:stable_count]
+    assert not runtime.pending
+
+    ledger.set_shadow_runtime_state(active=True, activation_id="replacement")
+    stale = runtime.messages({"USER_INPUT_FINALIZED"}, shadow_observation=frozen)
+    assert "activity_observation" not in _request_packet(stale)["shadow"]
+    ledger.set_shadow_runtime_state(active=False)
+    assert "activity_observation" not in _request_packet(runtime.messages({"USER_INPUT_FINALIZED"}))["shadow"]
+
+
 def test_responses_projects_only_static_frames_to_instructions_and_hides_lanes():
     payload = DeepSeekClient._responses_payload(
         [

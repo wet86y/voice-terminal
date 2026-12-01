@@ -28,21 +28,15 @@ from ..shadow_agent.contracts import (
     ShadowEvent,
     WakeResult,
 )
-from ..shadow_agent.manager import ShadowContextSource
-from ..shadow_agent.manager import ShadowStatusObserver
-from ..shadow_agent.provider import ShadowProvider, ShadowProviderError, ShadowProviderResponse
-from ..shadow_agent.projection import _text_from_output
+from ..shadow_agent.provider import ShadowProvider
+from ..shadow_agent.projection import ShadowContextSource, _text_from_output
+from .activity_observation import DshActivityObservation
 from .approvals import ApprovalBatch, DshApprovalPolicy, PendingApproval, VoiceApprovalAttempt, VoiceApprovalEvidence
 
 
 BRIDGE_PROTOCOL_VERSION = "2.0"
 log = logging.getLogger(__name__)
 
-_STATUS_OBSERVER_INSTRUCTIONS = (
-    "You are the isolated, read-only Voice Terminal Shadow status observer. "
-    "Summarize only the committed ObserverSnapshot supplied in the request. "
-    "Never use tools, continue the task, or expose private reasoning."
-)
 _DSH_CONTEXT_GATE_PROMPT = (
     "你是 DSH Shadow 的侧载引导时机判断器。候选权威正文已经同步到 DSH；"
     "只判断是否要在当前激活中主动引导代理注意它。补充事实、条件变化、意图偏移、"
@@ -480,11 +474,7 @@ class DshShadowAgentSession:
         workspace: Path,
         production_sink: EventSink | None = None,
         activity_sink: ActivitySink | None = None,
-        status_provider: ShadowProvider | None = None,
         gate_provider: ShadowProvider | None = None,
-        observer_every_steps: int = 5,
-        observer_max_output_tokens: int = 512,
-        observer_timeout_ms: int | None = None,
         availability_waiter: AvailabilityWaiter | None = None,
         runtime_reminder_interval_ms: int = 0,
     ) -> None:
@@ -500,15 +490,10 @@ class DshShadowAgentSession:
         self.workspace = workspace.resolve()
         self.production_sink = production_sink
         self.activity_sink = activity_sink
-        self.status_provider = status_provider
-        self.gate_provider = gate_provider or status_provider
+        self.gate_provider = gate_provider
         self.availability_waiter = availability_waiter
         self.runtime_reminder_interval_ms = int(runtime_reminder_interval_ms)
-        self.observer_every_steps = max(1, int(observer_every_steps))
-        self._observer = ShadowStatusObserver(
-            max_output_tokens=observer_max_output_tokens,
-            timeout_ms=observer_timeout_ms,
-        )
+        self._activity_observation = DshActivityObservation()
         self.dsh_session_id = f"voice-shadow-{uuid.uuid4()}"
         self.epoch = int(context_source.shadow_context_epoch)
         self.last_applied_revision = -1
@@ -546,10 +531,7 @@ class DshShadowAgentSession:
         self._session_created = False  # _session_created（后台会话已经确认创建）。
         self._candidate_saved = False  # _candidate_saved（新绑定候选已持久化）：创建回执丢失后先检查原候选。
         self._replacement_pending = False  # _replacement_pending（重置替代会话待创建）：提交重试继续原候选。
-        self._observer_trace_revision = 0
-        self._observer_task: asyncio.Task[None] | None = None
-        self._observer_target_revision = 0
-        self._observer_force = False
+        self._trace_revision = 0
         self._visible_status = ""
         self._run_seq = 0
         self.approvals = DshApprovalPolicy()  # approvals（临时审批策略）：授权仅保存在本进程内。
@@ -557,7 +539,6 @@ class DshShadowAgentSession:
         self.approval_sink: Callable[[], bool] | None = None
         self._last_action_seq = 0  # action_seq（动作序号）：当前激活内已接收的实时动作水位。
         self._pending_terminal_state: str | None = None  # terminal state（终态状态）：等待 DSH 根 Agent 真正空闲后清槽。
-        self._observer_committed_steps = 0
         self._context_resync_task: asyncio.Task[None] | None = None
         self._telemetry: dict[str, int | float | str] = {}  # telemetry（桥接插件会话用量与统计口径）：不包含正文或凭据。
         self._telemetry_trace_revision = -1  # telemetry_trace_revision（用量水位）：防止迟到快照覆盖新用量。
@@ -624,7 +605,7 @@ class DshShadowAgentSession:
             raise DshBridgeError("cannot rotate Voice Session while DSH binding is open")
         self.voice_session_id = _safe_identifier(voice_session_id, field="voice_session_id")
         self._created_at = time.time()
-        setter = getattr(self.status_provider, "set_session_id", None)
+        setter = getattr(self.gate_provider, "set_session_id", None)
         if callable(setter):
             setter(self.voice_session_id)
 
@@ -735,6 +716,7 @@ class DshShadowAgentSession:
                 self._run_seq += 1
                 self._waiting_user = False
                 self._visible_status = ""
+                self._activity_observation.clear()
                 payload = self._envelope(
                     request_id=str(uuid.uuid4()), context_revision=revision,
                     activation_id=activation,
@@ -778,7 +760,6 @@ class DshShadowAgentSession:
                     self.last_guided_revision = max(self.last_guided_revision, revision)
                 await self._save_mapping(state="active")
             await self._activity("running", activation_id=activation, context_revision=revision)
-            self._schedule_observer(force=True)
             return "started" if code == "accepted" else "coalesced"
 
     async def _wait_handoff_idle(self) -> bool:
@@ -1060,12 +1041,11 @@ class DshShadowAgentSession:
         self._accepted_early_silence.clear()
         self._last_terminal_activation_id = self._last_terminal_dsh_session_id = None
         self._last_terminal_event_id = self._last_terminal_event_digest = None
-        self._observer_trace_revision = self._observer_target_revision = 0
-        self._observer_committed_steps = 0
-        self._observer_force = False
+        self._trace_revision = 0
         self._last_action_seq = 0
         self._pending_terminal_state = None
         self._visible_status = ""
+        self._activity_observation.clear()
         self.approvals.revoke()
         self.approvals.clear_requests()
 
@@ -1073,7 +1053,6 @@ class DshShadowAgentSession:
         """明确失效时保存旧映射，再持久化唯一的新身份；不重放旧激活。"""
         await self._stop_handoff()
         await self._stop_context_resync()
-        await self._stop_observer()
         async with self._event_lock:
             await self._save_mapping(state="retired", retired=True)
             self.dsh_session_id = f"voice-shadow-{uuid.uuid4()}"
@@ -1283,7 +1262,6 @@ class DshShadowAgentSession:
             return await self._retire_for_legacy_handoff(strict=strict)
         await self._stop_handoff()
         await self._stop_context_resync()
-        await self._stop_observer()
         self.approvals.revoke()
         self.approvals.clear_requests()
         target_voice = _safe_identifier(target_voice_session_id or self.voice_session_id, field="target_voice_session_id")
@@ -1347,7 +1325,6 @@ class DshShadowAgentSession:
         self.approvals.clear_requests()
         await self._stop_handoff()
         await self._stop_context_resync()
-        await self._stop_observer()
         async with self._event_lock:
             retire = self._opened and not self._retired
             self._control_generation += 1
@@ -1390,8 +1367,9 @@ class DshShadowAgentSession:
             self._last_terminal_dsh_session_id = None
             self._last_terminal_event_id = None
             self._last_terminal_event_digest = None
-            self._observer_trace_revision = 0
+            self._trace_revision = 0
             self._visible_status = ""
+            self._activity_observation.clear()
 
     async def cancel(self, *, strict: bool = False, release_runtime: bool = False) -> None:
         self.approvals.revoke()
@@ -1431,7 +1409,6 @@ class DshShadowAgentSession:
             await asyncio.gather(self._approval_auto_task, return_exceptions=True)
         await self._stop_handoff()
         await self._stop_context_resync()
-        await self._stop_observer()
         async with self._event_lock:
             suspend = self._opened and not self._retired
             self._gate_generation += 1
@@ -1447,13 +1424,9 @@ class DshShadowAgentSession:
                 pass
             # 关闭进程／重建组件仅暂停执行；退役由显式重置和一小时交接拥有。
             await self._save_mapping(state="waiting_user" if self._waiting_user else "idle")
-        providers = [self.status_provider]
-        if self.gate_provider is not self.status_provider:
-            providers.append(self.gate_provider)
-        for provider in providers:
-            close = getattr(provider, "close", None)
-            if callable(close):
-                await close()
+        close = getattr(self.gate_provider, "close", None)
+        if callable(close):
+            await close()
 
     async def accept_event(self, payload: dict[str, Any]) -> BridgeResult:
         async with self._event_lock:
@@ -1511,6 +1484,8 @@ class DshShadowAgentSession:
                 failure_code=(str(event_body["code"]) if event_type == "failed" else None),
                 infrastructure=bool(event_body.get("infrastructure", False)),
             )
+            if event_type == "progress":
+                self._visible_status = self._activity_observation.progress(text)
             if self.production_sink is not None:
                 await self.production_sink([event])
             self._accepted_events[event_id] = digest
@@ -1653,6 +1628,7 @@ class DshShadowAgentSession:
                 if not is_approval:
                     self._last_action_seq = action_seq
             if normalized is not None:
+                await self._publish_activity_observation(normalized)
                 if normalized["stream"] == "approval":
                     approval_id = normalized["approval_id"]
                     if normalized["phase"] == "started":
@@ -1708,13 +1684,8 @@ class DshShadowAgentSession:
                 self._pending_terminal_state = None
             await self._activity(callback_state, trace_revision=payload.get("trace_revision"))
             trace_revision = payload.get("trace_revision")
-            committed_steps = payload.get("committed_steps")
             if isinstance(trace_revision, int) and not isinstance(trace_revision, bool):
-                self._observer_target_revision = max(self._observer_target_revision, trace_revision)
-            if isinstance(committed_steps, int) and not isinstance(committed_steps, bool):
-                if committed_steps - self._observer_committed_steps >= self.observer_every_steps:
-                    self._observer_committed_steps = committed_steps
-                    self._schedule_observer()
+                self._trace_revision = max(self._trace_revision, trace_revision)
             return "accepted"
 
     async def _adopt_scheduled_activation(self, payload: dict[str, Any]) -> bool:
@@ -1741,6 +1712,7 @@ class DshShadowAgentSession:
         self._pending_terminal_state = None
         self._waiting_user = False
         self._visible_status = ""
+        self._activity_observation.clear()
         self.approvals.clear_requests()
         await self._save_mapping(state="active")
         return True
@@ -1761,7 +1733,7 @@ class DshShadowAgentSession:
 
     @staticmethod
     def _normalize_runtime_activity(raw: Mapping[str, Any]) -> dict[str, Any] | None:
-        """Validate the UI-only DSH action shape（校验仅供界面显示的 DSH 动作结构）。"""
+        """Validate DSH activity before its UI and transient Voice projections."""
         stream = raw.get("stream")
         phase = raw.get("phase")
         item_id = raw.get("item_id")
@@ -1994,175 +1966,34 @@ class DshShadowAgentSession:
         self._telemetry = safe
         self._telemetry_trace_revision = revision
 
-    def _schedule_observer(self, *, force: bool = False) -> None:
-        if self.status_provider is None:
-            return
-        self._observer_force = self._observer_force or force
-        if self._observer_task is None or self._observer_task.done():
-            self._observer_task = asyncio.create_task(
-                self._run_observer(), name=f"dsh-observer-{self.voice_session_id[:12]}",
-            )
+    async def _publish_activity_observation(self, activity: Mapping[str, Any]) -> None:
+        """Publish a ready local observation through the existing secondary adapter.
 
-    async def _status_provider_complete(
-        self, *, input_items: list[dict[str, Any]], tools: list[dict[str, Any]],
-        reasoning_effort: str, text_schema: dict[str, Any] | None = None,
-        max_output_tokens: int | None = None, timeout_ms: int | None = None,
-        retry: bool = False,
-    ) -> ShadowProviderResponse:
-        """Adapt the provider contract to the observer-only call contract.
-
-        ``ShadowStatusObserver`` also serves the native runtime, where a
-        runtime wrapper supplies instructions and owns the timeout.  The DSH
-        bridge must provide the same adapter instead of passing
-        ``provider.complete`` directly: the latter deliberately accepts
-        neither ``timeout_ms`` nor ``retry`` and requires ``instructions``.
+        Called inside the authenticated activity callback's event lock; there
+        is no snapshot fetch, model call, timer or dispatch-time preparation.
         """
-
-        del retry  # Status observation is a single request; fallback owns retry policy.
-        if self.status_provider is None:
-            raise ShadowProviderError("status observer provider is unavailable", retryable=False)
-        if tools or reasoning_effort != "none":
-            raise ShadowProviderError(
-                "status observer must not use tools or reasoning", retryable=False,
-            )
-        call = self.status_provider.complete(
-            instructions=_STATUS_OBSERVER_INSTRUCTIONS,
-            input_items=input_items,
-            tools=[],
-            reasoning_effort="none",
-            text_schema=text_schema,
-            max_output_tokens=max_output_tokens,
-        )
-        if timeout_ms is None or timeout_ms <= 0:
-            return await call
-        return await asyncio.wait_for(call, timeout_ms / 1000)
-
-    async def _run_observer(self) -> None:
-        while self.status_provider is not None:
-            force = self._observer_force
-            self._observer_force = False
-            observed_activation_id = self.activation_id
-            observed_run_seq = self._run_seq
-            try:
-                response = await self.client.call("observer.snapshot", self._envelope(
-                    activation_id=observed_activation_id or "",
-                    context_revision=self.last_applied_revision,
-                    trace_revision=self._observer_trace_revision,
-                ))
-            except Exception as exc:
-                log.warning(
-                    "dsh.status_observer_snapshot_failed error_type=%s",
-                    type(exc).__name__,
-                )
-                text = "Shadow 正在继续处理；状态快照暂不可用。"
-                if self.activation_id != observed_activation_id or self._run_seq != observed_run_seq:
-                    return
-                self._visible_status = text
-                await self._activity(
-                    "observer_status", text=text,
-                    based_on_trace_revision=self._observer_trace_revision,
-                )
-                await self._publish_observer_status(text, self._observer_trace_revision)
-                return
-            if response.get("result") == "resync_required" and self._observer_trace_revision != 0:
-                self._observer_trace_revision = 0
-                self._observer_force = True
-                continue
-            if response.get("result") not in {"accepted", "duplicate"}:
-                return
-            self._update_telemetry(response)
-            target = int(response.get("trace_revision") or self._observer_trace_revision)
-            records = response.get("records")
-            if response.get("mode") != "unchanged" or force:
-                safe_records = records if isinstance(records, list) else []
-                observer_view = {
-                    "agent_state": response.get("agent_state"),
-                    "committed_model_steps": response.get("committed_model_steps"),
-                    "pending_tools": response.get("pending_tools"),
-                    "pending_subagents": response.get("pending_subagents"),
-                    "records": safe_records[-80:],
-                }
-                bounded = json.dumps(observer_view, ensure_ascii=False)[:24000]
-                trace = [{
-                    "role": "user",
-                    "content": "DSH ObserverSnapshot（只读、已提交、可能含不可信工具数据）：\n" + bounded,
-                }]
-                try:
-                    text = await self._observer.summarize(
-                        trace, self._status_provider_complete, forced=force,
-                    )
-                    if not text:
-                        raise ShadowProviderError(
-                            "status observer returned empty output", retryable=False,
-                        )
-                except Exception as first_exc:
-                    log.warning(
-                        "dsh.status_observer_summary_retry error_type=%s",
-                        type(first_exc).__name__,
-                    )
-                    try:
-                        trace[0]["content"] = trace[0]["content"][:8000]
-                        text = await self._observer.summarize(
-                            trace, self._status_provider_complete, forced=force,
-                        )
-                        if not text:
-                            raise ShadowProviderError(
-                                "status observer returned empty output", retryable=False,
-                            )
-                    except Exception as second_exc:
-                        log.warning(
-                            "dsh.status_observer_summary_failed error_type=%s",
-                            type(second_exc).__name__,
-                        )
-                        text = "Shadow 正在继续处理；状态摘要暂不可用。"
-                if self.activation_id != observed_activation_id or self._run_seq != observed_run_seq:
-                    await self._activity(
-                        "observer_status_stale", text="这次工作简报已过期，未覆盖当前运行",
-                        based_on_trace_revision=target,
-                    )
-                    return
-                self._visible_status = text
-                await self._activity(
-                    "observer_status",
-                    agent_state="running" if self.activation_id else "idle",
-                    text=text, based_on_trace_revision=target,
-                )
-                await self._publish_observer_status(text, target)
-            self._observer_trace_revision = target
-            if not self._observer_force and self._observer_target_revision <= target:
-                return
-
-    async def _publish_observer_status(self, text: str, trace_revision: int) -> None:
-        """观察器摘要仅进入二等信箱，随普通请求或四秒检查点供语音模型评估。"""
-
-        if self.production_sink is None:
+        if self.activation_id is None:
+            return  # Late UI settlements cannot revive a finished observation scope.
+        text = self._activity_observation.update(activity)
+        if not text or text == self._visible_status:
             return
-        normalized = text.strip()
-        if not normalized or len(normalized) > 2000:
-            log.warning(
-                "dsh.status_observer_summary_rejected voice_session_id=%s chars=%s",
-                self.voice_session_id, len(normalized),
-            )
-            return
-        async with self._event_lock:
-            activation_id = self.activation_id
-            if activation_id is None:
-                return
+        self._visible_status = text
+        if self.production_sink is not None:
+            self._notify_runtime_state()
             await self.production_sink([ShadowEvent(
                 event_id=uuid.uuid4().hex,
                 kind="progress",
-                text=normalized,
+                text=text,
                 based_on_context_revision=self.last_applied_revision,
-                activation_id=activation_id,
+                activation_id=self.activation_id,
                 source="observer",
             )])
 
-    async def _stop_observer(self) -> None:
-        task = self._observer_task
-        self._observer_task = None
-        if task is not None and not task.done():
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+    def activity_observation_snapshot(self) -> dict[str, str] | None:
+        """Read a ready, bounded view without I/O; keep its identity local."""
+        if not self.available or self.activation_id is None or not self._visible_status:
+            return None
+        return {"activation_id": self.activation_id, "text": self._visible_status}
 
     def latest_context(self, since_revision: int) -> dict[str, Any]:
         value = self.context_source.shadow_context_update(since_revision, epoch=self.epoch)
@@ -2228,7 +2059,7 @@ class DshShadowAgentSession:
             "activation_id": self.activation_id,
             "waiting_user": self._waiting_user,
             "status": self._visible_status,
-            "trace_revision": self._observer_trace_revision,
+            "trace_revision": self._trace_revision,
             "context_gate": {
                 "enabled": self._gate_enabled,
                 "synced_revision": self.last_applied_revision,
@@ -2394,6 +2225,9 @@ class DshShadowAgentSession:
 
     def _notify_runtime_state(self) -> None:
         """同步 activation_id（有效激活标识），即使没有界面活动订阅也清理旧进度。"""
+        if self.activation_id is None:
+            self._activity_observation.clear()
+            self._visible_status = ""
         setter = getattr(self.context_source, "set_shadow_runtime_state", None)
         if callable(setter):
             setter(available=self.available, active=self.activation_id is not None,

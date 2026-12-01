@@ -21,8 +21,14 @@ from ..session.context import (
 from ..session.context_frames import ContextFrame, ContextLane
 from ..core.json_values import json_value_key, matches_json_key
 
+_CURRENT_SHADOW_OBSERVATION = object()
+
 
 class AgentContextMixin:
+    def _shadow_observation_snapshot(self):
+        reader = getattr(self.registry, "shadow_observation_snapshot", None)
+        return reader() if callable(reader) else None
+
     def _tool_catalog(self, schemas):
         """Render only the action-routing facts already not enforced by Schema."""
         rows = []
@@ -257,7 +263,8 @@ class AgentContextMixin:
 
     def messages(self, kinds, recovery_signal=None, *, prompt_kind="normal", force_context=None,
                  current_turn_id=None, shadow_information=None, secondary_context=None,
-                 reasoning_effort=None, listening_context=None, instruction_candidates="", floating_display_prompt=None):
+                 reasoning_effort=None, listening_context=None, instruction_candidates="", floating_display_prompt=None,
+                 shadow_observation=_CURRENT_SHADOW_OBSERVATION):
         manager = getattr(self.ledger, "_model_generation", None)
         if manager is not None and "LLM_RETRY" not in kinds and recovery_signal is None:
             manager.publish_pending()
@@ -397,13 +404,19 @@ class AgentContextMixin:
         pending_context = []
         if getattr(observation, "preparation_pending", False):
             pending_context.append("部分观察材料或参照尚在准备；本轮仅包含已就绪版本，未交付内容无法据此判断。")
+        shadow_state = self.ledger.shadow_runtime_tail(information=shadow_information)
+        if shadow_observation is _CURRENT_SHADOW_OBSERVATION:
+            shadow_observation = self._shadow_observation_snapshot()
+        if (shadow_state is not None and self.ledger.shadow_active and shadow_observation
+                and shadow_observation["activation_id"] == self.ledger.shadow_activation_id):
+            shadow_state["activity_observation"] = shadow_observation["text"]
         messages.append(ContextFrame.make(
             ContextLane.REQUEST_TAIL, "system", self.context_projector.runtime_tail(
                 current=semantic, speak_state=speak_state,
                 user_reference={'exchange_sequence': self.ledger._model_generation.input_sequences[model_turn_id]}
                     if self.ledger._model_generation is not None and model_turn_id in self.ledger._model_generation.input_sequences else None,
                 calendar_epoch=self.conversation.calendar_epoch_if_changed(),
-                shadow=self.ledger.shadow_runtime_tail(information=shadow_information),
+                shadow=shadow_state,
                 approvals=approvals,
                 tool_availability=self._tool_availability(),
                 voice_emotion=getattr(self, "perception", {}).get("voice_emotion"),

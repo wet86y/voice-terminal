@@ -13,6 +13,7 @@ from tests.test_scheduler_staircase import (
     _BlockingProvider, _finish_blocking_request, _shadow_progress, _speaking_runtime,
 )
 from voice_terminal.agent.runtime_events import HeartbeatPulse
+from voice_terminal.agent.shadow_registry import VoiceShadowRegistry
 from voice_terminal.config import AppConfig
 from voice_terminal.dsh.bridge import DshMappingStore, DshShadowAgentSession
 from voice_terminal.providers.deepseek import DeepSeekTransportError
@@ -473,6 +474,37 @@ def test_protocol_recovery_reuses_the_frozen_secondary_snapshot():
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("transport_failure", [False, True])
+def test_dsh_current_observation_is_frozen_through_protocol_and_transport_recovery(transport_failure):
+    async def scenario():
+        provider = ProtocolRecoveryProvider(transport_failure=transport_failure)
+        runtime = _speaking_runtime(provider)
+        current = {"activation_id": "activation-a", "text": "原请求的五槽快照"}
+        runtime.registry.shadow_observation_snapshot = lambda: dict(current)
+        await fail_secondary_protocol_request(runtime, provider)
+        assert request_snapshot(provider.messages[-1])["shadow"]["activity_observation"] == current["text"]
+        assert runtime.recovery_queue[0].shadow_observation["text"] == current["text"]
+        current["text"] = "恢复期间的新快照"
+        await _shadow_progress(runtime, "后来才到的通知", "later", source="observer")
+        assert await runtime._start_recovery()
+        recovery = runtime.active_request
+        if transport_failure:
+            with pytest.raises(DeepSeekTransportError):
+                await recovery
+            await runtime._finish_active_request(recovery)
+            runtime.backoff_until = 0
+            await runtime._on_heartbeat(4.4)
+            recovery = runtime.active_request
+        assert await recovery == "completed"
+        assert request_snapshot(provider.messages[-1])["shadow"]["activity_observation"] == "原请求的五槽快照"
+        assert runtime.ledger.shadow_progress_snapshot()["observer"]["text"] == "后来才到的通知"
+        await runtime._finish_active_request(recovery)
+        assert request_snapshot(runtime.messages({"USER_INPUT_FINALIZED"}))["shadow"]["activity_observation"] == current["text"]
+        assert runtime.max_request_concurrency == 1
+
+    asyncio.run(scenario())
+
+
 def test_transport_retry_after_protocol_recovery_keeps_secondary_scope():
     async def scenario():
         provider = ProtocolRecoveryProvider(transport_failure=True)
@@ -543,8 +575,11 @@ def test_live_server_bridge_delivers_progress_to_secondary_and_information_to_no
             voice_session_id=session.conversation.conversation_id,
             workspace=tmp_path,
             production_sink=session._on_shadow_events,
+            activity_sink=session._on_shadow_activity,
         )
         session.shadow_session = bridge
+        observation_registry = VoiceShadowRegistry(available=True, research_port=bridge)
+        runtime.registry.shadow_observation_snapshot = observation_registry.shadow_observation_snapshot
         session.controller = SimpleNamespace(episode=runtime, accept_shadow_events=accept)
         session.state.listening = True
         await bridge.request_wake()
@@ -555,10 +590,11 @@ def test_live_server_bridge_delivers_progress_to_secondary_and_information_to_no
         assert await bridge.accept_event(progress) == "accepted"
         assert session.shadow_product.summary == "真实投递进度"
         assert runtime.pending == set()
-        assert runtime.ledger.shadow_progress_snapshot()["agent"]["text"] == "真实投递进度"
+        assert "真实投递进度" in runtime.ledger.shadow_progress_snapshot()["observer"]["text"]
         await runtime._on_heartbeat(4.0)
         await wait_for_calls(provider, 1)
         assert "secondary_mailbox" in tail_entries(provider.messages[-1])
+        assert "真实投递进度" in request_snapshot(provider.messages[-1])["shadow"]["activity_observation"]
         await _finish_blocking_request(runtime, provider)
         info = {**base, "request_id": "request-i", "event_id": "i", "event": {"type": "information", "text": "立即普通信息"}}
         assert await bridge.accept_event(info) == "accepted"
@@ -568,31 +604,76 @@ def test_live_server_bridge_delivers_progress_to_secondary_and_information_to_no
         assert runtime.active_dispatch_context is None
         assert shadow_state(provider.messages[-1])["information"]["text"] == "立即普通信息"
         await _finish_blocking_request(runtime, provider)
-        # observer（观察器）完整摘要走二等信箱，既不唤醒普通入口，也不覆盖前台进展。
-        summary = "已核实的后台摘要。" * 100
-        before_product = session._shadow_product_snapshot()
-        bridge._visible_status = summary
-        await bridge._publish_observer_status(summary, 3)
-        assert session._shadow_product_snapshot() == before_product
+        # 原活动映射直接产生有界观察，不等待侧载模型，也不改写正式进度。
+        before_product = session.shadow_product.summary
+        before_history = list(session.history.entries)
+        before_revision = session.history.shadow_input_revision
+        activity = {**base, "action_seq": 1, "activity": {
+            "stream": "tool", "phase": "completed", "item_id": "tool-live",
+            "tool_name": "read_file", "tool_status": "completed",
+            "text": "已核实的文件资料。" * 100,
+        }}
+        ui_entered, ui_release = asyncio.Event(), asyncio.Event()
+        publish_ui = bridge.activity_sink
+
+        async def slow_ui(values):
+            ui_entered.set()
+            await ui_release.wait()
+            await publish_ui(values)
+
+        bridge.activity_sink = slow_ui
+        delivery = asyncio.create_task(bridge.accept_activity(activity))
+        await asyncio.wait_for(ui_entered.wait(), 1)
+        assert not delivery.done()
+        assert "工具返回 · read_file" in runtime.ledger.shadow_progress_snapshot()["observer"]["text"]
+        assert "工具返回 · read_file" in request_snapshot(runtime.messages({"USER_INPUT_FINALIZED"}))["shadow"]["activity_observation"]
+        ui_release.set()
+        assert await delivery == "accepted"
+        bridge.activity_sink = publish_ui
+        summary = bridge.snapshot()["status"]
+        assert "工具返回 · read_file" in summary
+        assert len(summary) <= 2000
+        assert session.shadow_product.summary == before_product
+        assert session.history.entries == before_history
+        assert session.history.shadow_input_revision == before_revision
         assert runtime.pending == set()
         assert runtime.ledger.shadow_progress_snapshot()["observer"]["text"] == summary
         await runtime._on_heartbeat(8.0)
         await wait_for_calls(provider, 3)
-        assert shadow_state(provider.messages[-1])["progress"] == [{"text": summary, "source": "observer"}]
+        packet = request_snapshot(provider.messages[-1])
+        assert packet["shadow"]["activity_observation"] == summary
+        assert packet["runtime"]["secondary_items"] == [{"source": "observer", "kind": "shadow_progress",
+            "payload": {"text": "DSH 当前进度有更新，参见 shadow.activity_observation。"}}]
+        assert "不进入主语音对话历史" in summary
+        assert "tool-live" not in json.dumps(packet, ensure_ascii=False)
+        prefix = lambda messages: [row for row in messages if row.get("context_lane") != "request_tail"]
+        assert prefix(provider.messages[-1]) == prefix(provider.messages[-2])
         assert runtime._secondary_snapshot() == {}
         await _finish_blocking_request(runtime, provider)
+        # 消费清掉通知，当前五槽仍可读；没有新变化不会因快照仍在而重复调度。
+        next_view = request_snapshot(runtime.messages({"USER_INPUT_FINALIZED"}))
+        assert next_view["shadow"]["activity_observation"] == summary
+        assert "secondary_items" not in next_view["runtime"]
+        await runtime._on_heartbeat(12.0)
+        assert provider.calls == 3
         session.state.listening = False
-        deferred_summary = "停听期间的最新已确认摘要"
-        await bridge._publish_observer_status(deferred_summary, 4)
+        await bridge.accept_activity({**activity, "action_seq": 2, "activity": {
+            **activity["activity"], "text": "停听期间的执行变化",
+        }})
         assert runtime._secondary_snapshot() == {}
         queued = session._shadow_pending.drain()
-        assert len(queued) == 1 and queued[0].source == "observer"
+        assert queued == [], "过程观察不跨越停止输入边界"
         session.state.listening = True
-        await accept(queued)
-        assert runtime.ledger.shadow_progress_snapshot()["observer"]["text"] == deferred_summary
+        resumed = request_snapshot(runtime.messages({"USER_INPUT_FINALIZED"}))
+        assert "停听期间的执行变化" in resumed["shadow"]["activity_observation"]
+        await bridge.accept_activity({**activity, "action_seq": 3, "activity": {
+            **activity["activity"], "text": "恢复监听后的最新执行变化",
+        }})
+        assert "恢复监听后的最新执行变化" in runtime.ledger.shadow_progress_snapshot()["observer"]["text"]
         assert runtime.max_request_concurrency == 1
         await bridge.cancel()
         assert session.history.shadow_progress_snapshot() == {}
+        assert "activity_observation" not in request_snapshot(runtime.messages({"USER_INPUT_FINALIZED"}))["shadow"]
         await bridge.close()
 
     asyncio.run(scenario())

@@ -51,6 +51,8 @@ shadow_agent:
     timeout_ms: null
     transport_retry_limit: null
   status_observer:
+    # Summary model settings apply to the native backend only. DSH observes
+    # existing activities locally; its approval/context gate may reuse provider.
     enabled: true
     every_committed_steps: 5
     reasoning_effort: none

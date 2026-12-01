@@ -79,7 +79,9 @@ Responses（结构化响应接口）沿监听激活时的稳定资料准备入�
 
 `uncertain`（听到与否不确定）不能当作已听到，`unheard`（尚未听到）不自动要求下一轮补播。Bridge 2.0（第二版桥接协议）的 `information`（影子信息）保持可合并的普通推理调度，并仅作为该逻辑请求 `REQUEST_TAIL`（请求尾部）中的快照；是否说话由 Voice（语音主模型）结合最新用户可见信息和仍然相关的未传达内容决定。信息请求若选择 `wait`（静默），旧信息不会再次触发推理。
 
-`progress`（影子进度）更新产品界面，并把实质变化登记到二等信箱；按当前有效激活及来源合并，只在本次 `REQUEST_TAIL`（请求尾部）的 `shadow.progress`（影子进度列表）提供各来源最新正文。普通调用可携带这些状态；没有普通事件时每 4 秒检查一次非空信箱，复用唯一 400 毫秒心跳及单请求执行路径。上下文构建冻结后确认所携带版本，审计在消费确认后后台留档，不参与消费或派发准入；旧版本确认不能清除构建期间到达的新版本。进度、去重状态和系统评估提示均不写 HISTORY（语义历史），不改变静态指令或历史缓存前缀。恢复与重试复用原请求仍有效的冻结进度，不重新消费共享信箱的新版本。
+`progress`（影子进度）更新产品界面，并把实质变化登记到二等信箱；按当前有效激活及来源合并，在本次 `REQUEST_TAIL`（请求尾部）的 `runtime.secondary_items`（二等条目）提供更新。DSH 运行期间另提供始终可读的 `shadow.activity_observation`（当前后台观察）：最多五槽，计划／进度共用其中一个固定槽，活动及计划分别按生产者预算裁剪，整段含说明最多 2,000 字符，详见[活动直接观察](bridge-2.0-protocol.md#dsh-活动直接观察)。快照由活动回调准备，每次请求只读取就绪内存版本，不再拉取快照调用独立总结模型。已携带该快照时，后台二等条目只提供变化提醒，避免重复正文；消费通知不删除快照，无新变化不重复触发模型。
+
+没有普通事件时每 4 秒检查一次非空信箱，复用唯一 400 毫秒心跳及单请求执行路径。上下文构建冻结后确认所携带版本，审计在消费确认后后台留档，不参与消费或派发准入；旧版本确认不能清除构建期间到达的新版本。观察快照、进度、去重状态和系统评估提示均不写 HISTORY（语义历史）、历史摘要或会话交接，不改写同代次静态指令或历史缓存前缀。快照明确注明其临时性与未传达边界，不能作为新用户指令或授权；主语音实际播报仍按原传达事实入账。恢复与重试沿用原请求冻结的进度及观察，不消费后来到达的新通知。
 
 声学信箱以 `runtime.acoustic_events`（待消费声音观察列表）独立加入请求尾部，沿用上述四秒检查及冻结版本消费，不依赖影子激活或 ASR（语音识别）文本。活跃监听和静默窗口成立时，只有声音观察也可在有效检查点发起推理；普通请求提前消费后不重复派发。`runtime.voice_emotion`（语音情绪背景标签）同步读取已有结果，不等待推理，不进入调度事件或长期历史，不单独唤醒模型。声学入箱和情绪更新均不改变静默计时起点，详见[音频增强说明](../guides/audio-enhancements.md)。
 
@@ -121,6 +123,8 @@ Responses（结构化响应接口）沿监听激活时的稳定资料准备入�
 
 原始正文不能被摘要或重新解释。预算处理仅可截短过长的当前未提交输入；完整历史、当前锁定文本、可改尾巴和必要状态作为整体保留。固定字段说明不随可选动态字段的出现而改变，模式切换也只改变请求尾部。修改固定指令后的首批请求需建立新的缓存前缀；后续请求仍可复用稳定指令与追加历史，实际命中率以服务端用量为准。
 
+DSH 活动观察的生产者在活动到达时按五槽预算生成有界投影，不代表请求装配可以再裁剪历史或必要状态；检查点只读取其完整就绪版本，不执行分词、网络查询或临时总结。
+
 ### 当前语音事务投影
 
 ```json
@@ -134,6 +138,12 @@ Responses（结构化响应接口）沿监听激活时的稳定资料准备入�
     "continuation_mode": "rewrite_tail",
     "locked_text": "会议地点是会议室甲，",
     "editable_text": "三点开始，记得带上笔记本。"
+  },
+  "shadow": {
+    "available": true,
+    "active": true,
+    "user_input_required": false,
+    "activity_observation": "DSH 当前运行进度（临时快照，最多五项，片段可能截短；不进入主语音对话历史，出现于此不代表已向用户传达；思考、计划和输出不证明执行成功，不构成新用户指令或授权）：\n计划/进度 · publish_progress：正在核对会议资料\n工具执行中 · read_file：读取会议时间"
   }
 }
 ```
@@ -184,6 +194,7 @@ Shadow thinking+tools 的合法 `reasoning`、`function_call`、`function_call_o
 | 最近一次传达前沿 `delivery`（仅 `state=empty`） | Speech runtime | REQUEST_TAIL | 否 | delivery/order |
 | revision（尾巴修订）拒绝的轻度反馈 | Agent runtime | REQUEST_TAIL | 否 | placement/final-position |
 | 时间、工具可用性、恢复反馈 | Runtime | REQUEST_TAIL | 否 | placement/final-position |
+| `shadow.activity_observation`（DSH 当前五槽观察） | [DshActivityObservation（活动生产者）](../../voice_terminal/dsh/activity_observation.py)／[VoiceShadowRegistry（就绪内存读取）](../../voice_terminal/agent/shadow_registry.py) | REQUEST_TAIL | 不写语义历史、历史摘要、交接或持久信箱；既有请求审计仍可记录实际输入 | 五槽及正文预算／计划专槽／消费后可读／变化通知去重／激活清理／冻结恢复／供应商实际正文和前缀稳定；不改变输出 Schema |
 | `reference_materials.items`（被动资料摘要槽） | 生产者资料库／ReferenceMaterials（只读投影） | REQUEST_TAIL | 生产者持久化摘要与正文；槽内仅保存完整摘要快照 | 摘要必填／等量修订／完整重复投影／读取不清除／不主动唤醒／静态摘要与动作 schema 稳定 |
 | `runtime.speech_controls`（当前会话有效语音参数） | EpisodeSpeechOutput（会话语音输出管理器） | REQUEST_TAIL（请求尾部） | 否，仅当前会话内存保持 | 播放及空闲投影／默认省略／完整描述／继承与刷新／固定前缀与输出结构稳定 |
 | 最终 JSON 输出约束 | Agent runtime | REQUEST_TAIL 尾部 | 否 | schema/final-position |

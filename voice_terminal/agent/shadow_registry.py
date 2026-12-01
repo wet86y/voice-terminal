@@ -80,6 +80,11 @@ class VoiceShadowRegistry:
     def research_catalog(self):
         return self.research_port.research_catalog if self.research_port is not None else {"enabled": False, "cards": []}
 
+    def shadow_observation_snapshot(self) -> dict | None:
+        """Read the bound DSH producer's ready view; native backends have none."""
+        reader = getattr(self.research_port, "activity_observation_snapshot", None)
+        return reader() if callable(reader) else None
+
     async def read_research(self, arguments: dict, request_id: str) -> dict:
         if self.research_port is None:
             raise RuntimeError("研究模块不可用")

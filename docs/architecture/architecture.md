@@ -161,10 +161,10 @@ committed_prefix + current_clause + prefetched_clause + revisable_tail
 - 每个 session 只有一个 `ShadowRuntime`、一个活动 runner 和一份私有 committed trace。
 - Shadow（后台执行环节）读取 `ShadowContextProjector`（后台上下文投影器）的权威语义帧；原生文件与网络工具为 `READ_ONLY`（只读），DSH（后台执行宿主）按执行环境实际权限处理用户操作、查询和定时请求，根执行环节另可在明确授权时请求提前静默。
 - `progress`（影子进度）更新产品投影，并把实质变化按当前 `activation_id`（激活标识）和
-  `source`（来源：`agent` 根代理、`observer` 状态观察器）合并进入二等信箱；各有效来源只保留最新状态。
-  相同正文及仅格式空白变化不反复登记。工具生命周期仍只更新产品投影。status observer（状态观察器）与根 Agent
-  共用 `latest_shadow_information`（最新影子信息）单槽，严格按到达顺序覆盖。请求冻结时将最新快照
-  放入 `runtime.shadow.information`（请求尾部影子信息），然后按 `version`（本地版本）比较清除；新版本保留给下一次请求。
+  `source`（来源：`agent` 根代理、`observer` 活动观察）合并进入二等信箱；各有效来源只保留最新状态。
+  相同正文及仅格式空白变化不反复登记。DSH 的思考、工具与输出复用已校验活动回调，与计划／进度合计保留最多五槽当前快照，按生产者预算作本地裁剪，不再经独立总结模型。每次请求从内存读取 `shadow.activity_observation`（当前后台观察），不进入主语音历史或历史摘要；信箱只通知变化，消费不删除快照，无新变化不反复触发模型。
+  原生后端的状态观察器与根 Agent 信息共用 `latest_shadow_information`（最新影子信息）单槽，严格按到达顺序覆盖。请求冻结时将最新快照
+  放入 `shadow.information`（请求尾部影子信息），然后按 `version`（本地版本）比较清除；新版本保留给下一次请求。
   `information`（影子信息）保持普通事件优先级，不登记为二等进度；同一激活中相同正文只从一个入口评估。
   `input_required`（需要用户输入）、`result`（最终结果）、`failed`（失败）进入语义历史，
   `no_action`（无需动作）只结束激活。终态和激活替换清理旧进度。

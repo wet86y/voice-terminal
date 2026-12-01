@@ -1299,6 +1299,10 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
                                 if (source_turn or "") in self._retry_shadow_information_by_turn
                                 else None),
             secondary_context=self._retry_secondary_by_turn.get(source_turn or ""),
+            shadow_observation=(dict(self._retry_model_context["shadow_observation"])
+                if self._retry_model_context is not None
+                and self._retry_model_context["turn_id"] == (source_turn or "")
+                and self._retry_model_context.get("shadow_observation") is not None else None),
             listening_context=deepcopy(self._listening_by_identity.get(identity)
                                       or self._retry_listening_by_turn.get(source_turn or "")),
         )
@@ -3729,6 +3733,12 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
         observation = getattr(self.ledger, "screen_observation", None)
         cached = self._retry_model_context
         reuse_context = "LLM_RETRY" in kinds and cached is not None and cached["turn_id"] == retry_key
+        if recovery and recovery_signal is not None:
+            shadow_observation = recovery_signal.shadow_observation
+        elif reuse_context:
+            shadow_observation = cached.get("shadow_observation")
+        else:
+            shadow_observation = self._shadow_observation_snapshot()
         observation_batches = []
         observation_view = None  # observation_view（本次关注发现所依据的冻结采集来源）。
         if reuse_context:
@@ -3764,6 +3774,7 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
                 force_context=dispatch_context,
                 current_turn_id=source_turn_id,
                 shadow_information=shadow_information,
+                shadow_observation=shadow_observation,
                 secondary_context=secondary_context,
                 listening_context=listening_context["state"],
                 reasoning_effort=reasoning_effort,
@@ -3780,6 +3791,7 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
         else:
             frozen_context_epoch = getattr(self, "_history_epoch", 1)
             self._retry_model_context = {"turn_id": retry_key, "messages": deepcopy(messages),
+                "shadow_observation": deepcopy(shadow_observation),
                 "speak_snapshot": deepcopy(request_speak_snapshot), "speak_context": deepcopy(request_speak_context),
                 "observation_batches": list(observation_batches),
                 "observation_view": deepcopy(observation_view),

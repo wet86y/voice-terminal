@@ -283,6 +283,14 @@ class LLMContextProjector:
         if current.speaker_summary:
             payload["runtime"]["speaker_summary"] = current.speaker_summary
         if secondary_items:
+            if shadow and shadow.get("activity_observation"):
+                # DSH's five-slot snapshot stays readable after consumption.
+                # Its pending events only announce a change, avoiding a second body.
+                secondary_items = [
+                    {**row, "payload": {"text": "DSH 当前进度有更新，参见 shadow.activity_observation。"}}
+                    if row.get("kind") == "shadow_progress" and row.get("source") in {"agent", "observer"}
+                    else row for row in secondary_items
+                ]
             payload["runtime"]["secondary_items"] = secondary_items  # 本次冻结的通用二等条目。
         if listening_request is not None:
             payload["runtime"]["listening_request"] = dict(listening_request)  # 持续倾听余额及已注入状态。
@@ -298,6 +306,9 @@ class LLMContextProjector:
                     "text": str(information.get("text") or "")[:2000],
                     "source": str(information.get("source") or "agent"),
                 }
+            observation = shadow.get("activity_observation")
+            if observation:
+                payload["shadow"]["activity_observation"] = observation
         if current.finalized:
             payload["runtime"]["input_status"] = "finalized"
         elif current.user_speaking is True:

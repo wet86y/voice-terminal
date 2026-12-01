@@ -35,6 +35,7 @@ class RecoverySignal:
     consumed: bool = False
     queued_at_monotonic: float = 0.0
     response_scope: str | None = None  # response_scope（原请求诊断归属），不进入模型协议。
+    shadow_observation: dict | None = None  # 原请求冻结的 DSH 临时进度；不进入历史或恢复提示正文。
 
     def __post_init__(self):
         if not self.occurred_at:

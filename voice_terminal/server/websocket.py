@@ -1723,37 +1723,20 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
         if shadow_cfg.enabled:
             if shadow_cfg.backend == "dsh":
                 try:
-                    status_provider = None
-                    if shadow_cfg.status_observer.enabled:
-                        status_cfg = shadow_cfg.status_observer.provider or shadow_cfg.provider
-                        status_key = self._api_key(status_cfg.api_key_env)
-                        if not status_key:
-                            logger.warning(
-                                "DSH 状态观察器未启动：缺少凭据环境变量 %s；本地代理桥接仍继续初始化",
-                                status_cfg.api_key_env,
-                            )
-                        else:
-                            status_provider = DeepSeekResponsesShadowProvider(
-                                base_url=status_cfg.base_url,
-                                model=status_cfg.model,
-                                api_key=status_key,
-                                timeout_ms=status_cfg.timeout_ms,
-                                session_id=(self.conversation.conversation_id
-                                            if self.config.llm.provider == "opencode_go" else None),
-                            )
-                    gate_provider = status_provider
-                    if gate_provider is None:
-                        gate_cfg = shadow_cfg.status_observer.provider or shadow_cfg.provider
-                        gate_key = self._api_key(gate_cfg.api_key_env)
-                        if gate_key:
-                            gate_provider = DeepSeekResponsesShadowProvider(
-                                base_url=gate_cfg.base_url,
-                                model=gate_cfg.model,
-                                api_key=gate_key,
-                                timeout_ms=gate_cfg.timeout_ms,
-                                session_id=(self.conversation.conversation_id
-                                            if self.config.llm.provider == "opencode_go" else None),
-                            )
+                    # DSH observations are local activity projections. This provider
+                    # remains solely for existing approval/context-gate decisions.
+                    gate_cfg = shadow_cfg.status_observer.provider or shadow_cfg.provider
+                    gate_key = self._api_key(gate_cfg.api_key_env)
+                    gate_provider = None
+                    if gate_key:
+                        gate_provider = DeepSeekResponsesShadowProvider(
+                            base_url=gate_cfg.base_url,
+                            model=gate_cfg.model,
+                            api_key=gate_key,
+                            timeout_ms=gate_cfg.timeout_ms,
+                            session_id=(self.conversation.conversation_id
+                                        if self.config.llm.provider == "opencode_go" else None),
+                        )
                     self.shadow_session = DshShadowAgentSession(
                         client=self.dsh.bridge,
                         mapping_store=DshMappingStore((self.paths.dsh_home if self.paths.separated else self.config.dsh.home_dir.parent) / "session-mappings.json"),
@@ -1762,11 +1745,7 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
                         workspace=self.dsh.repo_root,
                         production_sink=self._on_shadow_events,
                         activity_sink=self._on_shadow_activity,
-                        status_provider=status_provider,
                         gate_provider=gate_provider,
-                        observer_every_steps=shadow_cfg.status_observer.every_committed_steps,
-                        observer_max_output_tokens=shadow_cfg.status_observer.max_output_tokens,
-                        observer_timeout_ms=shadow_cfg.status_observer.timeout_ms,
                         availability_waiter=self.dsh.wait_ready,
                         runtime_reminder_interval_ms=shadow_cfg.runtime_reminder_interval_ms,
                     )
@@ -3504,6 +3483,16 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
 
     async def _on_shadow_events(self, events: list[ShadowEvent]) -> None:
         # 停止输入后影子继续运行；普通信息和持久语义等待下一次开始，临时进度不跨停止边界。
+        observations = [item for item in events if item.kind == "progress" and item.source == "observer"]
+        if observations:
+            controller = self.controller
+            if controller is not None and self.state.listening and not controller.episode.closed:
+                await controller.accept_shadow_events(observations)
+            # Activity observations already have a UI projection. Do not wait
+            # for UI publication or retain transient text across input stops.
+            events = [item for item in events if item not in observations]
+            if not events:
+                return
         if (
             isinstance(getattr(self, "shadow_session", None), DshShadowAgentSession)
             and any(item.kind != "failed" for item in events)
@@ -3520,12 +3509,19 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
             item for item in events
             if item.kind in {"progress", "information", "input_required", "result", "no_action", "failed"}
         ]
+        if isinstance(getattr(self, "shadow_session", None), DshShadowAgentSession):
+            observation = self.shadow_session.activity_observation_snapshot()
+            if observation is not None:
+                # Explicit progress keeps its original product event; the
+                # model notification uses the same visible five-slot version.
+                model_events = [replace(item, text=observation["text"], source="observer")
+                                if item.kind == "progress" else item for item in model_events]
         if not model_events:
             return
         controller = self.controller
         if controller is None or not self.state.listening or controller.episode.closed:
             for item in model_events:
-                if item.kind != "progress" or item.source == "observer":
+                if item.kind != "progress":
                     self._shadow_pending.publish(item)
             return
         await controller.accept_shadow_events(model_events)

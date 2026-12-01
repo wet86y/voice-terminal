@@ -162,13 +162,12 @@ workflow 和子代理；Bridge 不调用 `tools.restrict()`。受管进程默认
 `DSH_PERMISSION_MODE=read-only`，实际允许/拒绝由官方 Harness 权限面板人工控制。
 
 DSH 全局模型、provider、reasoning 和凭据仍由 Harness UI 管理；Voice Terminal 插件设置只为
-语音触发的新 DSH 会话提供工作区、可选模型与推理强度覆盖。Voice 设置还管理 Voice 主模型、
-status observer 和 TTS。status observer 仍由 Voice 托管，但只能通过 Bundle 的有界
-ObserverSnapshot 读取已提交事件，不接收 reasoning、流式草稿、完整敏感参数、环境变量、凭据或
-子代理私有轨迹，也不回注 DSH 根 Agent。status observer 的真实摘要会在 Voice 侧生成
-`ShadowEvent(kind=information, source=observer)`（影子信息，来源为状态观察器）：它与根 Agent 信息共用单槽，
-触发一次可合并的 Voice LLM 调度，只在该 logical request（逻辑请求）的 `runtime.shadow.information`
-中可见；它不追加为长期语义历史，也不会伪装成 `result` 或其他终态事件。
+语音触发的新 DSH 会话提供工作区、可选模型与推理强度覆盖。Voice 设置还管理主语音、TTS（语音合成）及
+原生后端的状态观察模型。DSH 不再使用独立状态总结模型，直接将已校验的思考、工具、输出及计划／进度作
+[最多五槽的本地裁剪](../architecture/bridge-2.0-protocol.md#dsh-活动直接观察)，每次主语音请求从内存读取
+`shadow.activity_observation`（当前后台观察），二等信箱只通知新变化，消费后仍可读取当前快照。
+该区明确注明不进入主语音对话历史、历史摘要或会话交接，出现不代表已经播报，思考与计划不证明执行成功；
+运行结束后清理，正式信息、审批和终态继续走原入口。旧状态观察供应商配置仍供既有审批证据判断及可选上下文门禁复用。
 
 正式 Session 在官方 DSH UI 中显示 Voice 权威上下文的精简语义文本，消息头采用
 `VOICE AUTHORITATIVE CONTEXT r<revision> (snapshot|delta)`；角色、校正和事实边界见[Shadow 上下文投影](../architecture/context-and-tools.md#shadow)。

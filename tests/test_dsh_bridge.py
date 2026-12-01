@@ -142,22 +142,6 @@ class RecordingStatusProvider:
         },), usage={"output_tokens": 18})
 
 
-class ObserverClient(FakeClient):
-    async def call(self, operation: str, payload: dict[str, Any]) -> dict[str, Any]:
-        self.calls.append((operation, payload))
-        if operation == "observer.snapshot":
-            return {
-                "protocol_version": "2.0",
-                "result": "accepted",
-                "mode": "snapshot",
-                "trace_revision": 3,
-                "agent_state": "running",
-                "committed_model_steps": 1,
-                "pending_tools": [],
-                "pending_subagents": [],
-                "records": [{"kind": "turn/start"}],
-            }
-        return {"protocol_version": "2.0", "result": "accepted"}
 
 
 class GateClient(FakeClient):
@@ -390,7 +374,7 @@ class DshBridgeSessionTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(DshBridgeError):
             await self.session.decide_approval("request-demo", "rejected", self.session._run_seq - 1)
 
-    async def test_runtime_activity_orders_thinking_tools_and_idle_without_voice_events(self) -> None:
+    async def test_runtime_activity_orders_ui_and_transient_voice_observations(self) -> None:
         await self.session.request_wake()
         received: list[dict[str, Any]] = []
 
@@ -419,7 +403,10 @@ class DshBridgeSessionTests(unittest.IsolatedAsyncioTestCase):
         before = list(received)
         self.assertEqual(await self.session.accept_activity({**idle, "action_seq": 4, "state": "idle"}), "stale")
         self.assertEqual(received, before, "旧空闲回调不能清空更新的动作")
-        self.assertEqual(self.events, [], "实时活动不进入语音事件路径")
+        self.assertEqual(len(self.events), 3)
+        self.assertTrue(all(item.kind == "progress" and item.source == "observer" for item in self.events))
+        self.assertIn("工具返回 · read_file", self.events[-1].text)
+        self.assertNotIn("tool-a", self.events[-1].text, "本地活动身份不投喂模型")
         mapping = json.loads(self.mapping_store.path.read_text(encoding="utf-8"))
         self.assertNotIn("思考", json.dumps(mapping, ensure_ascii=False), "实时正文不写入会话映射")
 
@@ -565,7 +552,7 @@ class DshBridgeSessionTests(unittest.IsolatedAsyncioTestCase):
             client=client,  # type: ignore[arg-type]
             mapping_store=DshMappingStore(Path(self.temp.name) / "gate.json"),
             context_source=context, voice_session_id="gate-session",
-            workspace=Path(self.temp.name), gate_provider=provider, status_provider=None,
+            workspace=Path(self.temp.name), gate_provider=provider,
         )
         session.set_context_gate_enabled(True)
         self.assertEqual(await session.request_wake(), "started")
@@ -1115,64 +1102,138 @@ class DshBridgeSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.session.epoch, 2)
         self.assertEqual(self.session.last_applied_revision, -1)
 
-    async def test_status_observer_uses_dsh_provider_adapter(self) -> None:
+    async def test_activity_observation_never_fetches_snapshot_or_calls_summary_model(self) -> None:
         provider = RecordingStatusProvider()
-        session = DshShadowAgentSession(
-            client=self.client,  # type: ignore[arg-type]
-            mapping_store=DshMappingStore(Path(self.temp.name) / "status-mappings.json"),
-            context_source=FakeContext(),
-            voice_session_id="status-session",
-            workspace=Path(self.temp.name),
-            status_provider=provider,  # type: ignore[arg-type]
-        )
+        self.session.gate_provider = provider
+        await self.session.request_wake()
+        first = self._runtime_activity_payload()
+        self.assertEqual(await self.session.accept_activity(first), "accepted")
+        for step in (5, 10):
+            body = {key: value for key, value in first.items() if key != "activity"}
+            self.assertEqual(await self.session.accept_activity({
+                **body, "action_seq": step, "state": "running",
+                "trace_revision": step, "committed_steps": step,
+            }), "accepted")
+        await asyncio.sleep(0)
+        self.assertEqual(provider.requests, [], "活动观察不消耗独立模型预算")
+        self.assertNotIn("observer.snapshot", [name for name, _ in self.client.calls])
+        self.assertEqual(self.session.snapshot()["trace_revision"], 10)
+        self.assertIn("思考中：思考", self.session.snapshot()["status"])
+        self.assertEqual(len(self.events), 1)
+        self.assertEqual(self.events[0].kind, "progress")
+        self.assertEqual(self.events[0].source, "observer")
 
-        text = await session._observer.summarize(  # noqa: SLF001 - adapter contract test
-            [{"role": "user", "content": "committed observer snapshot"}],
-            session._status_provider_complete,  # noqa: SLF001
-            forced=True,
-        )
+    async def test_activity_observation_coalesces_deduplicates_and_bounds_real_callbacks(self) -> None:
+        await self.session.request_wake()
+        base = self._runtime_activity_payload()
+        tool = {"stream": "tool", "phase": "started", "item_id": "tool-current",
+                "tool_name": "read_file", "tool_status": "running", "text": "核对  文件"}
+        self.assertEqual(await self.session.accept_activity({**base, "activity": tool}), "accepted")
+        self.assertEqual(await self.session.accept_activity({**base, "action_seq": 2,
+            "activity": {**tool, "text": "核对\n文件"}}), "accepted")
+        self.assertEqual(len(self.events), 1, "仅空白改变不重复发布")
+        for sequence in range(3, 16):
+            activity = {**tool, "item_id": f"tool-{sequence}", "phase": "failed",
+                        "tool_status": "failed", "text": f"目标{sequence}：" + "长资料" * 2000 + "明确失败原因"}
+            self.assertEqual(await self.session.accept_activity({**base, "action_seq": sequence,
+                "activity": activity}), "accepted")
+        text = self.events[-1].text
+        self.assertLessEqual(len(text), 2000)
+        self.assertIn("目标15", text)
+        self.assertIn("明确失败原因", text)
+        self.assertIn("工具失败", text)
+        self.assertNotIn("目标3：", text, "旧条目按有界窗口淘汰")
+        self.assertNotIn("长资料" * 300, text)
+        self.assertNotIn("tool-15", text)
+        count = len(self.events)
+        report = {**tool, "tool_name": "publish_progress", "text": "正式进度"}
+        self.assertEqual(await self.session.accept_activity({**base, "action_seq": 16,
+            "activity": report}), "accepted")
+        self.assertEqual(len(self.events), count, "正式回传工具不另包装一份观察")
+        await self.session.cancel()
+        self.assertEqual(self.session.snapshot()["status"], "")
+        self.assertEqual(await self.session.accept_activity({**base, "action_seq": 17,
+            "activity": tool}), "stale")
+        await self.session.request_wake()
+        fresh = self._runtime_activity_payload()
+        self.assertEqual(await self.session.accept_activity(fresh), "accepted")
+        self.assertNotIn("明确失败原因", self.events[-1].text)
 
-        self.assertIn("已提交", text)
-        request = provider.requests[0]
-        self.assertTrue(request["instructions"])
-        self.assertEqual(request["tools"], [])
-        self.assertEqual(request["reasoning_effort"], "none")
-        self.assertNotIn("timeout_ms", request)
-        self.assertNotIn("retry", request)
+    async def test_activity_observation_merges_stream_chunks_and_ignores_late_settlement(self) -> None:
+        await self.session.request_wake()
+        base = self._runtime_activity_payload()
+        first = {"stream": "output", "phase": "delta", "item_id": "message-a",
+                 "tool_name": "DSH 回复", "tool_status": "running", "delta": "正在核"}
+        await self.session.accept_activity({**base, "activity": first})
+        await self.session.accept_activity({**base, "action_seq": 2,
+            "activity": {**first, "delta": "对文件"}})
+        await self.session.accept_activity({**base, "action_seq": 3,
+            "activity": {key: value for key, value in {
+                **first, "phase": "completed", "tool_status": "completed"}.items() if key != "delta"}})
+        self.assertIn("输出片段结束 · DSH 回复：正在核对文件", self.events[-1].text)
+        self.assertEqual(self.events[-1].text.count("正在核对文件"), 1)
+        terminal = {key: value for key, value in base.items() if key not in {"activity", "action_seq"}}
+        await self.session.accept_event({**terminal, "request_id": "finished", "event_id": "finished",
+                                        "event": {"type": "result", "text": "正式最终结果"}})
+        count = len(self.events)
+        self.assertEqual(await self.session.accept_activity({**base, "action_seq": 4,
+            "activity": {**first, "delta": "迟到输出"}}), "accepted")
+        self.assertEqual(len(self.events), count, "终态后的展示回调不能重建观察信箱")
+        self.assertEqual(self.session.snapshot()["status"], "")
 
-    async def test_status_observer_updates_summary_without_entering_runtime_slot(self) -> None:
-        provider = RecordingStatusProvider()
-        activities: list[dict[str, Any]] = []
-        events = []
+    async def test_activity_observation_has_five_slots_and_one_pinned_plan_or_progress(self) -> None:
+        await self.session.request_wake()
+        base = self._runtime_activity_payload()
+        sequence = 0
 
-        async def activity_sink(values: list[dict[str, Any]]) -> None:
-            activities.extend(values)
+        async def activity(body):
+            nonlocal sequence
+            sequence += 1
+            self.assertEqual(await self.session.accept_activity({**base, "action_seq": sequence,
+                "activity": body}), "accepted")
 
-        async def event_sink(values) -> None:
-            events.extend(values)
+        tool = {"stream": "tool", "phase": "completed", "tool_status": "completed", "tool_name": "read_file"}
+        for index in range(6):
+            await activity({**tool, "item_id": f"tool-{index}", "text": f"文件{index}"})
+        text = self.session.activity_observation_snapshot()["text"]
+        self.assertEqual(len(text.splitlines()), 6, "说明和五个活动槽")
+        self.assertNotIn("文件0", text)
+        self.assertIn("文件1", text)
 
-        session = DshShadowAgentSession(
-            client=ObserverClient(),  # type: ignore[arg-type]
-            mapping_store=DshMappingStore(Path(self.temp.name) / "observer-mappings.json"),
-            context_source=FakeContext(),
-            voice_session_id="observer-session",
-            workspace=Path(self.temp.name),
-            status_provider=provider,  # type: ignore[arg-type]
-            activity_sink=activity_sink,
-            production_sink=event_sink,
-        )
-        session.activation_id = "activation-1"
-        session._observer_force = True  # noqa: SLF001 - observer scheduling contract
+        await activity({**tool, "tool_name": "todo_write", "item_id": "plan-1",
+                        "text": "先检查资料，再修复并验证。" + "计划细节" * 200})
+        for index in range(6, 12):
+            await activity({**tool, "item_id": f"tool-{index}", "text": f"文件{index}" + "详细资料" * 200})
+        rows = self.session.activity_observation_snapshot()["text"].splitlines()
+        self.assertEqual(len(rows), 6)
+        self.assertIn("计划/进度 · todo_write", rows[1])
+        self.assertIn("先检查资料", rows[1], "计划不会被后续工具挤走")
+        self.assertLessEqual(len(rows[1]), 500)
+        self.assertTrue(all(len(row) <= 300 for row in rows[2:]))
+        self.assertIn("文件8", rows[2])
+        self.assertIn("文件11", rows[-1])
+        self.assertLessEqual(len("\n".join(rows)), 2000)
 
-        await session._run_observer()  # noqa: SLF001
+        event = {key: value for key, value in base.items() if key not in {"activity", "action_seq"}}
+        self.assertEqual(await self.session.accept_event({**event, "request_id": "plan-progress",
+            "event_id": "plan-progress", "event": {"type": "progress", "text": "已进入验证阶段"}}), "accepted")
+        rows = self.session.activity_observation_snapshot()["text"].splitlines()
+        self.assertEqual(len(rows), 6)
+        self.assertIn("publish_progress：已进入验证阶段", rows[1])
+        self.assertNotIn("todo_write", "\n".join(rows), "计划和进度共用一个专槽")
 
-        self.assertEqual(activities, [], "状态摘要不能伪装成 DSH 实时思考")
-        self.assertIn("已提交", session.snapshot()["status"])
-        self.assertEqual(session.snapshot()["trace_revision"], 3)
-        self.assertEqual(len(events), 1)
-        self.assertEqual(events[0].kind, "progress")
-        self.assertEqual(events[0].source, "observer")
-        self.assertEqual(events[0].activation_id, "activation-1")
+        thinking = {"stream": "thinking", "phase": "delta", "item_id": "thinking-live", "delta": "正在核"}
+        await activity(thinking)
+        await activity({**thinking, "delta": "对各项结果"})
+        rows = self.session.activity_observation_snapshot()["text"].splitlines()
+        self.assertEqual(len(rows), 6)
+        self.assertIn("publish_progress：已进入验证阶段", rows[1])
+        self.assertEqual(sum("思考中" in row for row in rows), 1)
+        self.assertIn("正在核对各项结果", rows[-1])
+        await activity({**thinking, "delta": "思考细节" * 500})
+        self.assertLessEqual(len(self.session.activity_observation_snapshot()["text"].splitlines()[-1]), 300)
+        await self.session.reset()
+        self.assertIsNone(self.session.activity_observation_snapshot())
 
 
 if __name__ == "__main__":
