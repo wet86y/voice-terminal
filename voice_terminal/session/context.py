@@ -29,24 +29,13 @@ REQUEST_SYSTEM_CONTEXT_KINDS = frozenset({
     "secondary_update",  # 本次请求携带的最新进度来源。
     "continuity_document",  # 会话衔接背景，不能覆盖最新用户表达。
     "scheduled_wake",  # 用户先前设置的定时唤醒事件。
+    "instruction_candidates",
     "system_context",
 })
-SPEECH_QUEUE_TASK = (
-    "【本次任务】\n"
-    "依据实际用户消息、HISTORY（完整历史上下文）、本次调度信息和当前快照，完成一次语音队列决策。"
-    "只使用实际提供的状态与事件，不推断缺失事件；区分已经传达的内容和当前计划。\n"
-    "先根据本次用户表达判断自定义指令是否适用，适用时严格执行其完整内容；"
-    "一般用户指令和某次触发效果只作用于原请求或任务，不因保留在历史里就限制后续判断。"
-    "仍有效的明确持续要求按其范围保留，最新修正、撤销与恢复优先。\n"
-    "没有仍有效的暂缓或静默要求且没有活动队列时，回应尚未回答的用户输入、仍必要的新信息，或按当前语境自然衔接对话；"
-    "已有活动队列且计划已覆盖本次输入时，使用 wait（保持队列），让原播报继续。\n"
-    "只有固定规则允许且确有实质理由时才修改队列。revision（尾巴修订）是在锁定边界后续写，"
-    "speak.text（播报文本）只提交完整的新 editable_text（可改文本），直接接在 locked_text（锁定文本）后，"
-    "保留旧尾巴所有仍有效的要点，不重新回答或重述锁定部分。"
-    "重点核对整轮末尾的修正与最终要求；锁定内容或回答前提与最新明确意图实质冲突时优先 cancel（取消并替换），不要求确认已听到严重错误。替换文本仅含必要更正及回答，不重复已传达的有效信息。\n"
-    "用户主动追问且没有仍有效的暂缓或静默要求时依据已知事实回答，没有确认更新就如实说明。actions（后台动作列表）按路由独立判断。"
-    "最终只输出 voice_decision_v06（语音决策结构）要求的 JSON（结构化输出），包含 speak（语音决策）、actions（动作列表）和本次协议声明的其他字段。"
-)
+SPEECH_QUEUE_TASK = ('【本次任务】本轮有用户更新时，从本轮交流材料或runtime.user_request_reference所指的交流记录确定要处理的请求；无引用时使用交流历史最新用户表达；'
+    '观察历史提供证据，不代表用户刚提出的请求。不同用户轮次再次明确要求设点、移除或召回时，'
+    '重新处理本轮请求，旧工具回执不表示本轮已执行；同轮转写更新仍按队列合同避免重复。'
+    '贯通两类证据判断所问时点，按固定队列合同选择语音状态，并独立决定动作、观察发现和本次展示。')
 FINAL_OUTPUT_CONSTRAINT = (
     "输出约束：最终 output_text 必须且只能是一个符合 voice_decision_v06 的完整 JSON 对象。"
     "首个非空白字符必须是 {，末个非空白字符必须是 }。禁止输出解释、道歉、开场白、"
@@ -128,7 +117,9 @@ def consolidate_request_tail(messages: list[dict[str, Any]]) -> list[dict[str, A
             wrap_current_user_input(str(current.get("content") or "")),
             context_kind=CURRENT_USER_INPUT_TYPE,
         ))
-    result.extend(image_frames)
+    # 两类本轮图片材料分别排列；来源标签保留在模型实际可见正文中。
+    result.extend(frame for frame in image_frames if ContextFrame.kind_of(frame) == 'screen_capture')
+    result.extend(frame for frame in image_frames if ContextFrame.kind_of(frame) == 'observation')
     result.extend(system_frames)
     result.append(ContextFrame.make(
         ContextLane.REQUEST_TAIL,
@@ -242,6 +233,7 @@ class LLMContextProjector:
         approvals: dict[str, Any] | None = None,
         screen_companion: dict[str, Any] | None = None,
         pending_context: list[str] | None = None,
+        user_reference: dict[str, Any] | None = None,
     ) -> str:
         """Create the only volatile model context block for one request."""
 
@@ -257,12 +249,16 @@ class LLMContextProjector:
             speech["editable_text"] = str(parts.get("revisable_tail") or "")
         payload: dict[str, Any] = {
             "runtime": {
-                "clock": {"local_time": now.strftime("%H:%M:%S"), "precision": "second"},
+                "clock": {"local_time": now.isoformat(timespec="milliseconds"), "precision": "millisecond"},
+                "user_update_this_request": any(event in current.recent_events for event in
+                    ('USER_INPUT_TEXT', 'USER_INPUT_FINALIZED', 'USER_INPUT_REFINED', 'USER_SPEECH_ENDED')),
             },
             "speech": speech,
         }
         if pending_context:
             payload["runtime"]["pending_context"] = list(pending_context)
+        if user_reference:
+            payload['runtime']['user_request_reference'] = user_reference
         if approvals is not None:
             payload["approvals"] = approvals
         if reference_materials is not None:
@@ -276,6 +272,10 @@ class LLMContextProjector:
             # screen_companion（本轮陪伴状态）只在请求尾部更新，不累计进模型历史。
             payload['runtime']['screen_companion'] = {key: screen_companion[key] for key in
                 ('enabled', 'requested', 'state', 'cycle_id', 'device_id', 'pause_reason', 'error', 'attention_points', 'window', 'region', 'monitor_id') if key in screen_companion}
+            if 'attention_points' in screen_companion:
+                payload['runtime']['screen_companion']['attention_points'] = [
+                    {key: value for key, value in point.items() if key != 'reference'}
+                    for point in screen_companion['attention_points']]
         if calendar_epoch:
             payload["runtime"]["calendar_epoch"] = calendar_epoch
         if voice_emotion:
@@ -349,7 +349,7 @@ class LLMContextProjector:
                     and update.get("kind") in {"asr_final", "refinement"}
                     and str(update.get("text") or "").strip()
                 }
-                content = "用户语音最终文本：" + json.dumps(
+                content = "本轮用户识别材料：" + json.dumps(
                     transcript, ensure_ascii=False, separators=(",", ":"),
                 )
             else:

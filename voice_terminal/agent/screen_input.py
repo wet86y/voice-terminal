@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from ..session.event_time import event_time
 
 
 class ScreenInputMixin:
@@ -44,7 +45,8 @@ class ScreenInputMixin:
                 service.queue_recall(query_id, result["assets"])
                 # 历史仅确认时间查询；原始字幕和图片都由本次请求尾部临时投影。
                 result = {"cycle_id": result["cycle_id"], "next_offset": result.get("next_offset"),
-                          "assets": [{key: row[key] for key in ("asset_id", "from", "to")}
+                          "assets": [{"asset_id": row['asset_id'], **{key: event_time(row[key])
+                                      for key in ('from', 'to')}}
                                      for row in result["assets"]]}
             else:
                 self.ledger.model_context_messages()

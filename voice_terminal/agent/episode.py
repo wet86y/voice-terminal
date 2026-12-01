@@ -274,6 +274,7 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
         self.provider_cache_hit_ratio = None
         self.static_context_digest = None
         self.history_context_digest = None
+        self.observation_context_digest = None
         self.schema_digest = None
         self._history_prefix: list[dict] = []
         self._closed_model_turns: set[str] = set()
@@ -462,7 +463,10 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
                     provider_cache_miss_tokens=self.provider_cache_miss_tokens,
                     provider_cache_hit_ratio=self.provider_cache_hit_ratio,
                     static_context_digest=self.static_context_digest,
+                    # 兼容原诊断字段；分区后它只表示不可变交流历史。
                     history_context_digest=self.history_context_digest,
+                    interaction_context_digest=self.history_context_digest,
+                    observation_context_digest=self.observation_context_digest,
                     schema_digest=self.schema_digest,
                     context_usage_percent=round(self.context_usage_percent, 1))
         if include_history:
@@ -824,6 +828,7 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
         self.provider_cache_hit_ratio = None
         self.static_context_digest = None
         self.history_context_digest = None
+        self.observation_context_digest = None
         self.schema_digest = None
         self._history_prefix = []
         self._history_epoch = None
@@ -3799,6 +3804,10 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
             audit.context["epoch"] = frozen_context_epoch
         compacted = {}
         manager = getattr(self.ledger, "_model_generation", None)
+        if manager is not None and audit is not None:
+            audit.context.update(interaction_version=manager.interaction_version,
+                                 observation_version=manager.observation_version,
+                                 retained_image_version=manager.retained_version)
         if manager is not None and manager.through_seq:
             compacted.update(summary_epoch=frozen_context_epoch, summary_through_seq=manager.through_seq)
         # 同代次历史前缀固定，后台摘要只在新请求边界发布；软线超量不代表已完成压缩。
@@ -4622,6 +4631,7 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
         self.provider_cache_hit_ratio = None
         self.static_context_digest = None
         self.history_context_digest = None
+        self.observation_context_digest = None
         self.schema_digest = None
         self._history_prefix = []
         self._recovery_attempts_by_turn.clear()

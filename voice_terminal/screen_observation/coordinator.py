@@ -148,6 +148,9 @@ class ObservationCycle:
         previous = self.ready_through
         batch["received_ack"] = True
         self.ready_through = max(previous, batch["through_seq"])
+        ready = getattr(self, 'on_ready', None)
+        if callable(ready):
+            ready(self, batch)
         self._publish()
         if previous < self.major_through <= self.ready_through and callable(self.on_major):
             self.on_major()

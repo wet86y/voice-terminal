@@ -183,3 +183,29 @@ def test_text_only_continuity_model_cannot_silently_drop_pictures(tmp_path):
             await ContinuityOrganizer(SimpleNamespace(supports_images=False)).organize(archive, "", [])
         assert (archive.directory / "source.json").is_file()
     asyncio.run(scenario())
+
+
+def test_old_capture_caption_rebuild_uses_capture_time_without_rewriting_ledger():
+    from copy import deepcopy
+    ledger, stored = material()
+    entry=next(row for row in ledger.entries if row.kind=='observation')
+    captured=stored['captured_at']
+    text=entry.content['parts'][0]['text'];prefix=text[:text.index('{')]
+    facts=json.loads(text[text.index('{'):]);facts['captured_at']=captured
+    entry.content['parts'][0]['text']=prefix+json.dumps(facts,ensure_ascii=False,separators=(',',':'))
+    # 旧条目缺失发生时间，或曾以装配时刻记入；投影只采信已有捕获字段。
+    entry.metadata['occurred_at']='2030-01-01T00:00:00Z'
+    original=deepcopy(entry.content)
+    frames=ledger.model_context_messages()
+    assert frames[0]['context_lane']=='history'
+    assert '2030-01-01' not in str(frames)
+    caption=next(part['text'] for part in frames[0]['content'] if part.get('type')=='text' and 'captured_at' in part['text'])
+    from voice_terminal.session.event_time import event_time
+    assert json.loads(caption[caption.index('{'):])['captured_at']==event_time(captured)
+    assert entry.content==original
+
+
+def test_user_text_is_not_treated_as_a_capture_caption():
+    from voice_terminal.session.multimodal import capture_caption
+    text='用户引用：{"captured_at":1796048257.8396373}'
+    assert capture_caption(text)==(text,None)

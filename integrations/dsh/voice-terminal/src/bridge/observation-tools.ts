@@ -13,6 +13,9 @@ export function installObservationTools(ctx: Context, binding: Binding, ensure: 
   const text = (description: string) => ({ type: 'string' as const, description, required: true as const })
   const integer = (description: string) => ({ type: 'integer' as const, description, required: true as const })
   const queries = [
+    { name: 'record_observation_point', query: 'observation_point', description: '管理观察点。按时间直接选择一张已封定拼图；同名替换，移除或清空解除图片保留，文字发现保留。',
+      parameters: { operation: { ...text('set、remove或clear'), enum: ['set', 'remove', 'clear'] as const }, point_key: text('稳定名称；clear时为空'),
+        at: text('完整带时区采集时间；文字关注点、remove或clear时为空'), focus: text('关注目标；remove或clear时为空') } },
     { name: 'recall_observation', query: 'observation', description: '按完整带时区的时间点或时间区间回顾当前语音运行周期的画面和已完成的程序音转写。',
       parameters: { at: text('时间点；区间查询时为空字符串'), start: text('完整起始时间；时间点查询时为空字符串'),
         end: text('完整结束时间；时间点查询时为空字符串'), offset: integer('拼图分页起点，首次0'), limit: integer('本页拼图上限，1至8；字幕随对应图片交付') } },
@@ -26,6 +29,15 @@ export function installObservationTools(ctx: Context, binding: Binding, ensure: 
     output: { schema: { type: 'object', additionalProperties: true },
       render: (_args: unknown, value: Record<string, Json>) => {
         const result = record(value.query_result)
+        if (query.query === 'observation_point') {
+          const points = Array.isArray(result.attention_points) ? result.attention_points.map(raw => {
+            const point = record(raw), reference = record(point.reference)
+            return { point_key: point.point_key, focus: point.focus, at: point.at,
+              matched_from: point.matched_from, matched_to: point.matched_to,
+              ...(reference.asset_id ? { asset_id: reference.asset_id } : {}) }
+          }) : []
+          return [{ type: 'text' as const, text: JSON.stringify({ changed: result.changed, attention_points: points }) }]
+        }
         if (query.query === 'observation' && typeof result.cycle_id === 'string') {
           // 原始字幕只从请求租约快照进入本轮；历史工具块仅保留时间索引。
           const assets = Array.isArray(result.assets) ? result.assets.map(raw => {

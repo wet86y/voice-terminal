@@ -24,6 +24,8 @@
 
 观察能力默认可用，由模型选择整屏、窗口或参考图选区，开始后不随鼠标或焦点移动切换。组件设置页不再提供旧陪伴模式的开关、状态和存储配置；模型通过正式工具启停。生命周期、程序音字幕和时间召回见[观察合同](../architecture/screen-observation-principles.md)。
 
+主语音和 DSH 均可通过 `record_observation_point`（管理观察点）直接按完整采集时间选入一张已有拼图，无需先召回。`recall_observation`（画面回顾）默认临时交付，文字发现独立累计；停止采集后，同一语音会话仍可读取保留材料。设点、替换和解除图片保留的规则以[起点、观察点和记录](../architecture/screen-observation-principles.md#起点观察点和记录)为准。
+
 ## 验证
 
 插件完整回归在插件目录运行 `npm test`；本机完整桌面夹具使用 `test:computer:local`。原生专项使用项目原生测试入口及观察专项脚本，前端与后端按[测试范围](../testing/operations-and-quality.md)选择。本机验收与真实局域网验收分别记录，本次合并不连接实际局域网设备。

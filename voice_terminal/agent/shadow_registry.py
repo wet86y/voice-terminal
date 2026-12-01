@@ -68,10 +68,8 @@ class VoiceShadowRegistry:
         if name == "read_interaction_originals":
             return "READY" if self.observation_service is not None else "DISABLED"
         if name in {"recall_observation", "record_observation_point"}:
-            cycle = self.observation_service.active_cycle() if self.observation_service is not None else None
-            if name == "recall_observation" and self.observation_service is not None:
-                return "READY" if self.observation_service.has_materials and self.supports_images else "DISABLED"
-            return "READY" if cycle is not None and self.supports_images else "DISABLED"
+            return "READY" if (self.observation_service is not None and self.observation_service.has_materials
+                               and self.supports_images) else "DISABLED"
         if name == "continue_listening":
             return "READY"
         if name == "capture_screen":

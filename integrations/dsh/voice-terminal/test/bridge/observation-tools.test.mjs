@@ -58,3 +58,16 @@ test('DeepSeek observation route returns the cycle reference, while interaction 
   assert.equal(minimax.callbacks[0].payload.query, 'interaction')
   assert.equal(readOriginals.output.render({}, result).some(block => block.type !== 'text'), false)
 })
+
+
+test('public observation point uses the bound shared callback and keeps metadata textual', async () => {
+  const f = fixture(OBSERVATION_PROVIDER, { changed: true, attention_points: [] })
+  const tool = f.tools.get('record_observation_point')
+  const args = { operation: 'set', point_key: 'checkpoint', at: '2026-12-01T12:00:00.000+08:00', focus: '完成状态' }
+  const result = await tool.execute(args, f.exec)
+  assert.equal(f.callbacks[0].payload.query, 'observation_point')
+  assert.deepEqual(f.callbacks[0].payload.parameters, args)
+  assert.equal(f.callbacks[0].payload.voice_session_id, 'voice-session')
+  assert.equal(f.callbacks[0].payload.activation_id, 'activation-1')
+  assert.equal(tool.output.render({}, result).every(block => block.type === 'text'), true)
+})

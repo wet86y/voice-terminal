@@ -14,6 +14,8 @@ def test_original_time_range_pagination_and_exact_item_roundtrip():
                              end="2026-11-22T10:02:00+08:00", limit=1)
     first = page["items"][0]
     assert len(first["text"]) == 1024
+    assert '.000' in first['at']
+    assert manager.items[0].at == '2026-11-22T10:00:00+08:00'
     exact = interaction_query(manager, item_id=first["item_id"])
     assert exact["items"] == [first]
     rest = interaction_query(manager, start="2026-11-22T09:59:00+08:00",

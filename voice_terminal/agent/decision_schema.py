@@ -52,7 +52,7 @@ def decision_schema(action_definitions: Iterable[dict[str, Any]], *, include_dis
                 },
             },
             "actions": actions,
-            "observation_note": {"type": ["string", "null"], "description": "关注发现：仅记与用户意图或既定关注点有关、值得保留的新发现；没有相关发现为null（空值），不逐图描述。"},
+            "observation_note": {"type": ["string", "null"], "description": "独立累计的观察发现文字；本轮无观察图片、无新发现或仅重复未变旧材料时为null。历史保留图片不属于本轮新材料。播报、设点与记录分别判断。"},
         },
     }
     if include_display:

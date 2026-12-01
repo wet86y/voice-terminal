@@ -58,7 +58,7 @@ def test_pending_material_reminder_is_transient_and_never_enters_history_or_wake
         SimpleNamespace(speak_snapshot={"queue_status": "empty", "text_only_queue": True}),
         lambda *_: None, ledger=ledger, conversation=ConversationRuntime())
     first = runtime.messages({'USER_INPUT_FINALIZED'})
-    assert '最新屏幕材料尚未就绪' in _request_packet(first)['runtime']['pending_context'][0]
+    assert '部分观察材料或参照尚在准备' in _request_packet(first)['runtime']['pending_context'][0]
     history = [frame for frame in first if ContextFrame.lane_of(frame) == ContextLane.HISTORY]
     assert 'pending_context' not in str(history) and not runtime.pending
     observation.preparation_pending = False
@@ -755,6 +755,14 @@ def test_soft_budget_preserves_oversized_locked_and_editable_snapshot_atomically
 
 
 def test_stable_request_reuses_digests_and_appends_the_exact_history_hash(monkeypatch):
+    from datetime import datetime
+    from voice_terminal.session import context as context_module
+    instant = datetime.now().astimezone()
+    class FrozenClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return instant if tz is None else instant.astimezone(tz)
+    monkeypatch.setattr(context_module, 'datetime', FrozenClock)
     from types import SimpleNamespace
     from tests.test_json_schema_shadow import _runtime
     from voice_terminal.session.context_frames import ContextFrame, ContextLane
@@ -773,9 +781,20 @@ def test_stable_request_reuses_digests_and_appends_the_exact_history_hash(monkey
     history = [frame for frame in second if ContextFrame.lane_of(frame) == ContextLane.HISTORY]
     assert runtime.history_context_digest == canonical(history)
     assert any('追加的完整历史' in str(frame) for frame in history)
+    diagnostic = runtime.snapshot(include_history=False)
+    assert diagnostic['interaction_context_digest'] == diagnostic['history_context_digest']
+    assert diagnostic['observation_context_digest'] == runtime.observation_context_digest
 
 
 def test_unchanged_context_reuses_version_keys_without_rebuilding_nested_graphs(monkeypatch):
+    from datetime import datetime
+    from voice_terminal.session import context as context_module
+    instant = datetime.now().astimezone()
+    class FrozenClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return instant if tz is None else instant.astimezone(tz)
+    monkeypatch.setattr(context_module, 'datetime', FrozenClock)
     from tests.test_json_schema_shadow import _runtime
     runtime = _runtime(SimpleNamespace(supports_decision_schema=True, transport='responses'))
     runtime._frozen_decision_schema = runtime._decision_schema()
@@ -831,3 +850,38 @@ def test_ending_episode_releases_stable_context_caches():
         assert runtime._stable_digest_cache == {}
         assert runtime._history_digest_state is None
     asyncio.run(run())
+
+
+def test_current_user_reference_survives_observation_partition_and_repeated_words():
+    from tests.test_json_schema_shadow import _runtime
+    from types import SimpleNamespace
+    runtime = _runtime(SimpleNamespace(supports_decision_schema=True, transport='responses'))
+    runtime.ledger.commit_input('first', '请设置观察点')
+    source = {'asset_id': 'sample', 'from': 1, 'to': 2}
+    runtime.ledger.commit_observation_note('obs', '页面已经切换', 'test', [source], '')
+    runtime.ledger.commit_input('second', '请设置观察点')
+    runtime.last_turn_id = 'second'
+    runtime.inputs['second'] = {'text': '请设置观察点', 'final': True}
+    messages = runtime.messages({'USER_INPUT_FINALIZED'})
+    packet = _request_packet(messages)
+    assert packet['runtime']['user_request_reference'] == {'exchange_sequence': 3}
+    assert packet['runtime']['user_update_this_request'] is True
+    assert any('【交流历史，记录3】' in str(frame['content']) for frame in messages)
+    assert any('【交流历史，记录1】' in str(frame['content']) for frame in messages)
+    assert not any(frame.get('context_kind') == 'current_user_input' for frame in messages)
+
+
+def test_complete_examples_remain_legal_when_shadow_not_in_frozen_catalog():
+    from types import SimpleNamespace
+    from tests.test_json_schema_shadow import _runtime
+    from voice_terminal.providers.deepseek import DeepSeekClient
+    from voice_terminal.agent.decision_envelope import provider_schema_diagnostics
+    runtime=_runtime(SimpleNamespace(supports_decision_schema=True,transport='responses'))
+    runtime.registry.action_definitions=lambda: []
+    messages=runtime.messages({'USER_INPUT_FINALIZED'})
+    schema=runtime._decision_schema()
+    body=DeepSeekClient._responses_payload(messages,model='deepseek-flash',schema=schema,
+        schema_name='voice_decision_v06',reasoning_effort='off',max_output_tokens=1000)
+    examples=re.findall(r'^合法[^\n]*示例[^\n]*?：(\{[^\n]+\})$',body['instructions'],re.MULTILINE)
+    assert len(examples)==2
+    assert all(provider_schema_diagnostics(raw,schema)['provider_schema_valid'] for raw in examples)

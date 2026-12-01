@@ -138,9 +138,12 @@ def test_model_starts_idempotently_stops_and_permission_does_not_restart_after_b
             cycle.archive.add(row, pixels)
             stopped = await control(service, episode, 'stop')
             assert stopped['state'] == 'idle' and stopped['enabled'] and not stopped['requested']
-            assert cycle.closed and cycle.archive.status()["closed"]
-            await asyncio.gather(*service._closing)
-            assert not cycle.archive.path.exists()
+            assert cycle.capture_stopped and not cycle.closed
+            assert cycle.archive.path.exists()
+            assert service.query_observation(voice_session_id=episode.episode_id,
+                at="1970-01-01T00:00:01+00:00")['assets'][0]['asset_id'] == row['asset_id']
+            point = service.record_point(at="1970-01-01T00:00:01+00:00", focus="停止后保留")
+            assert point['attention_points'][0]['reference']['asset_id'] == row['asset_id']
             service.tick(episode)
             assert service.cycle is None and factory.call_count == 1
             await control(service, episode, 'start')
@@ -190,7 +193,7 @@ def test_checkpoint_selects_ready_prefix_without_waiting_for_later_capture(tmp_p
 def test_ready_batch_requires_matching_snapshot_and_is_never_resealed(tmp_path):
     async def run():
         from copy import deepcopy
-        from tests.test_observation_coordinator import Transport, material
+        from tests.test_observation_coordinator import Transport
         from voice_terminal.screen_observation.coordinator import ObservationCycle
         runtime, _ = owner(); service = ScreenObservationService(runtime, tmp_path)
         transport = Transport(); transport.sequence = 64
@@ -245,8 +248,11 @@ def test_switched_client_stops_capture_but_keeps_same_voice_archive_before_next_
         service._requested_episode_id = episode.episode_id
         _, lease = runtime.device_registry.interaction_snapshot()
         service.target = (lease, runtime.device_registry.connection(lease.device_id))
+        cycle.on_ready = service._capture_ready
         await cycle.start()
-        cycle.archive.add_batch([material(1)])
+        await transport.push()
+        await service._reference_task
+        assert service._baseline['asset']['asset_id'] == '1'
         service.record_point(at="1970-01-01T00:00:01+00:00", focus="只观察原客户端")
         runtime.device_registry.connect("replacement")
         runtime.device_registry.commit_switch(runtime.device_registry.prepare_switch(
@@ -258,6 +264,8 @@ def test_switched_client_stops_capture_but_keeps_same_voice_archive_before_next_
                 result = service.query_observation(voice_session_id=episode.episode_id,
                     at="1970-01-01T00:00:01+00:00")
                 assert result['assets'][0]['asset_id'] == '1'
+            elif entry == 'point':
+                service.record_point(at="1970-01-01T00:00:01+00:00", focus="只观察原客户端")
             else:
                 with pytest.raises((ValueError, RuntimeError), match="周期"):
                     if entry == "query":
@@ -268,6 +276,9 @@ def test_switched_client_stops_capture_but_keeps_same_voice_archive_before_next_
                     else:
                         await service.control_capture("resume")
             assert cycle.capture_stopped and not cycle.closed and service.cycle is None
+            assert service._baseline is None
+            await service._reference_task
+            assert '__segment_start__' not in str(service._retained_history)
             assert not service.status()["requested"]
             assert service.status()['attention_points'][0]['focus'] == '只观察原客户端'
             assert cycle.archive.path.exists()
@@ -394,7 +405,7 @@ def test_window_companion_binds_observed_device_and_shares_one_cycle(tmp_path):
             await control(service, episode, "start", target="desktop", region=region, monitor_id="fixture-screen")
             assert same.capture_stopped and not same.closed and factory.call_args.kwargs == {"region":region, "monitor_id":"fixture-screen"}
             await control(service, episode, "stop")
-            assert cycle.closed and "window" not in service.status()
+            assert cycle.capture_stopped and not cycle.closed and "window" not in service.status()
             await service.close()
     asyncio.run(run())
 

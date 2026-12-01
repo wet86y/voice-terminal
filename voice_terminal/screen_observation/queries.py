@@ -5,6 +5,7 @@ import re
 from datetime import datetime
 
 from .archive import timestamp
+from ..session.event_time import event_time
 
 
 def _validate_query_parameters(name, parameters):
@@ -13,7 +14,7 @@ def _validate_query_parameters(name, parameters):
     for key, spec in definition["parameters"]["properties"].items():
         value = parameters[key]
         if spec["type"] == "string":
-            valid = isinstance(value, str)
+            valid = isinstance(value, str) and ('enum' not in spec or value in spec['enum'])
         else:
             valid = type(value) is int and spec["minimum"] <= value <= spec["maximum"]
         if not valid:
@@ -53,7 +54,7 @@ def interaction_query(manager, *, item_id="", start="", end="", start_seq=1, sta
         if row is None or not 0 <= begin < finish <= len(row.text) or finish - begin > 1024:
             raise ValueError("原文条目不存在或偏移无效")
         return {"items": [{"sequence": sequence, "item_id": item_id, "role": row.role,
-            "at": row.at, "text": row.text[begin:finish], "start_offset": begin, "end_offset": finish}],
+            "at": event_time(row.at) if row.at else None, "text": row.text[begin:finish], "start_offset": begin, "end_offset": finish}],
             "next_cursor": None}
     # 暂时只筛选索引视图，保留原始条目、序号及正文偏移。
     if first is None:
@@ -109,7 +110,7 @@ def action_definitions():
         for extra in ({}, {"region": REGION_SCHEMA}, monitor, {**monitor, "region": REGION_SCHEMA})
     ] + [companion["parameters"]]}  # 旧无目标开启保留当前范围，首次默认整屏。
     return [companion,
-        action("record_observation_point", "管理多个有意观察记录点。set（新增或更新）按名称保存关注目标与时间参照，异名点并存、同名只更新该点；remove（移除）只删除指定名称，clear（清空）清除全部。后续请求临时载入所有当前参照图并去重；周期结束自动失效。只保留当前任务需要的点，任务结束及时移除。",
+        action("record_observation_point", "管理多个有意观察记录点。set（新增或更新）按名称保存关注目标与时间参照，异名点并存、同名只更新该点；remove（移除）只删除指定名称，clear（清空）清除全部。每次带时间设点只选一张已封定拼图，直接查询无需先召回；保留图片进入观察历史并去重，停止采集仍可使用，会话结束释放。只保留当前任务需要的点，任务结束及时移除。",
         {"operation": {"type": "string", "enum": ["set", "remove", "clear"], "description": "set（新增或更新）、remove（移除指定点）、clear（清空全部）"},
          "point_key": text("稳定的记录点名称；同一关注目标复用同名，clear时为空"),
          "at": text("set时使用图片给出的带时区完整时间；只设置文字关注目标、remove或clear时为空"),

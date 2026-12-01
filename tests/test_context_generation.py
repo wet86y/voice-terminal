@@ -49,7 +49,7 @@ def test_projection_copy_and_prepared_adoption_never_change_the_original():
     source = manager.freeze(1)
     assert manager.publish(source, {'interaction_summary': '新摘要', 'observation_summary': ''})
     assert manager.project()[0]['context_lane'] == ContextLane.SUMMARY
-    assert '[00:03] 准备版本' in str(manager.project())
+    assert '[2026-11-29T14:00:03.000+08:00] 准备版本' in str(manager.project())
 
 
 def test_multimodal_history_keeps_independent_parts_and_observes_source_changes():
@@ -62,7 +62,8 @@ def test_multimodal_history_keeps_independent_parts_and_observes_source_changes(
     manager.items[0].parts[0]['data'] = 'new'
     assert manager.project()[0]['content'][1]['data'] == 'new'
     manager.expire_cycle('old')
-    assert manager.project() == []
+    assert manager.project()[0]['content'].endswith('观察')
+    assert not manager.items[0].parts
 
 
 def test_history_clock_and_late_time_do_not_rewind_anchor():
@@ -74,9 +75,9 @@ def test_history_clock_and_late_time_do_not_rewind_anchor():
     manager.append(HistoryItem(4, "user", "新内容", "2026-11-22T14:00:04+08:00"))
     after = manager.project()
     assert after[:len(before)] == before
-    assert "[2026-11-22T13:59:59+08:00]" in after[-2]["content"]
-    assert after[-1]["content"] == "[00:04] 新内容"
-    assert len([f for f in after if f.get("context_kind") == "history_clock"]) == 2
+    assert "[2026-11-22T13:59:59.000+08:00]" in after[-2]["content"]
+    assert after[-1]["content"] == "【交流历史，记录4】[2026-11-22T14:00:04.000+08:00] 新内容"
+    assert len([f for f in after if f.get("context_kind") == "history_clock"]) == 0
 
 
 def test_background_compaction_retains_increment_and_does_not_retry_same_watermark():
@@ -105,11 +106,14 @@ def test_background_compaction_retains_increment_and_does_not_retry_same_waterma
 def test_expiration_rejects_late_compaction_without_erasing_text():
     manager = ContextGeneration()
     manager.append(HistoryItem(1, "user", "保留文字"))
-    manager.append(HistoryItem(2, "user", "临时观察", observation=True, cycle_id="old"))
+    manager.append(HistoryItem(2, "user", "临时观察", observation=True, cycle_id="old",
+        parts=({"type": "image", "data": "temporary"},)))
     source = manager.freeze(2)
     manager.expire_cycle("old")
     assert not manager.publish(source, {"interaction_summary": "旧结果", "observation_summary": "旧图"})
-    assert len(manager.items) == 1
+    assert len(manager.items) == 2
+    assert not manager.items[1].parts
+    assert manager.items[1].text == "临时观察"
     assert "保留文字" in manager.project()[0]["content"]
 
 
@@ -122,3 +126,60 @@ def test_original_fragments_reconstruct_unicode_and_resume_inside_message():
     assert all(len(item['text']) <= 1024 for item in first + second)
     assert ''.join(item['text'] for item in first + second) == text
     assert len({item['item_id'] for item in first + second}) == len(first + second)
+
+
+def test_observation_insertion_leaves_exchange_roles_and_prefix_unchanged():
+    manager = ContextGeneration()
+    manager.append(HistoryItem(1, 'user', '用户原话', '2026-12-01T11:00:00+08:00'))
+    manager.append(HistoryItem(2, 'user', '较新发现', '2026-12-01T11:00:20+08:00', observation=True))
+    before = manager.project()
+    manager.append(HistoryItem(3, 'assistant', '实际播报', '2026-12-01T11:00:21+08:00'))
+    manager.append(HistoryItem(4, 'user', '迟到发现', '2026-12-01T03:00:10+00:00', observation=True))
+    after = manager.project()
+    assert after[0] == before[0]
+    assert after[1]['role'] == 'assistant'
+    assert after[2]['content'].endswith('迟到发现')
+    assert after[3]['content'].endswith('较新发现')
+
+
+def test_legacy_observation_label_does_not_rewrite_raw_findings():
+    manager = ContextGeneration()
+    text = '关注发现（模型观察，须按原图核对，不是用户陈述）：{"finding":"随后跳转活动页","sources（采集时间）":{"from":"2026-12-01T04:00:00+00:00","to":"2026-12-01T04:00:00.125000+00:00"}}'
+    manager.append(HistoryItem(1, 'user', text, '2026-12-01T12:00:00+08:00', observation=True))
+    rendered = manager.project()[0]['content']
+    assert '须按原图核对' not in rendered
+    import json
+    from datetime import datetime
+    payload = json.loads(rendered[rendered.index('{'):])
+    assert payload['finding'] == '随后跳转活动页'
+    assert datetime.fromisoformat(payload['sources（采集时间）']['to']).timestamp() == datetime.fromisoformat('2026-12-01T04:00:00.125+00:00').timestamp()
+    assert '.125' in payload['sources（采集时间）']['to']
+    assert payload['finding'] == json.loads(text[text.index('{'):])['finding']
+    assert '.125000' not in payload['sources（采集时间）']['to']
+    assert manager.items[0].text == text
+
+
+def test_interaction_image_append_keeps_ready_observation_order_without_resorting():
+    manager=ContextGeneration()
+    manager.append(HistoryItem(1,'user','交流截图','2026-12-01T12:00:00+08:00',
+        parts=({'type':'image','mime_type':'image/png','data':'existing'},)))
+    manager.append(HistoryItem(2,'user','观察发现','2026-12-01T12:00:01+08:00',observation=True))
+    before=manager.project()
+    ordered=manager._ordered_observation_frames
+    manager.append(HistoryItem(3,'user','新交流','2026-12-01T12:00:02+08:00'))
+    after=manager.project()
+    assert manager._ordered_observation_frames is ordered
+    assert after[0] == before[0]
+    assert after[-1]['content'].endswith('观察发现')
+
+
+def test_capture_order_preserves_submillisecond_time_and_source_sequence():
+    manager=ContextGeneration()
+    manager.append(HistoryItem(1,'user','实际较晚','2026-12-01T12:00:00.123+08:00',observation=True,
+        capture_sort_at=100.1239,capture_sequence=20))
+    manager.append(HistoryItem(2,'user','迟到的较早材料','2026-12-01T12:00:00.123+08:00',observation=True,
+        capture_sort_at=100.1231,capture_sequence=10))
+    manager.append(HistoryItem(3,'user','同时间较早采集序号','2026-12-01T12:00:00.123+08:00',observation=True,
+        capture_sort_at=100.1239,capture_sequence=15))
+    assert [frame['content'].split('] ')[-1] for frame in manager.project()]==[
+        '迟到的较早材料','同时间较早采集序号','实际较晚']

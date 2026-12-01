@@ -294,12 +294,13 @@ def test_captured_images_dispatch_on_next_heartbeat_and_remain_in_stable_history
             if provider.calls: break
             await asyncio.sleep(0)
         assert provider.calls == 1
-        first = [f for f in provider.messages[0] if f.get("context_kind") == "observation"]
+        first = [f for f in provider.messages[0] if f.get("context_lane") == "history" and isinstance(f.get("content"), list)]
         assert len(first) == 1 and first[0]["context_lane"] == "history"
+        assert first[0].get("context_kind") != "observation"
         assert r.max_request_concurrency == 1
         await _finish_blocking_request(r, provider)
         assert r._screen_pending is None and not r._screen_requests
-        later = [f for f in r.messages({"USER_SEGMENT_UPDATED"}) if f.get("context_kind") == "observation"]
+        later = [f for f in r.messages({"USER_SEGMENT_UPDATED"}) if f.get("context_lane") == "history" and isinstance(f.get("content"), list)]
         assert later == first
         assert len([e for e in r.ledger.entries if e.kind == "observation"]) == 1
         await r.end("test"); service.close()

@@ -4,9 +4,30 @@ from __future__ import annotations
 import json
 
 
+def capture_caption(text):
+    """旧截图说明的可信捕获字段：只规范系统生成的标签，不解析用户或图片文字。"""
+    if not text.startswith('屏幕工具观察材料（'):
+        return text, None
+    prefix, opening, body = text.partition('{')
+    if not opening:
+        return text, None
+    try:
+        facts = json.loads(opening + body)
+        from .event_time import event_time
+        captured_at = event_time(facts['captured_at'])
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError, OSError):
+        # 缺少真实捕获时间时保留原资料，不以恢复或写入时间补造。
+        return text, None
+    facts['captured_at'] = captured_at
+    return prefix + json.dumps(facts, ensure_ascii=False, separators=(',', ':')), captured_at
+
+
 def observation(packet):
     """observation（观察消息）：保存说明与附件引用，不复制编码。"""
     facts = {key: packet[key] for key in ("capture_id", "captured_at", "monitor_id", "monitor_bounds", "center_point", "crop_rect", "center_source", "capture_scope", "screen_rect") if key in packet}
+    if "captured_at" in facts:
+        from .event_time import event_time
+        facts["captured_at"] = event_time(facts["captured_at"])
     if packet["attachments"]:
         image = packet["attachments"][0]
         if "width" in image and "height" in image:
@@ -23,12 +44,15 @@ def observation(packet):
     }
 
 
-def resolve_content(content, attachment_reader):
+def resolve_content(content, attachment_reader, *, with_capture_time=False):
     """resolve_content（加载多模态内容）：主模型直接取得视觉块，无需读图决策。"""
     result = []
+    captured_at = None
     for part in content["parts"]:
         if part["type"] == "text":
-            result.append({"type": "text", "text": part["text"]})
+            text, capture_time = capture_caption(part["text"])
+            captured_at = captured_at or capture_time
+            result.append({"type": "text", "text": text})
         elif part["type"] == "image":
             item = attachment_reader(content["conversation_id"], part["attachment_id"])
             if item is None or item["sha256"] != part["sha256"]:
@@ -37,7 +61,7 @@ def resolve_content(content, attachment_reader):
                            "attachment_id": item["attachment_id"], "detail": "high"})
         else:
             raise ValueError("未知多模态内容类型")
-    return result
+    return (result, captured_at) if with_capture_time else result
 
 
 def responses_content(parts):

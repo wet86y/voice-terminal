@@ -150,7 +150,7 @@ def test_main_voice_uses_ready_images_across_followup_requests(tmp_path, failed_
             assert '第2轮完整用户输入' in json.dumps(requests[1], ensure_ascii=False)
             assert not any(kind == 'error' for kind, _ in events)
             history = ledger.model_context_messages()
-            assert not any(part.get('type') == 'image' for frame in history
+            assert bool(failed_reference_upload) == any(part.get('type') == 'image' for frame in history
                 if isinstance(frame['content'], list) for part in frame['content'])
             assert '构建已开始' in json.dumps(history, ensure_ascii=False)
             assert '构建已开始' in json.dumps(requests[1], ensure_ascii=False)

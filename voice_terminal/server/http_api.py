@@ -2725,6 +2725,14 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
                 if service is None:
                     raise ValueError("当前语音周期没有可召回图片")
                 result = service.query_observation(voice_session_id=session.voice_session_id, **parameters)
+            elif payload.get("query") == "observation_point":
+                activation = payload.get('activation_id')
+                if not activation or activation != session.activation_id:
+                    raise HTTPException(status_code=409, detail='观察点操作所属激活已结束')
+                service = getattr(runtime.history, "screen_observation", None)
+                if service is None:
+                    raise ValueError("当前语音会话没有保留的观察材料")
+                result = service.record_point(voice_session_id=session.voice_session_id, **parameters)
             elif payload.get("query") == "interaction":
                 active_id = getattr(getattr(runtime, "conversation", None), "conversation_id", None)
                 if active_id != session.voice_session_id:
@@ -2733,7 +2741,7 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
                 result = interaction_query(runtime.history._model_generation, **parameters)
             else:
                 raise ValueError("历史查询类型无效")
-        except (ValueError, TypeError) as error:
+        except (ValueError, TypeError, RuntimeError) as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
         return JSONResponse({"protocol_version": BRIDGE_PROTOCOL_VERSION, "result": "accepted",
                              "query_result": result}, headers={"Cache-Control":"no-store"})

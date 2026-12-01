@@ -79,7 +79,7 @@ def test_reference_replacement_clear_and_note_retention_across_cycle(tmp_path):
             batches = service.freeze('second', ledger.secondary_mailbox.snapshot())
             frozen = service.request_snapshot()
             assert [p['attachment_id'] for p in images(runtime.messages(set()))] == ['1', '2']
-            assert not images(ledger.model_context_messages())
+            assert images(ledger.model_context_messages())
             service.consume(batches)
             # 只带一张既定参照，不回放所有已消费图；原冻结副本不受替换影响。
             service.record_point(at=full_time(2), focus='留意构建结果')
@@ -128,18 +128,18 @@ def test_recall_is_one_request_only_and_later_queries_survive_consume(tmp_path):
             if service._reference_task is not None:
                 await service._reference_task
             service.freeze('recall', {})
-            assert len(images(service.request_frames())) == 1
+            assert len(images([*ledger.model_context_messages(), *service.request_frames()])) == 1
             service.queue_recall('later', assets)
             service.consume([])
             if service._reference_task is not None:
                 await service._reference_task
             service.freeze('next', {})
-            assert len(images(service.request_frames())) == 1
+            assert len(images([*ledger.model_context_messages(), *service.request_frames()])) == 1
             service.consume([])
             if service._reference_task is not None:
                 await service._reference_task
             service.freeze('done', {})
-            assert not images(service.request_frames())
+            assert not images([*ledger.model_context_messages(), *service.request_frames()])
             with pytest.raises(ValueError):
                 service.record_point(at='1970-01-01T00:00:01', focus='时间不带时区')
         finally:
@@ -174,8 +174,8 @@ def test_multiple_named_points_update_remove_and_shared_image_dedup(tmp_path, mo
             service.freeze('many', {})
             frozen = service.request_snapshot()
             assert len(frozen['points']) == 3
-            assert [p['attachment_id'] for p in images(service.request_frames())] == ['1', '2']
-            assert not images(ledger.model_context_messages())
+            assert [p['attachment_id'] for p in images([*ledger.model_context_messages(), *service.request_frames()])] == ['1', '2']
+            assert images(ledger.model_context_messages())
             service.consume([])
             service.record_point(point_key='编译', at=full_time(3), focus='结果界面')
             assert [p['point_key'] for p in service.status()['attention_points']] == ['编译', '下载', '错误提示']
@@ -184,7 +184,7 @@ def test_multiple_named_points_update_remove_and_shared_image_dedup(tmp_path, mo
                 await service._reference_task
             assert {part['attachment_id'] for part in uploads[-1]} == {'3', '2'}
             service.freeze('updated', {})
-            assert [p['attachment_id'] for p in images(service.request_frames())] == ['3', '2']
+            assert [p['attachment_id'] for p in images([*ledger.model_context_messages(), *service.request_frames()])] == ['2', '3']
             service.consume([])
             service.record_point(operation='remove', point_key='下载', at='', focus='')
             assert len(service.status()['attention_points']) == 2
@@ -192,13 +192,13 @@ def test_multiple_named_points_update_remove_and_shared_image_dedup(tmp_path, mo
             if service._reference_task is not None:
                 await service._reference_task
             service.freeze('single', {})
-            assert [p['attachment_id'] for p in images(service.request_frames())] == ['3']
+            assert [p['attachment_id'] for p in images([*ledger.model_context_messages(), *service.request_frames()])] == ['3']
             assert service.record_point(operation='clear', point_key='', at='', focus='')['changed']
             assert not service.record_point(operation='clear', point_key='', at='', focus='')['changed']
             if service._reference_task is not None:
                 await service._reference_task
             service.freeze('cleared', {})
-            assert not images(service.request_frames())
+            assert not images([*ledger.model_context_messages(), *service.request_frames()])
             assert 'attention_points' not in service.status()
         finally:
             await service.close()
@@ -230,7 +230,7 @@ def test_frozen_points_survive_changes_and_images_dedup_across_groups(tmp_path):
     async def run():
         ledger, transport = SessionLedger(), Transport()
         cycle = ObservationCycle(tmp_path, transport, ledger.secondary_mailbox, device_id='local', cycle_id='cycle')
-        service = ScreenObservationService(SimpleNamespace(history=ledger), tmp_path); service.cycle = cycle
+        service = ScreenObservationService(SimpleNamespace(history=ledger), tmp_path); service.cycle = cycle; ledger.screen_observation = service
         try:
             await cycle.start(); await cycle.transport.push()
             service.consume(service.freeze('first', ledger.secondary_mailbox.snapshot()))
@@ -246,14 +246,79 @@ def test_frozen_points_survive_changes_and_images_dedup_across_groups(tmp_path):
             service.record_point(point_key='下载', at=full_time(2), focus='是否完成')
             assert [p['point_key'] for p in frozen['points']] == ['编译','异常']
             assert all(p['asset']['asset_id']=='1' for p in frozen['points'])
-            assert [p['attachment_id'] for p in images(service.request_frames())] == ['1','2']
-            text=''.join(frame['content'][0]['text'] for frame in service.request_frames())
+            assert [p['attachment_id'] for p in images([*ledger.model_context_messages(), *service.request_frames()])] == ['1','2']
+            text=''.join(frame['content'][0]['text'] for frame in [*ledger.model_context_messages(), *service.request_frames()] if isinstance(frame['content'], list))
             assert text.count('"image_index（图片序号）": 2') == 2
             service.consume(batches)
             await service._reference_task
             service.freeze('third',{})
-            assert [p['attachment_id'] for p in images(service.request_frames())] == ['2','1']
+            assert [p['attachment_id'] for p in images([*ledger.model_context_messages(), *service.request_frames()])] == ['1','2']
             assert len(service.request_snapshot()['points']) == 3
         finally:
             await service.close()
+    asyncio.run(run())
+
+
+def test_exact_material_note_dedup_keeps_corrections_and_late_transcripts():
+    ledger = SessionLedger()
+    row = {'asset_id': 'one', 'device_id': 'test', 'capture_cycle_id': 'segment', 'from': 1, 'to': 2}
+    assert ledger.commit_observation_note('r1', '状态改变', 'session', [row], '')
+    assert not ledger.commit_observation_note('r2', '状态改变', 'session', [row], '')
+    assert ledger.commit_observation_note('r3', '更正：这是活动页', 'session', [row], '')
+    row = {**row, 'audio_transcripts': [{'sequence': 1, 'text': '新的字幕'}]}
+    assert ledger.commit_observation_note('r4', '状态改变', 'session', [row], '')
+    assert len([e for e in ledger.entries if e.kind == 'observation_note']) == 3
+
+
+def test_baseline_ready_without_transcription_and_reference_only_does_not_record(tmp_path):
+    async def run():
+        ledger = SessionLedger()
+        cycle = ObservationCycle(tmp_path, Transport(), ledger.secondary_mailbox, device_id='local', cycle_id='cycle')
+        service = ScreenObservationService(SimpleNamespace(history=ledger), tmp_path)
+        service.cycle = cycle; ledger.screen_observation = service; service._archive = cycle.archive; cycle.on_ready = service._capture_ready
+        try:
+            await cycle.start(); await cycle.transport.push()
+            assert service._baseline['asset']['asset_id'] == '1'
+            await service._reference_task
+            service.consume(service.freeze('first', ledger.secondary_mailbox.snapshot()))
+            service.freeze('no-new-material', {})
+            view = service.request_snapshot()
+            assert images([*ledger.model_context_messages(), *service.request_frames()])
+            assert not service.commit_note('no-new-material', view, '重复起始画面')
+            service.consume([])
+            await service._retain_capture()
+            await service._reference_task
+            service.freeze('stopped', {})
+            assert not images([*ledger.model_context_messages(), *service.request_frames()])
+            assert service.query_observation(at=full_time(1))['assets'][0]['asset_id'] == '1'
+        finally:
+            await service.close()
+    asyncio.run(run())
+
+
+def test_late_transcript_frozen_from_ready_resupply_not_mutable_cycle_cache(tmp_path):
+    async def run():
+        ledger=SessionLedger()
+        cycle=ObservationCycle(tmp_path,Transport(),ledger.secondary_mailbox,device_id='test',cycle_id='cycle')
+        service=ScreenObservationService(SimpleNamespace(history=ledger),tmp_path)
+        service.cycle=cycle;service._archive=cycle.archive;ledger.screen_observation=service
+        cycle.on_ready=service._capture_ready
+        try:
+            await cycle.start();await cycle.transport.push();await service._reference_task
+            service.consume(service.freeze('first',ledger.secondary_mailbox.snapshot()))
+            line={'cycle_id':'cycle','sequence':1,'from':1,'to':1.5,'text':'尚未提交预约'}
+            cycle.archive.add_transcript(line)
+            cycle.archive.add_transcript({**line,'capture_cycle_id':'other-target','text':'另一个目标的台词'})
+            service._transcript_ready(line)
+            if service._closing:await asyncio.gather(*service._closing)
+            if service._reference_task:await service._reference_task
+            # 后台其他版本仍可能留下旧缓存；已就绪的补交必须保持自己的内容。
+            cycle._subtitles['1']={'audio_transcripts':[],'audio_status':{'state':'pending'}}
+            service.freeze('late',{})
+            frozen=service.request_snapshot()
+            assert [line['text'] for line in frozen['recalled'][0]['audio_transcripts']]==['尚未提交预约']
+            assert frozen['points'][0]['asset']['audio_transcripts'][0]['text']=='尚未提交预约'
+            assert frozen['recalled'][0]['delivery_source']=='转写补交'
+            assert '尚未提交预约' in json.dumps(service.request_frames(),ensure_ascii=False)
+        finally:await service.close()
     asyncio.run(run())

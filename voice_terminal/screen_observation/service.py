@@ -40,6 +40,10 @@ class ScreenObservationService:
         self._window = None  # 当前观察周期绑定的窗口身份，来源为执行层。
         self._requested_episode_id = None  # _requested_episode_id（模型主动开启持续观察的语音周期，不持久化）。
         self._attention_points = {}  # _attention_points（按名称管理的多个关注目标及时间参照）。
+        self._baseline = None  # 当前观察段首张就绪拼图，不等待字幕。
+        self._retained_history = ()
+        self._retained_history_version = 0
+        self._ready_points = None
         self._recalls = {}  # _recalls（仅等待下一次请求消费的召回材料）。
         self._recall_revisions = {}
         self._request_view = None  # _request_view（本次冻结图片视图，不进入累计历史）。
@@ -79,7 +83,8 @@ class ScreenObservationService:
         if operation == 'status':
             return self.status()
         if operation == 'stop':
-            self.invalidate()
+            self._requested_episode_id = None
+            await self._retain_capture()
             return self.status()
         if operation != 'start':
             raise ValueError('持续观察控制仅支持start（开启）、stop（退出）或status（状态）')
@@ -233,6 +238,7 @@ class ScreenObservationService:
                 on_settled=lambda: getattr(episode, "pending", set()).discard("SCREEN_OBSERVATION_READY"),
                 on_expire=None)
             cycle.voice_session_id = episode.episode_id
+            cycle.on_ready = self._capture_ready
             await asyncio.to_thread(provider.begin_observation_cycle, archive.cycle_id)
             # 目录准备移出事件循环后，迟到完成不能重新激活已关闭的周期。
             if token != self._generation or self._archive is not archive:
@@ -244,6 +250,10 @@ class ScreenObservationService:
                 await cycle.close()
                 return
             self.cycle = cycle
+            for batch in cycle.pending_batches():
+                if batch['received_ack']:
+                    self._capture_ready(cycle, batch)
+                    break
             self.error = None
             self._failures = 0
         except BaseException as error:
@@ -331,6 +341,9 @@ class ScreenObservationService:
                 task = asyncio.create_task(cycle.transport.close())
                 self._closing.add(task)
                 task.add_done_callback(self._closed)
+                if self._baseline is not None:
+                    self._baseline = None
+                    self._prepare_references(notify=False)
             self.target = None
             self._requested_episode_id = None
 
@@ -403,6 +416,16 @@ class ScreenObservationService:
             self._requested_episode_id = None
         self.error = None
         self._attention_points = {}
+        self._baseline = None
+        self._retained_history = ()
+        self._retained_history_version += 1
+        manager = getattr(self.owner.history, '_model_generation', None)
+        if manager is not None:
+            manager.retained_frames = ()
+            manager.retained_version = self._retained_history_version
+            manager.observation_version += 1
+            manager._clear_projection()
+        self._ready_points = None
         self._recalls.clear()
         self._recall_revisions.clear()
         self._request_view = None
@@ -484,6 +507,8 @@ class ScreenObservationService:
         if cycle is None:
             return
         await cycle.finish_capture()
+        self._baseline = None
+        self._prepare_references(notify=False)
         self._retained[cycle.cycle_id] = cycle
         self.cycle = None
         self.target = None
@@ -494,19 +519,28 @@ class ScreenObservationService:
         if not task.cancelled():
             task.exception()
 
+    def _capture_ready(self, cycle, batch):
+        if self._baseline is None and batch['assets'] and cycle is self.cycle:
+            row = batch['assets'][0]
+            self._baseline = {'point_key': '__segment_start__', 'focus': '观察段起始画面', 'asset': deepcopy(row)}
+            self._reference_images[row['asset_id']] = cycle._encoded[row['asset_id']]
+            self._prepare_references(notify=False)
+
     def freeze(self, request_id, secondary_context):
         """检查点只认领已经接收并编码的版本。"""
         archive = self._current_archive()
         if archive is None:
             return []
         self._promote_subtitles()
-        points = deepcopy(list(self._attention_points.values()))
+        points = deepcopy(self._ready_points or [])
         for point in points:
             if point.get("asset") and point["asset"]["asset_id"] not in self._reference_images:
                 point.pop("asset")
         recalls = {key: rows for key, rows in self._recalls.items()
                    if all(row["asset_id"] in self._reference_images for row in rows)}
         recall_revisions = {key: self._recall_revisions.get(key, 0) for key in recalls}
+        ready_subtitles = {asset['asset_id']: asset for key, rows in recalls.items()
+                           if key.startswith('subtitle:') for asset in rows if 'audio_transcripts' in asset}
         selected = []
         images = dict(self._reference_images)
         for cycle in self._cycles():
@@ -525,7 +559,11 @@ class ScreenObservationService:
         def frozen_asset(asset):
             identity = asset["asset_id"]
             if identity not in subtitle_snapshots:
-                subtitle_snapshots[identity] = {**self._with_subtitles(asset), "data": images[identity]}
+                prepared = self._with_subtitles(asset)
+                if identity in ready_subtitles:
+                    prepared.update({key: deepcopy(value) for key, value in ready_subtitles[identity].items()
+                                     if key in ('audio_from', 'audio_to', 'audio_transcripts', 'audio_status', 'audio_gaps')})
+                subtitle_snapshots[identity] = {**prepared, "data": images[identity]}
             return deepcopy(subtitle_snapshots[identity])
         for point in points:
             if point.get("asset"):
@@ -533,7 +571,8 @@ class ScreenObservationService:
         self._request_view = {"cycle_id": archive.cycle_id, "request_id": request_id,
             "points": points,
             "assets": [frozen_asset(asset) for _, batch in selected for asset in batch["assets"]],
-            "recalled": [frozen_asset(asset) for row in recalls.values() for asset in row],
+            "recalled": [{**frozen_asset(asset), 'delivery_source': '转写补交' if key.startswith('subtitle:') else '应工具调用返回'}
+                         for key, row in recalls.items() for asset in row],
             "recall_keys": list(recalls), "recall_revisions": recall_revisions}
         return [batch["request_id"] for _, batch in selected]
 
@@ -571,11 +610,12 @@ class ScreenObservationService:
 
     def record_point(self, *, at, focus, point_key="default", operation="set", voice_session_id=None):
         """record_point（管理观察参照点）：按voice_session_id（调用会话）核验，同名更新、异名并存。"""
-        cycle = self.active_cycle(voice_session_id)
-        if cycle is None:
-            raise RuntimeError("当前没有有效的持续观察周期")
-        if any(not isinstance(value, str) for value in (at, focus, point_key)):
-            raise ValueError("at（时间戳）、focus（关注目标）和point_key（记录点名称）必须为文字")
+        archive = self.bound_archive(voice_session_id)
+        if archive is None:
+            raise RuntimeError("当前语音会话没有保留的观察材料")
+        from .queries import _validate_query_parameters
+        _validate_query_parameters('record_observation_point', {
+            'at': at, 'focus': focus, 'point_key': point_key, 'operation': operation})
         key = point_key.strip()
         candidate = deepcopy(self._attention_points)
         if operation == "clear":
@@ -607,13 +647,15 @@ class ScreenObservationService:
             self._check_reference_budget(candidate, self._recalls)
         self._attention_points = candidate
         self._prepare_references()
-        return {"cycle_id": cycle.cycle_id, "changed": changed, "attention_points": self._point_statuses()}
+        return {"cycle_id": archive.cycle_id, "changed": changed, "attention_points": self._point_statuses()}
 
     def _point_statuses(self):
         from .attention import full_time
         results = []
         for point in self._attention_points.values():
             result = {key: point.get(key, "") for key in ("point_key", "focus", "at")}
+            if result['at']:
+                result['at'] = full_time(result['at'])
             if point.get("asset"):
                 row = point["asset"]
                 result.update(matched_from=full_time(row["from"]), matched_to=full_time(row["to"]),
@@ -626,8 +668,10 @@ class ScreenObservationService:
         """按既有请求硬容量校验；给新图及其他当前图片留空间，超限不修改原记录。"""
         from .attention import observation_frames
         from ..providers.request_limits import image_usage, MAX_IMAGES, MAX_TOTAL_IMAGE_BYTES
-        history = self.owner.history.model_context_messages()
-        frames = observation_frames({"cycle_id": self._current_archive().cycle_id, "points": list(points.values()),
+        history = [frame for frame in self.owner.history.model_context_messages()
+                   if frame.get("context_kind") != "observation"]
+        frames = observation_frames({"cycle_id": self._current_archive().cycle_id,
+            "points": [*([self._baseline] if self._baseline else []), *points.values()],
             "recalled": [asset for row in recalls.values() for asset in row]})
         count, size = image_usage([*history, *frames])
         # 主调度预留8张其他图片，再至少留一张给新的观察，不以单图限制替代容量保护。
@@ -660,6 +704,7 @@ class ScreenObservationService:
                 self._reference_images = {}
                 return
             assets = {row["asset_id"]: row for row in [
+                *([self._baseline['asset']] if self._baseline else []),
                 *(point["asset"] for point in self._attention_points.values() if point.get("asset")),
                 *(asset for rows in self._recalls.values() for asset in rows)]}
             try:
@@ -682,6 +727,28 @@ class ScreenObservationService:
                 if archive is not self._current_archive():
                     return
                 if revision == self._reference_revision:
+                    from .attention import observation_frames
+                    from ..session.context_frames import ContextFrame
+                    history = self.owner.history
+                    points = deepcopy(list(self._attention_points.values()))
+                    if self._baseline:
+                        points.insert(0, deepcopy(self._baseline))
+                    points = await asyncio.to_thread(sorted, points,
+                        key=lambda point: point.get('asset', {}).get('to', float('-inf')))
+                    for point in points:
+                        if point.get('asset'):
+                            point['asset']['data'] = images[point['asset']['asset_id']]
+                    retained = [frame for frame in observation_frames({'cycle_id': archive.cycle_id, 'points': points})
+                                if frame.get('context_lane') == 'history']
+                    if revision != self._reference_revision or archive is not self._current_archive():
+                        continue
+                    if tuple(retained) != self._retained_history:
+                        self._retained_history = tuple(retained)
+                        self._retained_history_version += 1
+                    await history.prepare_model_context()
+                    if revision != self._reference_revision or archive is not self._current_archive():
+                        continue
+                    self._ready_points = points
                     self._reference_images = images
                     self._upload_reference_images(getattr(self.owner, "llm", None), archive)
                     cycle = self.cycle
@@ -712,7 +779,7 @@ class ScreenObservationService:
         from .attention import observation_frames
         if self._current_archive() is None:
             return []
-        return observation_frames(self._request_view)
+        return observation_frames(self._request_view, include_history=False)
 
     def request_snapshot(self):
         return deepcopy(self._request_view) if self._current_archive() is not None else None
@@ -726,12 +793,13 @@ class ScreenObservationService:
         sources = view.get("assets", []) + view.get("recalled", [])
         points = view.get("points", [])
         if not sources:
-            sources = [point["asset"] for point in points if point.get("asset")]
-        if not sources:
             return False
-        return self.owner.history.commit_observation_note(view.get("request_id") or request_id, note, view["cycle_id"],
+        recorded = self.owner.history.commit_observation_note(view.get("request_id") or request_id, note, view["cycle_id"],
             sources, "；".join(f'{point["point_key"]}：{point["focus"]}' for point in points if point.get("focus")),
             reference_sources=[point["asset"] for point in points if point.get("asset")])
+        if recorded:
+            self._prepare_references(notify=False)
+        return recorded
 
     def _with_subtitles(self, row):
         row = deepcopy(row)
@@ -761,15 +829,19 @@ class ScreenObservationService:
         if cycle is None:
             return
         async def prepare():
-            await cycle.prepare_subtitles([asset for _, asset in assets])
+            prepared = await cycle.prepare_subtitles([asset for _, asset in assets])
             if cycle.closed:
                 return
             for identity, asset in assets:
                 key = f"subtitle:{identity}"
+                ready = {**asset, **prepared[identity]}
+                ready['audio_transcripts'] = [line for line in ready['audio_transcripts']
+                    if line.get('capture_cycle_id', line.get('cycle_id')) == asset.get('capture_cycle_id', asset['cycle_id'])]
                 if key in self._recalls:
+                    self._recalls[key] = [ready]
                     self._recall_revisions[key] = self._recall_revisions.get(key, 0) + 1
                 else:
-                    self._subtitle_pending[identity] = asset
+                    self._subtitle_pending[identity] = ready
             self._promote_subtitles()
         task = asyncio.create_task(prepare(), name="observation-late-subtitles")
         self._closing.add(task)

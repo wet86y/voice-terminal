@@ -32,15 +32,25 @@ def test_dsh_queries_share_archive_and_originals_then_reject_retired_cycle(harne
         service = runtime.history.screen_observation
         service.cycle = cycle
         runtime.history.commit_input("turn", "完整交互原文")
-        session = SimpleNamespace(voice_session_id=identity, dsh_session_id="dsh-fixture", epoch=1,
+        session = SimpleNamespace(voice_session_id=identity, dsh_session_id="dsh-fixture", epoch=1, activation_id="fixture-active",
                                   prepare_callback_binding=AsyncMock())
         base = {"protocol_version": "2.0", "request_id": "fixture-request", "voice_session_id": identity,
-                "dsh_session_id": "dsh-fixture", "epoch": 1}
+                "dsh_session_id": "dsh-fixture", "epoch": 1, "activation_id": "fixture-active"}
         with patch.object(runtime.dsh.bridge_hub, "authorize", return_value=True), patch.object(
                 runtime.dsh.bridge_hub, "resolve", return_value=session):
             state = await harness._request("POST", "/api/internal/dsh-bridge/observation.state", json=base)
             assert state.status_code == 200 and state.json()["cycle_id"] == "cycle"
             service.record_point(at="1970-01-01T00:00:01+00:00", focus="留意构建结果")
+            shared_point = await harness._request("POST", "/api/internal/dsh-bridge/observation.query", json={**base,
+                "query": "observation_point", "parameters": {"operation": "set", "point_key": "default",
+                    "at": "1970-01-01T00:00:01+00:00", "focus": "留意构建结果"}})
+            assert shared_point.status_code == 200
+            stale_point = await harness._request("POST", "/api/internal/dsh-bridge/observation.query", json={**base,
+                "activation_id": "ended-activation", "query": "observation_point",
+                "parameters": {"operation": "clear", "point_key": "", "at": "", "focus": ""}})
+            assert stale_point.status_code == 409
+            assert service.status()['attention_points'][0]['focus'] == '留意构建结果'
+            assert shared_point.json()['query_result']['changed'] is False
             point = await harness._request("POST", "/api/internal/dsh-bridge/observation.state", json=base)
             assert point.json()["attention_points"][0]["focus"] == "留意构建结果"
             assert point.json()["attention_points"][0]["reference"]["asset_id"] == "1"
@@ -212,7 +222,8 @@ def test_voice_dsh_and_settings_share_one_cycle_and_query_contract(harness):
                 queried = response.json()["query_result"]
                 assert event.content["result"] == {"cycle_id": queried["cycle_id"],
                     "next_offset": queried["next_offset"], "assets": [
-                        {key: asset[key] for key in ("asset_id", "from", "to")} for asset in queried["assets"]]}
+                        {"asset_id": asset['asset_id'], **{key: __import__('voice_terminal.screen_observation.attention', fromlist=['full_time']).full_time(asset[key])
+                            for key in ('from', 'to')}} for asset in queried["assets"]]}
                 assert "audio_transcripts" not in event.content["result"]
                 assert len(service._recalls) == 1
                 assert cycle.consumed_through == cycle.received_through == 0

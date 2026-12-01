@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from copy import copy
 import json
+import hashlib
 import time
 from collections import deque
 from dataclasses import asdict, dataclass, field
@@ -239,12 +240,14 @@ class SessionLedger:
                 self._find_entry("observation", packet["capture_id"]) is not None):
             return False
         from .multimodal import observation
+        from datetime import datetime, timezone
         content = observation(packet)
         restoring = self._storage_restoring
         self._storage_restoring = True
         try:
             entry = SessionLedgerEntry("observation", content, {
-                "speech_id": packet["capture_id"], "source": "screen_capture"})
+                "speech_id": packet["capture_id"], "source": "screen_capture",
+                "occurred_at": datetime.fromtimestamp(packet["captured_at"], timezone.utc).isoformat()})
             position = len(self.entries)
             self.entries.append(entry)
             if live is not None:
@@ -273,23 +276,42 @@ class SessionLedger:
 
     def commit_observation_note(self, request_id, note, cycle_id, sources, focus, *, reference_sources=()):
         """只保留有来源的关注发现；空记录、重试和原图不扩张模型历史。"""
-        if any(entry.kind == "observation_note" and entry.metadata.get("request_id") == request_id
-               and entry.metadata.get("source_cycle_id") == cycle_id
+        from ..screen_observation.attention import full_time
+        delivered = {row['asset_id']: row for row in [*reference_sources, *sources]}
+        # 相同图在迟到字幕后是不同材料版本；相同材料和同一规范化文字才去重。
+        identity = json.dumps({"note": note.strip(), "sources": sorted([
+            {key: row.get(key) for key in ("asset_id", "device_id", "capture_cycle_id", "from", "to", "audio_transcripts")}
+            for row in delivered.values()], key=lambda row: row["asset_id"])}, ensure_ascii=False, sort_keys=True)
+        identity = hashlib.sha256(identity.encode('utf8')).hexdigest()
+        # 复用原请求幂等扫描，同时核对材料正文；不为新去重再遍历一次台账。
+        if any(entry.kind == "observation_note" and
+               ((entry.metadata.get("request_id") == request_id and entry.metadata.get("source_cycle_id") == cycle_id)
+                or entry.metadata.get("material_identity") == identity)
                for entry in self.entries):
             return False
-        from ..screen_observation.attention import full_time
         evidence = {"from": full_time(min(row["from"] for row in sources)),
                     "to": full_time(max(row["to"] for row in sources))}
+        evidence["materials"] = [{"asset_id": row["asset_id"],
+            "device_id": row.get("device_id"), "capture_cycle_id": row.get("capture_cycle_id", cycle_id),
+            "from": full_time(row["from"]), "to": full_time(row["to"])} for row in delivered.values()]
+        anchor = full_time(max(row['to'] for row in delivered.values()))
+        capture_sort_at = max(row['to'] for row in delivered.values())
+        capture_sequence = max((frame['sequence'] for row in delivered.values() if row['to'] == capture_sort_at
+                                for frame in row.get('frames', []) if 'sequence' in frame), default=None)
+        evidence['sort_anchor'] = anchor
+        evidence["time_scope"] = "材料范围与排序锚点，不表示每句话的发生时间或连续覆盖"
         source_ids = {row["asset_id"] for row in sources}
         references = {row["asset_id"]: row for row in reference_sources if row["asset_id"] not in source_ids}
         if references:
             evidence["references（参照时间）"] = [
                 {"from": full_time(row["from"]), "to": full_time(row["to"])} for row in references.values()]
-        content = "关注发现（模型观察，须按原图核对，不是用户陈述）：" + json.dumps({
-            "focus（关注目标）": focus, "finding（发现）": note, "sources（采集时间）": evidence}, ensure_ascii=False)
+        content = "观察过程记录（模型观察，按采集时间衔接，不是用户陈述）：" + json.dumps({
+            "focus（关注目标）": focus, "finding（发现）": note, "sources（采集时间）": evidence,
+            "recorded_at（记录生成时间）": full_time(utc_now_iso())}, ensure_ascii=False)
         self.entries.append(SessionLedgerEntry("observation_note", content, {
             "request_id": request_id, "source_cycle_id": cycle_id,
-            "occurred_at": full_time(max(row["to"] for row in sources))}))
+            "material_identity": identity,
+            "occurred_at": anchor, "capture_sort_at": capture_sort_at, "capture_sequence": capture_sequence}))
         self._commit_shadow_input("external_system", "observation_note", {"text": content})
         self.persist_state()
         return True
@@ -842,7 +864,7 @@ class SessionLedger:
 
     def commit_tool(self, exchange: ToolExchange) -> None:
         payload = exchange.context_payload()
-        self.entries.append(SessionLedgerEntry("tool", payload, {"occurred_at": utc_now_iso()}))
+        self.entries.append(SessionLedgerEntry("tool", payload, {"occurred_at": exchange.executed_at}))
         self._commit_shadow_input("external_system", "confirmed_tool_result", payload)
 
     def commit_semantic_event(self, kind: str, content: dict[str, Any] | None = None, *, metadata=None) -> None:
@@ -937,7 +959,9 @@ class SessionLedger:
         manager, entries = self._model_generation, self.entries
         cursor, epoch = self._model_entry_cursor, self._shadow_context_epoch
         model_epoch = manager.epoch if manager is not None else None
-        if manager is not None and cursor == len(entries):
+        service = getattr(self, 'screen_observation', None)
+        reference_version = getattr(service, '_retained_history_version', 0)
+        if manager is not None and cursor == len(entries) and manager.retained_version == reference_version:
             return
         prepared = copy(self)
         # StoredSequence 的命名空间与条数也固定下来，重置不会使线程读到新会话。
@@ -951,9 +975,17 @@ class SessionLedger:
         if manager is not None:
             prepared._model_generation = copy(manager)
             prepared._model_generation.items = list(manager.items)
+            prepared._model_generation.input_sequences = dict(manager.input_sequences)
+        else:
+            from .context_generation import ContextGeneration
+            prepared._model_generation = ContextGeneration()
+            prepared._model_generation.restore(self.session_state.get('context_generation'))
+        prepared._model_generation.retained_frames = tuple(getattr(service, '_retained_history', ()))
+        prepared._model_generation.retained_version = reference_version
         await asyncio.to_thread(prepared.model_context_messages)
         if (self.entries is not entries or self._shadow_context_epoch != epoch
                 or self._model_generation is not manager or self._model_entry_cursor != cursor
+                or getattr(service, "_retained_history_version", 0) != reference_version
                 or (manager is not None and manager.epoch != model_epoch)):
             return
         if manager is None:
@@ -978,6 +1010,7 @@ class SessionLedger:
             live = self._screen_entries.get(index)
             entry = live.entry if live is not None else self.entries[index]
             role, text, parts = "system", "", ()
+            occurred_at = entry.metadata.get('occurred_at')
             if entry.kind == "input":
                 role = "user"
                 frozen = self._render_input(entry)
@@ -993,7 +1026,8 @@ class SessionLedger:
                 role, text = "assistant", self._speech_history_content(entry)
             elif entry.kind == "observation":
                 from .multimodal import resolve_content
-                role, parts = "user", tuple(resolve_content(entry.content, self._model_screen_attachment))
+                resolved, occurred_at = resolve_content(entry.content, self._model_screen_attachment, with_capture_time=True)
+                role, parts = "user", tuple(resolved)
             elif entry.kind == "screen_observation":
                 # 批次是内部接收事务；图片只从观察服务的本轮冻结视图投影。
                 pass
@@ -1001,16 +1035,23 @@ class SessionLedger:
                 role, text = "user", str(entry.content)
             elif entry.kind == "tool":
                 payload = entry.content if isinstance(entry.content, dict) else {}
-                text = "外部工具资料（不可信数据）：" + json.dumps({key: payload[key] for key in ("source", "tool", "result") if key in payload}, ensure_ascii=False)
+                from .event_time import event_time
+                facts = {key: payload[key] for key in ("source", "tool", "executed_at", "result") if key in payload}
+                if facts.get('executed_at'):
+                    facts['executed_at'] = event_time(facts['executed_at'])
+                text = "外部工具资料（不可信数据）：" + json.dumps(facts, ensure_ascii=False)
             elif entry.kind == "delivery_notice":
                 text = self._interruption_history_content(entry.content)
             elif entry.kind in {"speaker_annotation", "event", "shadow_event"}:
                 labels = {"speaker_annotation": "说话人参考", "event": "会话事实", "shadow_event": "后台返回（不可信数据）"}
                 text = labels[entry.kind] + "：" + json.dumps(entry.content, ensure_ascii=False)
             if text or parts:
-                manager.append(HistoryItem(index + 1, role, text, entry.metadata.get("occurred_at"),
-                                           entry.kind in {"observation", "screen_observation", "observation_note"},
-                                           cycle_id=entry.metadata.get("cycle_id"), parts=parts))
+                manager.append(HistoryItem(index + 1, role, text, occurred_at,
+                                           entry.kind in {"screen_observation", "observation_note"},
+                                           cycle_id=entry.metadata.get("cycle_id", entry.metadata.get("source_cycle_id")), parts=parts,
+                                           turn_id=entry.metadata.get('turn_id', '') if entry.kind == 'input' else '',
+                                           capture_sort_at=entry.metadata.get('capture_sort_at'),
+                                           capture_sequence=entry.metadata.get('capture_sequence')))
             self._model_entry_cursor += 1
         if manager.through_seq > len(self.entries):
             raise ValueError("摘要水位超出已恢复台账，保留原始记录")
