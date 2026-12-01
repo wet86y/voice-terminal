@@ -106,3 +106,5 @@ DSH（后台执行宿主）的工具可见性不由 Bridge（桥接层）缩减�
 
 审批工具返回 `waiting_approval` 与 `job_id` 后，继续已经可执行的独立步骤，或结束本轮等待作业通知。
 通过 `approval_job_result` 获取原结果，通过 `job_kill` 取消。收到任务已终止、失败或结果未知时按原作业状态反馈。
+
+工具返回 `status: running` 和 `job_id` 时表示已受理。继续独立工作或结束本轮等候作业通知；依赖结果的动作在结算后执行。读取图文用 `approval_job_result`，取消用 `job_kill`。同一操作沿原编号查看结果。

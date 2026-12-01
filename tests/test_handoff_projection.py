@@ -261,7 +261,7 @@ def test_reset_deadline_releases_lock_and_preserves_archive_document_and_pending
                 cancelled.set()
         provider = SimpleNamespace(complete=complete, close=AsyncMock())
         runtime._api_key = lambda _: "isolated-test-key"
-        with patch("voice_terminal.server.handoff_runtime.DeepSeekResponsesShadowProvider", return_value=provider):
+        with patch("voice_terminal.server.handoff_runtime.AuxiliaryResponsesProvider", return_value=provider):
             with pytest.raises(RuntimeError, match="超过等待上限"):
                 await runtime.reset_session()
         assert cancelled.is_set()

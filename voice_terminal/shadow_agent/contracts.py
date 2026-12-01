@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from enum import StrEnum
 from typing import Any, Literal
 
 
@@ -12,15 +11,6 @@ ShadowEventKind = Literal[
 ShadowInformationSource = Literal["agent", "observer"]
 ContextOrigin = Literal["user", "main_agent", "external_system", "runtime"]
 WakeResult = Literal["started", "coalesced", "already_current", "unavailable"]
-
-
-class ToolEffect(StrEnum):
-    """Effect declaration frozen with every registered Shadow tool."""
-
-    READ_ONLY = "READ_ONLY"
-    REVERSIBLE_WRITE = "REVERSIBLE_WRITE"
-    EXTERNAL_COMMIT = "EXTERNAL_COMMIT"
-    DESTRUCTIVE = "DESTRUCTIVE"
 
 
 @dataclass(frozen=True)
@@ -69,14 +59,6 @@ class DurableVoiceEvent:
     payload: dict[str, Any] = field(default_factory=dict)  # 附加数据：只属于持久语音事件，不属于 Bridge 终态。
 
 
-@dataclass(frozen=True)
-class ShadowVisibleStatus:
-    active: bool
-    text: str
-    based_on_trace_revision: int
-    updated_at: float
-
-
 def parse_shadow_wake(value: Any) -> bool:
     if not isinstance(value, dict) or set(value) != {"request"} or value["request"] is not True:
         raise ValueError('request_shadow requires exactly {"request": true}')
@@ -105,98 +87,3 @@ def request_shadow_action_definition() -> dict[str, Any]:
             }},
         },
     }
-
-
-def shadow_control_tool_definitions() -> list[dict[str, Any]]:
-    """Return the fixed, local-only tools appended after business tools."""
-
-    return [
-        {
-            "type": "function", "name": "get_latest_context",
-            "description": "读取指定会话修订之后的最新权威上下文。",
-            "parameters": {
-                "type": "object", "additionalProperties": False, "required": ["since_revision"],
-                "properties": {"since_revision": {
-                    "type": "integer", "minimum": 0,
-                    "description": "已读取的上下文修订号，只返回其后的更新。",
-                }},
-            },
-        },
-        {
-            "type": "function", "name": "publish_progress",
-            "description": "发布可覆盖进度并更新产品界面；实质变化进入二等信箱，按 4 秒检查点或随普通请求评估，不立即唤醒语音主模型。不要再用信息入口重复发布同一进度。",
-            "parameters": {
-                "type": "object", "additionalProperties": False, "required": ["text"],
-                "properties": {
-                    "text": {
-                        "type": "string", "minLength": 1, "maxLength": 512,
-                        "description": "供产品界面和二等信箱使用的最新进度文本，去除首尾空白后最多 512 字符。",
-                    },
-                },
-            },
-        },
-        {
-            "type": "function", "name": "publish_voice_information",
-            "description": (
-                "向语音主模型发布一段可被更新覆盖的信息并触发一次推理。"
-                "信息不表示应当播报；只陈述事实及不确定性，不得指示主模型选择语音状态。"
-            ),
-            "parameters": {
-                "type": "object", "additionalProperties": False, "required": ["text"],
-                "properties": {
-                    "text": {
-                        "type": "string", "minLength": 1, "maxLength": 2000,
-                        "description": "供语音主模型本次推理判断是否表达的信息，去除首尾空白后最多 2000 字符。",
-                    },
-                },
-            },
-        },
-        {
-            "type": "function", "name": "request_user_input",
-            "description": "请求主助手自然地向用户澄清；调用成功后结束当前激活。",
-            "parameters": {
-                "type": "object", "additionalProperties": False,
-                "required": ["question", "options"],
-                "properties": {
-                    "question": {
-                        "type": "string", "minLength": 1, "maxLength": 1000,
-                        "description": "需要向用户澄清的问题，去除首尾空白后最多 1000 字符。",
-                    },
-                    "options": {
-                        "type": "array", "maxItems": 8,
-                        "description": "可选回答，最多 8 项；空数组表示不提供候选项。",
-                        "items": {
-                            "type": "string", "minLength": 1, "maxLength": 200,
-                            "description": "一个候选回答，去除首尾空白后最多 200 字符。",
-                        },
-                    },
-                },
-            },
-        },
-        {
-            "type": "function", "name": "return_shadow_result",
-            "description": "发布自包含的最终结果并结束当前激活。",
-            "parameters": {
-                "type": "object", "additionalProperties": False, "required": ["text"],
-                "properties": {
-                    "text": {
-                        "type": "string", "minLength": 1, "maxLength": 8000,
-                        "description": "自包含的最终结果，包含用户后续需要的完整事实，最多 8000 字符。",
-                    },
-                },
-            },
-        },
-        {
-            "type": "function", "name": "finish_shadow_no_action",
-            "description": "确认无需产生 Voice 语义事件并结束当前激活。",
-            "parameters": {
-                "type": "object", "additionalProperties": False,
-                "properties": {
-                    "reason": {
-                        "type": "string", "minLength": 1, "maxLength": 500,
-                        "description": "可选的内部结束原因，不产生语音语义事件，最多 500 字符。",
-                    },
-                },
-            },
-        },
-    ]

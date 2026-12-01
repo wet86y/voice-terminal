@@ -17,6 +17,7 @@
     "src/client/**"
   ],
   "references": [
+    { "path": "../../../.local/build/dsh/source/packages/compaction/compaction-basic" },
     {
       "path": "../../../.local/build/dsh/source/packages/llm/llm-deepseek-api-key"
     },

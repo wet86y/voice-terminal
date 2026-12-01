@@ -14,13 +14,13 @@ quiet_hours:
   start: "23:00"
   end: "07:00"
 
-# continuity（交接整理）：provider（供应方）省略时继承 shadow_agent.provider（影子模型供应方）。
+# continuity（交接整理）：provider（供应方）省略时继承 shadow_agent.provider（语音端辅助模型供应方）。
 # 固定以 reasoning_effort=high（高强度思考）调用，服务不支持时报告失败并保留材料。
 continuity:
   max_document_chars: 6000  # 交接文档字符上限。
   max_output_tokens: 16384  # 整理输出词元预算。
   max_context_tokens: 524288  # 整理上下文词元预算。
-  organize_timeout_ms: 90000  # 整个整理流程的等待上限（毫秒），独立于影子模型请求超时。
+  organize_timeout_ms: 90000  # 整个整理流程的等待上限（毫秒），独立于单次请求超时。
 
 # The only runtime: audio input refinement is independently configurable.
 smart_turn:
@@ -34,41 +34,16 @@ shadow_agent:
   # Session-scoped single Shadow Agent. The voice model can only wake it;
   # intent and tools are driven from authoritative conversation context.
   enabled: true
-  # Fixed when a new Voice Session is created; never hot-switches or fails over.
-  backend: dsh
   debug_websocket_enabled: false
   # Experimental sidecar gate only changes injection timing; context remains intact.
   experimental_context_gate_enabled: false
-  max_context_tokens: 524288
-  compaction_threshold_ratio: 0.80
   # 0 = disabled (default): the one-time convergence rule in the system prompt is
   # the only time guidance. > 0 = inject an advisory reminder every N ms.
   runtime_reminder_interval_ms: 0
   # Omitted provider fields inherit llm.base_url, llm.model and llm.api_key_env.
   provider:
-    # null means Shadow has no local request deadline or retry-count ceiling.
-    # reset/close/cancellation and provider-side terminal failures still apply.
+    # Optional deadline for the auxiliary evidence and handoff transport.
     timeout_ms: null
-    transport_retry_limit: null
-  status_observer:
-    # Summary model settings apply to the native backend only. DSH observes
-    # existing activities locally; its approval/context gate may reuse provider.
-    enabled: true
-    every_committed_steps: 5
-    reasoning_effort: none
-    max_output_tokens: 512
-    timeout_ms: null
-  tools:
-    files_enabled: true
-    allowed_roots: [docs]
-    # Return control to Shadow after this interval while the read-only work
-    # continues in the background. This is not a cancellation deadline.
-    soft_yield_ms: 8000
-    web_search:
-      enabled: true
-      base_url: https://api.minimaxi.com
-      api_key_env: MINIMAX_API_KEY
-      timeout_ms: 15000
 
 dsh:
   enabled: true

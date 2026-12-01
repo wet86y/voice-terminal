@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from voice_terminal.providers.deepseek import DeepSeekClient, DeepSeekError
-from voice_terminal.shadow_agent.provider import DeepSeekResponsesShadowProvider
+from voice_terminal.providers.auxiliary_responses import AuxiliaryResponsesProvider
 
 
 def test_chat_and_responses_payloads_use_the_product_reasoning_vocabulary() -> None:
@@ -38,7 +38,7 @@ def test_chat_and_responses_payloads_use_the_product_reasoning_vocabulary() -> N
 
 
 def test_shadow_responses_payload_maps_off_to_provider_none() -> None:
-    provider = DeepSeekResponsesShadowProvider(
+    provider = AuxiliaryResponsesProvider(
         base_url="https://example.test", model="shadow-model", api_key="in-memory-only",
     )
     payload = provider._payload(

@@ -184,7 +184,7 @@ Shadow UI 使用：
 }
 ```
 
-调试唤醒仍使用 session 唯一 ShadowRuntime，不创建连接级 task manager，不接受任务文本、task ID、modify/reply/cancel，也不绕过权威上下文。
+调试唤醒使用当前语音会话绑定的 DSH 根代理。调用方发送空 `payload`，根代理从同一份权威上下文读取任务。
 
 ## 兼容约束
 

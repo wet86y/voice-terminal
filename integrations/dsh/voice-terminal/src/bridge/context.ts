@@ -285,36 +285,23 @@ export function discardResumedAuthoritativeContext(binding: Binding): void {
 }
 
 export function reassertContextAfterCompaction(binding: Binding): void {
+  const since = binding.claimedRevision ?? 0
+  // Persisted frame identity survives surface replacement. Queued/held deltas already have a producer.
+  if (since >= binding.revision || binding.gateObserved || binding.pendingContext) return
+  const epoch = binding.epoch, voiceId = binding.voiceSessionId, through = binding.revision
+  const current = () => binding.state === 'active' && !binding.callbacks?.signal.aborted
+    && binding.epoch === epoch && binding.voiceSessionId === voiceId && !binding.gateObserved
   void bindingCallback(binding, '/api/internal/dsh-bridge/shadow.context.read', {
-    request_id: randomUUID(), voice_session_id: binding.voiceSessionId,
-    dsh_session_id: binding.dshSessionId, epoch: binding.epoch,
-    since_revision: 0,
+    request_id: randomUUID(), voice_session_id: voiceId, dsh_session_id: binding.dshSessionId, epoch, since_revision: since,
   }).then(async value => {
-    if (binding.state !== 'active' || binding.callbacks?.signal.aborted) return
-    if (value?.result !== 'accepted' || !Array.isArray(value.frames)) return
-    await prepareContextImages(binding, value.frames as Json[])
-    if (binding.state !== 'active' || binding.callbacks?.signal.aborted) return
-    if (!binding.gateObserved) {
-      enqueueAuthoritativeContext(binding, {
-        protocol_version: BRIDGE_PROTOCOL_VERSION,
-        request_id: randomUUID(), voice_session_id: binding.voiceSessionId,
-        dsh_session_id: binding.dshSessionId, epoch: binding.epoch,
-        context_revision: binding.revision, frames: value.frames,
-      }, 'snapshot')
-      return
-    }
-    const guided = binding.claimedRevision ?? 0
-    if (guided <= 0) return
-    const pending: PendingContext = {
-      messageId: randomUUID(), update: 'snapshot',
-      fromRevision: 0, revision: guided,
-      frames: freshFrames(binding, value.frames.filter(frame => Number(record(frame).revision ?? 0) <= guided)),
-    }
-    binding.handle!.agent.inject(contextMessage(binding, pending))
-    rememberFrames(binding, pending.frames)
-    console.info('[voice-shadow-bridge] context merge', {
-      action: 'compaction_reassert', activation_id: binding.activationId ?? '',
-      context_revision: guided, message_id: pending.messageId,
-    })
+    if (!current() || value.result !== 'accepted' || !Array.isArray(value.frames)) return
+    const frames = freshFrames(binding, value.frames.filter(frame => Number(record(frame).revision) <= through))
+    if (!frames.length) return
+    await prepareContextImages(binding, frames)
+    if (current()) enqueueAuthoritativeContext(binding, {
+      protocol_version: BRIDGE_PROTOCOL_VERSION, request_id: randomUUID(), voice_session_id: voiceId,
+      dsh_session_id: binding.dshSessionId, epoch, from_revision: since,
+      context_revision: Math.min(Number(value.revision ?? through), through), frames,
+    }, 'delta')
   }).catch(() => undefined)
 }

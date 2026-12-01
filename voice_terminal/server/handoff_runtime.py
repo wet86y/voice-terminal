@@ -13,7 +13,7 @@ from uuid import uuid4
 from ..handoff import (ContinuityOrganizer, OrganizedHandoff, PairedArchive,
                        PairedArchiveStore, PendingTransferStore, RecordView, atomic_json, stable_id)
 from ..quiet_hours import QuietHoursConfig, QuietHoursPolicy
-from ..shadow_agent.provider import DeepSeekResponsesShadowProvider
+from ..providers.auxiliary_responses import AuxiliaryResponsesProvider
 from ..core.events import event
 from ..dsh import DshShadowAgentSession
 
@@ -171,12 +171,6 @@ class HandoffRuntimeMixin:
                 if not isinstance(next_offset, int) or next_offset <= offset:
                     raise RuntimeError("DSH（后台代理）归档分页没有推进。")
                 offset = next_offset
-        elif session is not None and not hasattr(session, "_opened"):
-            # Native shadow（内置后台代理）保留全部已提交记录。
-            runtime = getattr(session, "runtime", None)
-            if runtime is not None:
-                rows = RecordView((getattr(runtime, "archival_trace", []),
-                    lambda item: {"type": "assistant/message", "data": item}))
         if self.paired_archives.streaming:
             records = RecordView((snapshot, lambda item: item),
                 (self.history.entries, lambda entry: {"kind": entry.kind, "content": entry.content,
@@ -238,7 +232,7 @@ class HandoffRuntimeMixin:
         key = self._api_key(provider_cfg.api_key_env)
         if not key:
             raise RuntimeError(f"未配置交接整理模型凭据 {provider_cfg.api_key_env}")
-        provider = DeepSeekResponsesShadowProvider(
+        provider = AuxiliaryResponsesProvider(
             base_url=provider_cfg.base_url, model=provider_cfg.model, api_key=key,
             timeout_ms=provider_cfg.timeout_ms)
         archive_ids = tuple(self._archive_backlog)
@@ -419,11 +413,6 @@ class HandoffRuntimeMixin:
                     self.dsh.bridge_hub.register(session)
                 if self.llm is not None:
                     self.llm.set_session_id(self.conversation.conversation_id)
-                provider = getattr(getattr(self, "shadow_component", None), "provider", None)
-                set_session = getattr(provider, "set_session_id", None)
-                if callable(set_session):
-                    set_session(self.conversation.conversation_id
-                                if self.config.llm.provider == "opencode_go" else None)
                 if self.controller is not None:
                     self.controller.set_reasoning_mode(self.reasoning_mode)
             self._handoff_marker.unlink(missing_ok=True)
@@ -463,13 +452,6 @@ class HandoffRuntimeMixin:
                     await cancel(strict=True, release_runtime=True)
                 else:
                     await cancel(strict=True)
-            else:
-                runtime = self.shadow_session.runtime
-                tasks = [task for task in (runtime.runner, runtime.observer_task) if task is not None]
-                for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-                runtime.active = False
 
     async def reset_session(self, *, _lock_held: bool = False, _strict_shadow: bool = False) -> None:
         # Legacy embedding（旧嵌入调用）不创建新的私有存储。

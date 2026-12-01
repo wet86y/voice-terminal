@@ -7,7 +7,8 @@ import type { Binding } from './contracts.js'
 import { record } from '../shared/json-record.js'
 import { redactSensitive } from '../shared/protocol.js'
 import { LeadingSignatureFilter } from '../shared/signature-filter.js'
-import { sendRuntimeActivity } from './events.js'
+import { queueActivityCallback, sendRuntimeActivity } from './events.js'
+import { hasPendingWork } from './tool-jobs.js'
 import type { NativeApprovalTools } from './native-approval-tools.js'
 import { isPrivateResearchAgent } from '../shared/voice-session-context.js'
 
@@ -63,6 +64,7 @@ export function registerExtendedActivity(ctx: Context, bindings: Map<string, Bin
       binding.pendingToolActivations.set(key, binding.activationId)
       sendRuntimeActivity(binding, binding.activationId, { stream: 'tool', phase: 'started', item_id: `child-${key}`.slice(0, 160), tool_name: `子代理 · ${name}`.slice(0, 160), tool_status: 'running', text: display(data.arguments) })
     } else if (event.type === 'tool/result') {
+      if (binding.toolJobs?.published(agent, callId)) return
       const activationId = binding.pendingToolActivations.get(key)
       if (!activationId) return
       const failed = Boolean(data.error) || message.isError === true || first.isError === true
@@ -161,9 +163,47 @@ export function registerExtendedActivity(ctx: Context, bindings: Map<string, Bin
       if (binding?.activationId) owners.set(id, { binding, activationId: binding.activationId, job })
     }
     const owned = owners.get(id)
-    if (!owned || owned.binding.state !== 'active' || (owned.binding.activationId ?? owned.binding.terminalActivationId) !== owned.activationId) { owners.delete(id); offsets.delete(id); return }
+    if (!owned || owned.binding.state !== 'active' || (owned.binding.activationId ?? owned.binding.terminalActivationId) !== owned.activationId) {
+      owned?.binding.nativeJobs?.delete(id)
+      owners.delete(id)
+      offsets.delete(id)
+      return
+    }
+    if (event.type === 'registered' && owned.job.kind !== 'voice-tool' && owned.job.kind !== 'voice-approval') {
+      const owner = owned.job.owner
+      const active = owned.binding.nativeJobs ??= new Map()
+      active.set(id, () => {
+        void ctx.jobs.wait(id, 2_147_483_647, owner).catch(() => undefined)
+        ctx.jobs.kill(id, owner, 'voice activation ended')
+      })
+    }
+    if (event.type === 'settled' || event.type === 'removed') owned.binding.nativeJobs?.delete(id)
     if (job) owned.job = job
     const current = owned.job
+    if (current.kind === 'voice-tool') {
+      if (event.type === 'settled' || event.type === 'removed') {
+        owners.delete(id)
+        const agent = current.owner && ctx.agents.get(current.owner)
+        const row = agent && owned.binding.toolJobs?.lookup(id, agent)
+        if (row?.result && agent) {
+          const root = agent === owned.binding.handle?.agent
+          const key = root ? String(row.exec.callId) : `${agent.id}:${row.exec.callId}`
+          const failed = row.result.isError || current.status !== 'completed'
+          sendRuntimeActivity(owned.binding, owned.activationId, {
+            stream: 'tool', phase: failed ? 'failed' : 'completed', tool_status: failed ? 'failed' : 'completed',
+            item_id: (root ? `tool-${key}` : `child-${key}`).slice(0, 160), tool_name: display(row.exec.name),
+            text: display({ arguments: row.exec.arguments, result: row.result.content }),
+          })
+          owned.binding.pendingTools.delete(key)
+          owned.binding.pendingToolActivations.delete(key)
+          owned.binding.toolArguments?.delete(key)
+          if (root && owned.binding.terminalActivationId === owned.activationId && !hasPendingWork(owned.binding) && agent.status === 'idle') {
+            void queueActivityCallback(owned.binding, owned.activationId, { state: 'idle', trace_revision: owned.binding.traceRevision })
+          }
+        }
+      }
+      return
+    }
     const itemId = `job-${id}`.slice(0, 160)
     const toolName = display(current.label).slice(0, 160)
     if (event.type === 'registered') sendRuntimeActivity(owned.binding, owned.activationId, { stream: 'output', phase: 'started', item_id: itemId, tool_name: toolName, tool_status: 'running', text: `${display(current.label)}\n` })

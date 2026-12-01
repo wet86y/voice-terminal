@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import { nativeResource, VoiceToolExecutor, VoiceToolJobs } from './tool-jobs.js'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { ToolCallId, type ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { PreToolDecision, ResolvedToolSet, ToolDefinition, ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
@@ -63,9 +63,7 @@ export class NativeApprovalTools {
     }, { prepend: true })
     ctx.on('agent/pre-step', async ({ agent, signal }, next) => {
       const calls = this.ready.get(agent) ?? []
-      while (calls.length > 0 && this.ready.get(agent) === calls) {
-        await this.resume(calls.shift()!, signal)
-      }
+      for (const call of calls) void this.resume(call, signal)
       if (this.ready.get(agent) === calls) this.ready.delete(agent)
       return next()
     }, { prepend: true })
@@ -85,7 +83,9 @@ export class NativeApprovalTools {
       })
     }
     // 确保复合 PTC 程序不会在产生部分副作用后被当成单个可恢复的工具。
-    agent.ctx.plugin(NativeToolExecutor)
+    const executionJobs = binding.toolJobs ??= new VoiceToolJobs(this.ctx, binding)
+    agent.ctx.plugin({ name: 'voice-native-tool-executor', inject: ['tools', 'jobs'],
+      apply(ctx: Context) { ctx.tools.setExecutor(new VoiceToolExecutor(ctx, binding, executionJobs)) } })
     const installed = new Set<string>()
     this.installed.set(agent, installed)
     for (const name of STOCK_APPROVAL_TOOLS) {
@@ -148,8 +148,10 @@ export class NativeApprovalTools {
             ? '文件 ' + String(path) + '，修改参数长度 ' + parametersText.length + '，摘要 ' + digest(operation)
             : parametersText
           let content: ContentBlock[] = []
+          const serialKey = nativeResource(this.ctx, exec)
           return jobs.submit(exec, {
             toolName: name, operation: [authority, operation, gate ? digest(gate) : null],
+            ...(serialKey ? { serialKey } : {}),
             reason: (pluginManagerApproval
               ? '申请以 danger-full-access 权限执行插件管理操作 '
               : widening ? '申请以 ' + mode + ' 权限执行 ' : '请求批准执行 ') + name
@@ -234,8 +236,8 @@ export class NativeApprovalTools {
     let toolSet: ResolvedToolSet | undefined
     try {
       signal.throwIfAborted()
-      if (!this.valid(call)) throw new Error('本次审批的执行目标、工作目录或沙箱策略已变化。')
       toolSet = await call.agent.ctx.tools.resolve({ agent: call.agent, modelSelection: call.agent.model.current()!, signal })
+      if (!this.valid(call)) throw new Error('本次审批的执行目标、工作目录或沙箱策略已变化。')
       this.dispatched.set(callId, call)
       const batch = await call.agent.ctx.tools.execute({ calls: [{ type: 'tool-call', name: call.name, arguments: JSON.stringify(call.args), id: callId }], agent: call.agent, signal, toolSet })
       const result = batch.results.find(item => item.callId === callId)!.result

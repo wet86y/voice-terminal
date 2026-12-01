@@ -47,14 +47,25 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
 
   registerSessionEvents(ctx, bindings)
   registerExtendedActivity(ctx, bindings, nativeTools)
+  const delegated = new Map<string, Binding>()
   ctx.on('subagent/start', info => {
     const agent = ctx.agents.get(info.id)
-    if (!agent) return
-    const binding = ownedBinding(ctx, bindings, agent)
-    if (binding && binding.handle?.agent !== agent) {
+    const source = agent ?? ctx.agents.get(info.parentSessionId)
+    const binding = source && ownedBinding(ctx, bindings, source)
+    if (binding?.activationId && binding.handle) {
+      const root = binding.handle.agent
+      delegated.set(info.runId, binding)
+      const active = binding.nativeJobs ??= new Map()
+      active.set(info.runId, () => ctx.subagents.interrupt(info.id, { kind: 'ancestor', agent: root }))
+    }
+    if (agent && binding && binding.handle?.agent !== agent) {
       nativeTools.install(agent, binding)
       binding.approvalJobs?.installResultTool(agent.ctx)
     }
+  })
+  ctx.on('subagent/end', ({ runId }) => {
+    delegated.get(runId)?.nativeJobs?.delete(runId)
+    delegated.delete(runId)
   })
 
   const route = createBridgeRoute(ctx, config, bindings, settingsReady, () => startupError, retiredBindings, nativeTools, observations)

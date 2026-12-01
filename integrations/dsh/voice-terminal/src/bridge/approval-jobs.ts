@@ -168,10 +168,10 @@ export class ApprovalJobs {
     return this.project(row)
   }
 
-  private async executeInOrder<T>(key: string | undefined, execute: () => Promise<T>): Promise<T> {
-    if (!key) return execute()
-    const previous = this.executionLanes.get(key) ?? Promise.resolve()
-    const current = previous.catch(() => undefined).then(execute)
+  async executeInOrder<T>(key: string | undefined, execute: (queued: boolean) => Promise<T>): Promise<T> {
+    if (!key) return execute(false)
+    const previous = this.executionLanes.get(key)
+    const current = previous ? previous.catch(() => undefined).then(() => execute(true)) : execute(false)
     this.executionLanes.set(key, current)
     try { return await current }
     finally { if (this.executionLanes.get(key) === current) this.executionLanes.delete(key) }
@@ -188,8 +188,8 @@ export class ApprovalJobs {
     })
     agentCtx.tools.register(defineTool({
       name: 'approval_job_result',
-      description: '通过作业编号读取执行状态或工具的原始结果（含附件）。DSH 完全权限下直接执行，其他需授权操作先待批。待批或运行中可继续独立工作，完成时会收到通知。',
-      parameters: { job_id: { type: 'string', required: true, description: '审批作业返回的 job_id。' } },
+      description: '通过作业编号读取审批或异步工具状态与原始图文结果。待批或运行中可继续独立工作，完成时会收到通知。',
+      parameters: { job_id: { type: 'string', required: true, description: '审批或异步工具返回的 job_id。' } },
       output: {
         schema: { type: 'object', additionalProperties: true },
         render: (_args: unknown, value: Record<string, Json>) => {
@@ -198,11 +198,21 @@ export class ApprovalJobs {
             : [{ type: 'text' as const, text: JSON.stringify(value) }]
         },
       },
+      projectContent: (exec, result) => {
+        const id = (exec.arguments as { job_id?: unknown })?.job_id
+        return !result.isError && typeof id === 'string' ? this.binding.toolJobs?.lookup(id, exec.agent)?.result?.content : undefined
+      },
       execute: async (args, exec) => this.resultFor(args.job_id, exec),
     }))
   }
 
   private resultFor(jobId: string, exec: ToolRunContext): Record<string, Json> {
+    const suspended = this.binding.toolJobs?.lookup(jobId, exec.agent)
+    if (suspended) {
+      const result = suspended.result
+      const status = suspended.status ?? (suspended.exec.signal.aborted ? 'stopping' : 'running')
+      return { job_id: jobId, status, ...(result ? { outcome: result.isError ? result.error.message : result.value } : {}) }
+    }
     const row = this.jobs.get(jobId)
     if (!row || !exec.agent || row.owner !== exec.agent) throw new Error('未找到当前代理的审批作业。')
     return this.project(row)

@@ -81,7 +81,7 @@ class VoiceShadowRegistry:
         return self.research_port.research_catalog if self.research_port is not None else {"enabled": False, "cards": []}
 
     def shadow_observation_snapshot(self) -> dict | None:
-        """Read the bound DSH producer's ready view; native backends have none."""
+        """Read the bound DSH producer’s ready view."""
         reader = getattr(self.research_port, "activity_observation_snapshot", None)
         return reader() if callable(reader) else None
 

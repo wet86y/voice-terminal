@@ -215,7 +215,7 @@ MINIMAX_API_KEY=
                          └→ request_shadow({"request": true})
                                       │
                                       ▼
-                         单一 ShadowRuntime → 当前后端已授予的工具
+                         DSH 根代理 → 会话预设已装配的工具
 ```
 
 主语音链只有一个调度循环和一个语音事务 owner。未播放的助手草稿不会写入历史；只有用户输入、实际传达的助手文本、有效转写精修和有语义影响的打断会进入会话账本。后台执行是同一会话的认知旁路，详见 [Bridge 2.0 桥接协议](docs/architecture/bridge-2.0-protocol.md)。

@@ -13,6 +13,7 @@ import { armRuntimeReminder, reassertContextAfterCompaction, stopRuntimeReminder
 import { observerData, readSessionTelemetry } from './observer.js'
 import type { Binding, RuntimeActivity } from './contracts.js'
 import { ActivityOutbox } from './activity-outbox.js'
+import { hasPendingWork } from './tool-jobs.js'
 
 const THINKING_FLUSH_MS = 60 // thinking flush interval（思考增量合并间隔）。
 const THINKING_DELTA_LIMIT = 1800 // delta limit（单次增量上限）：低于服务端协议限制并保留编码余量。
@@ -28,7 +29,7 @@ function queueCallback(
   return Promise.resolve()
 }
 
-function queueActivityCallback(binding: Binding, activationId: string, payload: Record<string, Json>): Promise<void> {
+export function queueActivityCallback(binding: Binding, activationId: string, payload: Record<string, Json>): Promise<void> {
   const actionSeq = ++binding.actionSeq
   return queueCallback(binding, '/api/internal/dsh-bridge/shadow.activity', {
     request_id: randomUUID(), voice_session_id: binding.voiceSessionId,
@@ -103,6 +104,9 @@ function finishThinking(binding: Binding, attemptId: string): void {
  * @param binding - Bound root Agent（已绑定根代理）。
  */
 export function stopRuntimeActivity(binding: Binding): void {
+  binding.toolJobs?.cancel()
+  for (const cancel of binding.nativeJobs?.values() ?? []) cancel()
+  binding.nativeJobs?.clear()
   binding.approvalJobs?.cancel()
   for (const pending of binding.pendingApprovals?.values() ?? []) pending.settle('cancelled')
   binding.pendingApprovals?.clear()
@@ -197,6 +201,7 @@ export function registerSessionEvents(ctx: Context, bindings: Map<string, Bindin
     }
     if (type === 'tool/result') {
       const callId = String(first.toolCallId ?? record(message.source).callId ?? '').slice(0, 120)
+      if (binding.toolJobs?.published(binding.handle?.agent, callId)) return
       const name = binding.pendingTools.get(callId)
       const activationId = binding.pendingToolActivations.get(callId)
       const failed = Boolean(data.error) || message.isError === true || first.isError === true
@@ -222,7 +227,7 @@ export function registerSessionEvents(ctx: Context, bindings: Map<string, Bindin
         state: binding.agentState,
       }).catch(() => undefined)
     }
-    if (type === 'turn/end' && binding.activationId && !binding.approvalJobs?.active) {
+    if (type === 'turn/end' && binding.activationId && !hasPendingWork(binding)) {
       const reason = record(data.reason)
       const executionError = reason.kind === 'error' ? record(reason.error) : undefined
       if (executionError === undefined && !binding.protocolRecoveryAttempted) {
@@ -313,7 +318,7 @@ export function registerSessionEvents(ctx: Context, bindings: Map<string, Bindin
     void queueActivityCallback(binding, callbackActivationId, {
       trace_revision: binding.traceRevision, claimed_revision: binding.claimedRevision ?? 0,
       telemetry: readSessionTelemetry(binding, ctx.get('sessionProjections')),
-      state: protocolRecovery || binding.approvalJobs?.active ? 'running' : String(status ?? ''),
+      state: protocolRecovery || hasPendingWork(binding) ? 'running' : String(status ?? ''),
     }).catch(() => undefined)
     void queueCallback(binding, '/api/internal/dsh-bridge/mainline.activity', {
       dsh_session_id: binding.dshSessionId, epoch: binding.epoch,

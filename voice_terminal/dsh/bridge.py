@@ -28,7 +28,7 @@ from ..shadow_agent.contracts import (
     ShadowEvent,
     WakeResult,
 )
-from ..shadow_agent.provider import ShadowProvider
+from ..providers.auxiliary_responses import AuxiliaryProvider
 from ..shadow_agent.projection import ShadowContextSource, _text_from_output
 from .activity_observation import DshActivityObservation
 from .approvals import ApprovalBatch, DshApprovalPolicy, PendingApproval, VoiceApprovalAttempt, VoiceApprovalEvidence
@@ -474,7 +474,7 @@ class DshShadowAgentSession:
         workspace: Path,
         production_sink: EventSink | None = None,
         activity_sink: ActivitySink | None = None,
-        gate_provider: ShadowProvider | None = None,
+        gate_provider: AuxiliaryProvider | None = None,
         availability_waiter: AvailabilityWaiter | None = None,
         runtime_reminder_interval_ms: int = 0,
     ) -> None:

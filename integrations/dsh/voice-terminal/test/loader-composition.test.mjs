@@ -14,6 +14,7 @@ test('真实 Loader（加载器）组合：单包、预设、工具、界面及�
   clearTimeout(timer)
   assert.equal(code, 0, output)
   assert.match(output, /NATIVE_ASYNC_APPROVAL_PASSED/u)
+  assert.match(output, /MANAGED_ROOT_JOBS_AND_COMPACTION_PASSED/u)
   assert.match(output, /REAL_CACHED_TELEMETRY_PASSED/u)
   assert.match(output, /LOADER_COMPOSITION_PASSED/u)
 })

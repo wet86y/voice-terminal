@@ -59,17 +59,12 @@ from ..providers.aniflive_server import AnifLiveTtsServer
 from ..tts.aniflive_models import AnifLiveModelRegistry
 from ..tts.settings import DEFAULT_LOCAL_MODEL, valid_local_model
 from ..tts.voices import ModelVoiceLibraries, VoiceLibraryError, safe_voice_diagnostic
-from ..providers.minimax_search import MiniMaxSearchClient
 from ..providers.minimax_tts import MiniMaxTtsClient
 from ..providers.client_tts import ClientAwareMiniMaxTtsClient
 from ..tts.router import TtsBackendRouter
-from ..agent.tool_registry import FileTools, WebSearchTools
-from ..shadow_agent import DurableVoiceEvent, ShadowAgentComponent, ShadowContextProjector, ShadowEvent
-from ..shadow_agent.component import ShadowAgentSession
+from ..shadow_agent import DurableVoiceEvent, ShadowContextProjector, ShadowEvent
 from ..shadow_agent.events import ShadowEventBuffer
-from ..shadow_agent.prompts import load_shadow_instructions
-from ..shadow_agent.provider import DeepSeekResponsesShadowProvider
-from ..shadow_agent.tools import ShadowToolExecutor
+from ..providers.auxiliary_responses import AuxiliaryResponsesProvider
 from ..shadow_agent.durable_mailbox import DurableVoiceMailbox
 from ..continuity import ContinuityManager
 from ..session.ledger import SessionLedger
@@ -302,9 +297,7 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
         self.tts: TtsBackendRouter | None = None
         self._local_tts_load_state = "unloaded"  # local_tts_load_state（本地模型加载状态）。
         self._local_tts_error: str | None = None  # local_tts_error（最近一次加载错误）。
-        self.shadow_search_tools: WebSearchTools | None = None
-        self.shadow_component: ShadowAgentComponent | None = None
-        self.shadow_session: ShadowAgentSession | DshShadowAgentSession | None = None
+        self.shadow_session: DshShadowAgentSession | None = None
         if product_settings is not None:
             shadow_user_profile = product_settings.read_persona().get("user", "")
         else:
@@ -1721,56 +1714,48 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
         """_initialize_shadow（影子代理）：能力级恢复可单独重建。"""
         shadow_cfg = self.config.shadow_agent
         if shadow_cfg.enabled:
-            if shadow_cfg.backend == "dsh":
-                try:
-                    # DSH observations are local activity projections. This provider
-                    # remains solely for existing approval/context-gate decisions.
-                    gate_cfg = shadow_cfg.status_observer.provider or shadow_cfg.provider
-                    gate_key = self._api_key(gate_cfg.api_key_env)
-                    gate_provider = None
-                    if gate_key:
-                        gate_provider = DeepSeekResponsesShadowProvider(
-                            base_url=gate_cfg.base_url,
-                            model=gate_cfg.model,
-                            api_key=gate_key,
-                            timeout_ms=gate_cfg.timeout_ms,
-                            session_id=(self.conversation.conversation_id
-                                        if self.config.llm.provider == "opencode_go" else None),
-                        )
-                    self.shadow_session = DshShadowAgentSession(
-                        client=self.dsh.bridge,
-                        mapping_store=DshMappingStore((self.paths.dsh_home if self.paths.separated else self.config.dsh.home_dir.parent) / "session-mappings.json"),
-                        context_source=self.shadow_context,
-                        voice_session_id=self.conversation.conversation_id,
-                        workspace=self.dsh.repo_root,
-                        production_sink=self._on_shadow_events,
-                        activity_sink=self._on_shadow_activity,
-                        gate_provider=gate_provider,
-                        availability_waiter=self.dsh.wait_ready,
-                        runtime_reminder_interval_ms=shadow_cfg.runtime_reminder_interval_ms,
+            try:
+                # DSH observations are local activity projections. This provider
+                # remains solely for existing approval/context-gate decisions.
+                gate_cfg = shadow_cfg.status_observer.provider or shadow_cfg.provider
+                gate_key = self._api_key(gate_cfg.api_key_env)
+                gate_provider = None
+                if gate_key:
+                    gate_provider = AuxiliaryResponsesProvider(
+                        base_url=gate_cfg.base_url,
+                        model=gate_cfg.model,
+                        api_key=gate_key,
+                        timeout_ms=gate_cfg.timeout_ms,
+                        session_id=(self.conversation.conversation_id
+                                    if self.config.llm.provider == "opencode_go" else None),
                     )
-                    self.shadow_session.set_context_gate_enabled(
-                        shadow_cfg.experimental_context_gate_enabled,
-                    )
-                    self.configure_dsh_approvals()
-                    self.dsh.bridge_hub.register(self.shadow_session)
-                    if not self._handoff_marker.exists() and not os.environ.get("VOICE_APP_ORIGIN"):
-                        await self.shadow_session.resume_pending_gate()
-                    self.history.set_shadow_runtime_state(available=True, active=False)
-                    self.shadow_product.reset(available=True)
-                    self.state.set_service("shadow_agent", "READY")
-                    self.state.set_service("web_search", "DISABLED")
-                except Exception as exc:
-                    self.state.set_service("shadow_agent", "ERROR")
-                    self.state.set_service("web_search", "DISABLED")
-                    logger.exception("DSH shadow initialization failed: %s", exc)
-            else:
-                shadow_key = self._api_key(shadow_cfg.provider.api_key_env)
-                if not shadow_key:
-                    self.state.set_service("shadow_agent", "DISABLED")
-                    logger.warning("shadow agent disabled: missing %s", shadow_cfg.provider.api_key_env)
-                else:
-                    await self._initialize_native_shadow(shadow_cfg, shadow_key)
+                self.shadow_session = DshShadowAgentSession(
+                    client=self.dsh.bridge,
+                    mapping_store=DshMappingStore((self.paths.dsh_home if self.paths.separated else self.config.dsh.home_dir.parent) / "session-mappings.json"),
+                    context_source=self.shadow_context,
+                    voice_session_id=self.conversation.conversation_id,
+                    workspace=self.dsh.repo_root,
+                    production_sink=self._on_shadow_events,
+                    activity_sink=self._on_shadow_activity,
+                    gate_provider=gate_provider,
+                    availability_waiter=self.dsh.wait_ready,
+                    runtime_reminder_interval_ms=shadow_cfg.runtime_reminder_interval_ms,
+                )
+                self.shadow_session.set_context_gate_enabled(
+                    shadow_cfg.experimental_context_gate_enabled,
+                )
+                self.configure_dsh_approvals()
+                self.dsh.bridge_hub.register(self.shadow_session)
+                if not self._handoff_marker.exists() and not os.environ.get("VOICE_APP_ORIGIN"):
+                    await self.shadow_session.resume_pending_gate()
+                self.history.set_shadow_runtime_state(available=True, active=False)
+                self.shadow_product.reset(available=True)
+                self.state.set_service("shadow_agent", "READY")
+                self.state.set_service("web_search", "DISABLED")
+            except Exception as exc:
+                self.state.set_service("shadow_agent", "ERROR")
+                self.state.set_service("web_search", "DISABLED")
+                logger.exception("DSH shadow initialization failed: %s", exc)
         else:
             self.shadow_product.reset(available=False)
             self.state.set_service("shadow_agent", "DISABLED")
@@ -2031,77 +2016,6 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
         self._application_session_ready = True
         async with self._product_settings_lock:
             await self._apply_pending_product_settings()
-
-    async def _initialize_native_shadow(self, shadow_cfg: Any, shadow_key: str) -> None:
-        try:
-                    search_cfg = shadow_cfg.tools.web_search
-                    search_key = self._api_key(search_cfg.api_key_env)
-                    if search_cfg.enabled and search_key:
-                        self.shadow_search_tools = WebSearchTools(MiniMaxSearchClient(
-                            base_url=search_cfg.base_url, api_key=search_key,
-                            timeout_ms=search_cfg.timeout_ms,
-                        ))
-                        self.state.set_service("web_search", "READY")
-                    else:
-                        self.state.set_service("web_search", "DISABLED")
-                    files = FileTools(shadow_cfg.tools.allowed_roots) if shadow_cfg.tools.files_enabled else None
-                    executor = ShadowToolExecutor(files, self.shadow_search_tools,
-                                                   soft_yield_ms=shadow_cfg.tools.soft_yield_ms,
-                                                   on_status=self._on_shadow_tool_status)
-                    provider = DeepSeekResponsesShadowProvider(
-                        base_url=shadow_cfg.provider.base_url,
-                        model=shadow_cfg.provider.model,
-                        api_key=shadow_key,
-                        timeout_ms=shadow_cfg.provider.timeout_ms,
-                        session_id=(self.conversation.conversation_id
-                                    if self.config.llm.provider == "opencode_go" else None),
-                    )
-                    status_cfg = shadow_cfg.status_observer.provider
-                    status_provider = provider
-                    if status_cfg is not None:
-                        status_key = self._api_key(status_cfg.api_key_env)
-                        if not status_key:
-                            raise RuntimeError(f"未配置状态汇报模型凭据 {status_cfg.api_key_env}")
-                        status_provider = DeepSeekResponsesShadowProvider(
-                            base_url=status_cfg.base_url, model=status_cfg.model,
-                            api_key=status_key, timeout_ms=status_cfg.timeout_ms,
-                            session_id=(self.conversation.conversation_id
-                                        if self.config.llm.provider == "opencode_go" else None),
-                        )
-                    self.shadow_component = ShadowAgentComponent(
-                        provider, executor, status_provider=status_provider,
-                        instructions_loader=load_shadow_instructions,
-                        runtime_options={
-                            "provider_timeout_ms": shadow_cfg.provider.timeout_ms,
-                            "transport_retry_limit": shadow_cfg.provider.transport_retry_limit,
-                            "max_context_tokens": shadow_cfg.max_context_tokens,
-                            "compaction_threshold_ratio": shadow_cfg.compaction_threshold_ratio,
-                            "runtime_reminder_interval_ms": shadow_cfg.runtime_reminder_interval_ms,
-                            "observer_enabled": shadow_cfg.status_observer.enabled,
-                            "observer_every_steps": shadow_cfg.status_observer.every_committed_steps,
-                            "observer_max_output_tokens": shadow_cfg.status_observer.max_output_tokens,
-                            "observer_timeout_ms": shadow_cfg.status_observer.timeout_ms,
-                            "observer_max_context_tokens": shadow_cfg.status_observer.max_context_tokens,
-                            "reasoning_effort": shadow_cfg.reasoning_effort,
-                            "allowed_reasoning": shadow_cfg.allowed_reasoning,
-                            "on_metric": self._on_shadow_metric,
-                        },
-                    )
-                    self.shadow_session = self.shadow_component.new_session(
-                        self.shadow_context,
-                        production_sink=self._on_shadow_events,
-                        activity_sink=self._on_shadow_activity,
-                    )
-                    self.shadow_session.set_context_gate_enabled(
-                        shadow_cfg.experimental_context_gate_enabled,
-                    )
-                    self.history.set_shadow_runtime_state(available=True, active=False)
-                    self.shadow_product.reset(available=True)
-                    self.state.set_service("shadow_agent", "READY")
-        except Exception as exc:
-            self.state.set_service("shadow_agent", "ERROR")
-            self.state.set_service("web_search", "DISABLED")
-            logger.exception("shadow agent initialization failed: %s", exc)
 
     def snapshot(self) -> VoiceEvent:
         value = snapshot_event(self.state)
@@ -2410,10 +2324,8 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
             except Exception:
                 logger.exception("shadow.product_snapshot_failed")
         value = projection.snapshot(runtime_snapshot)
-        value["backend"] = self.config.shadow_agent.backend
-        value["model_management"] = (
-            "dsh_harness" if self.config.shadow_agent.backend == "dsh" else "voice_terminal"
-        )
+        value["backend"] = "dsh"
+        value["model_management"] = "dsh_harness"
         return value
 
     async def publish_shadow_product(self) -> None:
@@ -2640,11 +2552,9 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
         """Resolve a registry payload into an immutable runtime configuration."""
 
         voice = payload.get("voice") if isinstance(payload.get("voice"), Mapping) else {}
-        shadow = payload.get("shadow") if isinstance(payload.get("shadow"), Mapping) else {}
         status = payload.get("status") if isinstance(payload.get("status"), Mapping) else {}
         tts = payload.get("tts") if isinstance(payload.get("tts"), Mapping) else {}
         voice_provider = voice.get("provider") if isinstance(voice.get("provider"), Mapping) else {}
-        shadow_provider = shadow.get("provider") if isinstance(shadow.get("provider"), Mapping) else {}
         status_provider = status.get("provider") if isinstance(status.get("provider"), Mapping) else {}
         tts_provider = tts.get("provider") if isinstance(tts.get("provider"), Mapping) else {}
         # ``responses`` is the product/registry protocol label for an
@@ -2655,10 +2565,7 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
             "deepseek", "responses", "opencode_go", "openai_compatible",
             "manual", "custom",
         }
-        llm_providers = (voice_provider, status_provider) + (
-            (shadow_provider,) if self.config.shadow_agent.backend == "native" else ()
-        )
-        if any(provider.get("protocol") not in allowed_llm for provider in llm_providers):
+        if any(provider.get("protocol") not in allowed_llm for provider in (voice_provider, status_provider)):
             raise ValueError("所选 LLM 供应商尚未安装兼容的运行时适配器。")
         if tts_provider.get("protocol") != "minimax":
             raise ValueError("所选 TTS 供应商尚未安装兼容的运行时适配器。")
@@ -2669,19 +2576,15 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
 
         previous_config = self.config
         voice_env = "VOICE_PRODUCT_VOICE_LLM_KEY"
-        shadow_env = "VOICE_PRODUCT_SHADOW_LLM_KEY"
         status_env = "VOICE_PRODUCT_STATUS_LLM_KEY"
         tts_env = "VOICE_PRODUCT_TTS_KEY"
         overrides: dict[str, str] = {}
         credential_rows = [(voice, voice_env), (status, status_env), (tts, tts_env)]
-        if self.config.shadow_agent.backend == "native":
-            credential_rows.append((shadow, shadow_env))
         for item, environment_name in credential_rows:
             api_key = item.get("api_key")
             if isinstance(api_key, str) and api_key:
                 overrides[environment_name] = api_key
 
-        shadow_settings = shadow.get("settings") if isinstance(shadow.get("settings"), Mapping) else {}
         status_settings = status.get("settings") if isinstance(status.get("settings"), Mapping) else {}
         voice_settings = voice.get("settings") if isinstance(voice.get("settings"), Mapping) else {}
         raw_voice_protocol = str(voice_provider.get("protocol") or "")
@@ -2705,27 +2608,8 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
             model=str(status.get("model_id") or previous_status_provider.model),
             api_key_env=status_env if status_env in overrides else previous_status_provider.api_key_env,
         )
-        next_shadow_provider = previous_config.shadow_agent.provider
-        if previous_config.shadow_agent.backend == "native":
-            next_shadow_provider = replace(
-                previous_config.shadow_agent.provider,
-                base_url=str(shadow_provider.get("base_url") or previous_config.shadow_agent.provider.base_url),
-                model=str(shadow.get("model_id") or previous_config.shadow_agent.provider.model),
-                api_key_env=shadow_env if shadow_env in overrides else previous_config.shadow_agent.provider.api_key_env,
-            )
         next_shadow = replace(
             previous_config.shadow_agent,
-            provider=next_shadow_provider,
-            max_context_tokens=int(
-                (shadow_settings.get("max_context_tokens") if previous_config.shadow_agent.backend == "native" else None)
-                or (shadow.get("max_context_tokens") if previous_config.shadow_agent.backend == "native" else None)
-                or previous_config.shadow_agent.max_context_tokens
-            ),
-            reasoning_effort="high",
-            allowed_reasoning=tuple(
-                shadow.get("allowed_reasoning")
-                or previous_config.shadow_agent.allowed_reasoning
-            ),
             status_observer=replace(
                 previous_config.shadow_agent.status_observer,
                 provider=next_status_provider,
@@ -2733,7 +2617,6 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
                     status_settings.get("max_context_tokens")
                     or previous_config.shadow_agent.status_observer.max_context_tokens
                 ),
-                reasoning_effort="none",
             ),
         )
         next_config = replace(
@@ -3078,13 +2961,6 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
                 self.controller.set_reasoning_mode(self.reasoning_mode)
             if self.llm is not None:
                 self.llm.set_session_id(self.conversation.conversation_id)
-            shadow_provider = getattr(getattr(self, "shadow_component", None), "provider", None)
-            set_shadow_session = getattr(shadow_provider, "set_session_id", None)
-            if callable(set_shadow_session):
-                set_shadow_session(
-                    self.conversation.conversation_id
-                    if self.config.llm.provider == "opencode_go" else None
-                )
             bus = getattr(self, "bus", None)
             if bus is not None:
                 await bus.publish(self.snapshot())
@@ -3141,11 +3017,8 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
         await cleanup("声纹工作进程", self._stop_managed_speaker_worker)
         if self.kws is not None:
             await cleanup("唤醒", self.kws.close)
-        shadow_component = getattr(self, "shadow_component", None)
-        if shadow_component is not None:
-            await cleanup("影子代理", shadow_component.close)
         shadow_session = getattr(self, "shadow_session", None)
-        if shadow_component is None and isinstance(shadow_session, DshShadowAgentSession):
+        if isinstance(shadow_session, DshShadowAgentSession):
             self.dsh.bridge_hub.unregister(shadow_session)
             await cleanup("影子会话", shadow_session.close)
         await cleanup("音色操作", self.tts_voice_operations.close)
@@ -3174,8 +3047,6 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
         self._speaker_engine = None
         self._speaker_enrollment = {}
         self._speaker_test_result = None
-        self.shadow_search_tools = None
-        self.shadow_component = None
         self.shadow_session = None
 
     async def close_background_services(self) -> None:
@@ -3525,19 +3396,6 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
                     self._shadow_pending.publish(item)
             return
         await controller.accept_shadow_events(model_events)
-
-    def _on_shadow_tool_status(self, name: str, status: str, reason: str) -> None:
-        if name == "web_search" and "web_search" in self.state.services:
-            self.state.set_service("web_search", status)
-            if status != "READY":
-                logger.warning("shadow web search status=%s reason=%s", status, str(reason)[:200])
-
-    def _on_shadow_metric(self, name: str, payload: dict[str, Any]) -> None:
-        logger.info(
-            "shadow.metric name=%s payload=%s",
-            name,
-            {key: value for key, value in payload.items() if key not in {"text", "content"}},
-        )
 
     def debug_shadow_wake(self, connection_id: str, *, event_sink) -> dict[str, Any]:
         if not self.config.shadow_agent.debug_websocket_enabled:

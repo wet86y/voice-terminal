@@ -7,6 +7,7 @@ import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attac
 import type { LeadingSignatureFilter } from '../shared/signature-filter.js'
 import type { ActivityOutbox } from './activity-outbox.js'
 import type { ApprovalJobs, ApprovalOutcome } from './approval-jobs.js'
+import type { VoiceToolJobs } from './tool-jobs.js'
 export interface Config {
   /** HTTP route prefix（HTTP 路由前缀）. */
   readonly routePrefix: string
@@ -77,6 +78,8 @@ export interface Binding {
   pendingApprovals?: Map<string, { activationId: string; settle: (outcome: ApprovalOutcome) => boolean }>
   approvalReceipts?: Map<string, { activationId: string; outcome: ApprovalOutcome }>
   approvalJobs?: ApprovalJobs
+  toolJobs?: VoiceToolJobs
+  nativeJobs?: Map<string, () => void>
   voiceApprovalBatches?: boolean
   voiceSessionId: string
   dshSessionId: string

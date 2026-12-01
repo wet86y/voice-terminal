@@ -1,4 +1,5 @@
 import { executeTool } from './execute-tool.mjs'
+import { managedRootProbe, settleTerminalDeliveries } from './managed-root.mjs'
 /** Real profile composition（真实配置组合）：只替代模型输出，其余使用锁定宿主与完整预设。 */
 import assert from 'node:assert/strict'
 import { cp, mkdir, mkdtemp, writeFile, rm, symlink, readFile, realpath } from 'node:fs/promises'
@@ -32,6 +33,7 @@ const temporary = await mkdtemp(join(tmpdir(), 'voice-dsh-loader-'))
 const profile = join(temporary, 'home/profiles/test')
 const token = randomUUID()
 const received = []
+let managedProbe
 const researchEnabled = process.env.TEST_PRESEARCH === '1'
 let hostedCalls = 0, monitorCalls = 0
 let fileUploads = 0, documentCalls = 0, combinedRejected = 0, blockHosted = false
@@ -55,6 +57,7 @@ const callback = createServer(async (req, res) => {
   const chunks = []
   for await (const chunk of req) chunks.push(chunk)
   const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  if (body.dsh_session_id === managedProbe?.id) managedProbe.receipt(body)
   received.push({ path: req.url, body })
   res.setHeader('content-type', 'application/json')
   res.end(JSON.stringify(req.url.endsWith('/research.context.read') ? {
@@ -217,13 +220,16 @@ try {
   assert.equal(ctx.clientModules.graph().entries.filter(entry => entry.id === '@voice-terminal/dsh-plugin').length, 1, '统一包只注册一个浏览器模块')
   assert.equal(ctx.clientModules.graph().entries.some(entry => entry.id.endsWith('/wake-tasks')), false, '任务子入口不重复注册浏览器模块')
   const llm = await import(pathToFileURL(require.resolve('@deepseek-ai/dsh-llm')).href)
+  managedProbe = managedRootProbe(llm)
   const sdkRequire = runtime ? createRequire(join(runtime, 'package.json')) : createRequire(join(source, 'python/sdk-runtime/package.json'))
   const { assembleContextFor } = await import(pathToFileURL(sdkRequire.resolve('@deepseek-ai/dsh-agent')).href)
   let approvalProbe
   let requests = 0
+  const defaultRequests = new Map()
   const adapter = new class extends llm.LlmAdapter {
     async resolveModel(provider, model) { return { provider, id: model, name: model } }
     async *stream(options) {
+      if (options.sessionId === managedProbe.id) { yield* managedProbe.stream(options); return }
       if (researchEnabled && options.messages.some(message => message.content.some(block => block.type === 'text' && block.text.includes('你是插件私有的研究监控代理')))) {
         monitorCalls++
         assert.ok(options.messages.some(message => message.content.some(block => block.type === 'text' && block.text.includes('研究测试的最新权威上下文'))))
@@ -280,6 +286,12 @@ try {
         return
       }
       requests++
+      const count = (defaultRequests.get(options.sessionId) ?? 0) + 1
+      defaultRequests.set(options.sessionId, count)
+      if (count > 8) {
+        const last = ctx.agents.get(options.sessionId).session.snapshotEvents().filter(event => event.type === 'job/settled' || event.type === 'tool/result').slice(-3)
+        throw Error('终态工具反复调用：' + JSON.stringify(last))
+      }
       const id = llm.ToolCallId(`terminal-${requests}`)
       yield { type: 'block-start', index: 0, blockType: 'reasoning' }
       yield { type: 'reasoning-delta', index: 0, text: '正在分析' }
@@ -560,6 +572,7 @@ try {
   assert.equal((await api(prefix + 'wake', { ...envelope(), activation_id: 'activation-test', context_revision: 0 })).result, 'accepted')
   await agent.whenIdle()
   assert.equal(requests, 1)
+  await settleTerminalDeliveries(ctx, agent)
   assert.ok(received.some(value => value.body.event?.text === '组合测试完成'))
   const end = agent.session.snapshotEvents().findLast(event => event.type === 'turn/end')
   assert.equal(end.data.reason.kind, 'completed')
@@ -678,6 +691,7 @@ try {
   assert.equal(requests, 1, '上下文维护不自动重放模型动作')
   await api(prefix + 'wake', next({ activation_id: 'persistent-next-activation', context_revision: 0 }))
   await persistentAgent.whenIdle()
+  await settleTerminalDeliveries(ctx, persistentAgent)
   assert.equal(requests, 2, '同会话重置后可正常处理下一次显式请求')
   assert.ok(received.some(value => value.body.epoch === 2 && value.body.event?.text === '组合测试完成'))
   await ctx.workspaceRegistry.archiveSession('dsh-persistent-test')
@@ -819,7 +833,8 @@ try {
     const pending = () => received.filter(value => value.body.activation_id === activation.activation_id
       && value.body.activity?.stream === 'approval' && value.body.activity.phase === 'started').map(value => value.body.activity)
     const expectedJobs = windowsShell ? 4 : 3
-    await until(() => pending().length === expectedJobs && approvalProbe.steps >= 3, '官方工具审批并存时代理未进入独立步骤')
+    await until(() => pending().length === expectedJobs && approvalProbe.steps >= 3
+      && JSON.stringify(approvalAgent.session.snapshotEvents()).includes('INDEPENDENT_WHILE_APPROVAL_PENDING'), '官方工具审批并存时代理未完成独立读取')
     assert.ok(JSON.stringify(approvalAgent.session.snapshotEvents()).includes('INDEPENDENT_WHILE_APPROVAL_PENDING'))
     await assert.rejects(readFile(writePath), { code: 'ENOENT' })
     assert.equal(await readFile(editPath, 'utf8'), 'EDIT_BEFORE')
@@ -855,6 +870,9 @@ try {
     await approvalAgent.whenIdle()
     approvalProbe = undefined
     console.log('NATIVE_ASYNC_APPROVAL_PASSED')
+    const { defineTool } = await import(pathToFileURL(sdkRequire.resolve('@deepseek-ai/dsh-tools')).href)
+    await managedProbe.verify(ctx, api, prefix, envelope, defineTool)
+    console.log('MANAGED_ROOT_JOBS_AND_COMPACTION_PASSED')
   }
   // 通过 Loader（加载器）正式关闭组件，验证无遗留代理或路由。
   const wake = entries.find(entry => entry.options.id === 'voice-terminal-wake-tasks' || entry.id === 'voice-terminal-wake-tasks')

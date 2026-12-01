@@ -191,14 +191,28 @@ class ModelRegistryTests(unittest.TestCase):
         restored = asyncio.run(self.service.restore(local["id"]))
         self.assertFalse(next(item for item in restored["models"] if item["id"] == local["id"])["hidden"])
 
+    def test_rescan_preserves_old_runtime_model_selected_by_active_role(self) -> None:
+        scanned = asyncio.run(self.service.scan())
+        registry = self.service._load()
+        voice = next(row for row in scanned["models"] if row["name"] == "deepseek-flash")
+        provider = next(row for row in registry["providers"] if row["id"] == voice["provider_id"])
+        from voice_terminal.model_registry.service import _stable_id
+        model_id = _stable_id("model", f"runtime/shadow/{provider['base_url']}/previous-model")
+        registry["models"].append({**voice, "id": model_id, "name": "Shadow · previous-model", "model_id": "previous-model"})
+        registry["assignments"]["voice_llm_model_id"] = model_id
+        self.service._write(registry)
+        result = asyncio.run(self.service.scan())
+        self.assertEqual(result["assignments"]["voice_llm_model_id"], model_id)
+        self.assertEqual(next(row["name"] for row in result["models"] if row["id"] == model_id), "previous-model")
+
     def test_apply_requires_confirmation_and_rejects_hiding_assigned_entry(self) -> None:
         scanned = asyncio.run(self.service.scan())
         voice = next(item for item in scanned["models"] if item["name"] == "deepseek-flash" and item["capability"] == "llm")
-        shadow = next(item for item in scanned["models"] if item["name"].startswith("Shadow"))
+        self.assertFalse(any(item["name"].startswith("Shadow ·") for item in scanned["models"]))
         status = next(item for item in scanned["models"] if item["name"].startswith("状态汇报"))
         tts = scanned["tts_profiles"][0]
         self.assertEqual(scanned["assignments"]["tts_profile_id"], tts["id"])
-        assignments = {"voice_llm_model_id": voice["id"], "shadow_llm_model_id": shadow["id"], "status_llm_model_id": status["id"], "tts_profile_id": tts["id"], "role_settings": {"voice": {"reasoning_effort": "low", "max_context_tokens": 32768}, "shadow": {"reasoning_effort": "high", "max_context_tokens": 65536}, "status": {"reasoning_effort": "none", "max_context_tokens": 4096}}}
+        assignments = {"voice_llm_model_id": voice["id"], "status_llm_model_id": status["id"], "tts_profile_id": tts["id"], "role_settings": {"voice": {"reasoning_effort": "low", "max_context_tokens": 32768}, "status": {"reasoning_effort": "none", "max_context_tokens": 4096}}}
         assignments_without_tts = {key: value for key, value in assignments.items() if key != "tts_profile_id"}
         planned = asyncio.run(self.service.apply_assignments(assignments_without_tts, confirmed=False))
         self.assertTrue(planned["requires_confirmation"])
@@ -269,14 +283,14 @@ class ModelRegistryTests(unittest.TestCase):
         self.assertEqual(shared[0]["max_context_tokens"], 262144)
         self.assertEqual(set(shared[0]["allowed_reasoning"]), {"off", "low", "high"})
         self.assertEqual(snapshot["assignments"]["voice_llm_model_id"], shared[0]["id"])
-        self.assertEqual(snapshot["assignments"]["shadow_llm_model_id"], shared[0]["id"])
-        self.assertEqual(snapshot["assignments"]["shadow_reasoning_effort"], "high")
-        self.assertEqual(snapshot["assignments"]["role_settings"]["shadow"]["reasoning_effort"], "high")
+        self.assertNotIn("shadow_llm_model_id", snapshot["assignments"])
+        self.assertNotIn("shadow_reasoning_effort", snapshot["assignments"])
+        self.assertNotIn("shadow", snapshot["assignments"]["role_settings"])
         self.assertEqual(snapshot["schema_version"], 2)
         persisted = json.loads(self.service.registry_path.read_text(encoding="utf-8"))
         self.assertEqual(persisted["schema_version"], 2)
         self.assertEqual(persisted["assignments"]["policy_mode"], "legacy")
-        self.assertEqual(persisted["assignments"]["shadow_reasoning_effort"], "high")
+        self.assertNotIn("shadow_llm_model_id", persisted["assignments"])
 
     def test_model_policy_apply_uses_model_fields_and_failure_keeps_assignment(self) -> None:
         registry = self.service._empty()
@@ -311,20 +325,20 @@ class ModelRegistryTests(unittest.TestCase):
         applied = asyncio.run(self.service.apply_assignments(assignments, confirmed=True))
         self.assertTrue(applied["applied"])
         self.assertEqual(self.applied[0]["voice"]["settings"]["reasoning_effort"], "low")
-        self.assertEqual(self.applied[0]["shadow"]["settings"]["reasoning_effort"], "high")
+        self.assertNotIn("shadow", self.applied[0])
         self.assertEqual(self.applied[0]["status"]["settings"]["reasoning_effort"], "none")
         self.assertEqual(self.applied[0]["tts"]["profile"]["model_id"], tts_id)
         self.assertEqual(self.applied[0]["voice"]["api_key"], "llm-secret")
         self.assertEqual(applied["assignments"]["policy_mode"], "model")
-        self.assertEqual(applied["assignments"]["shadow_reasoning_effort"], "high")
-        self.assertEqual(applied["assignments"]["role_settings"]["shadow"]["reasoning_effort"], "high")
+        self.assertNotIn("shadow_reasoning_effort", applied["assignments"])
+        self.assertNotIn("shadow", applied["assignments"]["role_settings"])
 
         off_assignments = {**assignments, "shadow_reasoning_effort": "off"}
         applied_off = asyncio.run(self.service.apply_assignments(off_assignments, confirmed=True))
         self.assertTrue(applied_off["applied"])
-        self.assertEqual(self.applied[-1]["shadow"]["settings"]["reasoning_effort"], "high")
-        self.assertEqual(applied_off["assignments"]["shadow_reasoning_effort"], "high")
-        self.assertEqual(applied_off["assignments"]["role_settings"]["shadow"]["reasoning_effort"], "high")
+        self.assertNotIn("shadow", self.applied[-1])
+        self.assertNotIn("shadow_reasoning_effort", applied_off["assignments"])
+        self.assertNotIn("shadow", applied_off["assignments"]["role_settings"])
 
         public = asyncio.run(self.service.snapshot())
         self.assertNotIn("llm-secret", repr(public))
@@ -341,12 +355,10 @@ class ModelRegistryTests(unittest.TestCase):
         self.assertEqual(asyncio.run(self.service.snapshot())["assignments"], previous)
 
         incompatible = self.service._load()
-        shadow_entry = next(
-            item for item in incompatible["models"] if item.get("model_id") == "shadow-model"
-        )
-        shadow_entry["allowed_reasoning"] = ["off", "medium"]
+        voice_entry = next(item for item in incompatible["models"] if item.get("model_id") == "voice-model")
+        voice_entry["allowed_reasoning"] = ["off", "medium"]
         self.service._write(incompatible)
-        with self.assertRaisesRegex(ModelRegistryError, "必须支持 high"):
+        with self.assertRaisesRegex(ModelRegistryError, "必须同时支持 off 和 low"):
             asyncio.run(self.service.apply_assignments(assignments, confirmed=True))
 
         with self.assertRaises(ModelRegistryError):

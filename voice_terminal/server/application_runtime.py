@@ -53,7 +53,7 @@ class ApplicationRuntimeMixin:
                     reconnect = getattr(self.shadow_session, "reconnect", None)
                     if reconnect:
                         await reconnect()
-                    elif self.config.shadow_agent.enabled and self.config.shadow_agent.backend == "dsh":
+                    elif self.config.shadow_agent.enabled:
                         raise RuntimeError("代理会话尚未建立")
                 except Exception as exc:
                     self._application_dsh_error = f"代理桥接重新绑定失败（{type(exc).__name__}），请重试组件。"

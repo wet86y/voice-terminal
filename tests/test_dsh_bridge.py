@@ -13,7 +13,7 @@ from voice_terminal.shadow_agent.contracts import (
     ShadowContextSnapshot,
     ShadowContextUpdate,
 )
-from voice_terminal.shadow_agent.provider import ShadowProviderResponse
+from voice_terminal.providers.auxiliary_responses import AuxiliaryResponse
 
 
 class FakeContext:
@@ -134,9 +134,9 @@ class RecordingStatusProvider:
     def __init__(self) -> None:
         self.requests: list[dict[str, Any]] = []
 
-    async def complete(self, **kwargs: Any) -> ShadowProviderResponse:
+    async def complete(self, **kwargs: Any) -> AuxiliaryResponse:
         self.requests.append(dict(kwargs))
-        return ShadowProviderResponse(output=({
+        return AuxiliaryResponse(output=({
             "type": "message",
             "content": [{"type": "output_text", "text": "已提交一个模型步骤，当前没有待处理工具。"}],
         },), usage={"output_tokens": 18})
@@ -205,11 +205,11 @@ class GateProvider:
         self.verdicts = verdicts
         self.calls = 0
 
-    async def complete(self, **kwargs: Any) -> ShadowProviderResponse:
+    async def complete(self, **kwargs: Any) -> AuxiliaryResponse:
         self.calls += 1
         timing = self.verdicts.pop(0)
         relation = "irrelevant" if timing == "defer_once" else "change"
-        return ShadowProviderResponse(output=({"type": "message", "content": [{
+        return AuxiliaryResponse(output=({"type": "message", "content": [{
             "type": "output_text",
             "text": json.dumps({"timing": timing, "relation": relation, "reason": "fixture"}),
         }]},), usage={})

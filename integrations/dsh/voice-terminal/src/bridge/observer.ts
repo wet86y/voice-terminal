@@ -1,5 +1,6 @@
 import type { Context } from '../shared/services.js'
 import { record } from '../shared/json-record.js'
+import { VOICE_CONTEXT_TOKENS } from '../shared/voice-scope.js'
 /** Observer component（执行观察组件）：分页归档、有界执行摘要与模型用量。 */
 import type { Json } from '../shared/protocol.js'
 import { redactSensitive } from '../shared/protocol.js'
@@ -35,7 +36,8 @@ export function readSessionTelemetry(binding: Pick<Binding, 'handle'>, projectio
   const telemetry: Record<string, Json> = {}
   const used = count(pressure?.projectedTokens) ? pressure.projectedTokens : pressure?.pressureTokens
   if (count(used)) telemetry.context_token_estimate = used
-  const limit = pressure?.contextWindow
+  const limit = pressure?.contextWindow === undefined
+    ? (count(used) ? VOICE_CONTEXT_TOKENS : undefined) : Math.min(VOICE_CONTEXT_TOKENS, pressure.contextWindow)
   if (count(limit) && limit > 0) {
     telemetry.context_limit_tokens = limit
     if (count(used)) telemetry.context_usage_percent = used / limit * 100
@@ -69,7 +71,7 @@ export function observerData(event: { type: string; data: unknown }, binding?: B
     const callId = String(block?.toolCallId ?? record(message.source).callId ?? '')
     const name = binding?.pendingTools.get(callId) ?? ''
     const summary = block?.content === undefined ? '' : JSON.stringify(block.content)
-    return { name, phase: 'finished', summary: redactSensitive(summary).slice(0, 2048) }
+    return { name, phase: binding?.toolJobs?.published(binding.handle?.agent, callId) ? 'running' : 'finished', summary: redactSensitive(summary).slice(0, 2048) }
   }
   if (type === 'turn/end') {
     const reason = record(data.reason)

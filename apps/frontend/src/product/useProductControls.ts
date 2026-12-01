@@ -324,18 +324,13 @@ export function useProductControls() {
       hint: "正式回答与播报队列",
       kind: "语言模型 01",
     },
-    shadow: {
-      title: "影子代理模型",
-      hint: "后台理解、工具与任务推进",
-      kind: "语言模型 02",
-    },
     status: {
       title: "状态汇报模型",
-      hint: "影子代理的实时工作简报",
-      kind: "语言模型 03",
+      hint: "语音审批核验与上下文引导",
+      kind: "语言模型 02",
     },
   };
-  const llmAssignmentSlots: AssignmentSlot[] = ["voice", "shadow", "status"];
+  const llmAssignmentSlots: AssignmentSlot[] = ["voice", "status"];
   const personaItems: Array<{
     id: keyof typeof personaDocuments;
     label: string;
@@ -620,12 +615,10 @@ export function useProductControls() {
     () =>
       new Set([
         modelAssignments.voice,
-        modelAssignments.shadow,
         modelAssignments.status,
         activeModels.value.tts?.model_id,
       ]),
   );
-  const selectedShadowReasoning = computed(() => "high");
   const shadowActivities = computed(() => shadow.value.activities || []);
   const shadowLastActivityAt = computed(
     () =>
@@ -1674,10 +1667,7 @@ export function useProductControls() {
       latency: formatResponseLatency(latencyMs.value),
       latencyPending: latencyRunning.value,
       voiceModel: voice.inference.value?.model || "正在读取主语音模型",
-      shadowModel:
-        shadow.value.backend === "dsh"
-          ? "代理宿主管理"
-          : modelTitle(activeModels.value.shadow),
+      shadowModel: "代理宿主管理",
       ttsModel: modelTitle(activeTtsModel.value),
       conversation: workbenchConversation.value,
       partial: current.value.partial_text,

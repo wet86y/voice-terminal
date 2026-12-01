@@ -12,6 +12,7 @@ import type { Binding } from './contracts.js'
 import { freshFrames, frameKey, imageContent, prepareContextImages, rememberFrames } from './images.js'
 import { record as importRecord } from '../shared/json-record.js'
 import { installObservationTools } from './observation-tools.js'
+import { hasPendingWork, pendingWork } from './tool-jobs.js'
 import { contextHeading } from '../shared/voice-context-rendering.js'
 
 function toolOutput() {
@@ -19,10 +20,6 @@ function toolOutput() {
     schema: { type: 'object' as const, additionalProperties: true as const },
     render: (_args: unknown, value: Record<string, Json>) => [{ type: 'text' as const, text: JSON.stringify(value) }],
   }
-}
-
-const APPROVAL_JOBS_PENDING = {
-  result: 'pending', status: 'approval_jobs_pending', message: '仍有执行作业待结算。先处理独立工作或结束本轮，等作业通知后再报告整个任务终态。',
 }
 
 export function installRootTools(agentCtx: Context, binding: Binding): void {
@@ -50,7 +47,7 @@ export function installRootTools(agentCtx: Context, binding: Binding): void {
   }
   const post = async (exec: ToolRunContext, event: ShadowEventBody, terminal = false): Promise<Record<string, Json>> => {
     const activationId = ensure(exec)
-    if (terminal && binding.approvalJobs?.active) return APPROVAL_JOBS_PENDING
+    if (terminal && hasPendingWork(binding, exec)) return pendingWork(binding)
     // 正式回执独立于展示旁路，定时运行归属随同一请求交接。
     const response = await bindingCallback(binding, '/api/internal/dsh-bridge/shadow.event', {
       request_id: stableBridgeToolId('request', binding.dshSessionId, exec.callId),
@@ -125,7 +122,7 @@ export function installRootTools(agentCtx: Context, binding: Binding): void {
     async execute(args, exec: ToolRunContext) { assertArgs(args, ['text']); return post(exec, { type: 'progress', text: cleanText(args.text, 'text', 512)! }) },
   }))
   agentCtx.tools.register(defineTool({
-    name: 'publish_voice_information', description: '向 Voice 主模型发布可替换信息；触发可合并的一次推理，不结束回合。',
+    name: 'publish_voice_information', description: '向 Voice 发布已确认的事实、不确定性和实际阻塞。是否表达以及如何措辞由语音主模型决定。新信息可替换，触发可合并的一次推理，当前回合继续。',
     parameters: { text: { type: 'string', description: '供 Voice 主模型本次推理判断是否表达的信息；去除首尾空白后为 1～2000 字符。', required: true } }, output: toolOutput(),
     async execute(args, exec: ToolRunContext) { assertArgs(args, ['text']); return post(exec, { type: 'information', text: cleanText(args.text, 'text', 2000)! }) },
   }))

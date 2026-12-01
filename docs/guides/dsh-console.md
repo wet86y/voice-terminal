@@ -1,6 +1,6 @@
 # 项目隔离 DSH（代理执行宿主）控制台
 
-Voice Terminal（语音终端）的项目插件使用第一方 DSH Bundle（功能包）`@voice-terminal/dsh-plugin`。`shadow_agent.backend`（后台代理后端）固定当前 DSH Session（代理会话）生命周期；同一会话不热切换，也不在 DSH 故障时自动转交 native（原生后台）。原生 DSH 定时任务和项目语音链路任务用途不同，按投递目标选择对应工具，规则见[连续性底座](../architecture/continuity-foundation.md)。
+Voice Terminal（语音终端）的项目插件使用第一方 DSH Bundle（功能包）`@voice-terminal/dsh-plugin`。后台任务在语音插件绑定的持久 DSH 根会话中执行。原生 DSH 定时任务和项目语音链路任务用途不同，按投递目标选择对应工具，规则见[连续性底座](../architecture/continuity-foundation.md)。
 
 当前受管宿主目标、运行依赖和安装迁移规则见[DSH 包安装与迁移](dsh-npm-distribution.md)，插件源码、适配与构建流程见[DSH 插件维护手册](dsh-plugin-maintenance.md)。本指南说明控制台运行、权限及当前会话观察边界。
 
@@ -160,13 +160,14 @@ activation、打断模型或取消工具。下一个 `next-step` 安全点之前
 
 ## 模型、工具与可见性
 
+旧配置里的 `shadow_agent.backend: native` 在加载时按 DSH 处理。原有语音会话归档仍可读取。语音插件创建的根会话随预设加载项目压缩器，DSH 网页中独立创建的会话沿用宿主的压缩行为。[受管根会话的压缩预算](../architecture/context-and-tools.md#dsh-受管根会话的节点压缩)
+
 正式 preset 继承固定版 `standard` 的完整默认工具组，包括文件、Shell、Web、任务、Skills、目标、
 workflow 和子代理；Bridge 不调用 `tools.restrict()`。受管进程默认
 `DSH_PERMISSION_MODE=read-only`，实际允许/拒绝由官方 Harness 权限面板人工控制。
 
 DSH 全局模型、provider、reasoning 和凭据仍由 Harness UI 管理；Voice Terminal 插件设置只为
-语音触发的新 DSH 会话提供工作区、可选模型与推理强度覆盖。Voice 设置还管理主语音、TTS（语音合成）及
-原生后端的状态观察模型。DSH 不再使用独立状态总结模型，直接将已校验的思考、工具、输出及计划／进度作
+语音触发的新 DSH 会话提供工作区。Voice 设置还管理主语音、TTS（语音合成）及语音审批和上下文引导所用的辅助模型。DSH 不再使用独立状态总结模型，直接将已校验的思考、工具、输出及计划／进度作
 [最多五槽的本地裁剪](../architecture/bridge-2.0-protocol.md#dsh-活动直接观察)，每次主语音请求从内存读取
 `shadow.activity_observation`（当前后台观察），二等信箱只通知新变化，消费后仍可读取当前快照。
 该区明确注明不进入主语音对话历史、历史摘要或会话交接，出现不代表已经播报，思考与计划不证明执行成功；

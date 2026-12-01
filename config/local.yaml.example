@@ -44,29 +44,11 @@ llm:
 shadow_agent:
   enabled: true
   debug_websocket_enabled: false
-  max_context_tokens: 524288
-  compaction_threshold_ratio: 0.80
   # 0 disables the periodic advisory; the managed system prompt carries the
   # one-time convergence rule. Set a positive millisecond value to re-enable.
   runtime_reminder_interval_ms: 0
   provider:
     timeout_ms: 15000
-    transport_retry_limit: 2
-  status_observer:
-    enabled: true
-    every_committed_steps: 5
-    reasoning_effort: none
-    max_output_tokens: 512
-    timeout_ms: 10000
-  tools:
-    files_enabled: true
-    allowed_roots: [docs]
-    soft_yield_ms: 8000
-    web_search:
-      enabled: true
-      base_url: https://api.minimaxi.com
-      api_key_env: MINIMAX_API_KEY
-      timeout_ms: 5000
 
 tts:
   model: speech-2.8-hd

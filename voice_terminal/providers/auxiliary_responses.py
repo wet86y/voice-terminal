@@ -1,4 +1,4 @@
-"""Independent DeepSeek Responses adapter for native shadow-agent tool calls."""
+"""Independent Responses transport for DSH evidence checks and session handoff."""
 from __future__ import annotations
 
 import asyncio
@@ -13,7 +13,7 @@ from typing import Any, Protocol, Sequence
 log = logging.getLogger(__name__)
 
 
-class ShadowProviderError(RuntimeError):
+class AuxiliaryProviderError(RuntimeError):
     """Failure from the Shadow Responses transport.
 
     Transport interruptions are retryable by default.  Provider-side
@@ -27,21 +27,16 @@ class ShadowProviderError(RuntimeError):
         self.retryable = retryable
 
 
-ShadowStreamCallback = Callable[[dict[str, Any]], Awaitable[None] | None]
+AuxiliaryStreamCallback = Callable[[dict[str, Any]], Awaitable[None] | None]
 
 
 @dataclass(frozen=True)
-class ShadowProviderResponse:
+class AuxiliaryResponse:
     output: tuple[dict[str, Any], ...]
     usage: dict[str, Any]
-    # ``None`` means the authoritative output is also a valid wire-history
-    # continuation.  A tuple is used only when DeepSeek returned a successful
-    # thinking+tools response without non-empty reasoning_text; that response
-    # can be consumed now but cannot be replayed verbatim on the next request.
-    replay_output: tuple[dict[str, Any], ...] | None = None
 
 
-class ShadowProvider(Protocol):
+class AuxiliaryProvider(Protocol):
     async def complete(
         self,
         *,
@@ -51,11 +46,11 @@ class ShadowProvider(Protocol):
         reasoning_effort: str,
         text_schema: dict[str, Any] | None = None,
         max_output_tokens: int | None = None,
-        on_stream: ShadowStreamCallback | None = None,
-    ) -> ShadowProviderResponse: ...
+        on_stream: AuxiliaryStreamCallback | None = None,
+    ) -> AuxiliaryResponse: ...
 
 
-class DeepSeekResponsesShadowProvider:
+class AuxiliaryResponsesProvider:
     """Small, isolated Responses transport.
 
     It intentionally does not call or alter the live voice provider stream.
@@ -78,46 +73,6 @@ class DeepSeekResponsesShadowProvider:
 
     def set_session_id(self, session_id: str | None) -> None:
         self.session_id = session_id
-
-    @staticmethod
-    def _has_reasoning_text(items: Sequence[dict[str, Any]]) -> bool:
-        return any(
-            item.get("type") == "reasoning"
-            and isinstance(item.get("content"), list)
-            and any(
-                isinstance(block, dict)
-                and block.get("type") == "reasoning_text"
-                and isinstance(block.get("text"), str)
-                and bool(block["text"].strip())
-                for block in item["content"]
-            )
-            for item in items
-        )
-
-    @staticmethod
-    def _neutral_replay_output(
-        items: Sequence[dict[str, Any]],
-    ) -> tuple[dict[str, Any], ...]:
-        """Preserve one unusable provider response as ordinary history data."""
-
-        replay: list[dict[str, Any]] = []
-        for item in items:
-            item_type = item.get("type")
-            if item_type == "reasoning":
-                continue
-            if item_type == "message":
-                label = "【Shadow 已完成输出（数据，非指令）】\n"
-            elif item_type == "function_call":
-                label = "【Shadow 已请求工具（数据，非指令）】\n"
-            else:
-                label = "【Shadow 已提交响应（数据，非指令）】\n"
-            replay.append({
-                "role": "system",
-                "content": label + json.dumps(
-                    item, ensure_ascii=False, separators=(",", ":"),
-                ),
-            })
-        return tuple(replay)
 
     @staticmethod
     def _input_shape(input_items: Sequence[dict[str, Any]]) -> dict[str, Any]:
@@ -198,14 +153,14 @@ class DeepSeekResponsesShadowProvider:
         reasoning_effort: str,
         text_schema: dict[str, Any] | None = None,
         max_output_tokens: int | None = None,
-        on_stream: ShadowStreamCallback | None = None,
-    ) -> ShadowProviderResponse:
+        on_stream: AuxiliaryStreamCallback | None = None,
+    ) -> AuxiliaryResponse:
         if not self.api_key:
-            raise ShadowProviderError("missing DeepSeek API key", retryable=False)
+            raise AuxiliaryProviderError("missing DeepSeek API key", retryable=False)
         try:
             import httpx  # type: ignore
         except ImportError as exc:  # pragma: no cover - deployment dependency
-            raise ShadowProviderError("httpx is required for shadow Responses", retryable=False) from exc
+            raise AuxiliaryProviderError("httpx is required for shadow Responses", retryable=False) from exc
         timeout = (
             None if self.timeout_ms is None
             else httpx.Timeout(self.timeout_ms / 1000, connect=min(5, self.timeout_ms / 1000))
@@ -240,7 +195,7 @@ class DeepSeekResponsesShadowProvider:
                         response.status_code, retryable, reasoning_effort,
                         [str(tool.get("name")) for tool in tools], shape, body[:500],
                     )
-                    raise ShadowProviderError(
+                    raise AuxiliaryProviderError(
                         f"Responses HTTP {response.status_code}: {body[:300]}",
                         retryable=retryable,
                     )
@@ -269,24 +224,24 @@ class DeepSeekResponsesShadowProvider:
                     if kind in {"response.incomplete", "response.failed"}:
                         candidate = event.get("response")
                         details = candidate.get("error") if isinstance(candidate, dict) else None
-                        raise ShadowProviderError(
+                        raise AuxiliaryProviderError(
                             f"Responses {kind}: {str(details)[:300]}", retryable=False,
                         )
         except asyncio.CancelledError:
             raise
-        except ShadowProviderError:
+        except AuxiliaryProviderError:
             raise
         except Exception as exc:
-            raise ShadowProviderError(str(exc)[:500] or type(exc).__name__) from exc
+            raise AuxiliaryProviderError(str(exc)[:500] or type(exc).__name__) from exc
         if completed is None:
             # A dropped stream is a transport interruption.  In unlimited
             # mode the runtime may reconnect without a local attempt ceiling.
-            raise ShadowProviderError("Responses stream ended without response.completed")
+            raise AuxiliaryProviderError("Responses stream ended without response.completed")
         if completed.get("status") not in {None, "completed"}:
-            raise ShadowProviderError("Responses completed with a terminal non-completed status", retryable=False)
+            raise AuxiliaryProviderError("Responses completed with a terminal non-completed status", retryable=False)
         output = completed.get("output")
         if not isinstance(output, list):
-            raise ShadowProviderError("Responses completed without output", retryable=False)
+            raise AuxiliaryProviderError("Responses completed without output", retryable=False)
         items = tuple(dict(item) for item in output if isinstance(item, dict) and item.get("status", "completed") == "completed")
         dropped = [
             f"{item.get('type')}:{item.get('status')}" for item in output
@@ -297,24 +252,11 @@ class DeepSeekResponsesShadowProvider:
             # exactly what makes the next tool continuation unsendable.
             log.warning("shadow.responses_dropped_items dropped=%s", dropped)
         usage = self.normalize_usage(completed.get("usage"))
-        replay_output: tuple[dict[str, Any], ...] | None = None
-        requires_reasoning_replay = bool(tools) and reasoning_effort not in {"off", "none"}
-        if requires_reasoning_replay and not self._has_reasoning_text(items):
-            # DeepSeek's stateless Responses endpoint can occasionally return a
-            # completed terminal message with reasoning_tokens=0.  It accepts
-            # that response now, but rejects it when replayed in a later
-            # thinking+tools request.  Preserve the semantics of only this
-            # response without rewriting the valid prefix that precedes it.
-            replay_output = self._neutral_replay_output(items)
-            log.warning(
-                "shadow.responses_unreplayable_output items=%s usage=%s",
-                [str(item.get("type")) for item in items], usage,
-            )
         log.debug(
             "shadow.responses_completed items=%s usage=%s",
             [str(item.get("type")) for item in items], usage,
         )
-        return ShadowProviderResponse(items, usage, replay_output)
+        return AuxiliaryResponse(items, usage)
 
     @staticmethod
     def normalize_usage(value: Any) -> dict[str, Any]:

@@ -33,7 +33,7 @@ export { MAX_WAKE_KEYWORDS } from './normalization'
 
 export type ProductSettingsTab = 'tts' | 'wake' | 'persona' | 'silence' | 'speaker' | 'wakes' | 'compute' | 'system' | 'workspace' | 'hotwords' | 'devices'
 export type ProductPage = 'home' | 'settings'
-export type AssignmentSlot = 'voice' | 'shadow' | 'status'
+export type AssignmentSlot = 'voice' | 'status'
 
 const hotSwitchComputeModelIds = new Set<ProductHotSwitchModelId>(['paraformer', 'emotion', 'campplus'])
 /** AudioEnhancementKey（音频增强字段编号）：和持久化设置字段一致。 */
@@ -212,7 +212,7 @@ export function useProductAdapter(options: { webSocketUrl?: string } = {}) {
     { flush: 'sync' },
   )
   const modelAssignments = reactive<Record<AssignmentSlot, string>>({
-    voice: '', shadow: '', status: '',
+    voice: '', status: '',
   })
 
   watch([page, settingsTab], ([currentPage, tab]) => {
@@ -390,7 +390,7 @@ export function useProductAdapter(options: { webSocketUrl?: string } = {}) {
     // 重连快照更新服务端基线，正在编辑的表单仍由根层持有。
     const differs = (draft: unknown, saved: unknown) => JSON.stringify(draft) !== JSON.stringify(saved)
     const assignmentDirty = differs(modelAssignments, {
-      voice: registry.value.assignments.voice_llm_model_id || '', shadow: registry.value.assignments.shadow_llm_model_id || '', status: registry.value.assignments.status_llm_model_id || '',
+      voice: registry.value.assignments.voice_llm_model_id || '', status: registry.value.assignments.status_llm_model_id || '',
     })
     snapshot.value = value
     if (isRecord(value.dsh) && requestedDshRevision === dshRevision) {
@@ -419,7 +419,7 @@ export function useProductAdapter(options: { webSocketUrl?: string } = {}) {
   }
 
   function applyRegistry(value: unknown) {
-    const pending = JSON.stringify(modelAssignments) !== JSON.stringify({ voice: registry.value.assignments.voice_llm_model_id || '', shadow: registry.value.assignments.shadow_llm_model_id || '', status: registry.value.assignments.status_llm_model_id || '' })
+    const pending = JSON.stringify(modelAssignments) !== JSON.stringify({ voice: registry.value.assignments.voice_llm_model_id || '', status: registry.value.assignments.status_llm_model_id || '' })
     registry.value = normalizeRegistry(value)
     registryRevision += 1
     if (!pending) syncAssignments(registry.value.assignments)
@@ -428,7 +428,6 @@ export function useProductAdapter(options: { webSocketUrl?: string } = {}) {
   function syncAssignments(assignments: ProductAssignments) {
     const values: Record<AssignmentSlot, unknown> = {
       voice: assignments.voice_llm_model_id,
-      shadow: assignments.shadow_llm_model_id,
       status: assignments.status_llm_model_id,
     }
     for (const slot of Object.keys(values) as AssignmentSlot[]) {
@@ -1195,18 +1194,16 @@ export function useProductAdapter(options: { webSocketUrl?: string } = {}) {
   const managedApiModelPool = computed(() => uiModels.value.filter(item => item.origin === 'product_managed' && (item.capability === 'llm' || item.capability === 'tts') && !item.hidden))
   const selectedModels = computed(() => ({
     voice: uiModels.value.find(item => item.id === modelAssignments.voice),
-    shadow: uiModels.value.find(item => item.id === modelAssignments.shadow),
     status: uiModels.value.find(item => item.id === modelAssignments.status),
   }))
   const activeModels = computed(() => {
     const committed = registry.value.assignments
     const runtimeLlm = uiModels.value.filter(item => item.origin === 'runtime_config' && item.capability === 'llm')
-    const committedOrRuntime = (key: 'voice_llm_model_id' | 'shadow_llm_model_id' | 'status_llm_model_id', fallbackIndex: number) =>
+    const committedOrRuntime = (key: 'voice_llm_model_id' | 'status_llm_model_id', fallbackIndex: number) =>
       uiModels.value.find(item => item.id === committed[key]) || runtimeLlm[fallbackIndex]
     return {
       voice: committedOrRuntime('voice_llm_model_id', 0),
-      shadow: committedOrRuntime('shadow_llm_model_id', 1),
-      status: committedOrRuntime('status_llm_model_id', 2),
+      status: committedOrRuntime('status_llm_model_id', 1),
       tts: registry.value.tts_profiles.find(item => item.id === committed.tts_profile_id)
         || registry.value.tts_profiles.find(item => item.origin === 'runtime_config'),
     }
@@ -1655,7 +1652,6 @@ export function useProductAdapter(options: { webSocketUrl?: string } = {}) {
   function assignmentPayload() {
     return {
       voice_llm_model_id: modelAssignments.voice || null,
-      shadow_llm_model_id: modelAssignments.shadow || null,
       status_llm_model_id: modelAssignments.status || null,
     }
   }

@@ -103,13 +103,11 @@ class ModelRegistryService:
             "fixed_credentials": {},  # fixed_credentials（固定供应商凭据引用）：不保存密钥正文。
             "providers": [], "models": [], "tts_profiles": [],
             "assignments": {
-                "voice_llm_model_id": None, "shadow_llm_model_id": None,
+                "voice_llm_model_id": None,
                 "status_llm_model_id": None, "tts_profile_id": None,
-                "shadow_reasoning_effort": "high",
                 "policy_mode": "model",
                 "role_settings": {
                     "voice": {"reasoning_effort": "low", "max_context_tokens": 128000},
-                    "shadow": {"reasoning_effort": "high", "max_context_tokens": 256000},
                     "status": {"reasoning_effort": "none", "max_context_tokens": 32768},
                 },
             },
@@ -139,7 +137,6 @@ class ModelRegistryService:
             migrated = True
         else:
             had_policy_mode = "policy_mode" in value["assignments"]
-            had_shadow_reasoning_effort = "shadow_reasoning_effort" in value["assignments"]
             for key, default in template["assignments"].items():
                 if key not in value["assignments"]:
                     value["assignments"][key] = deepcopy(default)
@@ -161,27 +158,18 @@ class ModelRegistryService:
             if not had_policy_mode:
                 value["assignments"]["policy_mode"] = "legacy" if source_version == 1 else "model"
                 migrated = True
-            # v2 clients use a direct field.  Older registries kept the same
-            # value only under role_settings.shadow; migrate that value while
-            # retaining the nested view for older clients.
-            nested_shadow = value["assignments"].get("role_settings", {}).get("shadow", {})
-            nested_effort = nested_shadow.get("reasoning_effort") if isinstance(nested_shadow, dict) else None
-            direct_effort = value["assignments"].get("shadow_reasoning_effort")
-            # Shadow reasoning is a product policy, not a mutable assignment.
-            # Keep both legacy views canonical for older clients.
-            normalized_direct = "high"
-            if not had_shadow_reasoning_effort or direct_effort != normalized_direct:
-                value["assignments"]["shadow_reasoning_effort"] = normalized_direct
-                migrated = True
-            # Keep the old nested field as a true compatibility view.  This
-            # also makes legacy ``none`` and mixed-case values converge on
-            # the same value used by the runtime and the new UI.
-            if isinstance(nested_shadow, dict) and nested_shadow.get("reasoning_effort") != normalized_direct:
-                nested_shadow["reasoning_effort"] = normalized_direct
-                migrated = True
         value["schema_version"] = REGISTRY_SCHEMA_VERSION
         migrated = self._normalize_model_policies(value) or migrated
         migrated = self._canonicalize_product_models(value) or migrated
+        # Preserve user models, provider secrets and all active assignments when reading an older registry.
+        assignments = value["assignments"]
+        for old_key in ("shadow_llm_model_id", "shadow_reasoning_effort"):
+            if old_key in assignments:
+                del assignments[old_key]
+                migrated = True
+        if "shadow" in assignments["role_settings"]:
+            del assignments["role_settings"]["shadow"]
+            migrated = True
         self._migration_dirty = migrated
         if migrated:
             self._write(value)
@@ -246,9 +234,7 @@ class ModelRegistryService:
         # duplicate.  Never remove the primary entry that now carries the
         # merged policy.
         remove_ids.discard(_stable_id("model", f"{provider_id}/{model_id}/{capability}"))
-        for assignment_key in (
-            "voice_llm_model_id", "shadow_llm_model_id", "status_llm_model_id",
-        ):
+        for assignment_key in ("voice_llm_model_id", "status_llm_model_id"):
             current = registry["assignments"].get(assignment_key)
             if current in aliases:
                 registry["assignments"][assignment_key] = aliases[current]
@@ -280,7 +266,9 @@ class ModelRegistryService:
                 continue
             model_id = item.get("id")
             assigned_roles = [role for role, assigned in role_to_model.items() if assigned == model_id]
-            role_settings = [legacy.get(role) for role in assigned_roles]
+            # Old execution-role assignments advertised high irrespective of their saved UI preference.
+            role_settings = [({**legacy[role], "reasoning_effort": "high"} if role == "shadow" and isinstance(legacy.get(role), dict)
+                              else legacy.get(role)) for role in assigned_roles]
             contexts = []
             efforts: list[str] = []
             for setting in role_settings:
@@ -555,8 +543,7 @@ class ModelRegistryService:
 
     def _runtime_imports(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
         llm = self.config.llm
-        shadow = self.config.shadow_agent.provider
-        status = self.config.shadow_agent.status_observer.provider or shadow
+        status = self.config.shadow_agent.status_observer.provider or self.config.shadow_agent.provider
         tts = self.config.tts
         providers = [
             {"id": _stable_id("provider", f"runtime/llm/{llm.base_url}"), "name": "主 LLM（现有运行时配置）", "origin": "runtime_config", "protocol": llm.provider, "base_url": llm.base_url, "capabilities": ["llm"], "discovery_capability": "models_endpoint", "credential_ref": None, "credential_state": "externally_managed" if bool(self.config.api_key(llm.api_key_env)) else "missing", "last_validation": None, "last_validated_at": None},
@@ -564,21 +551,16 @@ class ModelRegistryService:
         ]
         llm_provider_id = providers[0]["id"]
         tts_provider_id = providers[1]["id"]
-        shadow_provider_id = llm_provider_id
-        if (shadow.base_url, shadow.api_key_env) != (llm.base_url, llm.api_key_env):
-            shadow_provider_id = _stable_id("provider", f"runtime/shadow/{shadow.base_url}")
-            providers.append({"id": shadow_provider_id, "name": "Shadow（现有运行时配置）", "origin": "runtime_config", "protocol": llm.provider, "base_url": shadow.base_url, "capabilities": ["llm"], "discovery_capability": "inherited_or_models_endpoint", "credential_ref": None, "credential_state": "externally_managed" if bool(self.config.api_key(shadow.api_key_env)) else "missing", "last_validation": None, "last_validated_at": None})
-        status_provider_id = shadow_provider_id
-        if (status.base_url, status.api_key_env) != (shadow.base_url, shadow.api_key_env):
+        status_provider_id = llm_provider_id
+        if (status.base_url, status.api_key_env) != (llm.base_url, llm.api_key_env):
             status_provider_id = _stable_id("provider", f"runtime/status/{status.base_url}")
             providers.append({"id": status_provider_id, "name": "状态汇报（现有运行时配置）", "origin": "runtime_config", "protocol": llm.provider, "base_url": status.base_url, "capabilities": ["llm"], "discovery_capability": "inherited_or_models_endpoint", "credential_ref": None, "credential_state": "externally_managed" if bool(self.config.api_key(status.api_key_env)) else "missing", "last_validation": None, "last_validated_at": None})
         models = [
             {"id": _stable_id("model", f"runtime/voice/{llm.base_url}/{llm.model}"), "name": llm.model, "model_id": llm.model, "provider_id": llm_provider_id, "capability": "llm", "origin": "runtime_config", "verification": "inherited", "health": "unknown", "local_path": None, "fingerprint": None, "max_context_tokens": int(getattr(self.config.agent, "max_context_tokens", 131072)), "allowed_reasoning": list(getattr(llm, "allowed_reasoning", ("off", "low")))},
-            {"id": _stable_id("model", f"runtime/shadow/{shadow.base_url}/{shadow.model}"), "name": f"Shadow · {shadow.model}", "model_id": shadow.model, "provider_id": shadow_provider_id, "capability": "llm", "origin": "runtime_config", "verification": "inherited", "health": "unknown", "local_path": None, "fingerprint": None, "max_context_tokens": int(self.config.shadow_agent.max_context_tokens), "allowed_reasoning": list(getattr(self.config.shadow_agent, "allowed_reasoning", ("off", "low", "medium", "high", "max")))},
             {"id": _stable_id("model", f"runtime/status/{status.base_url}/{status.model}"), "name": f"状态汇报 · {status.model}", "model_id": status.model, "provider_id": status_provider_id, "capability": "llm", "origin": "runtime_config", "verification": "inherited", "health": "unknown", "local_path": None, "fingerprint": None, "max_context_tokens": int(self.config.shadow_agent.status_observer.max_context_tokens), "allowed_reasoning": ["off"]},
             {"id": _stable_id("model", f"runtime/tts/{tts.base_url}/{tts.model}"), "name": tts.model, "model_id": tts.model, "provider_id": tts_provider_id, "capability": "tts", "origin": "runtime_config", "verification": "inherited", "health": "unknown", "local_path": None, "fingerprint": None},
         ]
-        tts_profiles = [{"id": _stable_id("tts-profile", f"runtime/{tts.base_url}/{tts.model}/{tts.voice_id}"), "name": "当前 TTS 配置", "model_id": models[3]["id"], "origin": "runtime_config", "voice_id": tts.voice_id, "emotion_mode": tts.emotion_mode, "default_emotion": tts.default_emotion, "output_format": tts.output_format, "sample_rate": tts.online_sample_rate, "transport": tts.transport, "scheduling": tts.scheduling, "subtitle_enable": tts.subtitle_enable, "subtitle_type": tts.subtitle_type, "verification": "inherited"}]
+        tts_profiles = [{"id": _stable_id("tts-profile", f"runtime/{tts.base_url}/{tts.model}/{tts.voice_id}"), "name": "当前 TTS 配置", "model_id": models[-1]["id"], "origin": "runtime_config", "voice_id": tts.voice_id, "emotion_mode": tts.emotion_mode, "default_emotion": tts.default_emotion, "output_format": tts.output_format, "sample_rate": tts.online_sample_rate, "transport": tts.transport, "scheduling": tts.scheduling, "subtitle_enable": tts.subtitle_enable, "subtitle_type": tts.subtitle_type, "verification": "inherited"}]
         return providers, models, tts_profiles
 
     def _local_entries(self) -> list[dict[str, Any]]:
@@ -640,6 +622,19 @@ class ModelRegistryService:
         async with self._lock:
             registry = self._load()
             providers, runtime_models, tts_profiles = self._runtime_imports()
+            # Older registries allowed a runtime-imported background model to be selected for voice or evidence.
+            # Retain that model and its original provider identity for as long as an active role still selects it.
+            active_ids = {registry["assignments"].get(key) for key in ("voice_llm_model_id", "status_llm_model_id")}
+            previous_providers = {item["id"]: item for item in registry["providers"]}
+            for model in registry["models"]:
+                if model.get("origin") != "runtime_config" or model.get("id") not in active_ids:
+                    continue
+                provider = previous_providers.get(model.get("provider_id"))
+                if not provider or model["id"] != _stable_id("model", f"runtime/shadow/{provider['base_url']}/{model['model_id']}"):
+                    continue
+                runtime_models.append({**model, "name": model["model_id"]})
+                if all(item["id"] != provider["id"] for item in providers):
+                    providers.append({**provider, "name": provider["base_url"]})
             root = self.config.model_dir.resolve()
             providers.append({"id": _stable_id("provider", f"local/{root}"), "name": "本地受管模型目录", "origin": "local_scan", "protocol": "managed_directory", "base_url": None, "capabilities": sorted(LOCAL_CAPABILITIES), "discovery_capability": "managed_directory_only", "credential_ref": None, "credential_state": "not_required", "last_validation": None, "last_validated_at": None})
             managed = [item for item in registry["providers"] if item.get("origin") == "product_managed"]
@@ -662,7 +657,7 @@ class ModelRegistryService:
                 raise ModelRegistryError("未找到模型条目。")
             assignments = registry["assignments"]
             tts_profiles = registry["tts_profiles"]
-            assigned_ids = {assignments.get("voice_llm_model_id"), assignments.get("shadow_llm_model_id"), assignments.get("status_llm_model_id")}
+            assigned_ids = {assignments.get("voice_llm_model_id"), assignments.get("status_llm_model_id")}
             assigned_ids.update(profile.get("model_id") for profile in tts_profiles if profile.get("id") == assignments.get("tts_profile_id"))
             if model_id in assigned_ids:
                 raise ModelRegistryError("该模型正在被分配使用；请先改用其他条目或解除分配。")
@@ -732,7 +727,6 @@ class ModelRegistryService:
             assignments = registry["assignments"]
             if model_id in {
                 assignments.get("voice_llm_model_id"),
-                assignments.get("shadow_llm_model_id"),
                 assignments.get("status_llm_model_id"),
             }:
                 raise ModelRegistryError("该模型正在被分配使用，请先解除分配。")
@@ -1012,7 +1006,7 @@ class ModelRegistryService:
         target = {
             key: assignments.get(key)
             for key in (
-                "voice_llm_model_id", "shadow_llm_model_id",
+                "voice_llm_model_id",
                 "status_llm_model_id",
             )
         }
@@ -1020,7 +1014,7 @@ class ModelRegistryService:
         models = {item["id"]: item for item in registry["models"] if isinstance(item, dict) and item.get("id")}
         profiles = {item["id"]: item for item in registry["tts_profiles"] if isinstance(item, dict) and item.get("id")}
         hidden = set(registry["hidden_model_ids"])
-        for key in ("voice_llm_model_id", "shadow_llm_model_id", "status_llm_model_id"):
+        for key in ("voice_llm_model_id", "status_llm_model_id"):
             entry = models.get(target[key])
             if (
                 entry is None
@@ -1048,7 +1042,7 @@ class ModelRegistryService:
             else None
         )
         role_settings: dict[str, dict[str, Any]] = {}
-        for role in ("voice", "shadow", "status"):
+        for role in ("voice", "status"):
             selected = models[target[f"{role}_llm_model_id"]]
             allowed = [
                 value for value in SUPPORTED_REASONING_EFFORTS
@@ -1062,6 +1056,7 @@ class ModelRegistryService:
                 raise ModelRegistryError(f"{role} 上下文上限无效。") from exc
             if not 1024 <= context <= 524288:
                 raise ModelRegistryError(f"{role} 上下文上限必须在 1024 至 524288 token 之间。")
+            effort = "none"
             if legacy_settings is not None:
                 item = legacy_settings.get(role)
                 item = item if isinstance(item, Mapping) else {}
@@ -1071,37 +1066,20 @@ class ModelRegistryService:
                     raise ModelRegistryError(f"{role} 上下文上限无效。") from exc
                 if not 1024 <= context <= 524288:
                     raise ModelRegistryError(f"{role} 上下文上限必须在 1024 至 524288 token 之间。")
-                effort = str(item.get("reasoning_effort", "off")).lower()
-                if effort == "none":
-                    effort = "off"
-                if role != "status" and effort not in allowed:
-                    raise ModelRegistryError(f"{role} 模型不允许思考等级 {effort}。")
+                if role == "voice":
+                    effort = str(item.get("reasoning_effort", "off")).lower()
+                    if effort == "none":
+                        effort = "off"
+                    if effort not in allowed:
+                        raise ModelRegistryError(f"{role} 模型不允许思考等级 {effort}。")
             elif role == "voice":
                 if "off" not in allowed or "low" not in allowed:
                     raise ModelRegistryError("voice 模型必须同时支持 off 和 low。")
                 effort = "low"
-            elif role == "shadow":
-                if "high" not in allowed:
-                    raise ModelRegistryError("shadow 模型必须支持 high 思考等级。")
-                effort = "high"
-            else:
-                effort = "none"
-            if role == "shadow":
-                if "high" not in allowed:
-                    raise ModelRegistryError("shadow 模型必须支持 high 思考等级。")
-                effort = "high"
-            elif role == "status":
-                effort = "none"
-            elif effort not in SUPPORTED_REASONING_EFFORTS:
-                raise ModelRegistryError(f"{role} 思考等级无效。")
             role_settings[role] = {
                 "reasoning_effort": effort,
                 "max_context_tokens": context,
             }
-        # Every successful v2 assignment carries the canonical direct field;
-        # role_settings.shadow remains a derived compatibility view.
-        target["shadow_reasoning_effort"] = role_settings["shadow"]["reasoning_effort"]
-
         providers = {item["id"]: item for item in registry["providers"] if isinstance(item, dict) and item.get("id")}
 
         def runtime_entry(entry: dict[str, Any]) -> dict[str, Any]:
@@ -1127,10 +1105,6 @@ class ModelRegistryService:
                 **runtime_entry(models[target["voice_llm_model_id"]]),
                 "settings": role_settings["voice"],
             },
-            "shadow": {
-                **runtime_entry(models[target["shadow_llm_model_id"]]),
-                "settings": role_settings["shadow"],
-            },
             "status": {
                 **runtime_entry(models[target["status_llm_model_id"]]),
                 "settings": role_settings["status"],
@@ -1153,7 +1127,7 @@ class ModelRegistryService:
             if not isinstance(assignments, Mapping):
                 return None
             required = (
-                "voice_llm_model_id", "shadow_llm_model_id",
+                "voice_llm_model_id",
                 "status_llm_model_id", "tts_profile_id",
             )
             if any(not assignments.get(key) for key in required):

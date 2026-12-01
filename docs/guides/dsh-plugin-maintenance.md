@@ -25,7 +25,7 @@
 | `wake-tasks`（项目唤醒任务） | `src/wake-tasks/plugin.ts` | 8 个任务及语音事件工具、任务接口、持久化、旧项目任务迁移、定时投递 | 任务插件上下文及任务服务 |
 | `presearch`（独立预搜索） | `src/presearch/plugin.ts` | 私有监控分支、卡片绑定研究、固定低强度官方联网与文档适配、已有卡片工具及资料库 | 独立研究插件上下文及根会话公开生命周期 |
 | `client`（浏览器界面） | `src/client/index.ts` | 设置页、消息渲染、语言资源和界面插槽 | 浏览器插件上下文及服务期间注册 |
-| `preset`（代理预设） | `preset/shadow-agent/agent.cordis.yml` | 官方工具选择、压缩、子代理及工作流 | 官方代理预设注册器 |
+| `preset`（代理预设） | `preset/shadow-agent/agent.cordis.yml` | 工具选择、受管根会话的项目压缩器、子代理及工作流 | 官方代理预设注册器 |
 | `shared`（共享契约） | `src/shared/protocol.ts` | 协议、稳定标识、鉴权、网络传输、取消作用域、设置契约、生成提示词 | 使用它的组件 |
 
 ```mermaid
@@ -53,7 +53,7 @@ graph LR
 | 设置命名空间 | `voice-terminal-shadow-bridge`（桥接设置）；保留已有工作区、模型、推理强度和恢复提示 |
 | 消息来源 | `plugin:voice-terminal-shadow-bridge`（桥接消息来源）；语音端和客户端依赖此值 |
 | 预设标识 | `shadow-agent`（影子代理预设）。工具选择、压缩、子代理及工作流以项目预设声明为准 |
-| 包导出 | `./device-control`（设备控制）、`./wake-tasks`（任务）、`./presearch`（研究加载入口）；构建收据必须记录并核验运行路径 |
+| 包导出 | `./device-control`（设备控制）、`./wake-tasks`（任务）、`./presearch`（研究）由宿主加载。`./compaction`（项目节点压缩器）由预设加载。构建收据记录各入口的运行路径 |
 | 网络接口 | `/api/voice-terminal-shadow/v1`（桥接接口）、`/api/voice-terminal-wake/v1`（任务接口）、`/api/internal/dsh-bridge/`（语音回调前缀，含 `screen.capture`（DSH 按需截屏）） |
 | 任务存储 | `storages/voice-terminal-wake-tasks.json`（项目任务文件）；`schema_version: 1`（存储格式版本）、`tasks`（任务记录）、`deleted_task_ids`（删除确认标识） |
 | 会话映射 | `.local/build/dsh/session-mappings.json`（语音与 DSH 会话映射）；`schema_version: 2`（映射格式版本） |
@@ -61,7 +61,9 @@ graph LR
 | 激活与上下文 | `activation_id`（激活标识）、`context_revision`（上下文版本）；过期调用必须保持拒绝，不能用新激活替代旧请求水位 |
 | 实时运行轨迹 | `shadow.activity`（内部活动回调）的 `action_seq`（动作序号）在激活内递增，思考、工具和运行状态串行发送；`activity`（实时活动正文）只使用绑定根代理的公开实时流及工具事件，字段与拒收规则见 [桥接活动协议](../architecture/bridge-2.0-protocol.md) |
 
-桥接组件向当前绑定根代理登记 11 个工具：`recall_observation`（观察回顾）、`read_interaction_originals`（交互原文）、`get_latest_context`（权威上下文）、进度及信息发布、悬浮图文展示及清除、提前静默、用户澄清和两项终态工具。`approval_job_result`（读取审批作业）由审批服务另行安装，所属普通子代理同样可用。设备控制通过正式注册入口提供 18 项工具：设备与窗口列表、观察及同帧图片、窗口动作、任务查询、终端和文件、应用、显示器与光标、文本及表格读取、剪贴板、进程、通知、按需截图和持续观察。窗口短引用、坐标映射、审批及真实设备代次边界保持一致。
+桥接组件向当前绑定根代理登记观察点管理、观察回顾、交互原文读取、权威上下文、进度及信息发布、悬浮图文展示及清除、提前静默、用户澄清和两项终态工具。`approval_job_result` 由审批服务登记，根代理及所属普通子代理都可用原作业编号领取审批或异步工具结果。[已注册工具的契约测试](../../integrations/dsh/voice-terminal/test/contracts.test.mjs) · [受管会话的工具作业](../architecture/approvals.md#受管会话的工具作业)
+
+设备控制通过正式注册入口提供 18 项工具，覆盖设备与窗口列表、观察及同帧图片、窗口动作、任务查询、终端和文件、应用、显示器与光标、文本及表格读取、剪贴板、进程、通知、按需截图和持续观察。窗口短引用、坐标映射、审批及真实设备代次边界保持一致。
 
 
 `capture_screen`（按需截屏工具）使用当前绑定的 `voice_session_id`（语音会话标识）、`dsh_session_id`（DSH 会话标识）、`epoch`（会话世代）和 `activation_id`（激活标识），由服务端校验激活并复用屏幕捕获服务。插件校验图片长度、媒体类型和 `sha256`（内容摘要）后写入 DSH 附件库。截图只进入当前 DSH 工具结果，受“屏幕图像”设置控制。捕获事实字段的中文说明见[屏幕双图输入](screen-input.md)。悬浮图文共用正式展示槽与时长、排版规则，回调身份、幂等结果和模式边界见[后台悬浮图文协议](../architecture/bridge-2.0-protocol.md#后台悬浮图文)。

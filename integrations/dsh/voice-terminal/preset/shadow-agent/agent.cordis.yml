@@ -161,7 +161,9 @@
     toolResultPruner: true
   config:
     - id: compaction-basic
-      name: '@deepseek-ai/dsh-compaction-basic'
+      name: '@voice-terminal/dsh-plugin/compaction'
+      config:
+        thresholdRatio: 0.8
 
     - id: command-compact
       name: '@deepseek-ai/dsh-command-compact'

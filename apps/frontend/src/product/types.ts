@@ -319,11 +319,9 @@ export interface ProductTtsProfile {
 
 export interface ProductAssignments {
   voice_llm_model_id?: string | null
-  shadow_llm_model_id?: string | null
   status_llm_model_id?: string | null
   tts_profile_id?: string | null
   /** Runtime preference within the selected Shadow model's shared policy. */
-  shadow_reasoning_effort?: string | null
   policy_mode?: 'model' | 'legacy' | string
   role_settings?: Record<string, Record<string, unknown>>
 }

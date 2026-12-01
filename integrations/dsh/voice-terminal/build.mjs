@@ -141,6 +141,7 @@ await writeFile(resolve(outputRoot, 'dsh-compatibility.json'), JSON.stringify({
   plugin_version: manifest.version,
   package_exports: {
     bridge: manifest.exports['.'],
+    compaction: manifest.exports['./compaction'],
     device_control: manifest.exports['./device-control'],
     wake_tasks: manifest.exports['./wake-tasks'],
     presearch: manifest.exports['./presearch'],
@@ -151,7 +152,7 @@ await writeFile(resolve(outputRoot, 'dsh-compatibility.json'), JSON.stringify({
   fields: {
     schema: '适配记录格式', dsh_version: '已适配宿主版本', bridge_protocol: '桥接协议', adapter: '运行适配器',
     package_name: '功能包名称', plugin_version: '项目插件版本', package_exports: '必须可解析的入口与子路径元数据',
-    bridge: '桥接入口导出目标', device_control: '设备控制入口导出目标', wake_tasks: '唤醒任务入口导出目标', wake_tasks_locale_en: '唤醒任务英文元数据导出目标',
+    bridge: '桥接入口导出目标', compaction: '根会话节点压缩入口', device_control: '设备控制入口导出目标', wake_tasks: '唤醒任务入口导出目标', wake_tasks_locale_en: '唤醒任务英文元数据导出目标',
     wake_tasks_locale_zh_cn: '唤醒任务简体中文元数据导出目标', peer_dependencies: '插件要求的宿主包版本',
   },
 }, null, 2) + '\n')

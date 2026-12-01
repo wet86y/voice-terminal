@@ -20,7 +20,7 @@ from voice_terminal.session.context_frames import ContextFrame
 from voice_terminal.session.conversation_log import USER_TURN
 from voice_terminal.session.ledger import SessionLedger
 from voice_terminal.session.runtime import ConversationRuntime
-from voice_terminal.shadow_agent.provider import ShadowProviderResponse
+from voice_terminal.providers.auxiliary_responses import AuxiliaryResponse
 
 
 def setup_session(tmp_path, *, voice=False, continuous=False):
@@ -61,7 +61,7 @@ class DecisionProvider:
 
     async def complete(self, **kwargs):
         self.calls.append(kwargs)
-        return ShadowProviderResponse(output=({"type": "message", "content": [{"type": "output_text",
+        return AuxiliaryResponse(output=({"type": "message", "content": [{"type": "output_text",
             "text": json.dumps({"confirmed": self.decision})}]},), usage={})
 
 

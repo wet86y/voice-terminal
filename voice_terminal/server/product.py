@@ -1612,17 +1612,11 @@ class ShadowProductProjection:
         context: dict[str, Any] = {}
         provider: dict[str, Any] = {}
         if isinstance(runtime, Mapping):
-            # ShadowRuntime reports a zero estimate before its first real
-            # provider/context update.  That is an implementation default,
-            # not telemetry; do not render it as a fake 0% resource meter.
+            # Suppress empty and legacy sentinel samples when restoring persisted activity.
             used_tokens = runtime.get("context_token_estimate")
             has_context_telemetry = (
                 isinstance(used_tokens, (int, float))
                 and not isinstance(used_tokens, bool)
-                # ShadowRuntime's empty context estimator returns ``1`` as a
-                # sentinel before the first real provider/context sample.
-                # Treat that value like zero so the product UI cannot show a
-                # fabricated ``1 / limit · 0%`` resource meter.
                 and used_tokens > 1
             )
             if has_context_telemetry:

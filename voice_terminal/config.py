@@ -444,90 +444,36 @@ class SpeakerWorkerConfig:
 
 
 @dataclass(frozen=True)
-class ShadowProviderConfig:
-    """Dedicated Responses provider settings for the shadow component.
-
-    ``None`` disables the local request deadline and retry-count ceiling.  A
-    reset, close, provider protocol failure, or external service failure can
-    still end the operation normally.
-    """
+class AuxiliaryProviderConfig:
+    """Responses route used for evidence checks and handoff summaries."""
 
     base_url: str = "https://api.deepseek.com"
     model: str = "deepseek-flash"
     api_key_env: str = "DEEPSEEK_API_KEY"
     timeout_ms: int | None = None
-    transport_retry_limit: int | None = None
 
     def __post_init__(self) -> None:
         if self.timeout_ms is not None and self.timeout_ms <= 0:
             raise ValueError("shadow_agent.provider.timeout_ms must be positive or null")
-        if self.transport_retry_limit is not None and self.transport_retry_limit < 0:
-            raise ValueError("shadow_agent.provider.transport_retry_limit must be nonnegative or null")
-
-
-@dataclass(frozen=True)
-class ShadowWebSearchConfig:
-    enabled: bool = True
-    base_url: str = "https://api.minimaxi.com"
-    api_key_env: str = "MINIMAX_API_KEY"
-    timeout_ms: int | None = 15000
-
-    def __post_init__(self) -> None:
-        if self.timeout_ms is not None and self.timeout_ms <= 0:
-            raise ValueError("shadow_agent.tools.web_search.timeout_ms must be positive or null")
-
-
-@dataclass(frozen=True)
-class ShadowToolsConfig:
-    files_enabled: bool = True
-    allowed_roots: tuple[Path, ...] = (Path("docs"),)
-    # Time before a read-only tool yields a pending job to the model.  The
-    # backend continues running; this is deliberately not a cancellation
-    # deadline.
-    soft_yield_ms: int | None = 8000
-    web_search: ShadowWebSearchConfig = field(default_factory=ShadowWebSearchConfig)
-
-    def __post_init__(self) -> None:
-        if self.soft_yield_ms is not None and self.soft_yield_ms <= 0:
-            raise ValueError("shadow_agent.tools.soft_yield_ms must be positive or null")
-
-    @property
-    def timeout_ms(self) -> int | None:
-        """Deprecated compatibility view for older embedding callers."""
-        return self.soft_yield_ms
 
 
 @dataclass(frozen=True)
 class ShadowStatusObserverConfig:
-    enabled: bool = True
-    every_committed_steps: int = 5
-    reasoning_effort: str = "none"
-    max_output_tokens: int = 512
-    timeout_ms: int | None = None
-    # None intentionally means inherit the Shadow Agent provider.  A managed
-    # product assignment supplies an explicit, independent status provider.
-    provider: ShadowProviderConfig | None = None
+    provider: AuxiliaryProviderConfig | None = None
     max_context_tokens: int = 32768
 
     def __post_init__(self) -> None:
-        if self.every_committed_steps < 1 or self.max_output_tokens < 1 or (self.timeout_ms is not None and self.timeout_ms <= 0) or self.max_context_tokens < 1024:
-            raise ValueError("invalid shadow_agent.status_observer configuration")
-        if self.reasoning_effort != "none":
-            raise ValueError("shadow_agent.status_observer.reasoning_effort must be none")
+        if self.max_context_tokens < 1024:
+            raise ValueError("invalid shadow_agent.status_observer.max_context_tokens")
 
 
 @dataclass(frozen=True)
 class ShadowAgentConfig:
     enabled: bool = True
-    backend: Literal["native", "dsh"] = "dsh"
+    backend: Literal["dsh"] = field(default="dsh", init=False)
     debug_websocket_enabled: bool = False
     experimental_context_gate_enabled: bool = False
-    provider: ShadowProviderConfig = field(default_factory=ShadowProviderConfig)
-    tools: ShadowToolsConfig = field(default_factory=ShadowToolsConfig)
-    max_context_tokens: int = 524288
-    reasoning_effort: str = "high"
-    allowed_reasoning: tuple[str, ...] = REASONING_EFFORTS
-    compaction_threshold_ratio: float = 0.80
+    provider: AuxiliaryProviderConfig = field(default_factory=AuxiliaryProviderConfig)
     # 0 disables the periodic runtime reminder entirely (default: the one-time
     # convergence rule in the first system prompt is the only time guidance).
     # A value > 0 injects the advisory reminder every N milliseconds.
@@ -535,18 +481,6 @@ class ShadowAgentConfig:
     status_observer: ShadowStatusObserverConfig = field(default_factory=ShadowStatusObserverConfig)
 
     def __post_init__(self) -> None:
-        if self.backend not in {"native", "dsh"}:
-            raise ValueError("shadow_agent.backend must be native or dsh")
-        if self.max_context_tokens < 1024:
-            raise ValueError("shadow_agent.max_context_tokens must be at least 1024")
-        if self.reasoning_effort not in REASONING_EFFORTS:
-            raise ValueError("shadow_agent.reasoning_effort must be off, low, medium, high, or max")
-        object.__setattr__(self, "allowed_reasoning", _reasoning_levels(self.allowed_reasoning, REASONING_EFFORTS))
-        if "high" not in self.allowed_reasoning:
-            raise ValueError("shadow_agent.allowed_reasoning must include high")
-        object.__setattr__(self, "reasoning_effort", "high")
-        if not 0 < self.compaction_threshold_ratio < 1:
-            raise ValueError("shadow_agent.compaction_threshold_ratio must be between 0 and 1")
         if self.runtime_reminder_interval_ms < 0:
             raise ValueError("shadow_agent.runtime_reminder_interval_ms must not be negative")
 
@@ -607,7 +541,7 @@ class PersonaConfig:
 @dataclass(frozen=True)
 class ContinuityConfig:
     """continuity（交接整理）：供应方为空时继承影子模型。"""
-    provider: ShadowProviderConfig | None = None  # provider（独立整理供应方）。
+    provider: AuxiliaryProviderConfig | None = None  # provider（独立整理供应方）。
     max_document_chars: int = 6000  # max_document_chars（文档字符上限）。
     max_output_tokens: int = 16384  # max_output_tokens（输出词元预算）。
     max_context_tokens: int = 524288  # max_context_tokens（输入上下文预算）。
@@ -736,8 +670,6 @@ class AppConfig:
         persona = _section(data, "persona")
         shadow = _section(data, "shadow_agent")
         dsh = _section(data, "dsh")
-        if "tools" in data:
-            raise ValueError("顶层 tools 配置已迁移至 shadow_agent.tools，请更新配置文件")
 
         configured_llm_provider = _string(llm.get("provider"), "deepseek")
         llm_provider_override = os.environ.get("VOICE_LLM_PROVIDER", "").strip()
@@ -831,17 +763,8 @@ class AppConfig:
         speaker_connect_url = endpoint_from_environment("speaker") or ""
 
         shadow_provider = _section(shadow, "provider")
-        shadow_tools = _section(shadow, "tools")
-        shadow_search = _section(shadow_tools, "web_search")
         shadow_observer = _section(shadow, "status_observer")
         status_provider = _section(shadow_observer, "provider")
-        raw_shadow_roots = shadow_tools.get("allowed_roots", ["docs"])
-        if not isinstance(raw_shadow_roots, list) or not all(isinstance(item, str) and item.strip() for item in raw_shadow_roots):
-            raise ValueError("shadow_agent.tools.allowed_roots must be a nonempty list of paths")
-        shadow_roots = tuple(
-            path if path.is_absolute() else (root / path).resolve()
-            for path in (Path(item) for item in raw_shadow_roots)
-        )
         def dsh_runtime_path(value: Any, default: str, field_name: str) -> Path:
             if field_name == "home_dir":
                 return paths.dsh_home
@@ -851,7 +774,7 @@ class AppConfig:
             quiet_hours=QuietHoursConfig(**dict(_section(data, "quiet_hours"))),
             continuity=ContinuityConfig(**{
                 **{key: value for key, value in _section(data, "continuity").items() if key != "provider"},
-                "provider": (ShadowProviderConfig(**dict(_section(_section(data, "continuity"), "provider")))
+                "provider": (AuxiliaryProviderConfig(**{k: v for k, v in _section(_section(data, "continuity"), "provider").items() if k != "transport_retry_limit"})
                              if _section(_section(data, "continuity"), "provider") else None),
             }),
             smart_turn=InputOptions.from_mapping({**smart_turn_data, "sensevoice": False}, root),
@@ -862,58 +785,27 @@ class AppConfig:
             agent=AgentOptions.from_mapping(_section(data, "agent")),
             shadow_agent=ShadowAgentConfig(
                 enabled=_bool(shadow.get("enabled"), True),
-                backend=_string(shadow.get("backend"), "dsh").lower(),
                 debug_websocket_enabled=_bool(shadow.get("debug_websocket_enabled"), False),
                 experimental_context_gate_enabled=_bool(
                     shadow.get("experimental_context_gate_enabled"), False,
                 ),
-                provider=ShadowProviderConfig(
+                provider=AuxiliaryProviderConfig(
                     base_url=_string(shadow_provider.get("base_url"), llm_base_url),
                     model=_string(shadow_provider.get("model"), llm_model),
                     api_key_env=_string(shadow_provider.get("api_key_env"), llm_api_key_env),
                     timeout_ms=_optional_int(shadow_provider.get("timeout_ms")),
-                    transport_retry_limit=_optional_int(shadow_provider.get("transport_retry_limit")),
                 ),
-                tools=ShadowToolsConfig(
-                    files_enabled=_bool(shadow_tools.get("files_enabled"), True),
-                    allowed_roots=shadow_roots,
-                    soft_yield_ms=_optional_int(
-                        shadow_tools.get("soft_yield_ms"),
-                        _optional_int(shadow_tools.get("timeout_ms"), 8000),
-                    ),
-                    web_search=ShadowWebSearchConfig(
-                        enabled=_bool(shadow_search.get("enabled"), True),
-                        base_url=_string(shadow_search.get("base_url"), "https://api.minimaxi.com"),
-                        api_key_env=_string(shadow_search.get("api_key_env"), "MINIMAX_API_KEY"),
-                        timeout_ms=_optional_int(shadow_search.get("timeout_ms"), 15000),
-                    ),
-                ),
-                max_context_tokens=int(_number(shadow.get("max_context_tokens"), 524288)),
-                reasoning_effort=_string(shadow.get("reasoning_effort"), "high"),
-                allowed_reasoning=_reasoning_levels(
-                    shadow.get("allowed_reasoning"), REASONING_EFFORTS,
-                ),
-                compaction_threshold_ratio=float(_number(shadow.get("compaction_threshold_ratio"), 0.80)),
                 runtime_reminder_interval_ms=int(_number(
                     shadow.get("runtime_reminder_interval_ms"), 0,
                 )),
                 status_observer=ShadowStatusObserverConfig(
-                    enabled=_bool(shadow_observer.get("enabled"), True),
-                    every_committed_steps=int(_number(shadow_observer.get("every_committed_steps"), 5)),
-                    reasoning_effort=_string(shadow_observer.get("reasoning_effort"), "none"),
-                    max_output_tokens=int(_number(shadow_observer.get("max_output_tokens"), 512)),
-                    timeout_ms=_optional_int(shadow_observer.get("timeout_ms")),
-                    provider=(ShadowProviderConfig(
+                    provider=(AuxiliaryProviderConfig(
                         base_url=_string(status_provider.get("base_url"), _string(shadow_provider.get("base_url"), llm_base_url)),
                         model=_string(status_provider.get("model"), _string(shadow_provider.get("model"), llm_model)),
                         api_key_env=_string(status_provider.get("api_key_env"), _string(shadow_provider.get("api_key_env"), llm_api_key_env)),
                         timeout_ms=_optional_int(
                             status_provider.get("timeout_ms"),
                             _optional_int(shadow_provider.get("timeout_ms")),
-                        ),
-                        transport_retry_limit=_optional_int(
-                            status_provider.get("transport_retry_limit"),
-                            _optional_int(shadow_provider.get("transport_retry_limit")),
                         ),
                     ) if status_provider else None),
                     max_context_tokens=int(_number(shadow_observer.get("max_context_tokens"), 32768)),

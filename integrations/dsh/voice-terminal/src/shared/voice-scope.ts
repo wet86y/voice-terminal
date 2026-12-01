@@ -1,6 +1,8 @@
 /** Voice scope（语音来源作用域）：桥接与唤醒工具共用身份，不建立组件间反向依赖。 */
 import type { Agent } from '@deepseek-ai/dsh-agent'
 
+export const VOICE_CONTEXT_TOKENS = 512 * 1024
+
 interface VoiceScopeSource {
   voiceSessionId: string // voiceSessionId（当前语音身份）。
   epoch: number // epoch（当前上下文代次）。

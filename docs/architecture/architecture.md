@@ -44,7 +44,7 @@ flowchart TD
                                       └─> Speech transaction ──> TTS / Player
 
 SessionLedger ──> LLMContextProjector ──> 主 LLM 请求
-             └─> ShadowContextProjector ──> 单一 ShadowRuntime ──> 当前后端已授予的工具
+             └─> ShadowContextProjector ──> DSH 根代理 ──> 会话预设已装配的工具
                                                                      ├─ Product UI
                                                                      └─ 主 LLM 400ms mailbox
 ```
@@ -57,7 +57,7 @@ SessionLedger ──> LLMContextProjector ──> 主 LLM 请求
 - `AgentEpisodeRuntime`（代理轮次运行时）：拥有唯一活动 LLM（大语言模型）请求和调度循环；确定性时钟、提示文本和流式语音准入由内部协作模块实现。
 - `EpisodeSpeechOutput`（语音输出管理器）：维护 speak transaction（播报事务）、发送前沿、TTS（语音合成）分段、播放和 delivery（实际交付）结算。
 - `SessionLedger`（会话账本）：记录用户输入、已传达 assistant（助手）文本、有效 refinement（转写精修）、工具结果和有语义影响的打断。
-- `ShadowRuntime`（后台运行实例）：每个 session（会话）一个，与语音交互共同构成同一助手；异步执行当前后端已授予的工具和状态观察。原生业务工具保持只读，DSH（后台执行宿主）使用实际执行环境权限；后台不拥有语音控制权，DSH 根执行环节仅有提前静默请求这一受限例外。
+- 每个语音会话由桥接绑定一个 DSH 根代理，按会话权限执行工具、查询和定时任务。明确授权的提前静默请求由语音端处理。
 
 ## 任务状态与资源释放边界
 
@@ -158,18 +158,16 @@ committed_prefix + current_clause + prefetched_clause + revisable_tail
 
 ### Shadow 平面
 
-- 每个 session 只有一个 `ShadowRuntime`、一个活动 runner 和一份私有 committed trace。
-- Shadow（后台执行环节）读取 `ShadowContextProjector`（后台上下文投影器）的权威语义帧；原生文件与网络工具为 `READ_ONLY`（只读），DSH（后台执行宿主）按执行环境实际权限处理用户操作、查询和定时请求，根执行环节另可在明确授权时请求提前静默。
+- 桥接绑定一个持久 DSH 根会话，按激活编号隔离作业、进度和终态回执。
+- Shadow（后台执行环节）读取 `ShadowContextProjector`（后台上下文投影器）的权威语义帧；DSH（后台执行宿主）按执行环境实际权限处理用户操作、查询和定时请求，根执行环节另可在明确授权时请求提前静默。
 - `progress`（影子进度）更新产品投影，并把实质变化按当前 `activation_id`（激活标识）和
   `source`（来源：`agent` 根代理、`observer` 活动观察）合并进入二等信箱；各有效来源只保留最新状态。
   相同正文及仅格式空白变化不反复登记。DSH 的思考、工具与输出复用已校验活动回调，与计划／进度合计保留最多五槽当前快照，按生产者预算作本地裁剪，不再经独立总结模型。每次请求从内存读取 `shadow.activity_observation`（当前后台观察），不进入主语音历史或历史摘要；信箱只通知变化，消费不删除快照，无新变化不反复触发模型。
-  原生后端的状态观察器与根 Agent 信息共用 `latest_shadow_information`（最新影子信息）单槽，严格按到达顺序覆盖。请求冻结时将最新快照
-  放入 `shadow.information`（请求尾部影子信息），然后按 `version`（本地版本）比较清除；新版本保留给下一次请求。
   `information`（影子信息）保持普通事件优先级，不登记为二等进度；同一激活中相同正文只从一个入口评估。
   `input_required`（需要用户输入）、`result`（最终结果）、`failed`（失败）进入语义历史，
   `no_action`（无需动作）只结束激活。终态和激活替换清理旧进度。
-- 新上下文到达时，运行中的 provider 和已开始的只读工具不被强行打断；尚未开始的旧工具必须标记为 `not_executed`，旧 final 不得发布。
-- `session.stop` 保留 Shadow；`session.reset` 清理 Shadow trace、状态、临时请求和 context epoch；runtime close 关闭 provider、工具和共享 HTTP client。
+- 权威语义帧按修订水位交给 DSH。工作中的根会话可接收后续输入，工具回执按原作业和激活归属结算。
+- 停听保留同一 DSH 会话。重置按语音会话边界结算临时工作并保存原始历史。
 
 ### 输入所有权
 
@@ -227,9 +225,8 @@ none → kws standby → asr active → kws standby → none
 - 会话气泡使用稳定 `key`（组件复用标识）：用户 `turn_id`（用户轮次标识）与助手 `conversation_id + speech_id`（会话及播报事务标识）在流式、播放、结算和正式记录阶段保持一致。用户 `partial`（识别中的临时文本）进入同一用户气泡，最终正文接管原气泡，避免完成时重复挂载或刷新；`progressive-text.ts`（渐进文本呈现逻辑）在原位平滑追加或修订识别结果。
 - 会话自动滚动只观察消息 `key`（组件复用标识）和 `text`（显示正文）的变化，并用 `requestAnimationFrame`（浏览器动画帧）合并同帧更新；`ResizeObserver`（尺寸变化观察器）观察消息内容尺寸。用户离开底部后暂停跟随，状态结算或播放状态变化不触发额外会话滚动。以上仅是前端呈现规则，不改变服务端协议或业务状态。
 - 产品展示层仅隐藏 `kind=user_turn`（用户消息类型）、`status=empty_input`（空输入状态）且 `text`（文本）为空或仅含空白字符的气泡。实时消息和离线快照使用相同规则；权威记录、`seq`（服务端顺序号）及诊断保持完整。非空短回答、助手消息、系统消息和其他状态记录不受此规则影响。
-- Shadow 摘要和运行轨迹只消费服务端的 `shadow.product` 权威快照与 `shadow.activity` 增量；
-  增量按 `run_seq + item_id` 合并，重连先应用快照再应用 WebSocket `seq` 有序增量。前端不得
-  从 status 文本推断任务终态，也不得把 status observer 摘要伪装成 `result`。
+- 后台协作卡片和运行轨迹读取服务端的 `shadow.product` 权威快照与 `shadow.activity` 增量。
+  增量按 `run_seq + item_id` 合并，重连先应用快照再应用 WebSocket `seq` 有序增量。任务终态以服务端收到的正式事件为准。
 - 工作台“运行轨迹”以可展开列表展示根代理及所属子代理思考、工具参数和结果、后台作业进度与输出，以及待决权限请求；同一活动标识合并增量，权限结果回到原始请求。界面最多保留 96 项、单项正文最多 12,000 字符，并始终保留待决权限请求。绑定、迟到事件拒收、授权和重连规则见[桥接实时活动协议](bridge-2.0-protocol.md)与[WebSocket（双向通信）协议](websocket-protocol.md#shadow-产品事件)。
 
 ## 主要代码归属
@@ -259,7 +256,7 @@ none → kws standby → asr active → kws standby → none
 | 主决策 | `AgentEpisodeRuntime` 仍是唯一调度和请求 owner；`scheduler.py` 保存确定性计时状态，`context_builder.py` 构造并校验模型上下文，`decision_application.py` 应用已校验的最终决策，`streamed_speech.py` 只处理一次请求内的语音准入。`prompts.py` 和 `runtime_events.py` 分别保存提示文本与时钟／恢复信号。 |
 | 会话与接口 | `SessionRuntime` 负责资源生命周期；`speaker_runtime.py` 实现声纹工作进程、注册与评分操作，仍使用会话运行时的唯一状态；`http_api.py` 注册 HTTP 和 WebSocket 路由，并通过旧导入入口公开 `create_app`。 |
 | 输入与语音 | `RealtimeController` 管输入设备与识别，`input_ownership.py` 实现 KWS／ASR 所有权和恢复路径；`EpisodeController` 的同名方法是特定 episode 的覆盖钩子，不按名称合并。`EpisodeSpeechOutput` 管事务，`speech_frontier.py` 投影已传达与可改写前沿，`SpeechPipeline` 管在线语音流和播放器边界；`speech_admission.py` 管尚未提交的可撤回文本，`stream_buffer.py` 管模型文本的本地刷新时限。 |
-| Shadow | `ShadowRuntime` 是单一运行实例；`projection.py` 共享只读上下文与状态观察投影，`tool_loop.py` 实现工具调用、结果入账与事件发布，供原生 Shadow 和 DSH 桥接使用。 |
+| Shadow | Python 端提供权威上下文投影、语音信箱和桥接。DSH 根代理负责执行、作业和节点压缩。 |
 | 前端 | `voiceTerminalProjection.ts` 负责服务端消息解析和快照投影，`normalization.ts` 负责产品设置与模型列表归一化；两处重复的 `isRecord`（对象类型收窄函数）已统一到 `record.ts`。语音与 Shadow 的上下文投影语义不同，不能合并。 |
 | DSH | `protocol.ts` 负责桥接协议校验、鉴权和响应；`index.ts` 继续负责会话绑定、观察者和工具注册。 |
 | 本地 TTS（语音合成） | MiniMax 在线客户端与 AnifLive 本地客户端并存；`tts.backend`（语音后端）标识在线或本地路径，`local_model`（本地模型）和精确修订标识当前已登记模型。`tts/router.py`（语音路由）在本地后端下绑定 AnifLive 客户端，并在租约清零后释放；`tts/voices.py`（音色库）按模型维护音色和情绪参考。AnifLive 推理运行于隔离受管进程；旧 VoxCPM/audio.cpp 路径仅用于兼容迁移，不作为当前运行后端。 |
