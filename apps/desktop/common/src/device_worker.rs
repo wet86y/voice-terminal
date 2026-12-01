@@ -277,6 +277,7 @@ impl CapturePump {
         let pump_outbox = outbox.clone();
         let (ready, started) = std::sync::mpsc::sync_channel(1);
         let thread = std::thread::Builder::new().name("device-capture-pump".into()).spawn(move || {
+            #[cfg(feature = "ssh-device")]
             let system_reference = crate::playback_loopback::SystemReference::start();
             let mut processing = AudioProcessingSlot::new();
             let mut publisher = ProcessingEpoch::new(reverse_generation);
@@ -297,17 +298,20 @@ impl CapturePump {
                 };
                 let current = reset.load(Ordering::Acquire);
                 if current != reset_seen { processing.reset_alignment(); reset_seen = current; }
+                #[cfg(feature = "ssh-device")]
                 let aligned = match system_reference.as_ref() {
                     Ok(reference) => reference.read(frame.device_time_us),
                     Err(error) => Some((0, None, Some(error.clone()))),
                 };
+                #[cfg(not(feature = "ssh-device"))]
+                let aligned: Option<(u64, Option<[i16; 320]>, Option<String>)> = None;
                 let epoch = aligned.as_ref().map(|(epoch,_,_)| *epoch);
                 if epoch.is_some() && epoch != reference_epoch { processing.reset_alignment(); reference_epoch = epoch; }
                 let reference_error = aligned.as_ref().and_then(|(_,_,error)| error.clone());
                 let reference = aligned.and_then(|(_,reference,_)| reference);
                 let mut status = processing.process_capture(&mut frame, reference.as_ref(), source.platform_effects());
                 apply_reference_error(&mut status, reference_error);
-                status["reference_source"] = serde_json::json!("system_output_mix");
+                status["reference_source"] = serde_json::json!(if cfg!(feature = "ssh-device") {"system_output_mix"} else {"unavailable"});
                 let published_generation = publisher.observe(status["reverse_generation"].as_u64().unwrap_or(0));
                 status["reverse_generation"] = serde_json::json!(published_generation);
                 if !active.load(Ordering::Acquire) { break; }
