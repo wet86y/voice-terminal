@@ -17,7 +17,7 @@ MAX_DEVICE_ARGUMENT_BYTES = 256 * 1024  # MAX_DEVICE_ARGUMENT_BYTES（桌面操�
 DEVICE_HELPER_OPERATIONS = frozenset({
     "windows", "apps", "snapshot", "shot", "tree", "click", "type", "scroll", "key", "move",
     "windowControl", "invokePattern", "readText", "readTable", "clipboard", "process", "displays",
-    "cursorPosition", "notify", "file.list", "file.read", "file.stat", "terminal.create", "terminal.input",
+    "cursorPosition", "audio", "notify", "file.list", "file.read", "file.stat", "terminal.create", "terminal.input",
     "terminal.output", "terminal.status", "terminal.cancel", "terminal.close",
     "window.capture", "material.cursor", "material.metadata",
 })

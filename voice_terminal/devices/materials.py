@@ -10,7 +10,7 @@ from uuid import uuid4
 from .material_capture import sample
 from ..session.reference_materials import ReferenceMaterials
 
-SECTIONS = ("overview", "windows", "apps", "displays", "cursor", "processes", "clipboard")
+SECTIONS = ("overview", "windows", "apps", "displays", "cursor", "processes", "clipboard", "audio_outputs")
 REFRESH_SECONDS = 5.0
 READ_WINDOW = 0.4
 

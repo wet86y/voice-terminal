@@ -54,6 +54,9 @@ mod local {
                 json!({"facts":facts,"jpeg":base64::engine::general_purpose::STANDARD.encode(raw)})
             }
             "material.metadata" => {
+                if args["section"] == "audio_outputs" {
+                    return helper.call(&req.id, &req.op, args, Duration::from_secs(30));
+                }
                 if !matches!(args["section"].as_str(), Some("overview" | "processes")) {
                     return Err("剪贴板仅在隔离窗口站中读取".into());
                 }

@@ -1,12 +1,12 @@
 # 桌面信息读取、操控与观察
 
-主语音和 DSH 根代理共用设备资料。DSH 另有 13 项桌面执行工具，用于观察、操作和查询原任务。执行时可指定核心本机或已配对设备，连接失效即返回原设备的状态。窗口观察默认同时返回控件树和标尺图，任一项失败时会说明原因并保留可用结果。同帧原图可在原引用的 30 秒有效期内再次读取。
+主语音和 DSH 根代理共用设备资料。DSH 另有 14 项桌面执行工具，用于观察、操作和查询原任务。执行时可指定核心本机或已配对设备，连接失效即返回原设备的状态。窗口观察默认同时返回控件树和标尺图，任一项失败时会说明原因并保留可用结果。同帧原图可在原引用的 30 秒有效期内再次读取。
 
 ## 设备资料与被动采集
 
 主语音从资料槽摘要选择设备，再用 `read_research_card` 阅读。DSH 根代理通过 `research_cards` 的 `input` 字符串传入 JSON。`{"source":"device","action":"list"}` 返回已登记设备的连接状态、能力和可读分项。只列目录不会把其他设备纳入采集。省略 `source` 时沿用调研卡调用，关闭预搜索后仍可读取设备资料。
 
-`section` 可选 `overview`（概况）、`windows`（窗口）、`apps`（按应用分组的窗口）、`displays`（显示器）、`cursor`（光标图）、`processes`（进程）和 `clipboard`（剪贴板）。主语音读取首页时填 `revision=0`、`offset=0`，`limit` 按条目计。例如，读取最新一条剪贴板记录用 `limit=1`。
+`section` 可选 `overview`（概况）、`windows`（窗口）、`apps`（按应用分组的窗口）、`displays`（显示器）、`cursor`（光标图）、`processes`（进程）、`clipboard`（剪贴板）和 `audio_outputs`（扬声器及当前音量）。主语音读取首页时填 `revision=0`、`offset=0`，`limit` 按条目计。例如，读取最新一条剪贴板记录用 `limit=1`。
 
 “人格设置 → 授权确认 → 被动采集”默认关闭，显式读取会刷新对应分项并写回资料槽。开启后，当前交互设备和本会话明确读取或操作过的在线设备每 5 秒各采集一次光标图和进程。窗口、前台应用、显示器和文本剪贴板按变化更新，应用视图复用窗口清单。每台设备在会话内存中保留最近 20 条剪贴板文本，连续重复合并，单条最多 20,000 字符。目录只显示条数，阅读正文时按最近优先返回。
 
@@ -24,6 +24,14 @@
 1. 用 `research_cards` 传入 `{"source":"device","action":"read","id":"local","section":"windows"}`，从返回的 `items` 中选择窗口的 `ref`。`local` 指核心主机。
 2. 将该引用作为 `device_observe` 的 `target`，从同次观察中取得 `window.ref` 或 `controls[].ref`，再用 `device_control` 操作对应目标。
 3. 如果执行结果尚未确定，使用 `device_task_query` 查询原任务编号。
+
+## 扬声器与音量
+
+用 `{"source":"device","action":"read","id":"local","section":"audio_outputs"}` 按需读取 Windows 播放端点。每项包含 `endpoint_id`、名称、`volume_percent`（0～100）、`muted` 和 `default_roles`。常规、多媒体、通信角色分别为 `console`、`multimedia`、`communications`。驱动无法读取的音量字段为 `null`，原因见 `volume_error`。
+
+在 `device_audio` 中传入 `{"device_id":"local","action":"set_volume","percent":30}` 可调整执行时的默认扬声器。指定设备时另传该电脑上的 `endpoint_id`。用 `adjust_volume` 加减 `delta_percent` 个百分点，用 `set_mute` 设置布尔值 `muted`。这三项操作会在同一任务内读回音量和静音，`confirmed` 表示所请求的值与实际读数一致。
+
+更换默认输出时，用 `open_sound_settings` 打开目标电脑的“声音 → 播放”面板。在 `device_observe` 的控件或标尺图中选中目标扬声器，再用 `device_control` 点击“设为默认值”。随后重新读取 `audio_outputs`，本次刷新完成、没有刷新错误且目标编号的默认角色含 `console` 时，才可确认切换。面板打开回执只表示已提交启动请求。[微软的播放设备面板说明](https://learn.microsoft.com/windows/win32/coreaudio/device-state-xxx-constants)
 
 ## 截图和动作
 

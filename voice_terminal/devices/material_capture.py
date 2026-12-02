@@ -50,6 +50,8 @@ def _prepare(section, raw, facts, request_id):
         windows.sort(key=lambda w: not w.get("foreground"))
         return {"captured_at": at, "windows": windows, "displays": value["displays"],
                 "apps": [{"name": name, "windows": wins} for name, wins in groups.items()]}
+    if section == "audio_outputs":
+        return {"captured_at": at, "items": [{**item, "name": _label(item["name"])} for item in value["items"]]}
     if section == "processes":
         result = {"captured_at": at, "items": [{**item, "name": _label(item.get("name")),
                 "mainWindowTitle": _label(item.get("mainWindowTitle")), "executablePath": _label(item.get("executablePath"))}

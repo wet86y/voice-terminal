@@ -35,8 +35,8 @@ function text(value: unknown, label: string, maximum: number, allowEmpty = false
   return value
 }
 
-function integer(value: unknown, label: string, maximum: number): number {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > maximum) throw new Error(`${label}超出允许范围。`)
+function integer(value: unknown, label: string, maximum: number, minimum = 1): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < minimum || value > maximum) throw new Error(`${label}超出允许范围。`)
   return value
 }
 
@@ -124,6 +124,42 @@ export function installAuxiliaryTools(register: (tool: ToolDefinition) => void, 
         input.limit = integer(row.limit ?? 100, 'limit（条目上限）', 200)
       }
       return run({ deviceId: row.device_id as string, operation: 'process', arguments: input, approval: row.action === 'kill' }, 'device_process', exec)
+    },
+  }))
+
+  register(defineTool({ name: 'device_audio',
+    description: '调整指定电脑的扬声器音量、静音，或打开 Windows 声音设置选择默认输出。设备和当前音量从 research_cards 的 audio_outputs 分项读取。写操作沿用 DSH 执行审批。',
+    parameters: { device_id: device,
+      action: { type: 'string', required: true, enum: ['set_volume', 'adjust_volume', 'set_mute', 'open_sound_settings'],
+        description: '设置音量、相对调节、设置静音，或打开系统播放面板。用窗口观察和控制选中扬声器并点击“设为默认值”，再读 audio_outputs 确认 console 默认端点。' },
+      endpoint_id: { type: 'string', description: '音量或静音的目标端点编号，来自本机或目标电脑的 audio_outputs。省略表示操作执行时的默认播放端点。' },
+      percent: { type: 'integer', description: 'set_volume 使用，目标音量 0～100。' },
+      delta_percent: { type: 'integer', description: 'adjust_volume 使用，增减 -100～100 个百分点，结果限制在 0～100。' },
+      muted: { type: 'boolean', description: 'set_mute 使用，true 为静音，false 为解除静音。' },
+    }, output,
+    async execute(value, exec: ToolRunContext) {
+      const input: Record<string, Json> = { action: value.action }
+      switch (value.action) {
+        case 'set_volume':
+          args(value, ['action', 'endpoint_id', 'percent'], ['action', 'percent'])
+          input.percent = integer(value.percent, '目标音量', 100, 0)
+          break
+        case 'adjust_volume':
+          args(value, ['action', 'endpoint_id', 'delta_percent'], ['action', 'delta_percent'])
+          input.delta_percent = integer(value.delta_percent, '音量变化', 100, -100)
+          break
+        case 'set_mute':
+          args(value, ['action', 'endpoint_id', 'muted'], ['action', 'muted'])
+          if (typeof value.muted !== 'boolean') throw new Error('muted 必须是布尔值。')
+          input.muted = value.muted
+          break
+        case 'open_sound_settings':
+          args(value, ['action'], ['action'])
+          break
+        default: throw new Error('未知的设备音频操作。')
+      }
+      if (value.endpoint_id !== undefined) input.endpoint_id = text(value.endpoint_id, '播放端点编号', 1024)
+      return run({ deviceId: value.device_id, operation: 'audio', arguments: input, approval: true }, 'device_audio', exec)
     },
   }))
 

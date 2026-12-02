@@ -98,7 +98,8 @@ for (const device of ['local', 'remote']) {
   test('实际插件入口使用同一界面在固定设备上查看、点击及读取正文：' + device, async () => {
     const f = fixture()
     const view = await f.observe(device)
-    assert.equal([...f.tools.keys()].filter(n => n !== 'research_cards').length, 13)
+    assert.equal([...f.tools.keys()].filter(n => n !== 'research_cards').length, 14)
+    assert.ok(f.tools.has('device_audio'))
     for (const name of ['device_list','device_windows','device_apps','device_displays','device_cursor']) assert.ok(!f.tools.has(name))
     assert.equal(view.window.foreground, true)
     assert.deepEqual(view.controls[0].actions, ['click', 'type', 'read_text'])

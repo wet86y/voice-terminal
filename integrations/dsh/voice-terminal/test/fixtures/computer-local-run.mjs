@@ -13,6 +13,7 @@ import { parseArgs } from 'node:util'
 
 const scenarioNames = new Map([
   ['devices', '设备、窗口、应用、进程、显示器和光标'],
+  ['audio-outputs', '本机扬声器清单、默认角色、音量和静音状态'],
   ['controls', '控件观察、真实输入、独立读回、点击及原任务查询'],
   ['batch', '同窗批量操作共用一次审批，窗口独立确认输入及按钮计数'],
   ['table', '表格语义读取'],
@@ -203,6 +204,20 @@ try {
     assert.ok(item, '缺少控件 ' + name + '，实际控件：' + JSON.stringify(view.value.controls)?.slice(0,1400))
     return item.ref
   }
+  await scenario('audio-outputs', async () => {
+    const list = await readyMaterial('audio_outputs')
+    assert.equal(list.id, 'local')
+    assert.ok(list.captured_at > 0)
+    assert.equal(list.total, list.items.length)
+    for (const item of list.items) {
+      assert.ok(item.endpoint_id && item.name)
+      assert.ok(Array.isArray(item.default_roles))
+      assert.ok(item.default_roles.every(role => ['console', 'multimedia', 'communications'].includes(role)))
+      assert.ok(item.volume_percent === null ? item.volume_error :
+        Number.isInteger(item.volume_percent) && item.volume_percent >= 0 && item.volume_percent <= 100)
+      assert.ok(item.muted === null ? item.volume_error : typeof item.muted === 'boolean')
+    }
+  })
   await scenario('devices', async () => {
     const devices = await call('research_cards', {input:JSON.stringify({source:'device',action:'list'})})
     assert.ok(devices.items.some(d => d.id === 'local' && d.connected))
@@ -468,8 +483,9 @@ try {
       await dispatch('device_control',{target:control(v,'Fixture submit'),action:'click'}, /授权|批准/)
       await dispatch('device_clipboard',{...localDevice,action:'set',text:'fixture'}, /授权|批准/)
       await dispatch('device_notify',{...localDevice,title:'Fixture',message:'Fixture'}, /授权|批准/)
+      await dispatch('device_audio',{...localDevice,action:'set_volume',percent:30}, /授权|批准/)
       await dispatch('device_process',{...localDevice,action:'kill',pid:ready.pid}, /授权|批准/)
-      assert.equal(approvals.length - approvalsBefore,4)
+      assert.equal(approvals.length - approvalsBefore,5)
       assert.deepEqual(operations.slice(start),[])
     } finally { allow = true }
   })
@@ -484,7 +500,7 @@ finally {
   await ctx.fiber.dispose()
   const used = new Set(measurements.map(r => r.tool))
   const executed = new Set(cases.filter(row => row.id).map(row => row.id))
-  if (complete && used.size !== 14) { cases.push({ name:'13 项桌面执行工具与资料阅读入口覆盖', passed:false, error:'实际覆盖 ' + used.size + '/14' }); process.exitCode = 1 }
+  if (complete && used.size !== 15) { cases.push({ name:'14 项桌面执行工具与资料阅读入口覆盖', passed:false, error:'实际覆盖 ' + used.size + '/15' }); process.exitCode = 1 }
   const report = { 说明:'本机测试专用窗体，真实插件调度、接口、台账、原生截图及设备执行器；审批响应和控件树失败可控注入。耗时单位为毫秒。',
     模式: complete ? '完整功能' : '定向场景', 选择场景: [...selected], 已执行场景: [...executed], 未执行场景: [...selected].filter(id => !executed.has(id)),
     性能采样: selected.has('latency'), 准备耗时: preparation,

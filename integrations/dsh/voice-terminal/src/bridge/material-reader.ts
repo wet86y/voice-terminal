@@ -11,7 +11,7 @@ export function installMaterialReader(ctx: Context, binding: Binding, readDevice
   const media = new WeakMap<object, ContentBlock[]>()
   const tool = defineTool({ name: 'research_cards',
     description: '调研卡和设备资料。source=device 时用 list 查看设备，read 按 id 和 section 读取，窗口或应用清单返回可观察的短引用。省略来源沿用调研卡操作。',
-    parameters: { input: { type: 'string', required: true, description: 'JSON 对象。设备 action=list 或 read；read 使用设备 id 及 section=overview/windows/apps/displays/cursor/processes/clipboard。首页 offset 默认为 0，limit 默认取 100 条。续页沿用首次返回的 revision，把 next_offset 作为下一页的 offset。调研卡支持 list/read/create/update/merge/archive 及原 title、summary、body、kind、merge_ids、revision、archived、分页字段。' } },
+    parameters: { input: { type: 'string', required: true, description: 'JSON 对象。设备 action=list 或 read；read 使用设备 id 及 section=overview/windows/apps/displays/cursor/processes/clipboard/audio_outputs。audio_outputs 列出可用扬声器、默认角色、当前音量百分比和静音状态。首页 offset 默认为 0，limit 默认取 100 条。续页沿用首次返回的 revision，把 next_offset 作为下一页的 offset。调研卡支持 list/read/create/update/merge/archive 及原 title、summary、body、kind、merge_ids、revision、archived、分页字段。' } },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value: Record<string, Json>) =>
       [{ type: 'text', text: JSON.stringify(value) }] },
     async execute(args, exec) {

@@ -1,4 +1,8 @@
-//! Default audio endpoint probe（默认音频端点探测）：只读取 WASAPI 格式，不启动录放音。
+//! Windows 音频端点的格式探测、播放设备资料与音量控制。
+
+#[cfg(windows)]
+pub(crate) mod outputs;
+
 use serde::Serialize;
 
 /// AudioEndpointInfo（音频端点信息）：读取系统默认端点的设备格式和时钟周期。
@@ -55,10 +59,10 @@ fn endpoint_info(
 }
 
 #[cfg(windows)]
-pub fn probe_default_audio_endpoints() -> Result<Vec<AudioEndpointInfo>, String> {
-    use windows::Win32::Media::Audio::{
-        eCapture, eConsole, eRender, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
-    };
+fn with_enumerator<T>(
+    operation: impl FnOnce(&windows::Win32::Media::Audio::IMMDeviceEnumerator) -> Result<T, String>,
+) -> Result<T, String> {
+    use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator};
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
     };
@@ -77,6 +81,12 @@ pub fn probe_default_audio_endpoints() -> Result<Vec<AudioEndpointInfo>, String>
     let enumerator: IMMDeviceEnumerator =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
             .map_err(|error| format!("WASAPI 设备枚举器不可用：{error}"))?;
+    operation(&enumerator)
+}
+
+#[cfg(windows)]
+pub fn probe_default_audio_endpoints() -> Result<Vec<AudioEndpointInfo>, String> {
+    use windows::Win32::Media::Audio::{eCapture, eConsole, eRender, IMMDevice};
 
     fn inspect(device: IMMDevice, flow: &str) -> Result<AudioEndpointInfo, String> {
         use std::ffi::c_void;
@@ -113,14 +123,13 @@ pub fn probe_default_audio_endpoints() -> Result<Vec<AudioEndpointInfo>, String>
         )
     }
 
-    let capture = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) }
-        .map_err(|error| format!("系统默认麦克风不可用：{error}"))?;
-    let render = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
-        .map_err(|error| format!("系统默认扬声器不可用：{error}"))?;
-    Ok(vec![
-        inspect(capture, "capture")?,
-        inspect(render, "render")?,
-    ])
+    with_enumerator(|enumerator| {
+        let capture = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) }
+            .map_err(|error| format!("系统默认麦克风不可用：{error}"))?;
+        let render = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+            .map_err(|error| format!("系统默认扬声器不可用：{error}"))?;
+        Ok(vec![inspect(capture, "capture")?, inspect(render, "render")?])
+    })
 }
 
 #[cfg(windows)]

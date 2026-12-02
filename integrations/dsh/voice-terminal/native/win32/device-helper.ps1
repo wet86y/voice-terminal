@@ -66,6 +66,37 @@ public static class DshRemoteWin32 {
   public static extern bool ScreenToClient(IntPtr hWnd, ref POINT point);
 
   [DllImport("user32.dll")]
+  private static extern bool ClientToScreen(IntPtr hWnd, ref POINT point);
+
+  [DllImport("user32.dll")]
+  private static extern IntPtr ChildWindowFromPointEx(IntPtr parent, POINT point, uint flags);
+
+  [DllImport("user32.dll")]
+  private static extern bool IsChild(IntPtr parent, IntPtr child);
+
+  // A posted mouse message on a dialog is not forwarded to its child controls.
+  public static IntPtr DialogClickTarget(IntPtr dialog, ref POINT point) {
+    IntPtr target = dialog;
+    uint owner;
+    if (GetWindowThreadProcessId(dialog, out owner) == 0)
+      throw new InvalidOperationException("目标对话框已失效。");
+    for (;;) {
+      // Skip invisible, disabled and transparent child windows within this dialog.
+      IntPtr child = ChildWindowFromPointEx(target, point, 1 | 2 | 4);
+      if (child == IntPtr.Zero || child == target) return target;
+      uint pid;
+      if (!IsChild(dialog, child) || GetWindowThreadProcessId(child, out pid) == 0 || pid != owner)
+        throw new InvalidOperationException("点击位置的控件不属于原对话框进程。");
+      RECT rect;
+      if (!ClientToScreen(target, ref point) || !ScreenToClient(child, ref point) ||
+          !GetClientRect(child, out rect) || point.X < 0 || point.Y < 0 ||
+          point.X >= rect.Right || point.Y >= rect.Bottom)
+        throw new InvalidOperationException("点击位置超出对话框控件的客户区。");
+      target = child;
+    }
+  }
+
+  [DllImport("user32.dll")]
   public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
 
   [DllImport("user32.dll")]
@@ -566,6 +597,14 @@ function Get-LParam($cx, $cy) {
 }
 
 function Post-Click($hwnd, $cx, $cy, $button) {
+  if ([DshRemoteWin32]::WindowClass($hwnd) -eq '#32770') {
+    $point = New-Object DshRemoteWin32+POINT
+    $point.X = $cx
+    $point.Y = $cy
+    $hwnd = [DshRemoteWin32]::DialogClickTarget($hwnd, [ref]$point)
+    $cx = $point.X
+    $cy = $point.Y
+  }
   $down = if ($button -eq 'right') { 0x204 } else { 0x201 }
   $up = if ($button -eq 'right') { 0x205 } else { 0x202 }
   $lparam = Get-LParam $cx $cy

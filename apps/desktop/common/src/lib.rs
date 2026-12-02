@@ -17,7 +17,7 @@ pub mod component_recovery; // component_recovery（组件共用恢复）：分�
 pub mod component_reset; // component_reset（原生组件重置）。
 mod component_upgrade; // component_upgrade（组件兼容迁移）：由本体资源任务复用随包资源并处置旧版资料。
 pub mod credentials; // credentials（原生接口密钥）：组件未就绪时也能配置。
-pub mod device_audio; // device_audio（原生音频端点）：读取 WASAPI 默认端点格式，不采集或播放。
+pub mod device_audio; // device_audio（原生音频端点）：查询端点格式和输出设备，处理音量与静音。
 #[cfg(feature = "ssh-device")]
 pub mod device_bridge; // device_bridge（SSH 强制命令早期入口，只访问受管回环业务网关）。
 pub mod service_endpoints; // service_endpoints（正式本机端点目录与按工作区隔离的查询管道）。
@@ -995,6 +995,25 @@ pub mod windows {
         }
         unsafe { windows_sys::Win32::System::Com::CoUninitialize() };
         resolved
+    }
+
+    pub(crate) fn open_sound_settings() -> Result<(), String> {
+        use windows_sys::Win32::{Foundation::MAX_PATH, System::SystemInformation::GetSystemDirectoryW};
+        let mut buffer = [0u16; MAX_PATH as usize + 1];
+        let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+        if length == 0 || length >= buffer.len() {
+            return Err("无法定位 Windows 系统声音面板".into());
+        }
+        let system = PathBuf::from(OsString::from_wide(&buffer[..length]));
+        Command::new(system.join("control.exe"))
+            .arg("mmsys.cpl,,0")
+            .current_dir(system)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| format!("无法打开 Windows 声音播放面板：{error}"))
     }
 
     fn shell_open(target: &OsStr) -> Result<(), isize> {

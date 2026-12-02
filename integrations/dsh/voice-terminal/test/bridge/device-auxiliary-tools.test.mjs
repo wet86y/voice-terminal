@@ -52,7 +52,8 @@ test('只读辅助工具直接执行且固定远端及代次，截图工具不�
   }
   assert.equal(f.approvals.length, 0)
   assert.equal(f.tools.has('capture_screen'), false)
-  assert.equal(f.tools.size, 16)
+  assert.equal(f.tools.size, 17)
+  assert.ok(f.tools.has('device_audio'))
 })
 
 test('控件文本及表格读取复核原观察，拒绝跨设备、重连及窗口替换', async () => {
@@ -73,22 +74,29 @@ test('控件文本及表格读取复核原观察，拒绝跨设备、重连及�
   assert.equal(f.calls.filter(call => call.path.endsWith('/device.auxiliary')).length, 2)
 })
 
-test('剪贴板写入、进程终止及通知沿用一次性审批，拒绝后不派发', async () => {
+test('剪贴板、进程、通知和音频写操作沿用一次性审批，拒绝后不派发', async () => {
   for (const decision of ['allowed-once', 'denied']) {
     const f = fixture({ approval: decision })
     for (const [name, args] of [
       ['device_clipboard', { action: 'set', text: '' }],
       ['device_process', { action: 'kill', pid: 123, force: true }],
       ['device_notify', { title: '完成', message: '任务完成' }],
+      ['device_audio', { action: 'adjust_volume', endpoint_id: 'speaker-B', delta_percent: -10 }],
     ]) {
       const call = f.tools.get(name).execute({ device_id: 'remote', ...args }, f.exec)
       if (decision === 'denied') await assert.rejects(call, /未获一次性批准/)
       else await call
       assert.equal(f.approvals.at(-1).toolName, name)
+      if (decision === 'allowed-once' && name === 'device_audio') {
+        const { operation, arguments: input, device_id } = f.calls.at(-1).payload
+        assert.equal(operation, 'audio')
+        assert.equal(device_id, 'remote')
+        assert.deepEqual(input, args)
+      }
       if (decision === 'allowed-once' && name === 'device_notify') assert.equal(f.calls.at(-1).payload.arguments.appId,
         '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe')
     }
-    assert.equal(f.calls.filter(call => call.path.endsWith('/device.auxiliary')).length, decision === 'denied' ? 0 : 3)
+    assert.equal(f.calls.filter(call => call.path.endsWith('/device.auxiliary')).length, decision === 'denied' ? 0 : 4)
   }
 })
 
@@ -134,6 +142,10 @@ test('辅助工具拒绝未知字段、任意脚本、宽泛进程目标及超�
     ['device_read_text', { based_on: 'x', element_id: '1', max_length: 20001 }],
     ['device_read_table', { based_on: 'x', element_id: '1', max_cells: 2001 }],
     ['device_notify', { title: '完成', message: '正文', appId: 'other' }],
+    ['device_audio', { action: 'open_sound_settings', endpoint_id: 'speaker' }],
+    ['device_audio', { action: 'set_volume', percent: 101 }],
+    ['device_audio', { action: 'adjust_volume', delta_percent: -101 }],
+    ['device_audio', { action: 'set_mute', muted: 'false' }],
     ['device_apps', { offset: -1 }], ['device_process', { action: 'list', limit: 201 }],
   ]) await assert.rejects(f.tools.get(name).execute({ device_id: 'remote', ...args }, f.exec))
   assert.equal(f.calls.length, 0)
@@ -160,15 +172,17 @@ test('应用及进程元数据脱敏，分页参数及截断信息保留', async
 })
 
 
-test('辅助写操作立即挂起，等待期间只读工具继续，重复决定不重放', async () => {
+for (const [name, args] of [
+  ['device_clipboard', { device_id: 'remote', action: 'set', text: 'isolated value' }],
+  ['device_audio', { device_id: 'remote', action: 'adjust_volume', endpoint_id: 'speaker-B', delta_percent: 5 }],
+]) test(name + ' 立即挂起，等待期间只读工具继续，重复决定不重放', async () => {
   const f = fixture({ approval: null })
-  const tool = f.tools.get('device_clipboard')
-  const args = { device_id: 'remote', action: 'set', text: 'isolated value' }
+  const tool = f.tools.get(name)
   const pending = await tool.rawExecute(args, f.exec)
   assert.equal(pending.status, 'waiting_approval')
   assert.ok(pending.job_id && pending.approval_id && pending.request_id)
   await f.tools.get('device_cursor').execute({ device_id: 'remote' }, f.exec)
-  assert.equal(f.calls.filter(c => c.payload.arguments?.action === 'set').length, 0)
+  assert.equal(f.calls.filter(c => c.payload.arguments?.action === args.action).length, 0)
   const duplicate = await tool.rawExecute(args, f.exec)
   assert.equal(duplicate.job_id, pending.job_id)
   await f.binding.actionQueue
@@ -176,7 +190,7 @@ test('辅助写操作立即挂起，等待期间只读工具继续，重复决�
   assert.equal(decision.settle('allowed-once'), true)
   assert.equal(decision.settle('allowed-once'), false)
   assert.equal((await f.approvalJobs.finish(pending, f.exec)).task.status, 'succeeded')
-  assert.equal(f.calls.filter(c => c.payload.arguments?.action === 'set').length, 1)
+  assert.equal(f.calls.filter(c => c.payload.arguments?.action === args.action).length, 1)
 })
 
 test('辅助工具说明遵循宿主完全权限和逐次审批策略', () => {

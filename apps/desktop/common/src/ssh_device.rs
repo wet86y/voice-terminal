@@ -71,6 +71,7 @@ const REMOTE_DEVICE_OPERATIONS: &[&str] = &[
     "process",
     "displays",
     "cursorPosition",
+    "audio",
     "notify",
     "multi_action",
     "terminal.create",

@@ -32,6 +32,7 @@ pub(crate) const ALLOWED_OPS: &[&str] = &[
     "displays",
     "cursorPosition",
     "material.metadata",
+    "audio",
     "notify",
 ];
 // launch（启动应用）暂不开放：受管作业关闭会结束其子进程，须先实现独立的应用进程生命周期。
@@ -174,6 +175,18 @@ impl DeviceHelper {
             || timeout > Duration::from_secs(600)
         {
             return Err("设备请求编号、操作或超时无效".into());
+        }
+        #[cfg(windows)]
+        if operation == "audio" || operation == "material.metadata" && arguments["section"] == "audio_outputs" {
+            let result = if operation == "audio" {
+                crate::device_audio::outputs::execute(arguments)
+            } else {
+                crate::device_audio::outputs::material()
+            };
+            return Ok(match result {
+                Ok(value) => json!({"protocol_version": 1, "request_id": request_id, "ok": true, "result": value}),
+                Err(error) => json!({"protocol_version": 1, "request_id": request_id, "ok": false, "error": error}),
+            });
         }
         #[cfg(all(windows, feature = "ssh-device"))]
         if matches!(operation, "displays" | "cursorPosition") {

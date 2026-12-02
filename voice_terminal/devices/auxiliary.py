@@ -18,8 +18,8 @@ def validate_auxiliary_arguments(operation: Any, arguments: Any) -> dict[str, An
         if set(row) - allowed or not required.issubset(row):
             raise ValueError("设备辅助参数缺失或包含未知字段。")
 
-    def integer(key: str, maximum: int) -> None:
-        if type(row.get(key)) is not int or not 1 <= row[key] <= maximum:
+    def integer(key: str, maximum: int, minimum: int = 1) -> None:
+        if type(row.get(key)) is not int or not minimum <= row[key] <= maximum:
             raise ValueError(f"{key}（数值参数）超出允许范围。")
 
     def text(key: str, maximum: int, *, empty: bool = False) -> None:
@@ -62,6 +62,22 @@ def validate_auxiliary_arguments(operation: Any, arguments: Any) -> dict[str, An
                 raise ValueError("force（强制终止）必须为布尔值。")
         else:
             raise ValueError("进程操作只允许查询或按编号终止。")
+    elif operation == "audio":
+        action = row.get("action")
+        if action == "open_sound_settings":
+            fields({"action"}, {"action"})
+        elif action in ("set_volume", "adjust_volume", "set_mute"):
+            field = {"set_volume": "percent", "adjust_volume": "delta_percent", "set_mute": "muted"}[action]
+            fields({"action", "endpoint_id", field}, {"action", field})
+            if "endpoint_id" in row:
+                text("endpoint_id", 1024)
+            if action == "set_mute":
+                if type(row["muted"]) is not bool:
+                    raise ValueError("muted 必须是布尔值。")
+            else:
+                integer(field, 100, 0 if action == "set_volume" else -100)
+        else:
+            raise ValueError("未知的设备音频操作。")
     elif operation == "notify":
         fields({"title", "message", "appId"}, {"title", "message", "appId"})
         text("title", 120)

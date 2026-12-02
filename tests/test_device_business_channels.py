@@ -88,7 +88,7 @@ async def paired(context):
     return key, device, connection
 
 
-@pytest.mark.parametrize("section", ["cursor", "processes"])
+@pytest.mark.parametrize("section", ["cursor", "processes", "audio_outputs"])
 def test_device_material_read_uses_paired_channel_and_no_action_journal(context, section):
     from io import BytesIO
     from PIL import Image
@@ -111,6 +111,10 @@ def test_device_material_read_uses_paired_channel_and_no_action_journal(context,
                 stream = BytesIO()
                 Image.new("RGB", (1280, 720)).save(stream, "JPEG")
                 raw = stream.getvalue()
+            elif section == "audio_outputs":
+                endpoint = {"name": "扬声器", "endpoint_id": "render-B", "volume_percent": 37,
+                            "muted": True, "default_roles": ["console", "multimedia"]}
+                raw = json.dumps({"captured_at": facts["captured_at"], "items": [endpoint]}).encode()
             else:
                 raw = json.dumps({"captured_at": facts["captured_at"], "items": [{"pid": 44, "name": "fixture"}]}).encode()
             transfer = task.arguments["transfer_id"]
@@ -126,6 +130,8 @@ def test_device_material_read_uses_paired_channel_and_no_action_journal(context,
             assert result["captured_at"] == facts["captured_at"]
             if section == "cursor":
                 assert result["bytes"] == raw and len(result["packet"]["attachments"]) == 1
+            elif section == "audio_outputs":
+                assert result["items"] == [endpoint]
             else:
                 assert result["items"][0]["pid"] == 44
             assert context.runtime.device_task_journal.get(task.request_id) is None
