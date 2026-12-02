@@ -206,6 +206,80 @@ def test_managed_module_entry_runs_in_product_host_without_loading_a_model(nativ
     assert "--model-options" in result.stdout and "模型专用配置" in result.stdout
 
 
+def test_device_gateway_starts_from_desktop_entry_without_a_console(native_host, monkeypatch, tmp_path):
+    from voice_terminal.application.supervisor import ApplicationHost
+    from voice_terminal.application.web import HostWeb
+
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.setenv("VOICE_PROCESS_HOST", str(native_host))
+    monkeypatch.setenv("VOICE_PROGRAM_ROOT", str(root))
+    # Run the real entry with the voice server's argv. Substitute only the model service.
+    probe = '''
+import asyncio, ctypes, os, runpy, sys
+from pathlib import Path
+from types import SimpleNamespace
+
+async def check():
+    import psutil
+    from voice_terminal.server.device_gateway import DeviceGateway
+    gateway = DeviceGateway(None, SimpleNamespace(_device_gateway_enabled=False, _device_gateway_bind_error=None))
+    try:
+        status = await gateway.set_enabled(True)
+        assert status["ready"], status
+        child = psutil.Process(gateway._process.pid)
+        assert child.ppid() == os.getpid()
+        assert Path(child.exe()).samefile(os.environ["VOICE_PROCESS_HOST"])
+        assert "voice_terminal.server.gateway_process" in child.cmdline()
+        assert gateway._bridge_token.decode() not in " ".join(child.cmdline())
+        print(child.pid, gateway.runtime._device_gateway_port, flush=True)
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.FreeConsole()
+        if kernel.AttachConsole(child.pid):
+            try:
+                assert not kernel.GetConsoleWindow()
+            finally:
+                kernel.FreeConsole()
+        else:
+            assert ctypes.get_last_error() == 6  # ERROR_INVALID_HANDLE: child has no console.
+    finally:
+        await gateway.set_enabled(False)
+
+def run_service(module, *, run_name):
+    assert (module, run_name) == ("apps.server.main", "__main__")
+    asyncio.run(check())
+
+sys.argv = sys.argv[1:]
+runpy.run_module = run_service
+sys.stdin.readline()  # The supervisor now owns this voice PID.
+runpy.run_path(sys.argv[0], run_name="__main__")
+'''
+    host = ApplicationHost(root)
+    web = HostWeb(host, tmp_path)
+    host.generations["voice"] = "test-gateway"
+    env = {**os.environ, "VOICE_APP_ORIGIN": web.origin, "VOICE_APP_INTERNAL_TOKEN": host.internal_token,
+           "VOICE_APP_SERVICE_GENERATION": host.generations["voice"]}
+    web.start()
+    try:
+        with subprocess.Popen(
+            [native_host, "--worker-host", sys.executable, "-B", "-X", "utf8", "-c", probe,
+             root / "scripts/backend-entry.py", "apps.server.main", "--config", "unused", "--device-gateway"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+            env=env, creationflags=subprocess.CREATE_NO_WINDOW,
+        ) as voice:
+            host.processes["voice"] = voice
+            try:
+                output, error = voice.communicate("\n", timeout=20)
+            except subprocess.TimeoutExpired:
+                voice.kill()
+                raise
+            assert voice.returncode == 0, error
+        endpoint = host.state.snapshot()["endpoints"]["gateway"]
+        assert [endpoint["pid"], endpoint["port"]] == [int(value) for value in output.split()]
+    finally:
+        web.close()
+        host.outer_job.close()
+
+
 def test_managed_host_descendants_exit_with_their_owner(native_host, tmp_path):
     from voice_terminal.application.windows import Job, ManagedProcess
 

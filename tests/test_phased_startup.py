@@ -383,6 +383,65 @@ def test_gateway_toggle_keeps_core_and_lifespan_and_closes_its_connections():
     asyncio.run(run())
 
 
+def test_gateway_reports_worker_exit_before_port_and_can_retry(monkeypatch):
+    from voice_terminal.server import gateway_process
+    from voice_terminal.server.device_gateway import DeviceGateway
+
+    runtime = SimpleNamespace(_device_gateway_enabled=False, _device_gateway_bind_error=None)
+    gateway = DeviceGateway(Mock(), runtime)
+
+    async def run():
+        try:
+            with monkeypatch.context() as patcher:
+                patcher.setattr(gateway_process, "python_command", lambda executable, module: [
+                    executable, "-c", "import sys; sys.stdin.buffer.readline(); sys.exit(17)",
+                ])
+                result = await gateway.set_enabled(True)
+            assert result["enabled"] and not result["ready"]
+            assert "回报监听端口前关闭了控制管道" in result["error"]
+            assert runtime._device_gateway_port is None
+            assert (await gateway.set_enabled(True))["ready"]
+        finally:
+            await gateway.set_enabled(False)
+
+    asyncio.run(run())
+
+
+def test_repeated_cancellation_during_gateway_launch_keeps_child_owned(monkeypatch):
+    from voice_terminal.server import device_gateway
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        launching = asyncio.Event()
+        release = Event()
+        child, pipe = Mock(), Mock()
+        child.poll.return_value = None
+
+        def launch(*_args):
+            loop.call_soon_threadsafe(launching.set)
+            release.wait(5)
+            return child, pipe
+
+        monkeypatch.setattr(device_gateway, "launch_gateway_process", launch)
+        runtime = SimpleNamespace(_device_gateway_enabled=False, _device_gateway_bind_error=None)
+        gateway = device_gateway.DeviceGateway(Mock(), runtime)
+        request = asyncio.create_task(gateway.set_enabled(True))
+        try:
+            await asyncio.wait_for(launching.wait(), 5)
+            request.cancel()
+            await asyncio.sleep(0)
+            request.cancel()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+        pipe.send_bytes.assert_called_once_with(b"stop")
+        child.wait.assert_called_once()
+        pipe.close.assert_called_once()
+
+    asyncio.run(run())
+
+
 def test_gateway_port_conflict_uses_a_new_listener_without_restarting_core():
     from voice_terminal.server.device_gateway import DeviceGateway
     from voice_terminal.application.ports import bind_loopback

@@ -2,9 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import socket
+import subprocess
+import sys
+import time
+from multiprocessing.connection import Pipe
 from multiprocessing.reduction import recv_handle, send_handle
 from urllib.parse import unquote_to_bytes
 
@@ -13,12 +18,44 @@ from uvicorn.server import ServerState
 
 from ..application.managed import report_endpoint
 from ..application.ports import bind_loopback, endpoint_url
+from ..paths import python_command
 from .media_source import MEDIA_MESSAGE_LIMIT, MediaSourceBridge
 
 logger = logging.getLogger(__name__)
 
 _REQUEST_LINE_LIMIT = 16_384
 _DISPATCH_LIMIT = 64
+
+
+def launch_gateway_process(port: int, core_port: int, token: str, origin: float):
+    command = python_command(sys.executable, "voice_terminal.server.gateway_process")
+    control, child = Pipe(duplex=True)
+    process = None
+    try:
+        with child:
+            handle = child.fileno()
+            options = {} if os.name == "nt" else {"pass_fds": (handle,)}
+            process = subprocess.Popen(
+                command, stdin=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                env={**os.environ, "VOICE_RESOURCE_ROLE": "gateway", "VOICE_PROCESS_STARTED_AT": str(time.time())},
+                **options,
+            )
+            with process.stdin as bootstrap:
+                if os.name == "nt":
+                    from multiprocessing.reduction import duplicate
+
+                    # Duplicate into this Popen's process handle only. Concurrent children cannot inherit it.
+                    handle = duplicate(handle, target_process=process._handle)
+                # The child reads this once. The private bridge token stays off the command line.
+                args = [handle, port, core_port, token, os.getpid(), origin]
+                bootstrap.write(json.dumps(args).encode("ascii") + b"\n")
+    except BaseException:
+        control.close()
+        if process is not None:
+            process.kill()
+            process.wait()
+        raise
+    return process, control
 
 
 async def serve_accepted_socket(
@@ -155,8 +192,7 @@ async def _run_gateway(port: int, core_port: int, token: str, core_pid: int, ori
 def run_gateway_process(port: int, core_port: int, token: str, core_pid: int, origin: float, pipe) -> None:
     try:
         if os.name == "nt":
-            # Keep undecided sockets off a child's IOCP before another
-            # process adopts them into its own Proactor event loop.
+            # Keep undecided sockets off the child's IOCP until their owner adopts them.
             asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
         asyncio.run(_run_gateway(port, core_port, token, core_pid, origin, pipe))
     except EOFError:
@@ -164,8 +200,28 @@ def run_gateway_process(port: int, core_port: int, token: str, core_pid: int, or
     except Exception as exc:
         logger.exception("device.gateway_process_failed")
         try:
-            pipe.send_bytes(("error:" + str(exc)[:240]).encode())
+            pipe.send_bytes(("error:" + (str(exc) or type(exc).__name__)[:240]).encode())
         except (OSError, EOFError):
             pass
+        raise SystemExit(1) from exc
     finally:
         pipe.close()
+
+
+def main() -> None:
+    with sys.stdin.buffer as bootstrap:
+        handle, port, core_port, token, core_pid, origin = json.loads(bootstrap.readline(512))
+    if os.name == "nt":
+        from multiprocessing.connection import PipeConnection
+
+        pipe = PipeConnection(handle)
+    else:
+        from multiprocessing.connection import Connection
+
+        os.set_inheritable(handle, False)
+        pipe = Connection(handle)
+    run_gateway_process(port, core_port, token, core_pid, origin, pipe)
+
+
+if __name__ == "__main__":
+    main()

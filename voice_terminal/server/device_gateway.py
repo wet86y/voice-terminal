@@ -3,9 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import hmac
-import multiprocessing
-import os
+import logging
 import secrets
+import subprocess
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -14,8 +14,10 @@ import uvicorn
 
 from ..application.ports import bind_loopback
 from ..devices.clock_sync import media_clock
-from .gateway_process import run_gateway_process, receive_socket, serve_accepted_socket
+from .gateway_process import launch_gateway_process, receive_socket, serve_accepted_socket
 from .media_source import BRIDGE_HEADER, BRIDGE_SCOPE, MEDIA_MESSAGE_LIMIT
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -62,13 +64,14 @@ class DeviceGateway:
             except Exception as exc:
                 await self._stop()
                 self.runtime._device_gateway_bind_error = str(exc)[:240] or type(exc).__name__
+                logger.warning("device.gateway_start_failed reason=%s", self.runtime._device_gateway_bind_error)
             return self.status()
 
     def status(self) -> dict:
         return {
             "enabled": self.runtime._device_gateway_enabled,
             "ready": (self.socket is not None and self.task is not None and not self.task.done()
-                      and self._process is not None and self._process.is_alive()),
+                      and self._process is not None and self._process.poll() is None),
             "error": self.runtime._device_gateway_bind_error,
         }
 
@@ -86,33 +89,49 @@ class DeviceGateway:
             host="127.0.0.1", port=self._private_port,
         ))
         self._server_task = asyncio.create_task(self.server.serve(sockets=[self._private_socket]))
-        context = multiprocessing.get_context("spawn")
-        self._pipe, child_pipe = context.Pipe(duplex=True)
-        self._process = context.Process(
-            name="voice-device-gateway", daemon=True, target=run_gateway_process,
-            args=(self.port, self._private_port, self._bridge_token.decode("ascii"),
-                  os.getpid(), media_clock() - time.perf_counter(), child_pipe),
+        launch = asyncio.get_running_loop().run_in_executor(
+            None, launch_gateway_process, self.port, self._private_port,
+            self._bridge_token.decode("ascii"), media_clock() - time.perf_counter(),
         )
+        cancelled = None
         try:
-            self._process.start()
+            # Process creation cannot be cancelled. Repeated cancellation must still hand the
+            # child to _stop; each await wakes only on completion or a cancellation request.
+            while not launch.done():
+                try:
+                    await asyncio.shield(launch)
+                except asyncio.CancelledError as exc:
+                    cancelled = exc
+            self._process, self._pipe = launch.result()
         finally:
-            child_pipe.close()
-        async with asyncio.timeout(5):
-            bound = await asyncio.to_thread(self._pipe.recv_bytes, 512)
-            if not bound.isdigit():
-                raise RuntimeError(bound.decode(errors="replace").removeprefix("error:"))
-            port = int(bound)
-            while not self.server.started:
-                if self._server_task.done():
-                    await self._server_task
-                    raise RuntimeError("设备网关内部媒体接入未建立。")
-                await asyncio.sleep(.01)
-            self.runtime._device_gateway_port = port
-            self.runtime._device_gateway_media_offloaded = True
-            self._pipe.send_bytes(b"start")
-            ready = await asyncio.to_thread(self._pipe.recv_bytes, 512)
-            if ready != b"ready":
-                raise RuntimeError(ready.decode(errors="replace").removeprefix("error:"))
+            if cancelled is not None:
+                raise cancelled
+        stage = "回报监听端口"
+        try:
+            async with asyncio.timeout(5):
+                bound = await asyncio.to_thread(self._pipe.recv_bytes, 512)
+                if not bound.isdigit():
+                    raise RuntimeError(bound.decode(errors="replace").removeprefix("error:"))
+                port = int(bound)
+                stage = "准备内部媒体接入"
+                while not self.server.started:
+                    if self._server_task.done():
+                        await self._server_task
+                        raise RuntimeError("设备网关内部媒体接入未建立。")
+                    await asyncio.sleep(.01)
+                self.runtime._device_gateway_port = port
+                self.runtime._device_gateway_media_offloaded = True
+                stage = "确认网关就绪"
+                self._pipe.send_bytes(b"start")
+                ready = await asyncio.to_thread(self._pipe.recv_bytes, 512)
+                if ready != b"ready":
+                    raise RuntimeError(ready.decode(errors="replace").removeprefix("error:"))
+        except TimeoutError as exc:
+            raise RuntimeError(f"设备网关启动超时（5 秒），未完成{stage}。") from exc
+        except (EOFError, BrokenPipeError) as exc:
+            code = self._process.poll()
+            detail = f"（退出码 {code}）" if code is not None else ""
+            raise RuntimeError(f"设备网关在{stage}前关闭了控制管道{detail}。") from exc
         self.socket = _ListenerAddress(port)
         self.runtime._device_gateway_listener_socket = self.socket
         self.task = asyncio.create_task(self._accept_handoffs())
@@ -152,16 +171,16 @@ class DeviceGateway:
             console.close_all()
         self.runtime._device_gateway_listener_socket = None
         process = self._process
-        if process is not None and process.pid is not None:
-            if process.is_alive():
-                try:
-                    self._pipe.send_bytes(b"stop")
-                except (OSError, EOFError):
-                    pass
-                await asyncio.to_thread(process.join, 1.5)
-            if process.is_alive():
-                process.terminate()
-                await asyncio.to_thread(process.join)
+        if process is not None and process.poll() is None:
+            try:
+                self._pipe.send_bytes(b"stop")
+            except (OSError, EOFError):
+                pass
+            try:
+                await asyncio.to_thread(process.wait, 1.5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                await asyncio.to_thread(process.wait)
         if self.server is not None:
             self.server.should_exit = True
         tasks = [task for task in (self.task, self._server_task) if task is not None]
@@ -176,8 +195,6 @@ class DeviceGateway:
             self._private_socket.close()
         if self._pipe is not None:
             self._pipe.close()
-        if process is not None:
-            process.close()
         self.socket = self.server = self.task = None
         self._process = self._pipe = self._server_task = self._private_socket = self._private_port = None
         self._bridge_token = b""
