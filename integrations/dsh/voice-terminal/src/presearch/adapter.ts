@@ -1,6 +1,8 @@
 /** Hosted research adapter（托管研究适配器）：仅获准工作会话可路由，不修改普通模型适配器。 */
 import { LlmAdapter, LlmError, ToolCallId, attributionHeaders } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
+import { DeepSeekAdapter, resolveAdapterOptions } from '@deepseek-ai/dsh-llm-deepseek'
+import { getOrCreateAnonymousUserId } from '@deepseek-ai/dsh-anonymous-user-id'
 import { record } from '../shared/json-record.js'
 import type { DocumentRef } from './files.js'
 export const RESEARCH_PROVIDER = 'voice-presearch-deepseek'
@@ -45,6 +47,8 @@ function citationMarker(value: unknown, number: number): string {
 }
 export class ResearchAdapter extends LlmAdapter {
   readonly sessions = new Set<string>() // sessions（只有插件持有的工作会话获准）。
+  readonly summarySessions = new Set<string>() // 驻留卡片只读摘要的授权随句柄释放。
+  private readonly summaryTransport: DeepSeekAdapter
   readonly combinedUnsupported = new Set<string>() // combinedUnsupported（已确认组合不兼容的工作会话）。
   readonly invalidFiles = new Set<string>() // invalidFiles（官方明确文件失效，供重试前清除本地映射）。
   readonly searchTimeouts = new Set<string>() // searchTimeouts（联网总时限到达，不包含用户主动取消）。
@@ -78,12 +82,35 @@ export class ResearchAdapter extends LlmAdapter {
     this.sessions.delete(session); this.combinedUnsupported.delete(session); this.invalidFiles.delete(session)
     this.searchTimeouts.delete(session); this.progress.delete(session); this.progressRuns.delete(session)
   }
-  constructor(private readonly baseUrl: string, private readonly key: () => Promise<string>) { super() }
+  constructor(private readonly baseUrl: string, private readonly key: () => Promise<string>) {
+    super()
+    const connection = resolveAdapterOptions({ baseURL: baseUrl + '/anthropic/v1', reasoningEffort: RESEARCH_EFFORT })
+    this.summaryTransport = new DeepSeekAdapter({ options: () => connection,
+      resolveAuth: async () => ({ headers: { 'x-api-key': await key() } }), resolveUserId: getOrCreateAnonymousUserId,
+      prepareExtensions: async () => ({ fields: { tool_choice: { type: 'none' } }, accept: async () => {} }) })
+  }
   override providerRetryPolicy() { return { mode: 'normal' as const, maxRetries: 0, retryableCodes: [], initialDelayMs: 500, maxDelayMs: 10000, jitterRatio: 0 } }
   override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-    if (!this.sessions.has(String(options.sessionId)) || options.model !== 'deepseek-flash'
+    const summarizing = options.purpose === 'compaction'
+    if (!(summarizing ? this.summarySessions : this.sessions).has(String(options.sessionId)) || options.model !== 'deepseek-flash'
       || options.tools?.some(tool => tool.name !== 'research_cards')) {
       throw LlmError.fromFailure({ message: '仅限研究工作会话，只允许受限卡片工具。', code: 'RESEARCH_SCOPE_REJECTED' })
+    }
+    if (summarizing) {
+      // Summarize the closed transcript as data. A historical research marker must never restart search or load a file.
+      const history = options.messages.slice(0, -1).filter(message => message.role !== 'system').map(message => {
+        const source = message.role === 'assistant' ? record(record(message.source.replayState).response) : {}
+        return { role: message.role, content: message.content.filter(block => block.type !== 'reasoning'),
+          ...(message.role === 'tool' ? { toolCallId: message.toolCallId, isError: message.isError } : {}),
+          ...(Array.isArray(source.citations) ? { citations: source.citations } : {}),
+          ...(Array.isArray(source.retrieved_sources) ? { retrieved_sources: source.retrieved_sources } : {}) }
+      })
+      const instruction = options.messages.at(-1)?.content.filter(block => block.type === 'text').map(block => block.text).join('\n')
+      yield* this.summaryTransport.stream({ provider: options.provider, model: options.model, purpose: 'compaction',
+        messages: [{ role: 'user', content: [{ type: 'text', text: JSON.stringify(history) }] }],
+        ...(instruction ? { system: instruction } : {}), ...(options.maxTokens ? { maxTokens: options.maxTokens } : {}),
+        ...(options.sessionId ? { sessionId: options.sessionId } : {}), ...(options.signal ? { signal: options.signal } : {}) })
+      return
     }
     const messages: Array<{ role: string; content: unknown[] }> = [], system: string[] = []
     const latestText = options.messages.flatMap(message => message.role === 'user' ? message.content : [])

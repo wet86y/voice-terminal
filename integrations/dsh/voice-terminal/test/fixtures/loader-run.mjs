@@ -1,5 +1,6 @@
 import { executeTool } from './execute-tool.mjs'
 import { managedRootProbe, settleTerminalDeliveries } from './managed-root.mjs'
+import { researchCompactionProbe } from './research-compaction.mjs'
 /** Real profile composition（真实配置组合）：只替代模型输出，其余使用锁定宿主与完整预设。 */
 import assert from 'node:assert/strict'
 import { cp, mkdir, mkdtemp, writeFile, rm, symlink, readFile, realpath } from 'node:fs/promises'
@@ -35,6 +36,7 @@ const token = randomUUID()
 const received = []
 let managedProbe
 const researchEnabled = process.env.TEST_PRESEARCH === '1'
+const researchCompaction = researchCompactionProbe()
 let hostedCalls = 0, monitorCalls = 0
 let fileUploads = 0, documentCalls = 0, combinedRejected = 0, blockHosted = false
 let missingHostedCitation = false
@@ -79,7 +81,7 @@ try {
   process.chdir(temporary)
   await mkdir(join(profile, 'node_modules/@voice-terminal'), { recursive: true })
   await symlink(join(modules, '@deepseek-ai'), join(profile, 'node_modules/@deepseek-ai'), process.platform === 'win32' ? 'junction' : 'dir')
-  const built = join(repo, '.local/build/dsh/bundles/voice-terminal-test')
+  const built = process.env.VOICE_DSH_TEST_BUNDLE ?? join(repo, '.local/build/dsh/bundles/voice-terminal-test')
   const installed = join(profile, 'bundles/voice-terminal')
   await cp(built, installed, { recursive: true, filter: path => path !== join(built, 'node_modules') })
   await symlink(installed, join(profile, 'node_modules/@voice-terminal/dsh-plugin'), process.platform === 'win32' ? 'junction' : 'dir')
@@ -123,8 +125,9 @@ try {
         assert.equal(init.body.get('purpose'), 'rich_layout_recognition')
         return Promise.resolve(new Response(JSON.stringify({ id: 'owned-doc-test', created_at: Math.floor(Date.now() / 1000) })))
       }
-      hostedCalls++
       const body = JSON.parse(init.body)
+      if (JSON.stringify(body.system).includes('压缩这段已闭合的研究历史')) return researchCompaction.cardSummary(body)
+      hostedCalls++
       if (rejectHosted) return Promise.resolve(new Response('isolated failure', { status: 503 }))
       assert.ok(body.system.startsWith('完成这一项研究'), '研究工作代理只采用完整专用提示，不继承普通编程代理说明')
       assert.match(body.system, /当前实际协调世界时为\d{4}-\d{2}-\d{2}T/u, '专用提示必须携带实际日期，避免以知识截止日期设定查询范围')
@@ -191,7 +194,7 @@ try {
         return Promise.resolve(new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(''), { headers: { 'content-type': 'text/event-stream' } }))
       }
       const events = [
-        { type: 'message_start', message: { usage: { input_tokens: 10, output_tokens: 0 } } },
+        { type: 'message_start', message: { usage: { input_tokens: researchCompaction.pressure ?? 10, output_tokens: 0 } } },
         { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
         { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: missingSummary
           ? '没有提供摘要的研究正文' : '摘要：已核对的离线研究摘要。\n\n正文：已核对的离线研究结论' } },
@@ -230,6 +233,7 @@ try {
     async resolveModel(provider, model) { return { provider, id: model, name: model } }
     async *stream(options) {
       if (options.sessionId === managedProbe.id) { yield* managedProbe.stream(options); return }
+      if (researchEnabled && options.purpose === 'compaction') { yield* researchCompaction.monitorSummary(options); return }
       if (researchEnabled && options.messages.some(message => message.content.some(block => block.type === 'text' && block.text.includes('你是插件私有的研究监控代理')))) {
         monitorCalls++
         assert.ok(options.messages.some(message => message.content.some(block => block.type === 'text' && block.text.includes('研究测试的最新权威上下文'))))
@@ -258,6 +262,7 @@ try {
         yield { type: 'block-start', index: 0, blockType: 'text' }
         yield { type: 'text-delta', index: 0, text: '目前无需额外研究。' }
         yield { type: 'block-end', index: 0, block: { type: 'text', text: '目前无需额外研究。' } }
+        if (researchCompaction.pressure !== undefined) yield { type: 'usage', usage: { inputTokens: researchCompaction.pressure, outputTokens: 8 } }
         yield { type: 'finish', reason: { kind: 'stop' } }
         return
       }
@@ -329,6 +334,9 @@ try {
   if (researchEnabled) {
     const contexts = ctx.voiceSessionContexts.current()
     assert.equal(contexts.length, 1)
+    assert.equal(contexts[0].compaction.rootContextTokens, 512 * 1024)
+    assert.equal(contexts[0].compaction.researchContextTokens, 272 * 1024)
+    assert.equal(contexts[0].compaction.thresholdRatio, 0.8)
     const monitor = ctx.agents.list().find(child => researchChildOf(child.id, agent))
     assert.ok(monitor, '插件创建真实私有监控子代理')
     assert.equal(monitor.session.header.parentSession, agent.id)
@@ -532,6 +540,8 @@ try {
     assert.ok(resumedWorker, '回收后使用原有持久会话恢复代理')
     assert.notEqual(resumedWorker, firstWorker)
     assert.equal(resumedWorker.options.subagentDepth, 2, '空闲句柄回收后恢复原卡片代理深度')
+    await researchCompaction.verify(monitor, resumedWorker, card.id, research, waitTask)
+    console.log('RESEARCH_SESSION_COMPACTION_PASSED')
     researchTree = await ctx.subagents.listDescendants(agent.id)
     assert.equal(researchTree.filter(entry => entry.id === firstWorker.id).length, 1, '恢复不重复插入原生子代理目录')
     assert.equal(resumedWorker.session.snapshotEvents().filter(event => event.type === 'subagent/descriptor').length, 1)
@@ -576,8 +586,7 @@ try {
   assert.ok(received.some(value => value.body.event?.text === '组合测试完成'))
   const end = agent.session.snapshotEvents().findLast(event => event.type === 'turn/end')
   assert.equal(end.data.reason.kind, 'completed')
-  const { readSessionTelemetry } = await import(pathToFileURL(join(repo,
-    '.local/build/dsh/bundles/voice-terminal-test/lib/bridge/observer.js')).href)
+  const { readSessionTelemetry } = await import(pathToFileURL(join(installed, 'lib/bridge/observer.js')).href)
   const cached = ctx.sessionProjections.cachedSnapshot(agent.session, ['contextPressure', 'tokenUsage'])
   assert.ok(cached?.values.contextPressure && cached.values.tokenUsage,
     '实际宿主预设应已注册并维护上下文压力和用量投影')

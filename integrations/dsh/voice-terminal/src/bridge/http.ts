@@ -24,6 +24,7 @@ import { stopRuntimeActivity } from './events.js'
 import { prepareContextImages, installImageCapabilityGuard } from './images.js'
 import { sessionUnavailable, releaseVoiceBinding, resetSessionContext, sessionBoundary, reopenVoiceRuntime } from './session-lifecycle.js'
 import { registerVoiceScope } from '../shared/voice-scope.js'
+import VoiceCompaction from '../shared/compaction.js'
 import { hasRunningOwnedWork } from './runtime-details.js'
 import { ApprovalJobs } from './approval-jobs.js'
 import type { NativeApprovalTools } from './native-approval-tools.js'
@@ -158,6 +159,9 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
           const modelSelection = ctx.agentDefaultModel.currentSelection()
           const setup = async (agentCtx: Context) => {
             await ctx.agentPresets.mount(agentCtx, preset.id)
+            const compaction = ctx.agentPresets.serviceFor({ ctx: agentCtx }, 'compaction')
+            if (compaction instanceof VoiceCompaction) binding.compaction = compaction.settings
+            else delete binding.compaction
             installRootTools(agentCtx, binding)
             const approvalJobs = binding.approvalJobs ??= new ApprovalJobs(ctx, binding)
             approvalJobs.installResultTool(agentCtx)
@@ -243,7 +247,8 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
                     binding.researchCards = tool
                     return () => { if (binding.researchCards === tool) delete binding.researchCards }
                   },
-                  voiceSessionId: binding.voiceSessionId, epoch: binding.epoch, workspaceId, cwd: workspace.path }, strict)
+                  voiceSessionId: binding.voiceSessionId, epoch: binding.epoch, workspaceId, cwd: workspace.path,
+                  ...(binding.compaction ? { compaction: binding.compaction } : {}) }, strict)
               },
               closing: reason => contexts.close(binding.dshSessionId, reason),
             }

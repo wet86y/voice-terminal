@@ -25,7 +25,7 @@
 | `wake-tasks`（项目唤醒任务） | `src/wake-tasks/plugin.ts` | 8 个任务及语音事件工具、任务接口、持久化、旧项目任务迁移、定时投递 | 任务插件上下文及任务服务 |
 | `presearch`（独立预搜索） | `src/presearch/plugin.ts` | 私有监控分支、卡片绑定研究、固定低强度官方联网与文档适配、已有卡片工具及资料库 | 独立研究插件上下文及根会话公开生命周期 |
 | `client`（浏览器界面） | `src/client/index.ts` | 设置页、消息渲染、语言资源和界面插槽 | 浏览器插件上下文及服务期间注册 |
-| `preset`（代理预设） | `preset/shadow-agent/agent.cordis.yml` | 工具选择、受管根会话的项目压缩器、子代理及工作流 | 官方代理预设注册器 |
+| `preset`（代理预设） | `preset/shadow-agent/agent.cordis.yml` | 工具选择、根与研究会话的节点压缩预算、子代理及工作流 | 官方代理预设注册器 |
 | `shared`（共享契约） | `src/shared/protocol.ts` | 协议、稳定标识、鉴权、网络传输、取消作用域、设置契约、生成提示词 | 使用它的组件 |
 
 ```mermaid
@@ -53,7 +53,7 @@ graph LR
 | 设置命名空间 | `voice-terminal-shadow-bridge`（桥接设置）；保留已有工作区、模型、推理强度和恢复提示 |
 | 消息来源 | `plugin:voice-terminal-shadow-bridge`（桥接消息来源）；语音端和客户端依赖此值 |
 | 预设标识 | `shadow-agent`（影子代理预设）。工具选择、压缩、子代理及工作流以项目预设声明为准 |
-| 包导出 | `./device-control`（设备控制）、`./wake-tasks`（任务）、`./presearch`（研究）由宿主加载。`./compaction`（项目节点压缩器）由预设加载。构建收据记录各入口的运行路径 |
+| 包导出 | `./device-control`（设备控制）、`./wake-tasks`（任务）、`./presearch`（研究）由宿主加载。`./compaction`（项目节点压缩器）由根预设配置，研究模块在各自的会话作用域挂载同一能力。构建收据记录各入口的运行路径 |
 | 网络接口 | `/api/voice-terminal-shadow/v1`（桥接接口）、`/api/voice-terminal-wake/v1`（任务接口）、`/api/internal/dsh-bridge/`（语音回调前缀，含 `screen.capture`（DSH 按需截屏）） |
 | 任务存储 | `storages/voice-terminal-wake-tasks.json`（项目任务文件）；`schema_version: 1`（存储格式版本）、`tasks`（任务记录）、`deleted_task_ids`（删除确认标识） |
 | 会话映射 | `.local/build/dsh/session-mappings.json`（语音与 DSH 会话映射）；`schema_version: 2`（映射格式版本） |

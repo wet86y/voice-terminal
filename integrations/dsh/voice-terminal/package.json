@@ -17,7 +17,7 @@
   "exports": {
     ".": "./lib/bridge/plugin.js",
     "./device-control": "./lib/device-control/plugin.js",
-    "./compaction": "./lib/bridge/compaction.js",
+    "./compaction": "./lib/shared/compaction.js",
     "./wake-tasks": "./lib/wake-tasks/plugin.js",
     "./presearch": "./lib/presearch/plugin.js",
     "./wake-tasks/locale/en.json": "./lib/wake-tasks/locale/en.json",
@@ -55,6 +55,7 @@
     "dsh": "0.2.2-rc.5"
   },
   "peerDependencies": {
+    "@deepseek-ai/dsh-compaction": "0.2.2-rc.5",
     "@deepseek-ai/dsh-compaction-basic": "0.2.2-rc.5",
     "@deepseek-ai/dsh-llm-deepseek-api-key": "0.2.2-rc.5",
     "@deepseek-ai/dsh-launch-environment": "0.2.2-rc.5",

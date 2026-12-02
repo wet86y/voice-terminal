@@ -70,6 +70,9 @@ test('遥测只映射 DSH 已缓存投影，不扫描历史或读取上下文，
   assert.equal(telemetry.provider_output_tokens, 900)
   assert.equal(telemetry.provider_usage_scope, 'session')
   assert.equal(telemetry.provider_cache_hit_ratio, 0.8)
+  const tuned = readSessionTelemetry({ ...binding, compaction: { rootContextTokens: 24_000 } }, projections)
+  assert.equal(tuned.context_limit_tokens, 24_000)
+  assert.equal(tuned.context_usage_percent, 50)
   values.tokenUsage.cacheReadTokens = 0
   assert.equal(readSessionTelemetry(binding, projections).provider_cache_hit_ratio, 0)
   delete values.tokenUsage

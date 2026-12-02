@@ -164,7 +164,7 @@ activation、打断模型或取消工具。下一个 `next-step` 安全点之前
 
 ## 模型、工具与可见性
 
-旧配置里的 `shadow_agent.backend: native` 在加载时按 DSH 处理。原有语音会话归档仍可读取。语音插件创建的根会话随预设加载项目压缩器，DSH 网页中独立创建的会话沿用宿主的压缩行为。[受管根会话的压缩预算](../architecture/context-and-tools.md#dsh-受管根会话的节点压缩)
+旧配置里的 `shadow_agent.backend: native` 在加载时按 DSH 处理。原有语音会话归档仍可读取。语音根会话及预搜索插件管理的监控和卡片代理共用项目压缩器，输入软预算分别为 512K、272K 和 272K。DSH 网页中独立创建的会话沿用宿主的压缩行为。[各角色的压缩预算](../architecture/context-and-tools.md#dsh-受管会话的节点压缩)
 
 正式 preset 继承固定版 `standard` 的完整默认工具组，包括文件、Shell、Web、任务、Skills、目标、
 workflow 和子代理；Bridge 不调用 `tools.restrict()`。受管进程默认

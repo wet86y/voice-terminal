@@ -10,12 +10,15 @@ const { ResearchStore } = await import(new URL('presearch/store.js', build))
 const { researchResult } = await import(new URL('presearch/result.js', build))
 const { ResearchAdapter, INPUT_MARKER, SEARCH_LIMIT_MS } = await import(new URL('presearch/adapter.js', build))
 const { VoiceSessionContexts } = await import(new URL('shared/voice-session-context.js', build))
+const { bindResearchCompaction } = await import(new URL('shared/compaction.js', build))
 const { ResearchFiles } = await import(new URL('presearch/files.js', build))
 const { PresearchService } = await import(new URL('presearch/service.js', build))
 const { apply: applyPresearch } = await import(new URL('presearch/plugin.js', build))
 const { publishResearchAgent, researchAgentOptions } = await import(new URL('presearch/agent-view.js', build))
+const { cardCompactionRange } = await import(new URL('presearch/card-context.js', build))
 const hostRequire = createRequire(new URL('../../../../.local/build/dsh/source/apps/cli/package.json', import.meta.url))
 const { Session, SessionId } = hostRequire('@deepseek-ai/dsh-session')
+const { createMessage, createToolResultMessage } = hostRequire('@deepseek-ai/dsh-llm')
 const { voiceBoundaryProjection } = await import(new URL('bridge/session-lifecycle.js', build))
 const discoveryProjections = { snapshot(session) { return { values: session.nativeViews } } }
 function discoveryAgent(id, parentSession, depth = 0) {
@@ -537,6 +540,73 @@ test('根重置同步清空监控上下文和旧机会，单纯执行作用域�
     assert.equal(cancelled, 4, '根重置结算全部私有代理，插件卸载仍按所有权收尾')
     assert.equal(disposed, 1)
   } finally { store.close() }
+})
+
+test('驻留研究角色随根预设换绑预算，同一配置只挂载一次，卸载回收原压缩器', async () => {
+  const mounted = [], disposed = [], agent = {}, scope = { context: () => undefined }
+  const ctx = { isolate(name) { assert.equal(name, 'compaction'); return { plugin(_engine, config) {
+    mounted.push(config.researchContextTokens)
+    return { async dispose() { disposed.push(config.researchContextTokens) } }
+  } } } }
+  const original = { rootContextTokens: 524288, researchContextTokens: 278528, thresholdRatio: 0.8 }
+  const updated = { ...original, researchContextTokens: 200000 }
+  await bindResearchCompaction(ctx, agent, original, scope)
+  await bindResearchCompaction(ctx, agent, original, scope)
+  await Promise.all([bindResearchCompaction(ctx, agent, updated, scope), bindResearchCompaction(ctx, agent, updated, scope)])
+  assert.deepEqual(mounted, [278528, 200000])
+  assert.deepEqual(disposed, [278528])
+  await bindResearchCompaction(ctx, agent, undefined, scope)
+  assert.deepEqual(disposed, mounted)
+})
+
+test('卡片长任务在阶段输入后压缩闭合工具对，保留托管签名；失败只回滚本任务检查点', async () => {
+  const session = Session.create(SessionId('card-compaction-rollback'))
+  const user = (text, source = { kind: 'user' }, options = { surfaceOp: 'append' }) => session.append('user/message', createMessage({
+    role: 'user', content: [{ type: 'text', text }], source,
+  }), options).seq
+  const replace = (startSeq, endSeq, label) => user(label, { kind: 'compact-checkpoint', compactionId: label },
+    { surfaceOp: { op: 'replace', startSeq, endSeq },
+      sourceEventSeqs: session.surface.nodes.slice(session.surface.nodes.indexOf(startSeq), session.surface.nodes.indexOf(endSeq) + 1) })
+  const closed = user('上轮已提交结论')
+  const baseline = Number(session.seq) - 1
+  const input = user(INPUT_MARKER + '{"version":1,"task":"current"}', { kind: 'plugin:voice-terminal-presearch' })
+  const source = { kind: 'model', provider: 'voice-presearch-deepseek', model: 'deepseek-flash' }
+  const signed = session.append('assistant/message', { turn: 1, step: 1, stream: [], message: createMessage({
+    role: 'assistant', content: [{ type: 'text', text: '托管检索证据' }],
+    source: { ...source, replayState: { response: { content_blocks: [{ type: 'web_fetch_tool_result', signature: 'keep-signed' }] } } },
+  }) }, { surfaceOp: 'append' }).seq
+  const callId = 'research-cards-read'
+  const call = session.append('assistant/message', { turn: 1, step: 2, stream: [], message: createMessage({
+    role: 'assistant', content: [{ type: 'tool-call', id: callId, name: 'research_cards', arguments: '{}' }], source,
+  }) }, { surfaceOp: 'append' }).seq
+  const result = session.append('tool/result', { turn: 1, step: 2, message: createToolResultMessage({ callId,
+    content: [{ type: 'text', text: '已完成的本地读取' }], isError: false }) }, { surfaceOp: 'append' }).seq
+  assert.deepEqual(cardCompactionRange(session, baseline, closed, result), { start: closed, end: closed })
+  const oldCheckpoint = replace(closed, closed, '已提交历史检查点')
+  assert.equal(cardCompactionRange(session, baseline, oldCheckpoint, call), undefined, '不能切开未回执的调用')
+  assert.deepEqual(cardCompactionRange(session, baseline, oldCheckpoint, result), { start: call, end: result })
+  replace(call, result, '本轮暂存检查点')
+  assert.ok(session.surface.nodes.includes(input) && session.surface.nodes.includes(signed))
+  const service = new PresearchService({ sessions: { flush: async () => true } }, undefined, undefined, '', async () => '')
+  await service.clearWorker({ agent: { session, runMaintenance: run => run() } }, '本轮失败，按原卡片继续', baseline)
+  const visible = JSON.stringify(session.deriveMessages())
+  assert.match(visible, /已提交历史检查点/u)
+  assert.doesNotMatch(visible, /本轮暂存检查点|keep-signed|VOICE_RESEARCH_INPUT/u)
+  assert.match(JSON.stringify(session.snapshotEvents()), /keep-signed/u)
+})
+
+test('闲置卡片的摘要授权和进行中的联网研究分开结算', async () => {
+  const adapter = new ResearchAdapter('https://api.deepseek.com', () => assert.fail('被拒绝的请求不能访问凭据'))
+  const rejected = request => assert.rejects(adapter.stream(request).next(), error => error.code === 'RESEARCH_SCOPE_REJECTED')
+  adapter.sessions.add('worker')
+  await rejected(options({ purpose: 'compaction' }))
+  adapter.summarySessions.add('worker')
+  adapter.release('worker')
+  await rejected(options())
+  await rejected(options({ purpose: 'compaction', sessionId: 'another-card' }))
+  await rejected(options({ purpose: 'compaction', model: 'another-model' }))
+  adapter.summarySessions.delete('worker')
+  await rejected(options({ purpose: 'compaction' }))
 })
 
 test('私有代理在同一语音边界替换真实模型表面，落盘失败重试不重复清除', async () => {

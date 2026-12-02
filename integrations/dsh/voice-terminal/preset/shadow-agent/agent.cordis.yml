@@ -163,6 +163,8 @@
     - id: compaction-basic
       name: '@voice-terminal/dsh-plugin/compaction'
       config:
+        rootContextTokens: 524288
+        researchContextTokens: 278528
         thresholdRatio: 0.8
 
     - id: command-compact

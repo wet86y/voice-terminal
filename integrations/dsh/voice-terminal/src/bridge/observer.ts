@@ -26,7 +26,7 @@ export function exportSessionPage(binding: Pick<Binding, 'handle' | 'exportSnaps
 
 
 /** readSessionTelemetry（会话用量）：仅导出插件获得的上下文词元和供应商缓存计数。 */
-export function readSessionTelemetry(binding: Pick<Binding, 'handle'>, projections?: Context['sessionProjections']): Record<string, Json> {
+export function readSessionTelemetry(binding: Pick<Binding, 'handle' | 'compaction'>, projections?: Context['sessionProjections']): Record<string, Json> {
   const session = binding.handle!.agent.session
   const count = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
   // cachedSnapshot 不补扫日志或读取上下文正文；仅映射 DSH 已维护的标量投影。
@@ -36,8 +36,9 @@ export function readSessionTelemetry(binding: Pick<Binding, 'handle'>, projectio
   const telemetry: Record<string, Json> = {}
   const used = count(pressure?.projectedTokens) ? pressure.projectedTokens : pressure?.pressureTokens
   if (count(used)) telemetry.context_token_estimate = used
+  const budget = binding.compaction?.rootContextTokens ?? VOICE_CONTEXT_TOKENS
   const limit = pressure?.contextWindow === undefined
-    ? (count(used) ? VOICE_CONTEXT_TOKENS : undefined) : Math.min(VOICE_CONTEXT_TOKENS, pressure.contextWindow)
+    ? (count(used) ? budget : undefined) : Math.min(budget, pressure.contextWindow)
   if (count(limit) && limit > 0) {
     telemetry.context_limit_tokens = limit
     if (count(used)) telemetry.context_usage_percent = used / limit * 100

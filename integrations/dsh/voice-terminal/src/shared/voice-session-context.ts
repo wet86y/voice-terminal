@@ -1,8 +1,10 @@
 /** Voice session context（语音会话公开上下文）：供独立组件订阅，关闭钩子必须等待。 */
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import type { SessionCompactionSettings } from './compaction.js'
 import { redactSensitive } from './protocol.js'
 export interface VoiceSessionContext {
+  readonly compaction?: SessionCompactionSettings // 根会话实际挂载的预设配置，供私有会话复用。
   readonly registerResearchCards?: (tool: ToolDefinition) => () => void
   readonly root: Agent // root（当前根代理）。
   readonly rootId: string // rootId（持久根会话编号）。

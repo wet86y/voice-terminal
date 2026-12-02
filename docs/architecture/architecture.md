@@ -260,7 +260,7 @@ none → kws standby → asr active → kws standby → none
 | 主决策 | `AgentEpisodeRuntime` 仍是唯一调度和请求 owner；`scheduler.py` 保存确定性计时状态，`context_builder.py` 构造并校验模型上下文，`decision_application.py` 应用已校验的最终决策，`streamed_speech.py` 只处理一次请求内的语音准入。`prompts.py` 和 `runtime_events.py` 分别保存提示文本与时钟／恢复信号。 |
 | 会话与接口 | `SessionRuntime` 负责资源生命周期；`speaker_runtime.py` 实现声纹工作进程、注册与评分操作，仍使用会话运行时的唯一状态；`http_api.py` 注册 HTTP 和 WebSocket 路由，并通过旧导入入口公开 `create_app`。 |
 | 输入与语音 | 独立采集／媒体进程拥有连续收音与前处理，`RealtimeController` 消费核心副本并处理业务输入，`input_ownership.py` 实现 KWS／ASR 所有权和恢复路径，`continuous_input.py` 将来源与采样区间适配为原 ASR 轮次回调；`EpisodeController` 的同名方法是特定 episode 的覆盖钩子，不按名称合并。`EpisodeSpeechOutput` 管事务，`speech_frontier.py` 投影已传达与可改写前沿，`SpeechPipeline` 管在线语音流和播放器边界；`speech_admission.py` 管尚未提交的可撤回文本，`stream_buffer.py` 管模型文本的本地刷新时限。 |
-| Shadow | Python 端提供权威上下文投影、语音信箱和桥接。DSH 根代理负责执行、作业和节点压缩。 |
+| Shadow | Python 端提供权威上下文投影、语音信箱和桥接。DSH 根代理负责执行和作业，根会话、预调研监控和卡片会话共用项目节点压缩器。 |
 | 前端 | `voiceTerminalProjection.ts` 负责服务端消息解析和快照投影，`normalization.ts` 负责产品设置与模型列表归一化；两处重复的 `isRecord`（对象类型收窄函数）已统一到 `record.ts`。语音与 Shadow 的上下文投影语义不同，不能合并。 |
 | DSH | `protocol.ts` 负责桥接协议校验、鉴权和响应；`index.ts` 继续负责会话绑定、观察者和工具注册。 |
 | 本地 TTS（语音合成） | MiniMax 在线客户端与 AnifLive 本地客户端并存；`tts.backend`（语音后端）标识在线或本地路径，`local_model`（本地模型）和精确修订标识当前已登记模型。`tts/router.py`（语音路由）在本地后端下绑定 AnifLive 客户端，并在租约清零后释放；`tts/voices.py`（音色库）按模型维护音色和情绪参考。AnifLive 推理运行于隔离受管进程；旧 VoxCPM/audio.cpp 路径仅用于兼容迁移，不作为当前运行后端。 |

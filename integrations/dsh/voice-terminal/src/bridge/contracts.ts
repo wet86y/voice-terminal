@@ -8,6 +8,7 @@ import type { LeadingSignatureFilter } from '../shared/signature-filter.js'
 import type { ActivityOutbox } from './activity-outbox.js'
 import type { ApprovalJobs, ApprovalOutcome } from './approval-jobs.js'
 import type { VoiceToolJobs } from './tool-jobs.js'
+import type { SessionCompactionSettings } from '../shared/compaction.js'
 export interface Config {
   /** HTTP route prefix（HTTP 路由前缀）. */
   readonly routePrefix: string
@@ -80,6 +81,7 @@ export interface Binding {
   approvalReceipts?: Map<string, { activationId: string; outcome: ApprovalOutcome }>
   approvalJobs?: ApprovalJobs
   toolJobs?: VoiceToolJobs
+  compaction?: SessionCompactionSettings
   nativeJobs?: Map<string, () => void>
   voiceApprovalBatches?: boolean
   voiceSessionId: string

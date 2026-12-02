@@ -1,2 +1,2 @@
 name: Voice Terminal Shadow
-description: Voice Terminal 后台根 Agent，提供可挂起的工具、子代理与语音桥接。语音根会话在 512K 输入软预算的 80% 启动后台节点压缩。PowerShell 在 Windows 上启用，Bash 默认关闭。权限由 Harness 管理。
+description: Voice Terminal 后台根 Agent，提供可挂起的工具、子代理与语音桥接。后台节点压缩共用 80% 阈值，语音根会话输入软预算为 512K，预调研监控及每张卡片各为 272K。PowerShell 在 Windows 上启用，Bash 默认关闭。权限由 Harness 管理。

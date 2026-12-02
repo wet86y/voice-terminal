@@ -127,7 +127,7 @@ git diff --check
 | 独立采集、远端媒体与输入连续性 | `tests/test_audio_input_process.py`、`tests/test_remote_media_process.py`、`tests/test_realtime_input_concurrency.py`；按影响补原设备媒体、声纹、程序音及 KWS 用例 |
 | 屏幕抓取、图片预处理与多模态上下文 | `tests/test_screen_capture.py`、`tests/test_multimodal_context.py`；需要 Pillow（Python 图片处理库），已列入 `apps/server/requirements.txt`（服务依赖清单）并固定在运行锁中 |
 | Bridge 2.0（第二版桥接协议）、二等信箱与 DSH（代理执行宿主）事件 | `tests/test_dsh_bridge.py`、`tests/test_bridge_v2_information.py`、`tests/test_secondary_mailbox.py`、`tests/test_scheduler_staircase.py`、`tests/test_durable_shadow_mailbox.py` |
-| 后台代理、上下文与台账 | `tests/test_shadow_agent.py`、`tests/test_session_ledger.py`、`tests/test_conversation_runtime.py`。受管根会话的工具作业及节点压缩使用 `integrations/dsh/voice-terminal/test/loader-composition.test.mjs`，辅助模型传输使用 `tests/test_auxiliary_responses.py` |
+| 后台代理、上下文与台账 | `tests/test_shadow_agent.py`、`tests/test_session_ledger.py`、`tests/test_conversation_runtime.py`。真实 DSH 加载器使用 `integrations/dsh/voice-terminal/test/loader-composition.test.mjs` 验证根会话工具作业，以及根、监控和卡片按各自预算压缩。辅助模型传输使用 `tests/test_auxiliary_responses.py` |
 | TTS（语音合成）、语音准入与分段发送 | `tests/test_minimax_tts.py`、`tests/test_speech_admission.py`、`tests/test_sentence_scheduling.py` |
 | 声纹身份识别 | `tests/test_speaker.py`、`tests/test_speaker_backend_selection.py`、`tests/test_campplus_engine.py` |
 | KWS（关键词唤醒）、输入所有权与静默窗口 | `tests/test_kws_always_on.py`、`tests/test_scheduler_staircase.py`、`tests/test_kws_wake_window.py` |
@@ -387,6 +387,7 @@ npm run test --workspace @voice-terminal/frontend -- src/product/useProductAdapt
 - 停止监听后仍保留根会话。重置时在同一持久会话切换上下文代次，关闭语音服务时结算当前执行并保留恢复映射。
 - 挂起一个慢工具，同批独立调用可以先完成。同一调用编号重试只执行一次。分别从模型和会话请求取消，核对原作业的最终状态和激活归属。
 - 用量低于阈值时保留原上下文，达到阈值并有闭合历史时启动后台摘要。摘要生成期间送入新消息，确认换入摘要后仍保留原文尾段和新消息，原始历史可导出。模拟摘要失败后继续处理下一轮。[真实 DSH 宿主夹具](../../integrations/dsh/voice-terminal/test/fixtures/managed-root.mjs)
+- 监控和冷恢复后的卡片分别达到研究预算的 80% 时，各自发布检查点。核对卡片摘要请求关闭工具，当前研究输入和托管签名可继续回放，失败回滚能区分本轮和既有历史。[研究会话夹具](../../integrations/dsh/voice-terminal/test/fixtures/research-compaction.mjs) · [研究合同用例](../../integrations/dsh/voice-terminal/test/presearch.test.mjs)
 
 真实 provider（模型供应商）验收应从 `SessionRuntime.start_listening()` 进入，可以替换 ASR/TTS 的边界输入，但不得直接调用私有方法冒充端到端结果。按改动选择查询中改口、补充筛选、clarification（澄清）、长期多步工具循环、stop（停止）后事件缓存和 reset（重置）隔离。
 

@@ -29,6 +29,7 @@ test('真实 Loader（加载器）启用研究：原生研究树、托管适配�
   clearTimeout(timer)
   assert.equal(code, 0, output)
   assert.match(output, /RESEARCH_LIVE_SETTINGS_PASSED/u)
+  assert.match(output, /RESEARCH_SESSION_COMPACTION_PASSED/u)
   assert.match(output, /REAL_CACHED_TELEMETRY_PASSED/u)
   assert.match(output, /LOADER_COMPOSITION_PASSED/u)
 })
