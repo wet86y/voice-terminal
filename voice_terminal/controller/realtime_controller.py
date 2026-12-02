@@ -1129,9 +1129,12 @@ class RealtimeController(AudioEnhancementsMixin, InputOwnershipMixin, SpeechPipe
     async def _complete(self, ws, token, sub_id, refinement) -> None:
         try:
             try:
-                await asyncio.wait_for(self._sub_finals[sub_id].wait(), 5)
+                await asyncio.wait_for(self._sub_finals[sub_id].wait(), 1.6)
             except asyncio.TimeoutError:
-                await self._error("ASR_FINAL_TIMEOUT", "ASR final 超时，采用当前累计草稿。", recoverable=True, turn_id=ws.turn_id)
+                await self._error("ASR_FINAL_TIMEOUT", "ASR final 超时，已结束本轮输入。", recoverable=True, turn_id=ws.turn_id)
+                if self._valid(token):
+                    await self._cancel_turn(reason="stopped", record=True)
+                return
             if not self._valid(token):
                 return
             ws.paraformer_final = "".join(self._sub_parts.values()).strip()
