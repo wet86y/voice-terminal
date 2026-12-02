@@ -48,6 +48,9 @@ try {
   await notice.waitFor({ state:'hidden' })
   const dialog = await openVoiceSettings(page)
   assert.ok((await dialog.innerText()).length > 20)
+  const monitorSwitch = { name:'预调研监控代理', exact:true, disabled:false }
+  await dialog.getByRole('switch', { ...monitorSwitch, checked:false }).press('Space')
+  await dialog.getByRole('switch', { ...monitorSwitch, checked:true }).waitFor()
   const other = await context.newPage()
   observe(other)
   await other.goto(new URL('/', url).href, { waitUntil:'load' })
@@ -55,13 +58,15 @@ try {
   assert.ok(websocketCount >= 2, '两个页面都应打开原生实时连接')
   assert.ok(pluginResponses >= 2, '插件脚本应随原站加载')
   await other.reload({ waitUntil:'load' })
-  await other.getByRole('button', { name:'账号菜单', exact:true }).waitFor({ timeout:30_000 })
+  const otherDialog = await openVoiceSettings(other)
+  await otherDialog.getByRole('switch', { ...monitorSwitch, checked:true }).click()
+  await dialog.getByRole('switch', { ...monitorSwitch, checked:false }).waitFor()
   assert.deepEqual(errors, [])
   assert.deepEqual(failed, [])
   assert.ok(!(await context.cookies()).some(cookie => cookie.name.startsWith('dsh-auth-')), 'DSH 凭据不得出现在客户端浏览器')
   assert.ok(!(await context.cookies('http://127.0.0.1:1/')).some(cookie => cookie.name.startsWith('voice-dsh-console-')),
     '独立回环主机上的控制台凭据不能被带到其他普通本机服务')
-  console.log(JSON.stringify({ result:'passed', pages:2, plugin_settings:true, websocket_connections:websocketCount,
+  console.log(JSON.stringify({ result:'passed', pages:2, plugin_settings:true, monitor_toggle:true, websocket_connections:websocketCount,
     plugin_resources:pluginResponses, refresh:true, upstream_credentials_exposed:false }))
 } catch (error) {
   if (page) {

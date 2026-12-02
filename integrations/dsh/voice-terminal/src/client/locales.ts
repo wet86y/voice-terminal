@@ -11,7 +11,10 @@ export const zh = {
   modelHelp: '在这里修改会同步更新 DSH 全局模型，后续新建的语音会话使用同一配置。已打开的会话保留各自选择。',
   effort: '推理强度 (Reasoning effort)',
   effortHelp: '选项直接来自 DSH 当前模型目录；修改会保存到 DSH 全局配置，不再保留插件专属的推理等级。',
-  catalogChanged: '模型或可用选项已变化，请按更新后的目录重新选择。',
+  presearchMonitor: '预调研监控代理',
+  presearchHelp: '开启后，监控代理会根据语音上下文安排预调研。关闭会同时停用研究工具并中断进行中的研究，已保存的卡片会保留。',
+  presearchUnavailable: '当前 DSH 宿主未提供独立预搜索设置。',
+  settingsChanged: '设置或可用选项已变化，请确认当前选项后重试。',
   modelDefault: '模型默认 (Model default)',
   loading: '正在读取工作区和模型目录…',
   catalogError: '暂时无法读取 DSH 模型目录。',
@@ -25,7 +28,7 @@ export const zh = {
   chatContextUnknownSource: '未知来源（Unknown source）',
   chatContextTruncated: '内容已截断，完整长度为 {total} 个字符（Truncated; {total} characters total）',
   saving: '正在保存…',
-  saved: '已保存；后续新建的会话使用更新后的配置。',
+  saved: '已保存。',
   saveError: '设置保存失败，请重试。',
 } satisfies Record<string, string>
 
@@ -40,7 +43,10 @@ export const en = {
   modelHelp: 'Changes update the DSH global model（全局模型）for later voice sessions. Open sessions retain their own selections.',
   effort: 'Reasoning effort（推理强度）',
   effortHelp: 'Options come directly from the DSH model catalog（模型目录）and save to its global settings; the plugin has no separate effort override.',
-  catalogChanged: 'The model or available options changed. Please choose again from the updated catalog.',
+  presearchMonitor: 'Pre-research monitor',
+  presearchHelp: 'When enabled, the monitor uses the voice context to plan research. Turning it off also disables the research tools and interrupts active research. Saved cards are kept.',
+  presearchUnavailable: 'This DSH host does not expose pre-research settings.',
+  settingsChanged: 'The settings or available options changed. Check the current selection and try again.',
   modelDefault: 'Model default（模型默认）',
   loading: 'Loading workspaces and model catalog…',
   catalogError: 'The DSH model catalog is temporarily unavailable.',
@@ -54,7 +60,7 @@ export const en = {
   chatContextUnknownSource: 'Unknown source（未知来源）',
   chatContextTruncated: 'Content truncated; {total} characters total（内容已截断，共 {total} 个字符）',
   saving: 'Saving…',
-  saved: 'Saved; later sessions use the updated settings（已保存，后续新会话生效）.',
+  saved: 'Saved.',
   saveError: 'Settings could not be saved. Please retry.',
 } satisfies Record<keyof typeof zh, string>
 

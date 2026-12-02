@@ -27,7 +27,7 @@
 
 角色、卡片契约及主语音摘要接入见[独立预搜索与调研卡片](../../../docs/architecture/presearch-cards.md)。
 
-宿主加载行 `voice-terminal-presearch`（独立模块）使用自己的 `enabled`（启用开关，默认 `false`）、`baseUrl`（官方 HTTPS 接口根地址，默认 `https://api.deepseek.com`）和 `credentialRef`（DSH 凭据引用，默认 `DEEPSEEK_API_KEY`）。`enabled` 沿用正式 Config 的 volatile（实时设置）合同，由宿主自动派生到原有通用设置表单和 `settings.describe/update`；不另建设置 API、调试清单或专用页面。仅该布尔字段可实时保存；接口根地址和凭据引用仍为组件配置，不把密钥加入表单。不要修改普通根代理预设、普通模型适配器或安装第二个子代理插件。
+宿主加载行 `voice-terminal-presearch`（独立模块）使用自己的 `enabled`（启用开关，默认 `false`）、`baseUrl`（官方 HTTPS 接口根地址，默认 `https://api.deepseek.com`）和 `credentialRef`（DSH 凭据引用，默认 `DEEPSEEK_API_KEY`）。在 **DSH 设置 → Voice Terminal → 预调研监控代理** 切换 `enabled` 即可启停本模块。页面使用宿主从 Config 的 volatile（实时设置）字段派生的同一份表单，读取当前值并按其修订号提交。仅该布尔字段可实时保存；接口根地址和凭据引用仍为组件配置，不把密钥加入表单。不要修改普通根代理预设、普通模型适配器或安装第二个子代理插件。
 
 关闭开关先撤销本模块的新接纳、上下文监听及根工具，并取消原研究工作；自有代理、文件准备和数据库的回收在后台完成，不让普通语音上下文等待回收。重新启用只等待同一旧研究 owner 的 SQLite 与适配器释放，再恢复原资料和队列；不重启整个宿主。启用尚在等待监控句柄创建时关闭，迟到句柄仍由原 owner 回收一次。未启用不打开研究数据库或创建研究代理；静态接口配置只在首次启用时校验一次，未增加逐业务静态校验、网络探测或周期轮询。启停的 CPU、磁盘与实际时延开销仍需现场观察，不宣称零影响。
 

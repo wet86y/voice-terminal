@@ -46,6 +46,14 @@
   line-height: 20px;
 }
 
+.switchRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 40px;
+}
+
 .menuAnchor {
   display: block;
   width: 100%;

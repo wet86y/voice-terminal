@@ -11,8 +11,8 @@ import { registerVoiceTerminalContextNode } from './voice-terminal-context.js'
 import { VoiceTerminalContextNodeView } from './VoiceTerminalContextNodeView.tsx'
 import { registerVoiceSessionHistoryBoundary } from './VoiceSessionHistoryBoundary.js'
 import { en, zh, type VoiceTerminalLocaleKey } from './locales.js'
-import type { VoiceTerminalSettings } from '../shared/settings-contract.js'
-import { VOICE_TERMINAL_SETTINGS_NAMESPACE, DSH_GLOBAL_MODEL_NAMESPACE } from '../shared/settings-contract.js'
+import type { PresearchSettings, VoiceTerminalSettings } from '../shared/settings-contract.js'
+import { VOICE_TERMINAL_SETTINGS_NAMESPACE, DSH_GLOBAL_MODEL_NAMESPACE, PRESEARCH_SETTINGS_NAMESPACE } from '../shared/settings-contract.js'
 
 export type { VoiceTerminalLocaleKey } from './locales.js'
 export type { VoiceTerminalSettingsInjected } from './VoiceTerminalSettingsTab.tsx'
@@ -34,6 +34,7 @@ export function apply(ctx: ClientContext): void {
   ctx.effect(() => registerVoiceSessionHistoryBoundary(ctx), 'voice-terminal: current voice conversation')
 
   const settings = ctx.configForms.get<VoiceTerminalSettings>(VOICE_TERMINAL_SETTINGS_NAMESPACE)
+  const presearch = ctx.configForms.get<PresearchSettings>(PRESEARCH_SETTINGS_NAMESPACE)
   const globalModel = ctx.configForms.get<Awaited<ReturnType<VoiceTerminalSettingsInjected['modelCatalog']>>['default']>(DSH_GLOBAL_MODEL_NAMESPACE)
   const modelCatalog: VoiceTerminalSettingsInjected['modelCatalog'] = async () => {
     const response = await ctx.remote.session.modelCatalog()
@@ -53,8 +54,9 @@ export function apply(ctx: ClientContext): void {
     return () => { for (const dispose of disposers) dispose() }
   }
   const injected = (): VoiceTerminalSettingsInjected => ({
-    hooks: { preferences: settings, globalModel, workspaces: ctx.workspaces.list },
+    hooks: { preferences: settings, presearch, globalModel, workspaces: ctx.workspaces.list },
     mutateSettings: ops => settings.mutate(ops),
+    mutatePresearch: (ops, revision) => presearch.mutate(ops, revision),
     mutateGlobalModel: (ops, revision) => globalModel.mutate(ops, revision),
     modelCatalog,
     subscribeModelCatalog,

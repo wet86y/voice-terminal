@@ -3,10 +3,10 @@ import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'rea
 import type { SettingsPathOpView } from '@deepseek-ai/dsh-api-remotes/client'
 import type { ConfigForm } from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { IWorkspaces } from '@deepseek-ai/dsh-api-workspace-controller/client'
-import { Button, IconChevronDownOutlineRegular, IconFolderCloseRegular, Menu } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, IconChevronDownOutlineRegular, IconFolderCloseRegular, Menu, Switch } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { MenuEntry } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsLocale, PropsRuntime, InjectFace } from '@deepseek-ai/dsh-client-ui-slots'
-import type { VoiceTerminalSettings } from '../shared/settings-contract.js'
+import type { PresearchSettings, VoiceTerminalSettings } from '../shared/settings-contract.js'
 import { ModelCatalogObserver, isCatalogEffortCurrent, type ModelCatalog, type CatalogInvalidations, type CatalogSnapshot } from '../shared/model-catalog.js'
 import css from './VoiceTerminalSettingsPage.module.css'
 
@@ -16,6 +16,8 @@ export interface VoiceTerminalSettingsInjected {
   readonly hooks: {
     /** Preferences（持久设置快照）：由官方 slots（界面插槽）生成订阅钩子。 */
     readonly preferences: ConfigForm<VoiceTerminalSettings>
+    /** The research module owns this live setting and its persisted value. */
+    readonly presearch: ConfigForm<PresearchSettings>
     /** Global model（全局模型）：与 DSH 正式选择器共用一个设置条目。 */
     readonly globalModel: ConfigForm<ModelCatalog['default']>
     /** Workspaces（工作区快照）：由宿主同步。 */
@@ -23,6 +25,7 @@ export interface VoiceTerminalSettingsInjected {
   }
   /** mutateSettings（修改设置）：普通操作回调，不携带服务实例。 */
   readonly mutateSettings: (ops: readonly SettingsPathOpView[]) => Promise<boolean>
+  readonly mutatePresearch: (ops: readonly SettingsPathOpView[], expectedRevision: number | undefined) => Promise<boolean>
   /** mutateGlobalModel（修改宿主全局模型）：使用官方设置校验及版本保护。 */
   readonly mutateGlobalModel: (ops: readonly SettingsPathOpView[], expectedRevision: number | undefined) => Promise<boolean>
   /** Current routable DSH models（DSH 当前可用模型目录）. */
@@ -119,8 +122,9 @@ function MenuField({ label, description, value, items, selectedId, disabled, onS
 }
 
 /** Render Voice Terminal plugin settings as an independent DSH settings page（独立的 DSH 设置页面）. */
-export function VoiceTerminalSettingsPage({ usePreferences, useGlobalModel, useWorkspaces, mutateSettings, mutateGlobalModel, modelCatalog, subscribeModelCatalog, t }: VoiceTerminalSettingsPageProps): ReactNode {
+export function VoiceTerminalSettingsPage({ usePreferences, usePresearch, useGlobalModel, useWorkspaces, mutateSettings, mutatePresearch, mutateGlobalModel, modelCatalog, subscribeModelCatalog, t }: VoiceTerminalSettingsPageProps): ReactNode {
   const preference = usePreferences(value => value)
+  const presearch = usePresearch(value => value)
   const globalModelPreference = useGlobalModel(value => value)
   const workspaceSnapshot = useWorkspaces(value => value)
   const [catalogState, setCatalogState] = useState<CatalogSnapshot<ModelCatalog>>({ catalog: undefined, loading: true, failed: false })
@@ -164,6 +168,9 @@ export function VoiceTerminalSettingsPage({ usePreferences, useGlobalModel, useW
       { op: 'set', path: ['workspaceId'], value: next },
       { op: 'unset', path: ['fallbackNotice'] },
     ])
+  }
+  const setPresearchEnabled = (enabled: boolean): void => {
+    void save([{ op: 'set', path: ['enabled'], value: enabled }], ops => mutatePresearch(ops, presearch.revision))
   }
   const setModel = async (next: string): Promise<void> => {
     const selected = parseModelKey(next)
@@ -231,6 +238,7 @@ export function VoiceTerminalSettingsPage({ usePreferences, useGlobalModel, useW
     ? <ChoiceContent primary={effectiveEffortName} detail={effectiveEffort} />
     : <ChoiceContent primary={t('modelDefault')} />
   const warningText = value?.fallbackNotice === 'workspace-unavailable' ? t('workspaceUnavailable') : undefined
+  const presearchHelp = presearch.status === 'unavailable' ? t('presearchUnavailable') : t('presearchHelp')
 
   return (
     <section
@@ -253,7 +261,7 @@ export function VoiceTerminalSettingsPage({ usePreferences, useGlobalModel, useW
         value={workspaceValue}
         items={workspaceItems}
         selectedId={effectiveWorkspace?.workspaceId}
-        disabled={workspaceSnapshot.phase !== 'ready' || workspaceSnapshot.items.length === 0 || !preference.writable}
+        disabled={workspaceSnapshot.phase !== 'ready' || workspaceSnapshot.items.length === 0 || !preference.writable || saveState === 'saving'}
         onSelect={setWorkspace}
       />
 
@@ -277,8 +285,22 @@ export function VoiceTerminalSettingsPage({ usePreferences, useGlobalModel, useW
         onSelect={setEffort}
       />
 
+      <div className={css.field} aria-busy={presearch.status === 'loading'}>
+        <label className={css.switchRow}>
+          <span className={css.fieldLabel}>{t('presearchMonitor')}</span>
+          <Switch
+            label={t('presearchMonitor')}
+            checked={presearch.status === 'ready' && presearch.value?.enabled === true}
+            disabled={presearch.status !== 'ready' || !presearch.writable || saveState === 'saving'}
+            title={presearchHelp}
+            onChange={setPresearchEnabled}
+          />
+        </label>
+        <small className={css.help}>{presearchHelp}</small>
+      </div>
+
       <p aria-live="polite" className={css.saveState}>
-        {saveState === 'saving' ? t('saving') : saveState === 'saved' ? t('saved') : saveState === 'error' ? t('saveError') : saveState === 'stale' ? t('catalogChanged') : ''}
+        {saveState === 'saving' ? t('saving') : saveState === 'saved' ? t('saved') : saveState === 'error' ? t('saveError') : saveState === 'stale' ? t('settingsChanged') : ''}
       </p>
     </section>
   )

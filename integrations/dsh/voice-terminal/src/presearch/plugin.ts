@@ -6,10 +6,11 @@ import type { Volatile } from '@deepseek-ai/cordis'
 import type { Context } from '../shared/services.js'
 import { assertEnvelope, authorized, json, readBody, redactSensitive } from '../shared/protocol.js'
 import type { Json } from '../shared/protocol.js'
+import { PRESEARCH_SETTINGS_NAMESPACE } from '../shared/settings-contract.js'
 import { ResearchStore } from './store.js'
 import { RESEARCH_PROVIDER, ResearchAdapter } from './adapter.js'
 import { PresearchService } from './service.js'
-export const name = 'voice-terminal-presearch'
+export const name = PRESEARCH_SETTINGS_NAMESPACE
 export const inject = ['voiceSessionContexts', 'agents', 'sessions', 'sessionPersistence', 'sessionProjections', 'sessionTitle', 'workspaceRegistry', 'webServer', 'llm', 'credentials', 'tools', 'systemPrompt', 'settings', 'subagents']
 export const Config = schema.object({
   enabled: schema.boolean().default(false).description('独立预搜索：默认关闭，启停只回收本模块研究任务，不重启语音或代理宿主。').volatile(),
