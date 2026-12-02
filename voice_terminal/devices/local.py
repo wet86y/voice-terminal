@@ -9,6 +9,7 @@ import sys
 
 from ..audio.capture import AudioCapture
 from ..audio.devices import AudioDeviceError, resolve_device
+from ..audio.input_process import ProcessAudioCapture
 from ..audio.player import PcmPlayer
 from ..audio.processing import AudioPreprocessor
 from .contracts import CapturePort, PlaybackPort, ProcessingPort, TimedCaptureControl
@@ -25,6 +26,14 @@ class LocalAudioDevice:
     def create_capture(self, **options) -> CapturePort:
         """create_capture（本机采集组装）：所有权回到设备层，参数与原驱动保持一致。"""
         return AudioCapture(**options)
+
+    def create_input_capture(self, *, worker_url: str, processor_options: dict, **options) -> ProcessAudioCapture:
+        """实时输入由独立进程采集、前处理并投递给识别服务。"""
+        return ProcessAudioCapture(
+            worker_url=worker_url,
+            processor_options={**processor_options, "system_reference": sys.platform == "win32"},
+            **options,
+        )
 
     def create_processor(self, **options) -> ProcessingPort:
         """create_processor（本机前处理组装）：保留 AEC（回声消除）及降噪配置。"""

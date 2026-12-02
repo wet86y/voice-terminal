@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import logging
+from copy import deepcopy
 from pathlib import Path
 import time
 import asyncio
@@ -145,6 +146,13 @@ class StreamingPunctuation:
         state = self._turns.pop(turn_id, None)
         if state is not None:
             state.cache.clear()
+
+    def snapshot_turn(self, turn_id: str) -> _Turn | None:
+        return deepcopy(self._turns.get(turn_id))
+
+    def restore_turn(self, turn_id: str, snapshot: _Turn | None) -> None:
+        if snapshot is not None:
+            self._turns[turn_id] = deepcopy(snapshot)
 
     def close(self) -> None:
         for turn_id in list(self._turns):

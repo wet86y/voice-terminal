@@ -11,7 +11,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .protocol import OBSERVATION_SEGMENT_MAX_BYTES, asr_result, decode_audio_chunk
+from .continuous import Checkpoint, ContinuousRecognition, ContinuousWindow, StreamError
+from .protocol import (OBSERVATION_SEGMENT_MAX_BYTES, STREAM_SOURCE_TYPES, STREAM_TYPES,
+                       asr_result, decode_audio_chunk, decode_stream_message)
 from ..compute import process_memory_bytes, hardware_status
 from ..resources import registry, model_load_footprint
 from ..tensor_runtime import cuda_tensor_loaded
@@ -101,6 +103,9 @@ class AsrWorkerEngine:
         self.resource_footprint = None  # resource_footprint（Paraformer 子进程的加载及预热内存增量）。
         self.startup_timings_ms = {}  # startup_timings_ms（各启动阶段耗时，毫秒）。
         registry.observe(self, "asr_pending_pcm", lambda value: sum(len(p) for p in value._pending_audio_by_turn.values()))
+        self.continuous = ContinuousRecognition(self)
+        registry.observe(self, "asr_continuous_pcm", lambda value: sum(
+            len(audio.pcm) for stream in tuple(value.continuous.streams.values()) if (audio := stream.audio) is not None))
 
     @property
     def chunk_stride_samples(self) -> int:
@@ -198,6 +203,7 @@ class AsrWorkerEngine:
         async with self._inference_lock:
             self._device_switching = True
             try:
+                self.continuous.reset()
                 dual_pass_was_enabled = bool(self.offline is not None and self.dual_pass_enabled)
                 previous_actual = self.device
                 active_turns = set().union(
@@ -289,6 +295,55 @@ class AsrWorkerEngine:
         # be meaningful at an English word boundary; trim only when the
         # cumulative transcript is published.
         return text
+
+    async def infer_continuous(self, key: str, pcm: bytes, *, checkpoint_sample: int | None = None,
+                               final: bool = False, fork: tuple[str, Checkpoint] | None = None) -> ContinuousWindow:
+        """Run one source window using the same model and streaming punctuation lane."""
+        from .text import normalize_asr_text
+
+        submitted = time.perf_counter_ns()
+
+        def run(lane_wait_ms: float, queued: int) -> ContinuousWindow:
+            started = time.perf_counter_ns()
+            self.load()
+            with registry.lease("asr_native_pcm", pcm, release_on="native_complete"):
+                model_started = time.perf_counter_ns()
+                try:
+                    if fork is not None:
+                        source, checkpoint = fork
+                        raw = self._model.finalize_stream_checkpoint(key, pcm, source, checkpoint.sample)
+                    elif checkpoint_sample is not None:
+                        raw = self._model.infer_stream_checkpoint(key, pcm, checkpoint_sample)
+                    else:
+                        raw = self._model.infer_stream(key, pcm, final)
+                    punctuation_started = time.perf_counter_ns()
+                    text = normalize_asr_text(raw)
+                    snapshot = None
+                    if self.punctuation is not None:
+                        if fork is not None:
+                            self.punctuation.restore_turn(key, fork[1].punctuation)
+                        text = normalize_asr_text(self.punctuation.process(key, text, final=final))
+                        if checkpoint_sample is not None:
+                            snapshot = self.punctuation.snapshot_turn(key)
+                    ended = time.perf_counter_ns()
+                    return ContinuousWindow(text, snapshot, {
+                        "lane_wait_ms": lane_wait_ms, "executor_wait_ms": (started - queued) / 1_000_000,
+                        "native_ms": (ended - started) / 1_000_000,
+                        "model_ms": (punctuation_started - model_started) / 1_000_000,
+                        "punctuation_ms": (ended - punctuation_started) / 1_000_000, "model_calls": 1,
+                    })
+                finally:
+                    if final and self.punctuation is not None:
+                        self.punctuation.clear_turn(key)
+
+        async with self._inference_lock:
+            queued = time.perf_counter_ns()
+            future = asyncio.get_running_loop().run_in_executor(self._executor, run, (queued - submitted) / 1_000_000, queued)
+            try:
+                return await self._await_native(future)
+            except BaseException:
+                await self._clear_turn(key)
+                raise
 
     async def clear_turn(self, turn_id: str) -> None:
         """clear_turn（结束轮次）：与推理及设备切换共用同一生命周期锁。"""
@@ -492,7 +547,7 @@ class AsrWorkerEngine:
             return None
         if self.dual_pass_enabled:
             return "offline" if self.offline is not None and self.offline.status()["status"] == "READY" else None
-        return "streaming" if allow_streaming and not self._pending_audio_by_turn else None
+        return "streaming" if allow_streaming and not self._pending_audio_by_turn and not self.continuous.claim_pending else None
 
     async def transcribe_observation(self, turn_id: str, pcm: bytes, route: str) -> dict:
         """同一模型完成程序音闭段，保持程序音身份并跳过用户热词。"""
@@ -517,6 +572,7 @@ async def handle_asr_connection(websocket: Any, engine: AsrWorkerEngine) -> None
     send_lock = asyncio.Lock()
     refinements: set[asyncio.Task] = set()
     completed_segments: set[tuple[str, str, int, int]] = set()
+    continuous = getattr(engine, "continuous", None)
 
     async def send(payload):
         async with send_lock:
@@ -610,6 +666,20 @@ async def handle_asr_connection(websocket: Any, engine: AsrWorkerEngine) -> None
                 if not isinstance(message, dict):
                     raise ValueError("消息必须是 JSON 对象")
                 message_type = message.get("type")
+                if isinstance(message_type, str) and message_type in STREAM_TYPES and continuous is not None:
+                    try:
+                        control = decode_stream_message(message)
+                        continuous.handle(control, websocket, send)
+                        if message_type in {"stream.prime", "stream.claim"}:
+                            cancel_observation(streaming_only=True)
+                    except ValueError as exc:
+                        error = exc if isinstance(exc, StreamError) else StreamError("ASR_PROTOCOL_ERROR", str(exc))
+                        if message_type in STREAM_SOURCE_TYPES and error.code != "ASR_STREAM_OWNER":
+                            continuous.source_failed(message.get("stream_id"), message.get("token"), websocket, error)
+                        await send({"type": "error", "code": error.code, "message": str(error),
+                                    "stream_id": message.get("stream_id"), "turn_id": message.get("turn_id"),
+                                    "generation": message.get("generation")})
+                    continue
                 if message_type == "text.punctuate":
                     text = message.get("text")
                     if not isinstance(text, str) or len(text) > 100000 or type(message.get("final")) is not bool:
@@ -730,6 +800,8 @@ async def handle_asr_connection(websocket: Any, engine: AsrWorkerEngine) -> None
                         response["hardware_capabilities"] = hardware_status()  # hardware_capabilities（重型后端能力）。
                     if isinstance(request_id, str):
                         response["request_id"] = request_id
+                    if continuous is not None:
+                        response["continuous_stream"] = True
                     await send(response)
                     logger.info(
                         "asr.worker.health_reply request_id=%s status=%s model_loaded=%s",
@@ -740,7 +812,7 @@ async def handle_asr_connection(websocket: Any, engine: AsrWorkerEngine) -> None
                     continue
                 if message_type == "turn.finish":
                     turn_id = message.get("turn_id")
-                    if isinstance(turn_id, str) and not turn_id.startswith("observation/"):
+                    if isinstance(turn_id, str) and not turn_id.startswith(("observation/", "@stream/")):
                         await engine.clear_turn(turn_id)
                         completed_segments.difference_update(tuple(key for key in completed_segments if key[0] == turn_id))
                         owned_turns.discard(turn_id)
@@ -749,7 +821,7 @@ async def handle_asr_connection(websocket: Any, engine: AsrWorkerEngine) -> None
                 if message_type != "audio.chunk":
                     raise ValueError(f"不支持的 ASR 消息类型：{message_type}")
                 chunk = decode_audio_chunk(message)
-                if chunk.turn_id.startswith("observation/"):
+                if chunk.turn_id.startswith(("observation/", "@stream/")):
                     raise ValueError("用户语音不能复用程序音识别身份")
                 cancel_observation(streaming_only=True)
                 received_at = time.monotonic_ns()
@@ -813,6 +885,8 @@ async def handle_asr_connection(websocket: Any, engine: AsrWorkerEngine) -> None
         job = getattr(engine, "observation_inference", None)
         if job is not None and job.connection is websocket:
             cancel_observation(owned_request=job.request_id)
+        if continuous is not None:
+            await continuous.disconnect(websocket)
         remaining = tuple(refinements)
         for task in remaining:
             task.cancel()

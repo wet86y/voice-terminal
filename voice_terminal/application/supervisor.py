@@ -230,7 +230,9 @@ class ApplicationHost:
             current_created_at = float(reporter.create_time())
             if created_at is not None and abs(current_created_at - created_at) > 2.0:
                 return False
-            if key in {"speaker", "dsh"}:
+            if key in {"speaker", "dsh", "gateway"}:
+                if key == "gateway" and pid == owner.pid:
+                    return True
                 descendants = psutil.Process(owner.pid).children(recursive=True)
                 return any(child.pid == pid for child in descendants)
             return pid == owner.pid

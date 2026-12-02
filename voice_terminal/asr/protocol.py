@@ -6,6 +6,11 @@ from typing import Any
 
 
 OBSERVATION_SEGMENT_MAX_BYTES = 16_000 * 2 * 3  # OBSERVATION_SEGMENT_MAX_BYTES（观察语音每段最多三秒）。
+STREAM_AUDIO_MAX_BYTES = 16_000 * 2
+STREAM_CHECKPOINT_WINDOWS = 8
+STREAM_SOURCE_TYPES = frozenset({"stream.start", "stream.audio"})
+STREAM_CONTROL_TYPES = frozenset({"stream.prime", "stream.claim", "stream.finalize", "stream.release"})
+STREAM_TYPES = STREAM_SOURCE_TYPES | STREAM_CONTROL_TYPES | {"stream.stop"}
 
 
 @dataclass(frozen=True)
@@ -64,6 +69,55 @@ def decode_audio_chunk(payload: dict[str, Any]) -> AudioChunk:
         raise ValueError("ASR（语音识别）sent_at_monotonic_ns（本机发送时间）必须是正整数")
     return AudioChunk(turn_id=turn_id, pcm=pcm, is_final=payload.get("is_final") is True,
                       sent_at_monotonic_ns=sent_at)
+
+
+@dataclass(frozen=True)
+class StreamMessage:
+    kind: str
+    stream_id: str
+    token: str
+    turn_id: str | None = None
+    generation: int | None = None
+    sample: int | None = None
+    pcm: bytes = b""
+    padding_samples: int = 0
+    sent_at_monotonic_ns: int | None = None
+
+
+def decode_stream_message(payload: dict[str, Any]) -> StreamMessage:
+    kind, stream_id, token = (payload.get(key) for key in ("type", "stream_id", "token"))
+    if kind not in STREAM_TYPES:
+        raise ValueError("未知连续 ASR 消息")
+    if any(not isinstance(value, str) or len(value) != 32
+           or any(char not in "0123456789abcdef" for char in value) for value in (stream_id, token)):
+        raise ValueError("连续 ASR 来源身份无效")
+    turn_id = payload.get("turn_id") if kind in {"stream.claim", "stream.finalize", "stream.release"} else None
+    if kind in {"stream.claim", "stream.finalize", "stream.release"} and (
+            not isinstance(turn_id, str) or not 0 < len(turn_id) <= 256 or turn_id.startswith("observation/")):
+        raise ValueError("连续 ASR 轮次编号无效")
+    generation = payload.get("generation") if kind in {"stream.claim", "stream.finalize"} else None
+    if kind in {"stream.claim", "stream.finalize"} and (type(generation) is not int or generation < 0):
+        raise ValueError("连续 ASR 轮次代次无效")
+    field = {"stream.start": "origin_sample", "stream.audio": "start_sample", "stream.prime": "start_sample",
+             "stream.claim": "start_sample", "stream.finalize": "end_sample"}.get(kind)
+    sample = payload.get(field) if field else None
+    if field and (type(sample) is not int or sample < 0):
+        raise ValueError(f"连续 ASR {field} 必须是非负采样位置")
+    padding = payload.get("padding_samples", 0) if kind == "stream.finalize" else 0
+    if type(padding) is not int or not 0 <= padding <= 3200:
+        raise ValueError("连续 ASR 解码补零长度无效")
+    pcm = b""
+    sent_at = payload.get("sent_at_monotonic_ns") if kind == "stream.audio" else None
+    if sent_at is not None and (type(sent_at) is not int or sent_at <= 0):
+        raise ValueError("连续 ASR 发送时间必须是正整数")
+    if kind == "stream.audio":
+        encoded = payload.get("pcm_base64")
+        if not isinstance(encoded, str) or len(encoded) > (STREAM_AUDIO_MAX_BYTES + 2) // 3 * 4:
+            raise ValueError("连续 ASR 的 PCM 数据无效")
+        pcm = base64.b64decode(encoded, validate=True)
+        if not 0 < len(pcm) <= STREAM_AUDIO_MAX_BYTES or len(pcm) % 2:
+            raise ValueError("连续 ASR 每包必须含不超过一秒的完整单声道采样")
+    return StreamMessage(kind, stream_id, token, turn_id, generation, sample, pcm, padding, sent_at)
 
 
 def asr_result(result_type: str, turn_id: str, text: str) -> dict[str, Any]:

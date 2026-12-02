@@ -108,7 +108,9 @@ class AudioCapture:
             _time, "inputBufferAdcTime", now, duration,
             -(self._adc_latency if self._adc_latency is not None else duration), bool(status),
         )
-        frame = AudioFrame(chunk, self._sample_position, time.monotonic(), adc_at=adc_at)
+        lost_input = bool(getattr(status, "input_overflow", False) or getattr(status, "input_underflow", False))
+        frame = AudioFrame(chunk, self._sample_position, time.monotonic(),
+                           discontinuity_before=lost_input, adc_at=adc_at)
         self._sample_position += len(chunk) // 2
         self._blocks_captured += 1
         self._bytes_captured += len(chunk)

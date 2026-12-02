@@ -604,6 +604,13 @@ class RealtimeController(AudioEnhancementsMixin, InputOwnershipMixin, SpeechPipe
 
 
     async def handle_frame(self, frame: AudioFrame, *, _wake_replay: bool = False) -> None:
+        await self._handle_input_frame(frame, _wake_replay=_wake_replay)
+        # Independent recognition can run ahead while the business loop is delayed.
+        # Release its events only after the corresponding VAD/business frame has run.
+        if getattr(self, "_asr_stream", None) is not None:
+            self._release_observed_asr_results(frame)
+
+    async def _handle_input_frame(self, frame: AudioFrame, *, _wake_replay: bool = False) -> None:
         if getattr(self, "_input_resetting", False):
             return
         if not hasattr(self, "_vad_generation"):
@@ -617,6 +624,17 @@ class RealtimeController(AudioEnhancementsMixin, InputOwnershipMixin, SpeechPipe
                 audio_processing=frame.audio_processing,
                 processing_identity=frame.processing_identity,
             )
+        elif getattr(getattr(self, "capture", None), "processed", False):
+            self._clear_remote_audio_processing()
+            snapshot = getattr(self.audio_processor, "snapshot", None)
+            if callable(snapshot) and frame.audio_processing is not None:
+                snapshot(frame.audio_processing)
+                if self.audio_processor.enabled:
+                    self.state.current.update(
+                        audio_processing_status=frame.audio_processing.state,
+                        audio_processing_error=frame.audio_processing.error or "",
+                    )
+            processed = frame.pcm
         else:
             self._clear_remote_audio_processing()
             processed = (
@@ -720,6 +738,9 @@ class RealtimeController(AudioEnhancementsMixin, InputOwnershipMixin, SpeechPipe
         elif activity.speech_ended:
             self._observation_speech_until = 0.
         if had_start:
+            if not self._active_input:
+                self._prime_asr_stream(self._speech_start_sample
+                                       if self._speech_start_sample is not None else self._vad_batch_start_sample)
             self._tts_hold_vad_reset_generation = None
             self._observation_boundary = None
             self._observation_idle = False
@@ -986,8 +1007,13 @@ class RealtimeController(AudioEnhancementsMixin, InputOwnershipMixin, SpeechPipe
         self._sub_origins[self._sub_id] = max(0, end - len(pcm) // 2)
         self._sub_sequences[self._sub_id] = self._sub_sequence
         self._sub_generations[self._sub_id] = self.workspace.generation
+        start = self._speaker_turn_start_sample
+        if start is None:
+            start = self._sub_origins[self._sub_id]
+        claimed = self._claim_asr_stream(self._sub_id, start)
         self._register_enhancement_stream()
-        self._queue_asr(AudioChunk(self._sub_id, pcm))
+        if not claimed:
+            self._queue_asr(AudioChunk(self._sub_id, pcm))
         self._refresh_vad_tts_prewarm(self.workspace, trigger="asr_start")
 
     def _stop_generation(self) -> list[asyncio.Task]:
@@ -1035,6 +1061,9 @@ class RealtimeController(AudioEnhancementsMixin, InputOwnershipMixin, SpeechPipe
         # A continuation is a new generation of the same turn.  Tool cache
         # entries and visible tool states from the interrupted generation must
         # not be reused or reported as if they belonged to the new input.
+        for sub_id in tuple(getattr(self, "_asr_claims", {})):
+            if self._sub_generations.get(sub_id) != ws.generation:
+                self._queue_asr(sub_id)
         self._reset_tool_scope(ws.turn_id)
         ws.tools.clear()
         ws.paraformer_final = ""
@@ -1185,14 +1214,39 @@ class RealtimeController(AudioEnhancementsMixin, InputOwnershipMixin, SpeechPipe
                 await self._finish_v2(ws, ws.staged_response)
 
     async def _on_asr_result(self, message: dict) -> None:
+        if "stream_id" in message and message.get("type") in {"asr.partial", "asr.final"}:
+            current = getattr(self, "_asr_stream", None)
+            if (current is not None and current["stream_id"] == message["stream_id"]
+                    and self._continuous_result_matches(message)):
+                self._asr_result_backlog.append(message)
+                self._schedule_asr_results()
+            return
+        await self._apply_asr_result(message)
+
+    async def _apply_asr_result(self, message: dict) -> None:
         if await self._enhancement_result(message):
             return
         sub_id, text = message.get("turn_id"), message.get("text")
+        if "stream_id" in message:
+            current = getattr(self, "_asr_stream", None)
+            if current is None or current["stream_id"] != message["stream_id"]:
+                return
+            if message.get("type") == "error" and sub_id is not None:
+                if (not self._continuous_result_matches(message) or self.workspace is None
+                        or self._sub_generations.get(sub_id) != self.workspace.generation):
+                    return
+            elif message.get("type") != "error":
+                if not self._continuous_result_matches(message):
+                    return
+                if message.get("type") == "asr.partial" and not self._active_input:
+                    return
         if message.get("type") == "error":
             if sub_id is None or sub_id in self._sub_parts:
                 await self._cancel_turn(reason="failed", record=False)
                 code = str(message.get("code") or "ASR_WORKER_ERROR")
-                if code == "ASR_WORKER_DISCONNECTED":
+                if (code in {"ASR_WORKER_DISCONNECTED", "ASR_STREAM_DISCONNECTED",
+                             "ASR_STREAM_DISCONTINUITY"}
+                        or ("stream_id" in message and sub_id is None)):
                     await self._handle_asr_disconnect()
                 await self._error(code, str(message.get("message")), recoverable=True)
                 await self._state_event(TerminalState.IDLE, listening=self.state.listening)
@@ -1200,6 +1254,7 @@ class RealtimeController(AudioEnhancementsMixin, InputOwnershipMixin, SpeechPipe
         if sub_id not in self._sub_parts or not isinstance(text, str) or self.workspace is None:
             return
         ws = self.workspace
+        token = ws.token
         spans = message.get("segments")
         self._ensure_speaker_policy()
         if self._sub_generations.get(sub_id,ws.generation) != ws.generation:
@@ -1220,10 +1275,12 @@ class RealtimeController(AudioEnhancementsMixin, InputOwnershipMixin, SpeechPipe
                 end=origin+int(span.get("audio_end_sample", 0)),
                 text=str(span.get("text_delta", "")), bypass=ws.speaker_mode != "filter")
         flush = getattr(self, "_flush_speaker_admissions", None)
-        self._sub_parts[sub_id] = text or self._sub_parts[sub_id]
+        self._sub_parts[sub_id] = text if message.get("type") == "asr.final" else text or self._sub_parts[sub_id]
         if ws.speaker_mode == "filter" and ws.turn_id in self.speaker_policy.turns:
             self.speaker_policy.set_turn_text(ws.turn_id, "".join(self._sub_parts.values()), generation=ws.generation)
         if callable(flush): await flush()
+        if self.workspace is not ws or ws.token != token or sub_id not in self._sub_parts:
+            return
         stream = self._enhancement_streams.get(sub_id)
         if stream is not None:
             stream["text"] = self._sub_parts[sub_id]
@@ -1233,7 +1290,7 @@ class RealtimeController(AudioEnhancementsMixin, InputOwnershipMixin, SpeechPipe
             if wake is not None and not wake.prewarm_released and wake.source_id != ws.turn_id:
                 wake.prewarm_released = True
                 await self._cancel_tts_prewarm(wake.source_id)
-                if self.workspace is not ws:
+                if self.workspace is not ws or ws.token != token:
                     return  # 预热清理期间发生输入取消，不为旧回合重启任务。
             ws.timings.setdefault("asr_first_text", time.monotonic())
             # The first non-empty local ASR result is the earliest reliable
@@ -1509,6 +1566,7 @@ class RealtimeController(AudioEnhancementsMixin, InputOwnershipMixin, SpeechPipe
         self._reset_vad_pending = True
 
     async def stop_listening(self) -> None:
+        self._revoke_asr_stream()
         self._observation_boundary = None
         self._observation_idle = False
         self._observation_speech_until = 0.

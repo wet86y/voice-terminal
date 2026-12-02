@@ -20,6 +20,7 @@
 ## 架构
 
 - [系统架构与生命周期](architecture/architecture.md)
+- [主麦克风连续识别与业务轮次](architecture/continuous-asr.md)
 - [本地语音独立参考登记与默认选择](architecture/aniflive-reference-import.md)
 - [Bridge 2.0（第二版桥接协议）](architecture/bridge-2.0-protocol.md)
 - [执行审批与异步挂起](architecture/approvals.md)

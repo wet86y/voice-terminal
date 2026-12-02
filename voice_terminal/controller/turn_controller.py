@@ -149,12 +149,21 @@ class InputController:
             if not self.asr.connected:
                 await self.asr.connect()
             # 预热和识别健康检查会让出执行权；维护租约或用户停止可能在等待期间到达。
-            # AudioCapture.start（采集启动）内部不再异步等待，核验与打开设备位于同一调度段。
+            # 独立采集进程启动让出执行权，打开前后都读取既有监听许可。
             allowed = getattr(self, "listening_start_allowed", None)
             if allowed is not None and not allowed():
                 return
             self._clear_remote_audio_processing()
+            grant = getattr(self, "_grant_asr_stream", None)
+            if callable(grant):
+                grant()
             await self.capture.start()
+            if getattr(self, "_closed", False) or (allowed is not None and not allowed()):
+                revoke = getattr(self, "_revoke_asr_stream", None)
+                if callable(revoke):
+                    revoke()
+                await self.capture.stop()
+                return
             if self.audio_processor is not None:
                 self.audio_processor.reset()
             self.vad.reset()
@@ -370,7 +379,7 @@ class InputController:
             for boundary in getattr(activity, "boundaries", ())
             if (at := sample_time(boundary.sample)) is not None
         )
-        return self.barge_in_gate.feed(
+        decision = self.barge_in_gate.feed(
             activity, now=frame.captured_at, near_voice=near_voice,
             protected_available=protected_available,
             speech_started_at=sample_time(getattr(activity, "speech_start_sample", None)),
@@ -378,6 +387,10 @@ class InputController:
             evidence_identity=identity,
             speech_boundaries=boundaries,
         )
+        prime = getattr(self, "_prime_barge_asr", None)
+        if callable(prime):
+            prime(decision, frame)
+        return decision
 
     def _record_barge_opening(self, handle, frame, decision):
         onset = getattr(decision, 'speech_started_at', None)

@@ -2,13 +2,28 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
+import multiprocessing
+import os
+import secrets
+import time
 from contextlib import nullcontext
+from dataclasses import dataclass
 
 import uvicorn
 
 from ..application.ports import bind_loopback
-from ..application.managed import report_endpoint
-from ..application.ports import endpoint_url
+from ..devices.clock_sync import media_clock
+from .gateway_process import run_gateway_process, receive_socket, serve_accepted_socket
+from .media_source import BRIDGE_HEADER, BRIDGE_SCOPE, MEDIA_MESSAGE_LIMIT
+
+
+@dataclass(frozen=True)
+class _ListenerAddress:
+    port: int
+
+    def getsockname(self) -> tuple[str, int]:
+        return "127.0.0.1", self.port
 
 
 class DeviceGateway:
@@ -20,44 +35,30 @@ class DeviceGateway:
         self.server = None
         self.task = None
         self.socket = None
+        self._server_task = None
+        self._private_socket = None
+        self._private_port = None
+        self._bridge_token = b""
+        self._pipe = None
+        self._process = None
 
     async def set_enabled(self, enabled: bool) -> dict:
         async with self.lock:
             self.runtime._device_gateway_enabled = enabled
-            if enabled and self.task is not None and not self.task.done():
+            if enabled and self.status()["ready"]:
                 return self.status()
             if not enabled:
                 await self._stop()
                 self.runtime._device_gateway_bind_error = None
                 return self.status()
-            if self.task is not None or self.socket is not None:
+            if self._process is not None or self._server_task is not None:
                 await self._stop()
             try:
-                listener, actual_port = bind_loopback(self.port, host="127.0.0.1")
-                self.socket = listener
-                # 路径白名单必须在开始处理请求前绑定实际端口。
-                self.runtime._device_gateway_port = actual_port
-
-                class GatewayServer(uvicorn.Server):
-                    def capture_signals(self):
-                        # signal（退出信号）仍由主服务统一管理，附属监听不重复注册。
-                        return nullcontext()
-
-                self.server = GatewayServer(uvicorn.Config(
-                    self.app, lifespan="off", log_config=None, access_log=False,
-                    timeout_graceful_shutdown=1, ws_max_size=270_336,
-                    host="127.0.0.1", port=actual_port,
-                ))
-                self.task = asyncio.create_task(self.server.serve(sockets=[listener]))
-                async with asyncio.timeout(3):
-                    while not self.server.started:
-                        if self.task.done():
-                            await self.task
-                            raise RuntimeError("设备回环网关监听未建立。")
-                        await asyncio.sleep(.01)
-                self.runtime._device_gateway_listener_socket = listener
+                await self._start()
                 self.runtime._device_gateway_bind_error = None
-                report_endpoint("gateway", endpoint_url("gateway", actual_port))
+            except asyncio.CancelledError:
+                await self._stop()
+                raise
             except Exception as exc:
                 await self._stop()
                 self.runtime._device_gateway_bind_error = str(exc)[:240] or type(exc).__name__
@@ -66,9 +67,83 @@ class DeviceGateway:
     def status(self) -> dict:
         return {
             "enabled": self.runtime._device_gateway_enabled,
-            "ready": self.socket is not None and self.task is not None and not self.task.done(),
+            "ready": (self.socket is not None and self.task is not None and not self.task.done()
+                      and self._process is not None and self._process.is_alive()),
             "error": self.runtime._device_gateway_bind_error,
         }
+
+    async def _start(self) -> None:
+        self._private_socket, self._private_port = bind_loopback(0)
+        self._bridge_token = secrets.token_hex(32).encode("ascii")
+
+        class GatewayServer(uvicorn.Server):
+            def capture_signals(self):
+                return nullcontext()
+
+        self.server = GatewayServer(uvicorn.Config(
+            self._serve_core, interface="asgi3", lifespan="off", log_config=None, access_log=False,
+            timeout_graceful_shutdown=1, ws_max_size=MEDIA_MESSAGE_LIMIT,
+            host="127.0.0.1", port=self._private_port,
+        ))
+        self._server_task = asyncio.create_task(self.server.serve(sockets=[self._private_socket]))
+        context = multiprocessing.get_context("spawn")
+        self._pipe, child_pipe = context.Pipe(duplex=True)
+        self._process = context.Process(
+            name="voice-device-gateway", daemon=True, target=run_gateway_process,
+            args=(self.port, self._private_port, self._bridge_token.decode("ascii"),
+                  os.getpid(), media_clock() - time.perf_counter(), child_pipe),
+        )
+        try:
+            self._process.start()
+        finally:
+            child_pipe.close()
+        async with asyncio.timeout(5):
+            bound = await asyncio.to_thread(self._pipe.recv_bytes, 512)
+            if not bound.isdigit():
+                raise RuntimeError(bound.decode(errors="replace").removeprefix("error:"))
+            port = int(bound)
+            while not self.server.started:
+                if self._server_task.done():
+                    await self._server_task
+                    raise RuntimeError("设备网关内部媒体接入未建立。")
+                await asyncio.sleep(.01)
+            self.runtime._device_gateway_port = port
+            self.runtime._device_gateway_media_offloaded = True
+            self._pipe.send_bytes(b"start")
+            ready = await asyncio.to_thread(self._pipe.recv_bytes, 512)
+            if ready != b"ready":
+                raise RuntimeError(ready.decode(errors="replace").removeprefix("error:"))
+        self.socket = _ListenerAddress(port)
+        self.runtime._device_gateway_listener_socket = self.socket
+        self.task = asyncio.create_task(self._accept_handoffs())
+
+    async def _serve_core(self, scope, receive, send) -> None:
+        address = scope.get("server")
+        if address is not None and address[1] == self._private_port:
+            is_websocket = scope["type"] == "websocket"
+            supplied = [value for name, value in scope["headers"] if name == BRIDGE_HEADER]
+            if (is_websocket and scope["path"] == "/v1/media" and len(supplied) == 1
+                    and hmac.compare_digest(supplied[0], self._bridge_token)):
+                scope[BRIDGE_SCOPE] = True
+            elif is_websocket:
+                await send({"type": "websocket.close", "code": 1008})
+                return
+            else:
+                await send({"type": "http.response.start", "status": 404, "headers": []})
+                await send({"type": "http.response.body", "body": b""})
+                return
+        await self.app(scope, receive, send)
+
+    async def _accept_handoffs(self) -> None:
+        try:
+            while True:
+                sock, prefix = await asyncio.to_thread(receive_socket, self._pipe)
+                try:
+                    await serve_accepted_socket(sock, prefix, self.server.config, self.server.server_state)
+                except OSError:
+                    continue
+        except (EOFError, OSError):
+            return
 
     async def _stop(self) -> None:
         dsh = getattr(self.runtime, "dsh", None)
@@ -76,15 +151,35 @@ class DeviceGateway:
         if console is not None:
             console.close_all()
         self.runtime._device_gateway_listener_socket = None
+        process = self._process
+        if process is not None and process.pid is not None:
+            if process.is_alive():
+                try:
+                    self._pipe.send_bytes(b"stop")
+                except (OSError, EOFError):
+                    pass
+                await asyncio.to_thread(process.join, 1.5)
+            if process.is_alive():
+                process.terminate()
+                await asyncio.to_thread(process.join)
         if self.server is not None:
             self.server.should_exit = True
-        if self.task is not None:
+        tasks = [task for task in (self.task, self._server_task) if task is not None]
+        if tasks:
             try:
-                await asyncio.wait_for(asyncio.shield(self.task), 3)
+                await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 3)
             except (Exception, asyncio.CancelledError):
-                self.task.cancel()
-                await asyncio.gather(self.task, return_exceptions=True)
-        if self.socket is not None:
-            self.socket.close()
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+        if self._private_socket is not None:
+            self._private_socket.close()
+        if self._pipe is not None:
+            self._pipe.close()
+        if process is not None:
+            process.close()
         self.socket = self.server = self.task = None
+        self._process = self._pipe = self._server_task = self._private_socket = self._private_port = None
+        self._bridge_token = b""
         self.runtime._device_gateway_port = None
+        self.runtime._device_gateway_media_offloaded = False

@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, replace
 from uuid import uuid4
 
 from .turn_workspace import AudioFrame, TurnWorkspace
+from .continuous_input import ContinuousInputMixin
 from ..asr.protocol import AudioChunk
 from ..core.state import TerminalState
 from ..kws.service import KwsAudioFrame, KwsDetection
@@ -35,7 +36,7 @@ class WakePreparation:
     detection: KwsDetection | None = None  # 原始检测标签、采样边界和采集时间。
 
 
-class InputOwnershipMixin:
+class InputOwnershipMixin(ContinuousInputMixin):
     async def set_wake_settings(self, worker, settings) -> None:
         """set_wake_settings（热更新唤醒）：保留正在处理的语句，关闭待机时交给识别。"""
         previously_enabled = self.wake_always_on
@@ -45,6 +46,7 @@ class InputOwnershipMixin:
             self._activation_generation += 1
             await self._reset_owner_boundary()
             self.state.input_owner = "asr"
+            self._grant_asr_stream()
             self.state.set_service("asr", "RUNNING")
         elif worker is not self.kws and self.state.input_owner == "kws":
             # 旧检测结果在换入后不能再触发输入归属切换。
@@ -71,11 +73,14 @@ class InputOwnershipMixin:
             await super().start_listening()
         finally:
             self.state.services["analysis"] = status
+            if not self.state.listening:
+                self._revoke_asr_stream()
         if self.state.listening and (self._asr_sender is None or self._asr_sender.done()):
             self._asr_sender = asyncio.create_task(self._send_asr_loop())
         # 手动开始直接进入 ASR（语音识别）；KWS（关键词唤醒）由静默调度重新接管。
 
     async def _reset_owner_boundary(self) -> None:
+        self._revoke_asr_stream()
         self._drain_asr_queue()
         self._observation_boundary = None
         self._observation_idle = False
@@ -95,6 +100,7 @@ class InputOwnershipMixin:
             await asyncio.to_thread(self.vad.reset)
 
     async def _fail_kws_closed(self, message: str) -> None:
+        self._revoke_asr_stream()
         await self._cancel_wake_preparation()
         policy = getattr(self, "speaker_policy", None)
         if policy is not None: policy.clear()
@@ -155,6 +161,7 @@ class InputOwnershipMixin:
     async def _fail_wake_preparation(self, context, message: str) -> None:
         if not self._wake_preparation_valid(context):
             return
+        self._revoke_asr_stream()
         await self._cancel_wake_preparation()
         if context.generation != self._activation_generation or not self.state.listening:
             return  # 清理期间发生停止或设置切换，旧失败路径不能恢复待机。
@@ -186,6 +193,7 @@ class InputOwnershipMixin:
             if hasattr(self, "_asr_sender") and (self._asr_sender is None or self._asr_sender.done()):
                 self._asr_sender = asyncio.create_task(self._send_asr_loop())
             self.state.input_owner = "asr"
+            self._grant_asr_stream(context.detection.end_sample if context.detection is not None else None)
             self.state.set_service("kws", "READY")
             self.state.set_service("asr", "RUNNING")
             context.workspace.timings["wake_asr_ready"] = time.monotonic()
@@ -368,6 +376,7 @@ class InputOwnershipMixin:
         if callable(refresh):
             refresh("listening_resumed", reset=False)
         self.state.input_owner = "asr"
+        self._grant_asr_stream()
         self.state.set_service("kws", "READY")
         self.state.set_service("asr", "RUNNING")
         await self._state_event(TerminalState.IDLE, listening=True)
@@ -456,6 +465,7 @@ class InputOwnershipMixin:
 
     async def _handle_asr_disconnect(self) -> None:
         """Quiesce a broken input transport and schedule one safe reconnect."""
+        self._revoke_asr_stream()
 
         await self._cancel_wake_preparation()
 
@@ -569,6 +579,9 @@ class InputOwnershipMixin:
         # ASR can no longer be given a contiguous input stream.  Do not throw
         # from this helper: that used to stop the entire microphone session.
         # The next capture frame performs a controlled resynchronisation.
+        item = self._continuous_asr_command(item)
+        if item is None:
+            return
         try:
             self._asr_queue.put_nowait(item)
         except asyncio.QueueFull:
@@ -582,18 +595,25 @@ class InputOwnershipMixin:
             )
 
     def _drain_asr_queue(self) -> None:
+        stops = []
         while True:
             try:
-                self._asr_queue.get_nowait()
+                item = self._asr_queue.get_nowait()
                 self._asr_queue.task_done()
+                if isinstance(item, dict) and item.get("type") == "stream.stop":
+                    stops.append(item)
             except asyncio.QueueEmpty:
-                return
+                break
+        for item in stops:
+            self._asr_queue.put_nowait(item)
 
     async def _send_asr_loop(self) -> None:
         while True:
             item = await self._asr_queue.get()
             try:
-                if isinstance(item, AudioChunk) or hasattr(item, "segment_id"):
+                if isinstance(item, dict):
+                    await self.asr.send_stream(item)
+                elif isinstance(item, AudioChunk) or hasattr(item, "segment_id"):
                     if item.turn_id in self._sub_parts:
                         await self.asr.send_audio(item)
                 else:
@@ -661,6 +681,7 @@ class InputOwnershipMixin:
             self._asr_queue.qsize(),
         )
         self._drain_asr_queue()
+        self._revoke_asr_stream()
         self._asr_queue_overflow = False
         self._asr_queue_overflow_at = None
         if ws is not None:
@@ -677,6 +698,8 @@ class InputOwnershipMixin:
         if self.vad is not None:
             await asyncio.to_thread(self.vad.reset)
         self._reset_vad_pending = False
+        if self.state.listening and self.state.input_owner == "asr":
+            self._grant_asr_stream(frame.end_sample)
         # 重置会丢掉旧 VAD 区间的 speech_ended 边沿，但有效输出仍保留。
         # 为遗留的起播锁恢复有界放行；新讲话仍经正式起始边沿撤销计时。
         # 连续缺口没有新输入时沿用已有期限，不能每帧把放行时间向后推。
@@ -711,6 +734,16 @@ class InputOwnershipMixin:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                if getattr(exc, "code", None) == "ASR_INPUT_SOURCE_FAILED":
+                    stream = getattr(self, "_asr_stream", None)
+                    if stream is None or stream["stream_id"] != getattr(exc, "stream_id", None):
+                        continue
+                    await self._cancel_turn(reason="failed", record=False)
+                    await self._handle_asr_disconnect()
+                    await self._error("ASR_INPUT_SOURCE_FAILED", str(exc), recoverable=True)
+                    if self.state.listening:
+                        continue
+                    break
                 # Failure to read the physical capture source means there is
                 # no trustworthy next frame and the session must be settled.
                 # Keep this separate from below: a controller/VAD/ASR queue
@@ -718,6 +751,7 @@ class InputOwnershipMixin:
                 # recoverable and must not make TTS end the user's listening
                 # session.
                 logger.exception("controller.input_capture_read_failed")
+                self._revoke_asr_stream()
                 await self._cancel_wake_preparation()
                 await self._cancel_turn(reason="failed", record=False)
                 self.state.listening = False
@@ -770,6 +804,7 @@ class InputOwnershipMixin:
                     # broken listener indefinitely.  This is now the only
                     # path where frame-level recovery itself failed.
                     logger.exception("controller.input_frame_recovery_failed")
+                    self._revoke_asr_stream()
                     await self._cancel_wake_preparation()
                     await self._cancel_turn(reason="failed", record=False)
                     self.state.listening = False

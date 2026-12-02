@@ -158,6 +158,14 @@ class ModelProcess:
         return self._request({"operation": "infer", "turn_id": turn_id,
                               "pcm": base64.b64encode(pcm).decode("ascii"), "is_final": bool(is_final)})
 
+    def infer_stream_checkpoint(self, turn_id: str, pcm: bytes, end_sample: int):
+        return self._request({"operation": "infer_checkpoint", "turn_id": turn_id, "end_sample": end_sample,
+                              "pcm": base64.b64encode(pcm).decode("ascii")})
+
+    def finalize_stream_checkpoint(self, turn_id: str, pcm: bytes, source: str, end_sample: int):
+        return self._request({"operation": "finalize_checkpoint", "turn_id": turn_id, "source": source,
+                              "end_sample": end_sample, "pcm": base64.b64encode(pcm).decode("ascii")})
+
     def clear_turn(self, turn_id: str):
         if not isinstance(turn_id, str) or not turn_id:
             return None
@@ -249,7 +257,8 @@ def main():
         for line in sys.stdin:
             try:
                 request = json.loads(line)
-                if arguments.kind == "streaming" and request.get("operation") == "clear_turn":
+                operation = request.get("operation")
+                if arguments.kind == "streaming" and operation == "clear_turn":
                     model.clear_turn(request.get("turn_id"))
                     emit(True)
                 else:
@@ -257,7 +266,13 @@ def main():
                     if len(pcm) % 2 or len(pcm) > 16000 * 2 * 62:
                         raise ValueError("模型输入音频无效")
                     if arguments.kind == "streaming":
-                        result = model.infer(request.get("turn_id"), pcm, request.get("is_final") is True)
+                        if operation == "infer_checkpoint":
+                            result = model.infer_checkpoint(request["turn_id"], pcm, request["end_sample"])
+                        elif operation == "finalize_checkpoint":
+                            result = model.finalize_checkpoint(request["turn_id"], pcm, request["source"],
+                                                               request["end_sample"])
+                        else:
+                            result = model.infer(request.get("turn_id"), pcm, request.get("is_final") is True)
                     else:
                         if not pcm:
                             raise ValueError("模型输入音频无效")

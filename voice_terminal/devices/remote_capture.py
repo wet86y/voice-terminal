@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import math
 import time
 from collections import deque
 from collections.abc import Callable
@@ -22,6 +21,14 @@ class RemoteAudioCaptureError(RuntimeError):
     """远端音频采集接口状态错误。"""
 
 
+class RemoteAsrInputSourceError(RuntimeError):
+    code = "ASR_INPUT_SOURCE_FAILED"
+
+    def __init__(self, stream_id: str, message: str) -> None:
+        super().__init__(message)
+        self.stream_id = stream_id
+
+
 class RemoteAudioCapture:
     """RemoteAudioCapture（远端采集端口）：与本机采集保持相同的有界调度余量。
 
@@ -37,6 +44,7 @@ class RemoteAudioCapture:
     INITIAL_AUDIO_GRACE = 3.0
     AUDIO_GAP_GRACE = 1.5
     QUEUE_FRAMES = 64  # 20 毫秒一帧，保留与本机相同的 1.28 秒瞬时调度余量。
+    processed = True  # 前处理由设备完成，同帧健康事实随 PCM 到达。
 
     def __init__(
         self,
@@ -45,6 +53,7 @@ class RemoteAudioCapture:
         ring_buffer_ms: int = 6_000,
         on_audio_frame: Callable[[bytes], None] | None = None,
         restart_stream: Callable[[str], PcmInputStream] | None = None,
+        offloaded: bool = False,
     ) -> None:
         if not isinstance(stream, PcmInputStream):
             raise TypeError("远端采集端口必须绑定已验证的 PCM 输入流。")
@@ -57,6 +66,11 @@ class RemoteAudioCapture:
         self._retired_streams: deque[str] = deque(maxlen=4)  # _retired_streams（只丢弃本连接近期已结束的输入）。
         self._closed = False  # _closed（媒体连接销毁或输入错误后不可恢复）。
         self._on_audio_frame = on_audio_frame
+        self.continuous_asr = offloaded
+        self.asr_owner: tuple[str, str, int | None] | None = None
+        self._asr_error: RemoteAsrInputSourceError | None = None
+        self._asr_failed = asyncio.Event()
+        self._source_clock_uncertainty: float | None = None
         self.queue: asyncio.Queue[AudioFrame] = asyncio.Queue(maxsize=self.QUEUE_FRAMES)
         self.ring_buffer = PcmRingBuffer(
             self.SAMPLE_RATE * self.CHANNELS * 2 * ring_buffer_ms // 1000
@@ -119,7 +133,8 @@ class RemoteAudioCapture:
             "dropped_chunks": self._dropped_chunks,
             "last_drop_at": self._last_drop_at,
             "last_error": self._last_error,
-            "clock_uncertainty_seconds": self._stream.clock_uncertainty_seconds,
+            "clock_uncertainty_seconds": (self._source_clock_uncertainty if self.continuous_asr
+                                          else self._stream.clock_uncertainty_seconds),
         }
 
     async def start(self) -> None:
@@ -146,11 +161,13 @@ class RemoteAudioCapture:
         self._started = True
         self._started_at = time.monotonic()
         self._last_audio_at = None
+        self._source_clock_uncertainty = None
         self.changed.set()
 
     async def stop(self) -> None:
         """stop（停止接收）：关闭租约绑定的流并清空尚未处理的旧帧。"""
         self._running = False
+        self.set_asr_owner(None, None)
         self._stream.close()
         self._clear_pending_frames()
         self._stopped.set()
@@ -160,6 +177,30 @@ class RemoteAudioCapture:
         """close（销毁媒体输入）：与可恢复的监听停止分开，旧连接永不重新启用。"""
         self._closed = True
         await self.stop()
+
+    def set_asr_owner(self, stream_id: str | None, token: str | None, start_sample: int | None = None) -> None:
+        """Publish the latest controller grant for this media connection's writer."""
+        owner = (stream_id, token, start_sample) if stream_id and token and self.continuous_asr else None
+        if owner != self.asr_owner:
+            self.asr_owner = owner
+            self._asr_error = None
+            self._asr_failed.clear()
+            self.changed.set()
+
+    def note_asr_failure(self, stream_id: str, message: str) -> None:
+        if self.asr_owner is not None and self.asr_owner[0] == stream_id:
+            self._asr_error = RemoteAsrInputSourceError(stream_id, message)
+            self._asr_failed.set()
+
+    def accept_processed_frame(self, audio: AudioFrame) -> None:
+        """Enqueue an authenticated source-process frame still on the current capture generation."""
+        if not self._running or audio.processing_identity != (
+            self.lease.device_id, self.lease.connection_generation, self.lease.executor_generation,
+            self.lease.interaction_generation, self.stream_id,
+        ):
+            return
+        self._source_clock_uncertainty = audio.clock_uncertainty_seconds
+        self._publish_frame(audio)
 
     def accept_frame(self, frame: MediaFrame) -> AudioFrame | None:
         """accept_frame（接纳帧）：先核验核心租约与设备时钟，再入队。"""
@@ -174,30 +215,7 @@ class RemoteAudioCapture:
             audio = self._stream.accept(frame)
             if audio is None:
                 return None
-            if audio.discontinuity_before:
-                self._clear_pending_frames()
-                self.ring_buffer.clear()
-            self.ring_buffer.append(audio.pcm)
-            now = time.monotonic()
-            if self._last_audio_at is None or now - self._last_audio_at >= self.AUDIO_GAP_GRACE:
-                self.changed.set()
-            self._last_audio_at = now
-            self._frames_received += 1
-            self._bytes_received += len(audio.pcm)
-            if self._on_audio_frame is not None:
-                try:
-                    self._on_audio_frame(audio.pcm)
-                except Exception as error:
-                    # A meter or observer cannot invalidate authenticated PCM.
-                    logger.warning("device.remote_audio_observer_failed error=%s", error)
-            if self.queue.full():
-                try:
-                    self.queue.get_nowait()
-                    self._dropped_chunks += 1
-                    self._last_drop_at = time.monotonic()
-                except asyncio.QueueEmpty:
-                    pass
-            self.queue.put_nowait(audio)
+            self._publish_frame(audio)
             return audio
         except Exception as error:
             self._last_error = str(error)[:300]
@@ -209,6 +227,28 @@ class RemoteAudioCapture:
             self._stopped.set()
             self.changed.set()
             raise
+
+    def _publish_frame(self, audio: AudioFrame) -> None:
+        if audio.discontinuity_before:
+            self._clear_pending_frames()
+            self.ring_buffer.clear()
+        self.ring_buffer.append(audio.pcm)
+        now = time.monotonic()
+        if self._last_audio_at is None or now - self._last_audio_at >= self.AUDIO_GAP_GRACE:
+            self.changed.set()
+        self._last_audio_at = now
+        self._frames_received += 1
+        self._bytes_received += len(audio.pcm)
+        if self._on_audio_frame is not None:
+            try:
+                self._on_audio_frame(audio.pcm)
+            except Exception as error:
+                logger.warning("device.remote_audio_observer_failed error=%s", error)
+        if self.queue.full():
+            self.queue.get_nowait()
+            self._dropped_chunks += 1
+            self._last_drop_at = now
+        self.queue.put_nowait(audio)
 
     def _same_lease(self, frame: MediaFrame) -> bool:
         """_same_lease（迟到帧身份）：丢弃例外仍要求原设备、核心和全部代次一致。"""
@@ -231,21 +271,28 @@ class RemoteAudioCapture:
             raise RemoteAudioCaptureError("远端音频流已停止。")
         frame_task = asyncio.create_task(self.queue.get())
         stopped_task = asyncio.create_task(self._stopped.wait())
+        tasks = [frame_task, stopped_task]
+        if self.continuous_asr:
+            tasks.append(asyncio.create_task(self._asr_failed.wait()))
         try:
             done, _ = await asyncio.wait(
-                (frame_task, stopped_task), return_when=asyncio.FIRST_COMPLETED,
+                tasks, return_when=asyncio.FIRST_COMPLETED,
             )
             if stopped_task in done or not self._running:
                 raise RemoteAudioCaptureError("远端音频流已停止。")
+            if self._asr_error is not None:
+                error, self._asr_error = self._asr_error, None
+                self._asr_failed.clear()
+                raise error
             frame = await frame_task
             if not self._running:
                 raise RemoteAudioCaptureError("远端音频流已停止。")
             return frame
         finally:
-            for task in (frame_task, stopped_task):
+            for task in tasks:
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(frame_task, stopped_task, return_exceptions=True)
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     def pending_frame_count(self) -> int:
         """pending_frame_count（待处理帧数）：与本机采集端口保持同一语义。"""

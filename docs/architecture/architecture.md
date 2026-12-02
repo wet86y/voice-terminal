@@ -25,6 +25,8 @@ flowchart TD
     A --> D[VoiceTerminalDesktop.exe：语音服务]
     D --> E[声纹工作进程]
     D --> F[DSH：代理执行宿主]
+    D --> G[本机麦克风采集与音频前处理进程]
+    D --> H[设备网关与远端媒体输入进程]
     W -.业务接口.-> A
     W -.业务接口.-> D
 ```
@@ -38,10 +40,11 @@ flowchart TD
 组件下载、暂存、校验、启用与失败恢复由组件列表及现有事务负责，具体操作见[必需组件更新](../guides/model-resource-updates.md)。
 
 ```text
-输入设备
-  ├─ KWS standby ──唤醒──> ASR / VAD
-  └─ ASR / VAD ──> EpisodeController ──> 主 LLM
-                                      └─> Speech transaction ──> TTS / Player
+输入设备 ──> 独立采集／媒体进程
+              ├─ 核心采集副本 ──> KWS / VAD ──> EpisodeController
+              └─ 持权连续 PCM ──> ASR worker ──> 按业务轮次认领的回调
+                                                   └─> EpisodeController ──> 主 LLM
+                                                                         └─> Speech transaction ──> TTS / Player
 
 SessionLedger ──> LLMContextProjector ──> 主 LLM 请求
              └─> ShadowContextProjector ──> DSH 根代理 ──> 会话预设已装配的工具
@@ -179,6 +182,7 @@ none → kws standby → asr active → kws standby → none
 
 - KWS 命中不创建用户 turn，只触发唤醒确认。
 - ASR active 时 KWS worker 保留但不接收 PCM。
+- ASR 持权时，独立输入进程按采样顺序持续送入静音、播报及讲话音频。VAD、打断确认和声纹决定结果准入，业务工作区退休不停止来源。核心按来源、输入代次和采样位置接回原分段与收尾接口；确认打断时不由控制器补送历史 PCM。进程职责、缓存和旧协议兼容见[主麦克风连续识别与业务轮次](continuous-asr.md)。
 - ASR→KWS 的交接只由静默窗口（`final_silence_ms`（最终静默时长），以当前会话产品设置为准）到期或受限工具提前请求后的
   `final_silence` 系统检查触发；语音结算、播放结束和 LLM 输出都不改变输入所有权。
   模型主动发声触发的 KWS→ASR 轮换同样要挂这套窗口（`AgentEpisodeRuntime.arm_silence_window`）。
@@ -255,7 +259,7 @@ none → kws standby → asr active → kws standby → none
 | --- | --- |
 | 主决策 | `AgentEpisodeRuntime` 仍是唯一调度和请求 owner；`scheduler.py` 保存确定性计时状态，`context_builder.py` 构造并校验模型上下文，`decision_application.py` 应用已校验的最终决策，`streamed_speech.py` 只处理一次请求内的语音准入。`prompts.py` 和 `runtime_events.py` 分别保存提示文本与时钟／恢复信号。 |
 | 会话与接口 | `SessionRuntime` 负责资源生命周期；`speaker_runtime.py` 实现声纹工作进程、注册与评分操作，仍使用会话运行时的唯一状态；`http_api.py` 注册 HTTP 和 WebSocket 路由，并通过旧导入入口公开 `create_app`。 |
-| 输入与语音 | `RealtimeController` 管输入设备与识别，`input_ownership.py` 实现 KWS／ASR 所有权和恢复路径；`EpisodeController` 的同名方法是特定 episode 的覆盖钩子，不按名称合并。`EpisodeSpeechOutput` 管事务，`speech_frontier.py` 投影已传达与可改写前沿，`SpeechPipeline` 管在线语音流和播放器边界；`speech_admission.py` 管尚未提交的可撤回文本，`stream_buffer.py` 管模型文本的本地刷新时限。 |
+| 输入与语音 | 独立采集／媒体进程拥有连续收音与前处理，`RealtimeController` 消费核心副本并处理业务输入，`input_ownership.py` 实现 KWS／ASR 所有权和恢复路径，`continuous_input.py` 将来源与采样区间适配为原 ASR 轮次回调；`EpisodeController` 的同名方法是特定 episode 的覆盖钩子，不按名称合并。`EpisodeSpeechOutput` 管事务，`speech_frontier.py` 投影已传达与可改写前沿，`SpeechPipeline` 管在线语音流和播放器边界；`speech_admission.py` 管尚未提交的可撤回文本，`stream_buffer.py` 管模型文本的本地刷新时限。 |
 | Shadow | Python 端提供权威上下文投影、语音信箱和桥接。DSH 根代理负责执行、作业和节点压缩。 |
 | 前端 | `voiceTerminalProjection.ts` 负责服务端消息解析和快照投影，`normalization.ts` 负责产品设置与模型列表归一化；两处重复的 `isRecord`（对象类型收窄函数）已统一到 `record.ts`。语音与 Shadow 的上下文投影语义不同，不能合并。 |
 | DSH | `protocol.ts` 负责桥接协议校验、鉴权和响应；`index.ts` 继续负责会话绑定、观察者和工具注册。 |

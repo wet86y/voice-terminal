@@ -122,7 +122,8 @@ git diff --check
 | 构建内容复用、同包交付、安装失败与进度 | `tests/test_desktop_pipeline.py`、`scripts/test-start-desktop-build-arguments.ps1`；执行规范见[同包交付流程](../development/desktop-pipeline.md) |
 | 桌面原生路径与启用组合 | `scripts/test-native.ps1`（原生测试入口），按测试名称使用 `-Filter` 筛选，复用受管工具链、特性与缓存 |
 | 资源下载、复制、摘要与首次安装启动 | `apps/frontend/src/management/ManagementApp.test.ts`（管理页状态回归）；原生资源与宿主测试按实际修改选择。隔离下载验收的 `qualification`（隔离验收特性）及构建组合见[同包交付流程](../development/desktop-pipeline.md) |
-| ASR（自动语音识别）分块与最终刷新 | `tests/test_asr_worker.py`、`tests/test_asr_worker_protocol.py` |
+| ASR（自动语音识别）分块、连续来源与最终刷新 | `tests/test_asr_worker.py`、`tests/test_asr_worker_protocol.py`、`tests/test_asr_continuous_worker.py`、`tests/test_continuous_input.py` |
+| 独立采集、远端媒体与输入连续性 | `tests/test_audio_input_process.py`、`tests/test_remote_media_process.py`、`tests/test_realtime_input_concurrency.py`；按影响补原设备媒体、声纹、程序音及 KWS 用例 |
 | 屏幕抓取、图片预处理与多模态上下文 | `tests/test_screen_capture.py`、`tests/test_multimodal_context.py`；需要 Pillow（Python 图片处理库），已列入 `apps/server/requirements.txt`（服务依赖清单）并固定在运行锁中 |
 | Bridge 2.0（第二版桥接协议）、二等信箱与 DSH（代理执行宿主）事件 | `tests/test_dsh_bridge.py`、`tests/test_bridge_v2_information.py`、`tests/test_secondary_mailbox.py`、`tests/test_scheduler_staircase.py`、`tests/test_durable_shadow_mailbox.py` |
 | 后台代理、上下文与台账 | `tests/test_shadow_agent.py`、`tests/test_session_ledger.py`、`tests/test_conversation_runtime.py`。受管根会话的工具作业及节点压缩使用 `integrations/dsh/voice-terminal/test/loader-composition.test.mjs`，辅助模型传输使用 `tests/test_auxiliary_responses.py` |
@@ -341,6 +342,19 @@ npm run test --workspace @voice-terminal/frontend -- src/product/useProductAdapt
 ```
 
 真实模型验证使用同一段 16kHz（16 千赫兹）单声道录音，分别取一个完整分块、多个完整分块、完整分块边界截断及含剩余音频的长度。以“最后一个含音频块设置 `is_final=True`（最终刷新）”为参考，与“音频块先传入、最后单独传空结束包”的工作进程结果比较；检查末尾文字、重复输出和跨轮缓存清理。记录实际 FunASR（语音识别工具包）版本与模型来源，结果保存在本地诊断产物中。该检查只验证识别工作进程，不等同于麦克风到播报的端到端验收；模型参数调优应另外使用固定录音对照评估。
+
+主麦克风连续识别的契约见[连续识别与业务轮次](../architecture/continuous-asr.md)。定向回归从以下现有入口选择，不因文档更新机械重跑：
+
+```powershell
+.\.local\runtimes\python\python.exe -B -X utf8 scripts/test-backend.py -q tests/test_asr_continuous_worker.py tests/test_continuous_input.py
+.\.local\runtimes\python\python.exe -B -X utf8 scripts/test-backend.py -q tests/test_audio_input_process.py tests/test_remote_media_process.py
+```
+
+验收重点是旧输入已经退休、旧 TTS 仍在播放时，插话候选期间已有源收包和识别窗口推进，确认瞬间没有从控制器补送历史 PCM。按来源和代次记录准入到首字、首个可派发正文、收尾到真实 final、首个 LLM 调度点；保留原分段规则，不能只比较第一份 partial 或将单次窗口相位差归为业务等待。
+
+独立接收能力分别覆盖本机与认证远端媒体：由外部监护者暂停整个测试核心约 900 毫秒，使用独立发送端和 ASR 接收端的采样序列、时钟与摘要证明暂停期间实际收包，恢复后无重复、无跨代拼接。占用核心 GIL 的用例单独标注，不能替代整进程暂停。WS 传输夹具只证明送音，真实模型回放、本机物理采集与播放、真人声纹插话及真实双机设备各自记录范围。
+
+结果出口还需覆盖未准入正文不进入 LLM、已放行增量在 final 前进入原分段器、冻结后普通 partial 不再发布、真实空 final、超时不把草稿标为 `asr_final`、迟到结果不唤起后继轮次，以及旧播放回执不阻塞新用户分段。既有失败保留原断言并记录基准对照，详细运行报告按文档保留规则放在 Git 外。
 
 界面中有空输入记录不代表已请求 LLM（大语言模型）。按 `turn_id`（轮次编号）关联识别结果、`LLM_DISPATCHED`（模型请求派发事件）和完整请求上下文，再核对触发来源与实际文本；同轮编号的非空分句、旁路事件或系统检查不能直接归因为空转写。
 

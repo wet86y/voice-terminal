@@ -38,6 +38,24 @@ class SelectableCapturePort:
         """running（路由是否已启动且当前设备正在采集）。"""
         return self._running and self._active_port is not None and self._active_port.running
 
+    @property
+    def processed(self) -> bool:
+        return bool(getattr(self._active_port, "processed", False))
+
+    @property
+    def continuous_asr(self) -> bool:
+        return bool(getattr(self._active_port, "continuous_asr", False))
+
+    def set_asr_worker_url(self, worker_url: str) -> None:
+        publish = getattr(self._active_port, "set_asr_worker_url", None)
+        if callable(publish):
+            publish(worker_url)
+
+    def set_asr_owner(self, stream_id: str | None, token: str | None, start_sample: int | None = None) -> None:
+        publish = getattr(self._active_port, "set_asr_owner", None)
+        if callable(publish):
+            publish(stream_id, token, start_sample)
+
     def is_selected(self, device_id: str, port: CapturePort) -> bool:
         """is_selected（当前端口身份）：区分真正替换的新输入与已经结束的旧所有者缓存。"""
         return self._active_device_id == device_id and self._active_port is port

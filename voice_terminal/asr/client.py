@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 from urllib.parse import urlsplit
 
-from .protocol import AudioChunk
+from .protocol import AudioChunk, STREAM_TYPES
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +32,7 @@ class AsrWorkerClient:
         self.connection_log_level = logging.INFO  # connection_log_level（连接边界日志级别）：短期健康探测改用调试级别。
         self._local_worker = urlsplit(url).hostname in {"localhost", "127.0.0.1", "::1"}  # local_worker（本机工作进程）。
         self.on_result = on_result
+        self.continuous_stream: bool | None = None
         self._socket: Any = None
         self._receive_task: asyncio.Task[None] | None = None
         self._send_lock = asyncio.Lock()
@@ -107,7 +108,7 @@ class AsrWorkerClient:
                     if waiter is not None and not waiter.done():
                         waiter.set_result(message)
                         continue
-                    if self._health_waiters:
+                    if self._health_waiters and "stream_id" not in message:
                         # A health-related error must be associated with the
                         # request that is waiting for it.  Treat an unrelated
                         # or missing ID as a protocol failure immediately;
@@ -164,6 +165,7 @@ class AsrWorkerClient:
         finally:
             if self._socket is socket:
                 self._socket = None
+                self.continuous_stream = None
                 if not cancelled and not disconnected:
                     # A clean remote close still invalidates an established
                     # Worker connection.  Do not leave a health Future waiting
@@ -235,6 +237,12 @@ class AsrWorkerClient:
             self._sent_bytes_by_turn.pop(turn_id, 0),
         )
         self._last_log_at_by_turn.pop(turn_id, None)
+
+    async def send_stream(self, payload: dict[str, Any]) -> None:
+        """Enqueue source or ownership controls on the established Worker connection."""
+        if payload.get("type") not in STREAM_TYPES:
+            raise ValueError("未知连续 ASR 消息")
+        await self._send(payload)
 
     async def configure_enhancements(self, dual_pass: bool) -> dict:
         """configure_enhancements（独立离线通道切换，不停止主路）。"""
@@ -334,7 +342,8 @@ class AsrWorkerClient:
         opt into receiving a correlated STARTING snapshot during model rebuild.
         """
 
-        if self._socket is None:
+        socket = self._socket
+        if socket is None:
             raise AsrWorkerError("ASR Worker 尚未连接")
         request_id = uuid.uuid4().hex
         loop = asyncio.get_running_loop()
@@ -362,14 +371,15 @@ class AsrWorkerClient:
                 str(response.get("message") or "ASR Worker health 失败"),
                 code=str(response.get("code") or "ASR_WORKER_NOT_READY"),
             )
-        if allow_starting and response.get("status") == "STARTING" and response.get("model_loaded") is False:
-            return response
-        if response.get("status") != "READY":
+        starting = allow_starting and response.get("status") == "STARTING" and response.get("model_loaded") is False
+        if not starting and response.get("status") != "READY":
             status = response.get("status", "UNKNOWN")
             raise AsrWorkerError(f"ASR Worker 未就绪：{status}", code="ASR_WORKER_NOT_READY")
-        if response.get("model_loaded") is not True:
+        if not starting and response.get("model_loaded") is not True:
             code = "ASR_WORKER_PROTOCOL_ERROR" if "model_loaded" not in response else "ASR_WORKER_NOT_READY"
             raise AsrWorkerError("ASR Worker health 缺少有效的 model_loaded", code=code)
+        if self._socket is socket:
+            self.continuous_stream = response.get("continuous_stream") is True
         return response
 
     async def close(self) -> None:
@@ -379,6 +389,7 @@ class AsrWorkerClient:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         socket, self._socket = self._socket, None
+        self.continuous_stream = None
         if socket is not None:
             await socket.close()
         self._health_waiters.clear()

@@ -231,10 +231,10 @@ def test_local_loader_does_not_connect_asr_or_create_session(runtime):
     fake_vad = SimpleNamespace(backend="onnx", device="cpu", load_error=None)
     fake_audio = Mock(enabled=False, status="DISABLED", error="")
     fake_capture = Mock()
+    fake_capture.processor = fake_audio
     async def run():
         with patch("voice_terminal.audio.levels.AudioLevelMeter"), \
-             patch("voice_terminal.devices.local.AudioCapture", return_value=fake_capture) as capture_factory, \
-             patch("voice_terminal.devices.local.AudioPreprocessor", return_value=fake_audio) as processor_factory, \
+             patch("voice_terminal.devices.local.ProcessAudioCapture", return_value=fake_capture) as capture_factory, \
              patch("voice_terminal.server.websocket.FsmnVadDetector", return_value=fake_vad) as vad, \
              patch("voice_terminal.server.websocket.AsrWorkerClient") as asr, \
              patch.object(runtime, "_restore_or_persist_voice_identity"), \
@@ -243,7 +243,8 @@ def test_local_loader_does_not_connect_asr_or_create_session(runtime):
             assert runtime._application_local_ready and not runtime._application_session_ready
             assert runtime.controller is None
             capture_factory.assert_called_once()
-            processor_factory.assert_called_once()
+            assert capture_factory.call_args.kwargs["worker_url"] == runtime.config.asr.worker_url
+            assert capture_factory.call_args.kwargs["processor_options"]["timed_reference"] is True
             assert runtime.capture is fake_capture and runtime.audio_processor is fake_audio
             asr.assert_not_called()
             vad.assert_called_once()

@@ -1542,7 +1542,19 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
         """_initialize_audio（音频采集与输入处理）：能力级恢复可单独重建。"""
         loop = asyncio.get_running_loop()
         try:
-            self.capture = self._local_audio().create_capture(
+            self.capture = self._local_audio().create_input_capture(
+                worker_url=self.config.asr.worker_url,
+                processor_options={
+                    "sample_rate": self.config.audio.sample_rate,
+                    "channels": self.config.audio.channels,
+                    "reverse_sample_rate": self.config.tts.sample_rate,
+                    "enabled": self.config.audio.processing_enabled,
+                    "required": self.config.audio.processing_required,
+                    "enable_aec": self.config.audio.echo_cancellation,
+                    "enable_ns": self.config.audio.noise_suppression,
+                    "enable_agc": self.config.audio.automatic_gain_control,
+                    "timed_reference": True,
+                },
                 loop=loop,
                 sample_rate=self.config.audio.sample_rate,
                 channels=self.config.audio.channels,
@@ -1560,17 +1572,7 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
 
         try:
             previous_processor = self.audio_processor
-            processor = self._local_audio().create_processor(
-                sample_rate=self.config.audio.sample_rate,
-                channels=self.config.audio.channels,
-                reverse_sample_rate=self.config.tts.sample_rate,
-                enabled=self.config.audio.processing_enabled,
-                required=self.config.audio.processing_required,
-                enable_aec=self.config.audio.echo_cancellation,
-                enable_ns=self.config.audio.noise_suppression,
-                enable_agc=self.config.audio.automatic_gain_control,
-                timed_reference=True,
-            )
+            processor = self.capture.processor
             self.audio_processor = processor
             if self.controller is not None:
                 self.controller.audio_processor = processor

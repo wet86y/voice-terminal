@@ -2,8 +2,12 @@
 from __future__ import annotations
 
 import logging
+from collections import deque
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
+
+from .protocol import STREAM_CHECKPOINT_WINDOWS
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +35,7 @@ class StreamingParaformer:
         self.model: Any = None
         self._np: Any = None
         self._cache_by_turn: dict[str, dict[str, Any]] = {}  # _cache_by_turn（按发言轮次隔离的流式缓存）。
+        self._checkpoints: dict[str, deque[tuple[int, dict[str, Any]]]] = {}
         self._load()
 
     def _load(self) -> None:
@@ -134,11 +139,31 @@ class StreamingParaformer:
     def infer(self, turn_id: str, pcm: bytes, is_final: bool) -> str:
         return self._infer(turn_id, pcm, is_final)
 
+    def infer_checkpoint(self, turn_id: str, pcm: bytes, end_sample: int) -> str:
+        """Keep recent acoustic checkpoints local to the tensor process."""
+        text = self._infer(turn_id, pcm, False)
+        checkpoints = self._checkpoints.setdefault(turn_id, deque(maxlen=STREAM_CHECKPOINT_WINDOWS))
+        checkpoints.append((end_sample, deepcopy(self._cache_by_turn[turn_id])))
+        return text
+
+    def finalize_checkpoint(self, turn_id: str, pcm: bytes, source: str, end_sample: int) -> str:
+        """Flush a fork at an exact sample boundary without disturbing the live cache."""
+        for position, cache in reversed(self._checkpoints.get(source, ())):
+            if position == end_sample:
+                self._cache_by_turn[turn_id] = deepcopy(cache)
+                try:
+                    return self._infer(turn_id, pcm, True)
+                finally:
+                    self._cache_by_turn.pop(turn_id, None)
+        raise ValueError("连续 ASR 声学检查点已失效")
+
     def clear_turn(self, turn_id: str) -> None:
         self._cache_by_turn.pop(turn_id, None)
+        self._checkpoints.pop(turn_id, None)
 
     def close(self) -> None:
         self._cache_by_turn.clear()
+        self._checkpoints.clear()
         model, self.model = self.model, None
         self.warmed = False
         close = getattr(model, "close", None)

@@ -1346,6 +1346,8 @@ class EpisodeController(RealtimeController):
     async def _commit_input_workspace(self, ws):
         """Persist the primary transcript once, without publishing a terminal state."""
         generation = getattr(ws, "generation", None)
+        provisional = ws.final_text if ws.speaker_mode == "filter" else ws.paraformer_final
+        publish_text = bool(ws.final_text)
 
         await self._ensure_workspace_episode(ws)
         if getattr(ws, "generation", None) != generation:
@@ -1357,7 +1359,7 @@ class EpisodeController(RealtimeController):
             "segments": list(ws.segments), "audio_cues": list(ws.audio_cues),
             "analysis": dict(ws.analysis), "refined_text": ws.refined_text,
             "refinement_source": getattr(ws, "_published_refinement", ("paraformer_offline",))[0],
-            "raw_refined_text": getattr(ws, "raw_refined_text", ""),
+            "raw_refined_text": getattr(ws, "raw_refined_text", "") if publish_text else "",
             "refinement_available": ws.refinement_available,
             "speaker_decision": dict(ws.speaker_decision),
             "speaker_summary": dict(getattr(ws, "speaker_summary", {}) or {}),
@@ -1367,12 +1369,12 @@ class EpisodeController(RealtimeController):
             "turn_id": ws.turn_id, "transcript": ws.final_text,
             "delivery": {"status": "pending", "termination": "pending"},
             "conversation_id": ws.episode_id,
-            "details": {"segments": list(ws.segments), "provisional_transcript": ws.paraformer_final,
+            "details": {"segments": list(ws.segments), "provisional_transcript": provisional,
                         "raw_text": getattr(ws, "raw_final_text", "") or ws.final_text, "hotwords": dict(getattr(ws, "hotword_final", {})),
                         "audio_cues": list(ws.audio_cues), "analysis": dict(ws.analysis),
                         "refined_text": ws.refined_text,
                         "refinement_source": getattr(ws, "_published_refinement", ("paraformer_offline",))[0],
-                        "raw_refined_text": getattr(ws, "raw_refined_text", ""),
+                        "raw_refined_text": getattr(ws, "raw_refined_text", "") if publish_text else "",
                         "refinement_available": ws.refinement_available,
                         "speaker_decision": dict(ws.speaker_decision),
                          "speaker_summary": dict(getattr(ws, "speaker_summary", {}) or {}),
@@ -1635,6 +1637,9 @@ class EpisodeController(RealtimeController):
     async def _finish_v2(self, ws, response):
         if self.workspace is not ws:
             return
+        if ws.speaker_mode == "filter" and not self.speaker_policy.fully_admitted(ws.turn_id):
+            await self._cancel_turn(reason="stopped", record=True)
+            return
         await self._ensure_workspace_episode(ws)
         delivery = {"status": "none", "termination": "completed", "heard_text": "",
                     "uncertain_text": "", "unheard_text": "", "precision": "complete"}
@@ -1786,6 +1791,7 @@ class EpisodeController(RealtimeController):
         self.output.playback_started(key)
 
     async def _handle_asr_disconnect(self):
+        self._revoke_asr_stream()
         self._cancel_tts_hold_fallback()
         await self.episode.speech_activity(None, interrupt_reason="input_unavailable")
         await self.output.cancel_all_confirmed("input_unavailable")
@@ -1838,6 +1844,7 @@ class EpisodeController(RealtimeController):
 
     async def reset_session(self):
         """End the active Agent task while keeping microphone listening alive."""
+        self._revoke_asr_stream()
         self._input_resetting = True  # 重置期间暂停音频准入，采集循环仍继续消耗帧。
         try:
             await self._reset_session_state()
@@ -1886,6 +1893,8 @@ class EpisodeController(RealtimeController):
             if self.kws is not None:
                 self.kws.reset()
             await self._reset_owner_boundary()
+        if self.state.listening and self.state.input_owner == "asr":
+            self._grant_asr_stream()
         await self._state_event(TerminalState.IDLE, listening=self.state.listening)
 
     async def close(self):

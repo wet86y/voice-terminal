@@ -48,6 +48,10 @@ from .product import (
 )
 from .snapshot import ProtocolSequencer, snapshot_event
 from .runtime_operations import runtime_operation, runtime_operations
+from .media_source import (
+    BRIDGE_SCOPE, SOURCE_CAPTURE, SOURCE_CLOCK, SOURCE_ERROR, SOURCE_OPEN, SOURCE_OWNER, SOURCE_PCM,
+    SOURCE_SETTLED, SOURCE_WRITTEN, clock_request, parse_clock_response, ping_reply, unpack_source_pcm,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -323,6 +327,10 @@ class LoopbackDeviceGatewayGuard:
         server = scope.get("server")
         port = self.gateway_port() if callable(self.gateway_port) else self.gateway_port
         scope.pop("voice_terminal.device_gateway", None)
+        if scope.get(BRIDGE_SCOPE) is True:
+            scope["voice_terminal.device_gateway"] = True
+            await self.app(scope, receive, send)
+            return
         if port is not None and isinstance(server, (tuple, list)) and len(server) == 2 and server[1] == port:
             scope["voice_terminal.device_gateway"] = True  # 仅由实际监听器门禁写入，不读取客户端请求头。
             if scope.get("type") != "http":
@@ -671,21 +679,7 @@ def _device_media_clock_response(message: Any, *, sync_id: str) -> tuple[int, in
     """_device_media_clock_response（时钟响应）：解析唯一字段并检查设备单调时钟。"""
     if not isinstance(message, dict) or not isinstance(message.get("text"), str):
         raise ValueError("设备时钟同步响应必须是 JSON 控制消息。")
-    encoded = message["text"].encode("utf-8")
-    if not 0 < len(encoded) <= 1024:
-        raise ValueError("设备时钟同步响应大小无效。")
-    payload = json.loads(encoded.decode("utf-8"), object_pairs_hook=_unique_json_fields)
-    required = {"type", "protocol_version", "sync_id", "device_receive_us", "device_send_us"}
-    if (not isinstance(payload, dict)
-            or set(payload) != required
-            or payload.get("type") != "clock.sync.response"
-            or type(payload.get("protocol_version")) is not int or payload["protocol_version"] != MEDIA_PROTOCOL_VERSION
-            or payload.get("sync_id") != sync_id
-            or type(payload.get("device_receive_us")) is not int
-            or type(payload.get("device_send_us")) is not int
-            or payload["device_receive_us"] < 0 or payload["device_send_us"] < 0):
-        raise ValueError("设备时钟同步响应字段无效。")
-    return payload["device_receive_us"], payload["device_send_us"]
+    return parse_clock_response(message["text"], sync_id=sync_id)
 
 
 def _device_media_playback_acceptance(
@@ -1647,8 +1641,11 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
         client_tts: RemoteClientTtsOutbox | None = None
         lease = None
         device_id = ""
+        offloaded = websocket.scope.get(BRIDGE_SCOPE) is True
         try:
             _require_device_gateway_port(websocket)
+            if getattr(runtime, "_device_gateway_media_offloaded", False) and not offloaded:
+                raise HTTPException(status_code=409, detail="媒体连接必须使用独立的网关连接。")
             payload = _device_media_open_payload(websocket)
             _authorize_device_gateway_request(runtime, websocket, payload, method="GET")
             device_id = websocket.headers.get("x-voice-terminal-device-id", "")
@@ -1708,17 +1705,8 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
                 control_queue.put_nowait(value)
 
         async def request_clock(sync_id: str) -> None:
-            message = {
-                "type": "clock.sync.request", "protocol_version": MEDIA_PROTOCOL_VERSION,
-                "sync_id": sync_id,
-                "fields": {"type": "控制消息类型", "protocol_version": "设备媒体协议版本",
-                           "sync_id": "本次往返时钟测量编号"},
-            }
-            if playback is not None:
-                settled = playback.controls.take_settled_commands()
-                if settled:
-                    message["settled_playback_commands"] = settled
-            await write_control(message)
+            settled = playback.controls.take_settled_commands() if playback is not None else []
+            await write_control(clock_request(sync_id, settled))
 
         def observe_clock(message: dict, received_at: float) -> bool:
             control = json.loads(message.get("text", ""), object_pairs_hook=_unique_json_fields)
@@ -1739,6 +1727,12 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
 
         audio_meter = getattr(runtime, "audio_meter", None)
 
+        def observe_source_clock(control: dict) -> None:
+            mapper.observe(
+                host_send=control["host_send"], host_receive=control["host_receive"],
+                device_receive_us=control["device_receive_us"], device_send_us=control["device_send_us"],
+            )
+
         def input_stream(stream_id: str) -> PcmInputStream:
             return PcmInputStream(
                 stream_id=stream_id, core_session_id=runtime.core_session_id,
@@ -1746,13 +1740,14 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
                 map_device_time=lambda device_time_us: mapper.map_time(
                     device_time_us, now=media_clock(),
                 ),
-                audio_codec=payload.get("uplink_codec", "pcm"),
-                encoder_pre_skip_samples=payload.get("encoder_pre_skip_samples", 0),
+                audio_codec="pcm" if offloaded else payload.get("uplink_codec", "pcm"),
+                encoder_pre_skip_samples=0 if offloaded else payload.get("encoder_pre_skip_samples", 0),
             )
 
         capture = RemoteAudioCapture(
             input_stream(payload["stream_id"]),
             restart_stream=input_stream,
+            offloaded=offloaded,
             on_audio_frame=(
                 (lambda pcm: audio_meter.feed("input", pcm, 16_000, 1))
                 if audio_meter is not None else None
@@ -1772,37 +1767,62 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
                 lease=lease, core_session_id=runtime.core_session_id,
                 stream_id=payload["stream_id"],
             )
+
+        async def write_capture_state(control: dict):
+            owner = capture.asr_owner
+            if offloaded:
+                await write_control({"type": SOURCE_CAPTURE, "control": control, "owner": owner,
+                                     "worker_url": runtime.config.asr.worker_url})
+            else:
+                await write_control(control)
+            return owner
+
         try:
+            if offloaded:
+                await write_control({
+                    "type": SOURCE_OPEN, **media_context, "worker_url": runtime.config.asr.worker_url,
+                    "uplink_codec": payload.get("uplink_codec", "pcm"),
+                    "encoder_pre_skip_samples": payload.get("encoder_pre_skip_samples", 0),
+                })
             await runtime.select_remote_capture(capture, lease)
             await runtime.attach_remote_playback_outbox(lease, playback)
             if client_tts is not None:
                 await runtime.attach_remote_client_tts_outbox(lease, client_tts)
-            for _sample_index in range(3):
-                host_send = media_clock()
-                sync_id = clock_sync.request(host_send, force=True)
-                await request_clock(sync_id)
-                deadline = asyncio.get_running_loop().time() + 0.75
-                usable = False
-                try:
-                    while sync_id in clock_sync.pending:
-                        remaining = deadline - asyncio.get_running_loop().time()
-                        if remaining <= 0:
-                            raise asyncio.TimeoutError
-                        message = await asyncio.wait_for(
-                            websocket.receive(), timeout=remaining,
-                        )
-                        if message.get("type") == "websocket.disconnect":
-                            raise WebSocketDisconnect()
-                        usable = observe_clock(message, media_clock())
+            if offloaded:
+                message = await websocket.receive()
+                if message.get("type") == "websocket.disconnect":
+                    raise WebSocketDisconnect()
+                control = json.loads(message.get("text", ""))
+                if control.get("type") != SOURCE_CLOCK:
+                    raise MediaProtocolError("设备时钟尚未同步。")
+                observe_source_clock(control)
+            else:
+                for _sample_index in range(3):
+                    host_send = media_clock()
+                    sync_id = clock_sync.request(host_send, force=True)
+                    await request_clock(sync_id)
+                    deadline = asyncio.get_running_loop().time() + 0.75
+                    usable = False
+                    try:
+                        while sync_id in clock_sync.pending:
+                            remaining = deadline - asyncio.get_running_loop().time()
+                            if remaining <= 0:
+                                raise asyncio.TimeoutError
+                            message = await asyncio.wait_for(
+                                websocket.receive(), timeout=remaining,
+                            )
+                            if message.get("type") == "websocket.disconnect":
+                                raise WebSocketDisconnect()
+                            usable = observe_clock(message, media_clock())
+                            if usable:
+                                break
+                    except asyncio.TimeoutError:
+                        clock_sync.pending.pop(sync_id, None)
+                        device_event(logger, "device.clock_sample_timeout", level=logging.WARNING,
+                                     **media_context, sync_id=sync_id)
+                    else:
                         if usable:
                             break
-                except asyncio.TimeoutError:
-                    clock_sync.pending.pop(sync_id, None)
-                    device_event(logger, "device.clock_sample_timeout", level=logging.WARNING,
-                                 **media_context, sync_id=sync_id)
-                else:
-                    if usable:
-                        break
 
             # 在授予交互租约前确认至少一个可信样本，不能把全失败的握手标成媒体就绪。
             mapper.estimate(now=media_clock())
@@ -1851,7 +1871,7 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
                     "capture_active": "核心当前是否已启动该设备采集",
                 },
             }
-            await send_control(media_ready)
+            last_asr_owner = await write_capture_state(media_ready)
             runtime.device_state_changed()
             device_event(logger, "device.media_ready", **media_context, capture_active=capture.running,
                          client_tts_enabled=client_tts is not None,
@@ -1864,7 +1884,7 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
             async def send_downlink():
                 # One writer serializes the socket.  Uplink consumption never
                 # awaits its network writes, including clock and control traffic.
-                nonlocal last_capture_state, last_recording_phase
+                nonlocal last_capture_state, last_recording_phase, last_asr_owner
                 pending = set()
 
                 def next_task(awaitable):
@@ -1881,7 +1901,7 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
                     try:
                         write_started_ns = time.monotonic_ns()
                         await write_control(control)
-                        if control.get("type") == "media.playback.command":
+                        if not offloaded and control.get("type") == "media.playback.command":
                             playback.controls.record_written(
                                 control["command_id"], write_started_ns, time.monotonic_ns(),
                             )
@@ -1905,13 +1925,18 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
                 try:
                     while True:
                         await send_ready_playback_commands()
-                        now = media_clock()
-                        for expired_id in clock_sync.expire(now):
-                            device_event(logger, "device.clock_sample_timeout", level=logging.WARNING,
-                                         **media_context, sync_id=expired_id)
-                        sync_id = clock_sync.request(now)
-                        if sync_id is not None:
-                            await request_clock(sync_id)
+                        if offloaded:
+                            settled = playback.controls.take_settled_commands()
+                            if settled:
+                                await write_control({"type": SOURCE_SETTLED, "command_ids": settled})
+                        else:
+                            now = media_clock()
+                            for expired_id in clock_sync.expire(now):
+                                device_event(logger, "device.clock_sample_timeout", level=logging.WARNING,
+                                             **media_context, sync_id=expired_id)
+                            sync_id = clock_sync.request(now)
+                            if sync_id is not None:
+                                await request_clock(sync_id)
                         await send_ready_playback_commands()
                         recording_phase = capture.recording_phase
                         if recording_phase != last_recording_phase:
@@ -1921,7 +1946,7 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
                         capture_state = (capture.running, capture.stream_id)
                         if capture_state != last_capture_state:
                             await send_ready_playback_commands()
-                            await write_control({
+                            last_asr_owner = await write_capture_state({
                                 "type": "media.capture_state", "protocol_version": MEDIA_PROTOCOL_VERSION,
                                 "device_id": device_id, "stream_id": payload["stream_id"],
                                 "capture_active": capture.running, "capture_stream_id": capture.stream_id,
@@ -1932,6 +1957,12 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
                             device_event(logger, "device.capture_state", **media_context,
                                          capture_active=capture.running, capture_stream_id=capture.stream_id)
                             last_capture_state = capture_state
+                        if offloaded and capture.asr_owner != last_asr_owner:
+                            last_asr_owner = capture.asr_owner
+                            source_id, token, start_sample = last_asr_owner or (None, None, None)
+                            await write_control({"type": SOURCE_OWNER, "stream_id": source_id,
+                                                 "token": token, "start_sample": start_sample,
+                                                 "worker_url": runtime.config.asr.worker_url})
                         done, _ = await asyncio.wait(pending, timeout=0.25, return_when=asyncio.FIRST_COMPLETED)
                         pending.difference_update(done)
                         if capture_task in done:
@@ -1999,6 +2030,9 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
                     continue
                 frame_bytes = message.get("bytes")
                 if frame_bytes is not None:
+                    if offloaded and frame_bytes.startswith(SOURCE_PCM):
+                        capture.accept_processed_frame(unpack_source_pcm(frame_bytes, lease))
+                        continue
                     frame = decode_uplink(frame_bytes)
                     if isinstance(frame, MediaFrame):
                         capture.accept_frame(frame)
@@ -2017,6 +2051,17 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
                     except Exception as exc:
                         raise MediaProtocolError("设备媒体控制消息不是有效且唯一字段的 JSON。") from exc
                     control_type = control.get("type") if isinstance(control, dict) else None
+                    if offloaded and control_type == SOURCE_CLOCK:
+                        observe_source_clock(control)
+                        continue
+                    if offloaded and control_type == SOURCE_WRITTEN:
+                        playback.controls.record_written(
+                            control["command_id"], control["started_ns"], control["finished_ns"],
+                        )
+                        continue
+                    if offloaded and control_type == SOURCE_ERROR:
+                        capture.note_asr_failure(control["stream_id"], control["message"])
+                        continue
                     if control_type == "media.playback.result":
                         playback.controls.accept_result(control)
                         continue
@@ -2095,19 +2140,8 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
                         })
                         await runtime.record_remote_playback_progress(lease, payload["stream_id"], progress)
                         continue
-                    if (isinstance(control, dict)
-                            and set(control) == {"type", "protocol_version", "sequence"}
-                            and control.get("type") == "media.ping"
-                            and type(control.get("protocol_version")) is int
-                            and control["protocol_version"] == MEDIA_PROTOCOL_VERSION
-                            and type(control.get("sequence")) is int
-                            and control["sequence"] >= 0):
-                        await send_control({
-                            "type": "media.pong", "protocol_version": MEDIA_PROTOCOL_VERSION,
-                            "sequence": control["sequence"],
-                            "fields": {"type": "控制消息类型", "protocol_version": "设备媒体协议版本",
-                                       "sequence": "与请求对应的保活序号"},
-                        })
+                    if isinstance(control, dict) and (reply := ping_reply(control)) is not None:
+                        await send_control(reply)
                         continue
                 raise MediaProtocolError("设备媒体通道只接受符合协商编码的 PCM/Opus 二进制帧或有效保活消息。")
         except WebSocketDisconnect:

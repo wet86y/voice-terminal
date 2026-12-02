@@ -152,9 +152,10 @@ def test_real_single_capability_retry_rebinds_active_controller(runtime):
         old_asr.close.assert_awaited_once()
 
         from tests.test_device_media_endpoint import _LocalCapture
+        capture = _LocalCapture()
+        capture.processor = new_processor
         with (
-            patch.object(runtime._local_audio(), "create_capture", return_value=_LocalCapture()),
-            patch.object(runtime._local_audio(), "create_processor", return_value=new_processor),
+            patch.object(runtime._local_audio(), "create_input_capture", return_value=capture),
         ):
             assert (await runtime.retry_capability("audio"))["ok"]
         assert runtime.controller.audio_processor is new_processor
