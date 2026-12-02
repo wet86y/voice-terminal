@@ -80,6 +80,7 @@ class InputOwnershipMixin(ContinuousInputMixin):
         # 手动开始直接进入 ASR（语音识别）；KWS（关键词唤醒）由静默调度重新接管。
 
     async def _reset_owner_boundary(self) -> None:
+        self.state.response_latency.clear()
         self._revoke_asr_stream()
         self._drain_asr_queue()
         self._observation_boundary = None

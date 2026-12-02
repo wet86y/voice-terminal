@@ -23,6 +23,7 @@
 | [FloatingDisplayWindow.vue（悬浮卡片）](../../apps/frontend/src/interface/floating/FloatingDisplayWindow.vue) | 字幕、图文和通知共用背景、圆角外框和尺寸过渡。图文保留紧凑排版校验和计时边框。正式窗口与测试台复用，正式图文依据语音核心投递。 |
 | [AppFrame.vue（应用框架）](../../apps/frontend/src/interface/AppFrame.vue)、[Workbench.vue（工作台）](../../apps/frontend/src/interface/Workbench.vue) | 应用外壳、三栏工作台与会话操作。已有区域通过模型和事件扩展。 |
 | [SettingsFrame.vue（设置框架）](../../apps/frontend/src/interface/SettingsFrame.vue)、[SettingsPageHeader.vue（设置页标题）](../../apps/frontend/src/interface/SettingsPageHeader.vue)、[settings.ts（设置分区定义）](../../apps/frontend/src/interface/settings.ts) | 导航、页面标题、说明及标题右侧操作。页面名称和分区归属沿用同一份定义。 |
+| [ResponseLatencyPanel.vue（延迟监控）](../../apps/frontend/src/interface/ResponseLatencyPanel.vue) | 正式设置与样例共用四阶段首播统计卡片、采样状态和播放等待提示。 |
 | [UiButton.vue（通用按钮）](../../apps/frontend/src/interface/UiButton.vue) | 普通操作的首选，提供主要、次要、危险及忙碌状态。选择器、图标操作、媒体控制等有专用语义的原生按钮同样继承公共反馈。 |
 | [UiDialog.vue（通用模态弹窗）](../../apps/frontend/src/interface/UiDialog.vue) | 所有业务确认、编辑、版本、资源和图片查看弹窗的公共外壳；负责模态隔离、标题、内容滚动、操作区与关闭焦点恢复。 |
 | [ApprovalActions.vue（审批按钮）](../../apps/frontend/src/interface/ApprovalActions.vue)、[NoticeMessage.vue（短时提示）](../../apps/frontend/src/interface/NoticeMessage.vue) | 主工作台与悬浮卡片共用审批按钮、处理状态和短时提示内容。 |

@@ -9,8 +9,11 @@ import logging
 import math
 import os
 import time
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
+if TYPE_CHECKING:
+    from .core.response_latency import ResponseTrigger
 
 logger = logging.getLogger("voice_terminal.request_audit")
 _current: ContextVar[RequestAudit | None] = ContextVar("request_audit", default=None)
@@ -202,6 +205,7 @@ class RequestAudit:
     attempt: ModelAttempt | None = None
     finished: bool = False
     assembly_started_perf: float | None = field(default=None, repr=False)
+    response_trigger: ResponseTrigger | None = field(default=None, repr=False)  # Excluded from metadata and disk records.
 
     def metadata(self):
         return {"conversation_id": self.conversation_id, "request_id": self.request_id,
@@ -232,6 +236,7 @@ class RequestAudit:
     def timing_snapshot(self):
         attempt = self.attempt
         return {**self.metadata(), "provider_attempt_id": attempt.identifier if attempt else None,
+                "response_trigger": self.response_trigger,
                 "timings": {"llm_request": attempt.started if attempt else self.milestones.get("model_started"),
                             "first_token": attempt.first_token if attempt else self.milestones.get("first_token")}}
 

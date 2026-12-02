@@ -13,6 +13,7 @@ import { useApplicationHost } from './application-host';
 import AppFrame from "../interface/AppFrame.vue";
 import SettingsFrame from "../interface/SettingsFrame.vue";
 import Workbench from "../interface/Workbench.vue";
+import ResponseLatencyPanel from "../interface/ResponseLatencyPanel.vue";
 import type { DesktopSettingsSection } from "../interface/settings";
 import { desktopPort } from "./desktop-port";
 import "./application.css";
@@ -323,6 +324,10 @@ function exportLogs() {
         <TtsSettings v-if="activeSettingsTab === 'tts'" @open-aniflive-components="openAnifLiveComponentCard" />
         <SpeakerSettings v-if="activeSettingsTab === 'speaker'" />
         <HotwordSettings v-if="activeSettingsTab === 'speaker'" />
+        <ResponseLatencyPanel v-if="activeSettingsTab === 'latency'"
+          :snapshot="controls.voice.responseLatency.value"
+          :connected="controls.voice.connection.value === 'connected'"
+          :active="controls.voice.listening.value && controls.voice.inputOwner.value === 'asr'" />
         <WakeTasksSettings v-if="activeSettingsTab === 'wakes'" />
         <ComputeSettings v-if="activeSettingsTab === 'compute' || activeSettingsTab === 'system'" :resource-controller="workspaceResources" :operations="operations" :expand-anif-live-tts="expandAnifLiveTtsCard" />
         <WorkspaceSettings v-if="activeSettingsTab === 'workspace'" :controller="workspaceResources" @open-settings="setSettingsTab" />

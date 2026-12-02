@@ -158,6 +158,7 @@ class EpisodeController(RealtimeController):
                                         admit_user_turn=self._speaker_admit_turn,
                                         defer_user_turn=self._speaker_defer_turn)
         runtime.floating_display = self.floating_display
+        runtime.response_latency = self.state.response_latency
         runtime.quiet_policy = self.quiet_policy
         runtime.perception = self.perception
         runtime.deferred_capture = self.deferred_capture
@@ -779,6 +780,10 @@ class EpisodeController(RealtimeController):
                     outcome=str(payload.get("outcome") or "completed"),
                     request_timing=request_timing,
                 )
+        if kind in {"speech.started", "turn.latency"}:
+            # Live projection only; the durable speech record and diagnostic log keep their original payload.
+            if update := self.state.response_latency.take_update():
+                payload = {**payload, **update}
         await self._publish(VoiceEvent(kind, payload.get("input_id") or payload.get("turn_id") or self.episode.last_turn_id, payload))
         # Do not infer turn settlement from a snapshot which happens to say
         # ``agent_busy=False``.  There is a hand-off window between input
@@ -1809,6 +1814,7 @@ class EpisodeController(RealtimeController):
 
     async def stop_listening(self):
         self.state.listening = False  # 先撤销输入准入，再等待原生任务退出。
+        self.state.response_latency.clear()
         await self._stop_enhancements()
         self._ensure_speaker_policy()
         """Stop microphone input without cancelling the Agent output scope.
@@ -1844,6 +1850,7 @@ class EpisodeController(RealtimeController):
 
     async def reset_session(self):
         """End the active Agent task while keeping microphone listening alive."""
+        self.state.response_latency.clear()
         self._revoke_asr_stream()
         self._input_resetting = True  # 重置期间暂停音频准入，采集循环仍继续消耗帧。
         try:
@@ -1899,6 +1906,7 @@ class EpisodeController(RealtimeController):
 
     async def close(self):
         self._input_resetting = True  # 关闭期间不允许建立新的用户输入。
+        self.state.response_latency.clear()
         prewarm = getattr(self, "_llm_prewarm_task", None)
         if prewarm is not None:
             prewarm.cancel()

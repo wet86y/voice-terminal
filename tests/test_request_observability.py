@@ -23,6 +23,108 @@ def records(caplog, kind):
             and (value := json.loads(row.getMessage()))["record_type"] == kind]
 
 
+def test_live_first_response_samples_each_stage_once_and_clears_at_the_input_boundary():
+    from voice_terminal.core.state import RuntimeState, TerminalState
+
+    state = RuntimeState(listening=True, input_owner="asr")
+    monitor = state.response_latency
+    for number in range(1, 6):
+        turn_id = f"turn-{number}"
+        workspace = monitor.begin(turn_id)
+        start = number * 10
+        recognition = {"turn_started": start, "asr_first_text": start + number / 10}
+        assert monitor.recognized(turn_id, recognition)
+        assert not monitor.recognized(turn_id, recognition)
+        monitor.input_ready(turn_id, "USER_SEGMENT_UPDATED", start + 1)
+        trigger = monitor.trigger(turn_id, {"USER_SEGMENT_UPDATED"})
+        assert trigger.turn is workspace
+        monitor.input_ready(turn_id, "USER_INPUT_FINALIZED", start + 4)
+        timing = {"first_speech_text": start + 2, "first_audio": start + 2.25,
+                  "playback_hold_started": start + 2.2, "playback_hold_released": start + 2.5,
+                  "playback": start + 2.55}
+        # The first turn has ASR but no played reply. Each metric owns its own denominator.
+        if number != 1:
+            assert monitor.played("first", trigger, timing)
+            assert not monitor.played("first", trigger, timing, settled=True)
+            assert not monitor.played("later-speech", trigger, timing)
+        if number < 5:
+            assert monitor.snapshot["stages"]["recognition"]["average_ms"] is None
+            assert monitor.snapshot["stages"]["recognition"]["max_ms"] is None
+    snapshot = state.snapshot()["response_latency"]
+    assert snapshot["turn"] == 5 and snapshot["hold_ms"] == 250
+    assert snapshot["stages"]["recognition"] == {"count": 5, "latest_ms": 500, "average_ms": 300, "max_ms": 500}
+    assert snapshot["stages"]["inference"] == {"count": 4, "latest_ms": 1000, "average_ms": None, "max_ms": None}
+    assert snapshot["stages"]["synthesis"]["latest_ms"] == 250
+    assert snapshot["stages"]["playback"]["latest_ms"] == 300
+    new_workspace = monitor.begin("next")
+    monitor.input_ready("next", "USER_INPUT_FINALIZED", 60)
+    old_trigger = monitor.trigger("next", {"USER_INPUT_FINALIZED"})
+    assert old_trigger.turn is new_workspace
+    assert all(row["latest_ms"] is None for row in monitor.snapshot["stages"].values())
+    newest = monitor.begin("newest")
+    assert newest is not new_workspace
+    assert monitor.played("older", old_trigger, {"first_speech_text": 61, "first_audio": 61.25, "playback": 61.55})
+    assert monitor.snapshot["stages"]["inference"] == {"count": 5, "latest_ms": None, "average_ms": 1000, "max_ms": 1000}
+    state.set_state(TerminalState.IDLE, listening=False)
+    assert state.snapshot()["response_latency"] is None and monitor.snapshot is None
+    state.set_state(TerminalState.LISTENING, listening=True)
+    restarted = monitor.begin("next")
+    assert old_trigger.turn is not restarted
+    assert not monitor.played("late-first", old_trigger, timing, settled=True)
+    assert all(row["count"] == 0 for row in monitor.snapshot["stages"].values())
+
+
+def test_live_trigger_is_bound_to_its_actual_request_and_missing_playback_can_be_completed(caplog):
+    from tests.main_voice_support import main_voice
+    from voice_terminal.agent.runtime_events import RecoverySignal
+    from voice_terminal.controller.episode_output import EpisodeSpeechOutput, SpeechHandle
+    from voice_terminal.core.state import RuntimeState
+    from voice_terminal.session.ledger import SessionLedger
+
+    async def run():
+        state = RuntimeState(listening=True, input_owner="asr")
+        runtime, _ = main_voice(None, SessionLedger())
+        runtime.response_latency = monitor = state.response_latency
+        source = monitor.begin("input")
+        runtime._wake = lambda kind: None  # Drive dispatch explicitly after the admitted input event.
+        await runtime.observe("USER_SEGMENT_UPDATED", turn_id="input", text="第一段")
+        identity = (runtime.episode_id, "first")
+        runtime._identity_turns[identity] = "input"
+        audit = runtime._new_request_audit(identity, {"USER_SEGMENT_UPDATED"})
+        trigger = audit.response_trigger
+        assert trigger.turn is source and trigger.ready_at is not None
+        monitor.input_ready("input", "USER_INPUT_FINALIZED", trigger.ready_at + 2)
+        other = (identity[0], "final")
+        runtime._identity_turns[other] = "input"
+        assert runtime._new_request_audit(other, {"USER_INPUT_FINALIZED"}).response_trigger.ready_at == trigger.ready_at + 2
+        retry = RecoverySignal("protocol", "retry", source_request_id=identity[1], source_turn_id="input", response_scope="user")
+        assert runtime._new_request_audit((identity[0], "retry"), {"EXCEPTION_RECOVERY"},
+                                         recovery=True, recovery_signal=retry).response_trigger is trigger
+        background = runtime._new_request_audit((identity[0], "check"), {"SYSTEM_CHECK"})
+        assert background.response_trigger is None
+        owner = SimpleNamespace(tts=SimpleNamespace(), player=None, options=SimpleNamespace(), bridge_options={}, state=state)
+        output = EpisodeSpeechOutput(owner)
+        output.runtime = runtime
+        h = SpeechHandle(output, identity, "input", 0, "calm")
+        assert h.response_trigger is trigger
+        monitor.recognized("input", {"turn_started": 1, "asr_first_text": 1.25})
+        at = trigger.ready_at
+        h.workspace.timings.update(first_speech_text=at + .5, playback=at + 1)
+        output._measure_first_playback(h)
+        assert monitor.snapshot["stages"]["inference"]["latest_ms"] == 500
+        assert monitor.snapshot["stages"]["playback"]["count"] == 0
+        h.workspace.timings["first_audio"] = at + .75
+        output._measure_first_playback(h, settled=True)
+        assert monitor.snapshot["stages"]["inference"]["count"] == 1
+        assert monitor.snapshot["stages"]["playback"]["latest_ms"] == 250
+        audit.finish("completed")
+        record, = records(caplog, "request_metrics")
+        assert "response_trigger" not in record and "response_latency" not in record
+        assert "response_latency" not in json.dumps(runtime.inputs)
+    caplog.set_level(logging.INFO, logger=request_audit.logger.name)
+    asyncio.run(run())
+
+
 def test_phase_measures_sub_tick_work_with_high_resolution_clock(monkeypatch):
     monkeypatch.setattr(request_audit.time, "monotonic", lambda: 100.)
     ticks = iter((200., 200.0009))
@@ -33,6 +135,32 @@ def test_phase_measures_sub_tick_work_with_high_resolution_clock(monkeypatch):
     phase = audit.phases["context_build"]
     assert phase["started"] == phase["finished"] == 100.
     assert phase["elapsed_ms"] == phase["max_ms"] == .9
+
+
+@pytest.mark.parametrize("locked_chars", [0, 1])
+def test_unsubmitted_first_text_revision_uses_the_request_that_will_actually_be_heard(locked_chars):
+    from tests.test_speech_admission import _output_harness
+    from voice_terminal.controller.speech_admission import AdmissionState
+    from voice_terminal.core.response_latency import ResponseLatency
+
+    async def run():
+        output, h, _, _ = _output_harness("direct", 0)
+        monitor = ResponseLatency()
+        original = monitor.begin("old")
+        h.response_trigger = monitor.trigger(original.turn_id, set())
+        replacement = monitor.begin("new")
+        trigger = monitor.trigger(replacement.turn_id, set())
+        output.runtime.request_timing_snapshot = lambda _: {"response_trigger": trigger}
+        h.text, h.finished = "原文", True
+        h.admission = AdmissionState(lead_ms=0)
+        h.admission.producer_done, h.admission.sent_chars = True, locked_chars
+        h.admission.push(h.text[locked_chars:])
+        revised = await output.rewrite_unsent((h.identity[0], "revision"), "new",
+            speech_id=h.speech_id, text="新文", expected_generation=h.workspace.generation,
+            expected_sent_chars=locked_chars, expected_text=h.text)
+        assert revised is h
+        assert h.response_trigger.turn is (original if locked_chars else replacement)
+    asyncio.run(run())
 
 
 def client(transport="responses"):

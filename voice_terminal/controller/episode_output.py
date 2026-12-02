@@ -75,6 +75,8 @@ class SpeechHandle:
             if key in measured} if isinstance(measured, dict) else
             {"response_scope": "background" if callable(snapshot) else "user", "user_response": not callable(snapshot)})
         self.request_timings = dict(measured.get("timings", {})) if isinstance(measured, dict) else {}
+        self.response_trigger = measured.get("response_trigger") if isinstance(measured, dict) else None
+        self.response_text_at: float | None = None
         self.queue = asyncio.Queue(maxsize=32)
         self.output_generation = owner.generation
         self.workspace = TurnWorkspace(turn_id, generation=self.output_generation,
@@ -178,6 +180,8 @@ class SpeechHandle:
         if self.reason or self.task.done():
             raise ValueError("speech output closed")
         self.text += text
+        if self.response_trigger is not None and self.response_text_at is None and text.strip():
+            self.response_text_at = self.workspace.timings.get("first_speech_text") or time.monotonic()
         await self.owner._text_delta(self, text)
         await self._put(text)
 
@@ -563,6 +567,13 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
     async def _latency(self, ws):
         return
 
+    def _measure_first_playback(self, h, *, settled=False):
+        monitor = getattr(self.controller.state, "response_latency", None)
+        if monitor is not None and h.response_trigger is not None:
+            monitor.played(
+                h.speech_id, h.response_trigger, h.workspace.timings, speech_text=h.response_text_at,
+                first_audio=getattr(h.tts_session, "first_audio_ready_at", None), settled=settled)
+
     def playback_started(self, key):
         h = self.handle
         if h and key == h.workspace.playback_key and not h.workspace.playback_started:
@@ -584,6 +595,7 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
                 self.controller.state.current["playback_diagnostics"] = self.player.diagnostics
             if self.loop and not self.loop.is_closed():
                 async def publish():
+                    self._measure_first_playback(h)
                     if self.handle is h and not h.reason:
                         ticket = getattr(h, "replacement_predecessor", None)
                         if ticket is not None:
@@ -1753,6 +1765,7 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
         # turn.  The Episode controller may have recorded an earlier
         # provisional completion when it committed the input, so update
         # the shared timestamp before emitting the settled record.
+        self._measure_first_playback(h, settled=True)
         completed_at = time.monotonic()
         timings["completed"] = completed_at
         if isinstance(source_timings, dict) and h.request_metadata.get("user_response", True):

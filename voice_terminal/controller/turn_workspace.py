@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 import time
 
 from ..audio.processing_status import AudioProcessingStatus
+from ..core.response_latency import ResponseTurn
 
 
 AudioProcessingIdentity = tuple[str, int, int, int, str]
@@ -129,6 +130,7 @@ class TurnWorkspace:
     # Output transactions reuse their existing speech identity independently of
     # the optional source turn; input workspaces keep their turn-owned key.
     playback_id: str | None = None
+    response_turn: ResponseTurn | None = field(default=None, repr=False, compare=False)
 
     @property
     def token(self) -> tuple[str, int]:

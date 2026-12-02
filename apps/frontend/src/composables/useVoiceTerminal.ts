@@ -18,6 +18,7 @@ import type {
   LatencySnapshotPayload,
   LatencyValues,
   RuntimeSnapshotPayload,
+  ResponseLatencySnapshot,
   ServerMessage,
   ServiceStatuses,
   ShadowActivity,
@@ -118,6 +119,7 @@ export function useVoiceTerminal(options: UseVoiceTerminalOptions = {}) {
   const current = reactive<CurrentTurnSnapshot>(createEmptyCurrentTurn())
   const currentLatency = reactive<LatencyValues>(createEmptyLatency())
   const currentLatencyComplete = ref(false)
+  const responseLatency = shallowRef<ResponseLatencySnapshot | null>(null)
   const services = reactive<ServiceStatuses>(createOfflineStatuses())
   const shadowProduct = ref<ShadowProductSnapshot>(createEmptyShadowProduct())
   const wakeTaskCreated = ref('')
@@ -577,6 +579,7 @@ export function useVoiceTerminal(options: UseVoiceTerminalOptions = {}) {
   }
 
   function resetConnectionData() {
+    responseLatency.value = null
     devices.value = null
     deviceIntentError.value = ''
     clearDeviceIntent()
@@ -908,6 +911,7 @@ export function useVoiceTerminal(options: UseVoiceTerminalOptions = {}) {
     if (payload.input_owner === 'none' || payload.input_owner === 'kws' || payload.input_owner === 'asr') {
       inputOwner.value = payload.input_owner
     }
+    responseLatency.value = listening.value && inputOwner.value === 'asr' ? payload.response_latency ?? null : null
     if (isRecord(payload.inference) && ['deepseek', 'minimax'].includes(String(payload.inference.backend))) inference.value = payload.inference as unknown as import('../product/types').InferenceSnapshot
     if (payload.reasoning_mode === 'fast' || payload.reasoning_mode === 'deep') reasoningMode.value = payload.reasoning_mode
     applyServices(payload.services)
@@ -938,6 +942,7 @@ export function useVoiceTerminal(options: UseVoiceTerminalOptions = {}) {
   }
 
   function applySessionState(payload: SessionStatePayload, turnId: string | null, timestamp?: string | null) {
+    if (payload.listening === false) responseLatency.value = null
     syncAudioGeneration(payload)
     if (isTerminalState(payload.state)) state.value = payload.state
     if (typeof payload.listening === 'boolean') listening.value = payload.listening
@@ -1029,6 +1034,11 @@ export function useVoiceTerminal(options: UseVoiceTerminalOptions = {}) {
     if (lastSequence.value !== null && message.seq <= lastSequence.value) return
     lastSequence.value = message.seq
     const payload = isRecord(message.payload) ? message.payload : {}
+    if ((message.type === 'metrics.snapshot' || message.type === 'speech.started') && 'response_latency' in payload
+      && listening.value && inputOwner.value === 'asr') {
+      const summary = payload.response_latency
+      responseLatency.value = isRecord(summary) && isRecord(summary.stages) ? summary as unknown as ResponseLatencySnapshot : null
+    }
     if (message.type === 'display.command') {
       if (!isNonNegativeInteger(payload.generation) || !isNonNegativeInteger(payload.delivery)) return
       const { generation, delivery, content, duration_seconds } = payload
@@ -1537,6 +1547,7 @@ export function useVoiceTerminal(options: UseVoiceTerminalOptions = {}) {
     current,
     currentLatency,
     currentLatencyComplete,
+    responseLatency,
     perceptualLatencyMs,
     perceptualLatencyRunning,
     services,

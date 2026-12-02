@@ -1,6 +1,8 @@
 """Projection and revision of a speech transaction frontier."""
 from __future__ import annotations
 
+import time
+
 
 class SpeechFrontierMixin:
     @property
@@ -241,6 +243,12 @@ class SpeechFrontierMixin:
             if dropped < 0:
                 return None
             h.text = baseline + text
+            if not state.sent_chars and not state.sending:
+                # The new decision now owns the first audible text; any submitted prefix keeps its original timing.
+                snapshot = getattr(self.runtime, "request_timing_snapshot", None)
+                timing = snapshot(identity) if callable(snapshot) else None
+                h.response_trigger = timing.get("response_trigger") if isinstance(timing, dict) else None
+                h.response_text_at = time.monotonic() if h.response_trigger is not None and text.strip() else None
         if controls is not None:
             self._set_handle_controls(h, controls, expected_epoch=control_epoch, expected_profile=control_profile)
         h.text_revision = getattr(h, "text_revision", 0) + 1

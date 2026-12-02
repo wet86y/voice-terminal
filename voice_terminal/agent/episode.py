@@ -40,6 +40,7 @@ from ..session.context import (
 )
 from ..session.context_frames import ContextFrame, ContextLane
 from .. import request_audit
+from ..core.response_latency import INPUT_EVENTS
 from ..session.runtime import ConversationRuntime
 from ..shadow_agent.contracts import DurableVoiceEvent, ShadowEvent, parse_shadow_wake
 
@@ -131,6 +132,7 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
                  on_user_activity=None, on_silence_anchor=None,
                  on_speaker_heartbeat=None, admit_user_turn=None, defer_user_turn=None):
         self.provider, self.registry, self.output, self.emit = provider, registry, output, emit
+        self.response_latency = None
         self.quiet_policy = None
         self.deferred_capture = None
         self.deferred_append = None
@@ -1844,6 +1846,7 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
             not isinstance(text, str) or not text.strip()
         ):
             return
+        input_ready_at = time.monotonic() if self.response_latency is not None and kind in INPUT_EVENTS else None
         payload.setdefault("received_at", time.time())
         payload.setdefault("occurred_at", payload["received_at"])
         self.event_inbox.append({
@@ -2100,6 +2103,8 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
             return
         if kind == "USER_SEGMENT_UPDATED" and not changed:
             return
+        if input_ready_at is not None:
+            self.response_latency.input_ready(turn_id, kind, input_ready_at)
         if kind in {"USER_INPUT_FINALIZED", "USER_INPUT_REFINED"} and turn_id:
             # Keep the turn hint outside _wake so compatibility probes that
             # replace the wake callback still observe the unchanged API.
@@ -3624,6 +3629,13 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
         audit = request_audit.RequestAudit(identity[0], identity[1],
             self._identity_turns.get(identity, self.last_turn_id), origin,
             events=tuple(sorted(kinds)), prompt_kind=prompt, source_request_id=source_request_id)
+        if self.response_latency is not None and origin == "user":
+            if recovery and previous is not None:
+                audit.response_trigger = previous.response_trigger
+            elif INPUT_EVENTS.intersection(kinds):
+                audit.response_trigger = self.response_latency.trigger(audit.turn_id, kinds)
+            elif "LLM_RETRY" in kinds and cached and cached.get("turn_id") == audit.turn_id:
+                audit.response_trigger = cached.get("response_trigger")
         self._request_audits[identity] = audit
         self._request_audits.move_to_end(identity)
         while len(self._request_audits) > 256:
@@ -3836,6 +3848,7 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
                 "observation_batches": list(observation_batches),
                 "observation_view": deepcopy(observation_view),
                 "epoch": frozen_context_epoch,
+                "response_trigger": request_audit.current().response_trigger if request_audit.current() else None,
                 "response_scope": request_audit.current().response_scope if request_audit.current() else "background"}
         if self.closed or not self.episode_id:
             return

@@ -7,6 +7,8 @@ import { computed, reactive, ref, toRef, watch } from 'vue'
 import SilenceTimeoutControl from '../interface/SilenceTimeoutControl.vue'
 import LocalComponents from '../interface/LocalComponents.vue'
 import SettingsPageHeader from '../interface/SettingsPageHeader.vue'
+import ResponseLatencyPanel from '../interface/ResponseLatencyPanel.vue'
+import type { ResponseLatencySnapshot } from '../types'
 import UiDialog from '../interface/UiDialog.vue'
 import AppUpdateCard from '../interface/AppUpdateCard.vue'
 import WorkspaceLocationCard from '../interface/WorkspaceLocationCard.vue'
@@ -34,6 +36,18 @@ const emit = defineEmits<{
   /** confirm（展示确认弹窗）：apply（应用配置）或 exit（退出应用）。 */ confirm: [purpose: 'apply' | 'exit']
 }>()
 const form = reactive(structuredClone(demoSettings))
+const latencyPreview = computed<ResponseLatencySnapshot | null>(() => {
+  if (props.scene === 'empty' || props.scene === 'error') return null
+  const collecting = props.scene === 'loading'
+  function stage(latest: number | null, average: number, peak: number) {
+    return { count: collecting ? (latest === null ? 1 : 2) : 8, latest_ms: latest,
+      average_ms: collecting ? null : average, max_ms: collecting ? null : peak }
+  }
+  return { turn: collecting ? 2 : 8, hold_ms: null, stages: {
+    recognition: stage(628, 670, 914), inference: stage(collecting ? null : 812, 715, 963),
+    synthesis: stage(collecting ? null : 236, 248, 316), playback: stage(collecting ? null : 62, 54, 107),
+  } }
+})
 const documents = reactive(Object.fromEntries(primaryPersonaDocuments.map(item => [item.id, item.value])))
 const activeDocument = ref('personality')
 const currentDocument = computed(() => primaryPersonaDocuments.find(item => item.id === activeDocument.value) || primaryPersonaDocuments[0])
@@ -190,6 +204,8 @@ function cancelTask(item: DemoWakeTask) {
 <template>
   <article class="settings-panel panel" :class="`settings-panel-${tab}`">
     <TtsSettings v-if="tab === 'tts'" />
+    <ResponseLatencyPanel v-if="tab === 'latency'" :snapshot="latencyPreview"
+      :connected="scene !== 'error'" :active="scene !== 'empty' && scene !== 'error'" />
     <template v-if="tab === 'wake'">
       <SettingsPageHeader section="wake" />
       <div class="wake-silence-layout">

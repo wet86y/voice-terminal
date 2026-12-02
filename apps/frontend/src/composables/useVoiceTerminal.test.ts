@@ -30,6 +30,30 @@ function openTerminal(now?: () => number, latencyTimestamps?: () => boolean) {
 }
 
 describe('V0.6 session protocol', () => {
+  it('只从活动实时会话恢复首播统计，停听后的旧回执不能重新填入', () => {
+    const { terminal, socket } = openTerminal()
+    const stage = { count: 5, latest_ms: 340, average_ms: 362, max_ms: 406 }
+    const summary = { turn: 5, hold_ms: null, stages: {
+      recognition: stage, inference: stage, synthesis: stage, playback: stage,
+    } }
+    try {
+      socket.push('runtime.snapshot', 1, { listening: true, input_owner: 'asr', response_latency: summary })
+      expect(terminal.responseLatency.value).toEqual(summary)
+      const updated = { ...summary, turn: 6 }
+      socket.push('speech.started', 2, { user_response: true, response_latency: updated })
+      expect(terminal.responseLatency.value?.turn).toBe(6)
+      socket.push('session.state', 3, { listening: false, state: 'IDLE' })
+      socket.push('metrics.snapshot', 4, { response_latency: updated })
+      expect(terminal.responseLatency.value).toBeNull()
+      socket.push('runtime.snapshot', 5, { listening: true, input_owner: 'kws', response_latency: summary })
+      expect(terminal.responseLatency.value).toBeNull()
+      socket.push('runtime.snapshot', 6, { listening: true, input_owner: 'asr', response_latency: null })
+      socket.push('metrics.snapshot', 7, { response_latency: { ...summary, turn: 1 } })
+      expect(terminal.responseLatency.value?.turn).toBe(1)
+      socket.close()
+      expect(terminal.responseLatency.value).toBeNull()
+    } finally { terminal.dispose() }
+  })
   it('从正式运行消息读取设置修订，忽略无效修订且不发送保存命令', () => {
     const { terminal, socket } = openTerminal()
     try {

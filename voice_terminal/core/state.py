@@ -4,6 +4,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
+from .response_latency import ResponseLatency
+
 
 class TerminalState(StrEnum):
     STARTING = "STARTING"
@@ -39,6 +41,7 @@ class RuntimeState:
     audio_generation: int = 0  # audio_generation（音频轮代）：状态变化后拒绝旧音量帧。
     wake_always_on: bool = False
     input_owner: str = "none"
+    response_latency: ResponseLatency = field(default_factory=ResponseLatency, init=False, repr=False, compare=False)
     agent: dict[str, Any] = field(default_factory=dict)
     services: dict[str, str] = field(
         default_factory=lambda: {
@@ -168,6 +171,8 @@ class RuntimeState:
         self.state = state
         if listening is not None:
             self.listening = listening
+        if self.response_latency.snapshot and (not self.listening or self.input_owner != "asr"):
+            self.response_latency.clear()
 
     def clear_current(self) -> None:
         self.current.update(
@@ -203,6 +208,7 @@ class RuntimeState:
             "can_start_reason": self.can_start_reason,
             "wake_always_on": self.wake_always_on,
             "input_owner": self.input_owner,
+            "response_latency": self.response_latency.snapshot if self.listening and self.input_owner == "asr" else None,
             "services": dict(self.services),
             "current": dict(self.current),
             "latency": {

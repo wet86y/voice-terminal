@@ -111,12 +111,18 @@ async def test_ahead_result_waits_for_its_business_frame_then_streams_before_end
         text = "请告诉我天气情况。"
         await value._on_asr_result(result(value, text, frame(2).end_sample))
         assert value.workspace.raw_partial == ""
+        assert value.state.response_latency.snapshot["stages"]["recognition"]["count"] == 0
         await value.handle_frame(frame(1))
         assert value.workspace.raw_partial == ""
         await value.handle_frame(frame(2))
         await flush_results(value)
         assert value.workspace.raw_partial == text
         assert any(e.type == "transcript.segment" for e in events)
+        sample, = [e.payload["response_latency"] for e in events
+                   if e.type == "latency.snapshot" and "response_latency" in e.payload]
+        assert sample["stages"]["recognition"]["count"] == 1
+        assert sample["stages"]["inference"]["latest_ms"] is None
+        assert value.state.snapshot()["response_latency"] == sample
         assert value._active_input is True
     finally:
         await value.episode.stop()
@@ -197,7 +203,55 @@ async def test_old_stream_or_generation_never_updates_current_turn():
         })
         assert value.workspace.raw_partial == "" and not value._asr_result_backlog
         assert not [e for e in events if e.type.startswith("transcript.")]
+        assert value.state.response_latency.snapshot["stages"]["recognition"]["count"] == 0
     finally:
+        await value.episode.stop()
+
+
+@pytest.mark.asyncio
+async def test_first_playback_publishes_four_live_stages_and_stopping_drops_late_output(monkeypatch):
+    from voice_terminal.controller.episode_output import SpeechHandle
+
+    value, capture, events = controller()
+    capture.stop = AsyncMock()
+    value.asr.close = AsyncMock()
+    try:
+        await value.handle_frame(frame(0))
+        await value._on_asr_result(result(value, "这段输入可以派发。", frame(0).end_sample))
+        await flush_results(value)
+        turn_id = value.workspace.turn_id
+        runtime, output = value.episode, value.output
+        identity = (runtime.episode_id, "actual-reply")
+        runtime._identity_turns[identity] = turn_id
+        audit = runtime._new_request_audit(identity, {"USER_SEGMENT_UPDATED"})
+        trigger = audit.response_trigger.ready_at
+        h = SpeechHandle(output, identity, turn_id, 0, "calm")
+        output.handle = h
+        output.loop = asyncio.get_running_loop()
+        h.workspace.timings.update(first_speech_text=trigger + .4, first_audio=trigger + .6)
+        monkeypatch.setattr("voice_terminal.controller.episode_output.time",
+                            SimpleNamespace(monotonic=lambda: trigger + .65))
+        runtime.log = AsyncMock()
+        started = asyncio.Event()
+        async def emit(kind, payload):
+            await value._agent_event(kind, payload)
+            if kind == "speech.started":
+                started.set()
+        runtime.emit = emit
+        output.playback_started(h.workspace.playback_key)
+        await asyncio.wait_for(started.wait(), 1)
+        first = next(e.payload["response_latency"] for e in events if e.type == "speech.started")
+        assert {k: first["stages"][k]["latest_ms"] for k in ("inference", "synthesis", "playback")} == {
+            "inference": 400, "synthesis": 200, "playback": 50}
+        assert first["stages"]["recognition"]["count"] == 1
+        assert value.state.snapshot()["response_latency"] == first
+        output.handle = None
+        await value.stop_listening()
+        output._measure_first_playback(h, settled=True)
+        assert value.state.snapshot()["response_latency"] is None
+        assert value.state.response_latency.snapshot is None
+    finally:
+        value.output.handle = None
         await value.episode.stop()
 
 

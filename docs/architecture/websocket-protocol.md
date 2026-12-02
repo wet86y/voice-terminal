@@ -158,6 +158,12 @@ Product UI（产品界面）的“用户说完 → AI 开口”计时在事件�
 
 小于 `1000 ms` 显示整数毫秒；大于等于 `1000 ms` 显示最多两位小数的秒。
 
+### 设置页的本次会话统计
+
+`runtime.snapshot.response_latency` 是服务端内存中的首播统计。首次识别出文字和用户回复起播时，复用现有 `metrics.snapshot`、`speech.started` 携带同名字段。先取得播放事实、后补齐首音回执的输出可在原结算事件中补齐缺项。客户端订阅或重连时读取运行快照，停听、待机或断开连接时清除展示。
+
+快照包含 `turn`（本次会话的输入轮序号）、`hold_ms`（本轮首音就绪后与主动待播重叠的毫秒数）和 `stages`。四个阶段键依次为 `recognition`、`inference`、`synthesis`、`playback`。每项返回 `count`、`latest_ms`、`average_ms`、`max_ms`。缺失的边界保留空值，均值和最大值各自满五个有效样本才返回。迟到的旧轮补测只更新所属会话的累计值。首段文字在提交合成前被整体改写时，首播计入提供新文字的请求。已有锁定前缀的修订沿用原首播归属。统计不写入会话历史、配置或请求审计文件。各阶段起止点见[会话延迟监控](../guides/desktop-application.md#会话延迟监控)。
+
 ## Shadow 产品事件
 
 Shadow UI 使用：

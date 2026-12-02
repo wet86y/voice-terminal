@@ -933,6 +933,7 @@ class RealtimeController(AudioEnhancementsMixin, InputOwnershipMixin, SpeechPipe
             self.speaker_router.reset(turn_id=turn_id, generation=ws.generation)
         self._prime_speaker_turn_audio(ws, frame)
         ws.timings["turn_started"] = ws.started_at
+        ws.response_turn = self.state.response_latency.begin(turn_id)
         self._turn_timings[turn_id] = ws.timings
         if len(self._turn_timings) > 64:
             self._turn_timings.pop(next(iter(self._turn_timings)), None)
@@ -1394,7 +1395,9 @@ class RealtimeController(AudioEnhancementsMixin, InputOwnershipMixin, SpeechPipe
             ws.turn_id, complete,
             json.dumps(values, ensure_ascii=False, separators=(",", ":"), sort_keys=True),
         )
-        await self._detail("latency.snapshot", complete=complete, values=values)
+        monitor = self.state.response_latency
+        update = monitor.take_update() if monitor.recognized(ws.turn_id, t) else {}
+        await self._detail("latency.snapshot", complete=complete, values=values, **update)
 
     async def _finish_v2(self, ws, response):
         if self.workspace is not ws:
