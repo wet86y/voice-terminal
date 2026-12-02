@@ -159,6 +159,11 @@ class DeviceTrustStore:
                 **({"error": self._error} if self._error else {}),
             }
 
+    def registered_ids(self) -> tuple[str, ...]:
+        """已加载的已配对设备目录；资料发布不为设备清单重复读取磁盘。"""
+        with self._lock:
+            return tuple(item.device_id for item in self._records if item.state == "trusted")
+
     def trusted_key(self, device_id: str) -> bytes | None:
         """trusted_key（查询受信公钥）：撤销设备始终返回空值。"""
         with self._lock:

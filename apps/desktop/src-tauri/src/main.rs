@@ -4797,10 +4797,35 @@ async fn execute_observation_task(
 }
 
 #[cfg(feature = "ssh-device")]
+async fn collect_remote_device_material(state: Arc<Desktop>, task: &voice_desktop_common::ssh_device::RemoteDeviceTask)
+    -> Result<voice_desktop_common::ssh_device::RemoteDeviceTaskResult, String> {
+    let mut args = task.arguments.clone();
+    let ticket = args.as_object_mut().and_then(|v| v.remove("transfer_id")).ok_or("缺少资料传输编号")?;
+    let section = args["section"].as_str().ok_or("缺少设备资料分项")?;
+    let (bytes, facts) = if section == "cursor" {
+        tauri::async_runtime::spawn_blocking(move ||
+            voice_desktop_common::native_screen::capture_cursor_material(&state.screen_capture))
+            .await.map_err(|e| e.to_string())??
+    } else {
+        let result = remote_desktop_helper_call(state, task.task_id.clone(), "material.metadata".into(), args, 15_000).await?;
+        if result["ok"] != true { return Err(result["error"].to_string()); }
+        (serde_json::to_vec(&result["result"]).map_err(|e| e.to_string())?, serde_json::Value::Null)
+    };
+    voice_desktop_common::ssh_device::RemoteDeviceTaskResult::with_material(bytes,
+        serde_json::json!({"transfer_id":ticket,"facts":facts}))
+}
+
+#[cfg(feature = "ssh-device")]
 async fn execute_remote_device_task(
     state: Arc<Desktop>,
     task: voice_desktop_common::ssh_device::RemoteDeviceTask,
 ) -> Result<voice_desktop_common::ssh_device::RemoteDeviceTaskResult, String> {
+    if task.operation == "desktop.material" {
+        return Ok(collect_remote_device_material(state, &task).await.unwrap_or_else(|error|
+            voice_desktop_common::ssh_device::RemoteDeviceTaskResult {
+                succeeded: false, material: None, result: serde_json::json!({"error":error}),
+            }));
+    }
     if task.operation == "window.capture" {
         let context = state.context().ok_or("缺少正式工作区")?;
         let root = context.install.join("tmp");
@@ -6341,6 +6366,7 @@ async fn remote_task_channel_action(
     ];
     if desktop_control.is_ok() {
         capabilities.push("desktop_control".to_owned());
+        capabilities.push("desktop_materials".to_owned());
     }
     if voice_desktop_common::native_screen::interactive_session() {
         capabilities.push("screen_capture".to_owned());
@@ -8480,6 +8506,16 @@ fn start_service_for(
                             Err("桌面设备请求字段、设备目标或时限无效。".to_owned())
                         } else if response_state.stopping.load(Ordering::Acquire) {
                             Err("应用正在退出。".to_owned())
+                        } else if operation == "material.cursor" {
+                            #[cfg(feature = "ssh-device")]
+                            {
+                                use base64::Engine as _;
+                                voice_desktop_common::native_screen::capture_cursor_material(&response_state.screen_capture)
+                                    .map(|(raw, facts)| serde_json::json!({"protocol_version":1, "request_id":request_id,
+                                        "ok":true,"result":{"facts":facts,"jpeg":base64::engine::general_purpose::STANDARD.encode(raw)}}))
+                            }
+                            #[cfg(not(feature = "ssh-device"))]
+                            { Err("本机构建不支持光标图".to_owned()) }
                         } else if operation == "window.capture" {
                             #[cfg(feature = "ssh-device")]
                             {

@@ -73,7 +73,7 @@ async def run_bridge(directory, binary, bundle, owner):
         async def send(identifier, op, args, timeout, connection, executor):
             nonlocal clipboard
             calls.append(op)
-            if op == "clipboard":
+            if op == "clipboard" or op == "material.metadata" and args.get("section") == "clipboard":
                 if args.get("action") == "set" and args.get("text") != os.environ["VOXLOCK_FIXTURE_CLIPBOARD"]:
                     raise ValueError("测试剪贴板仅接收本轮标记")
                 if clipboard is None:
@@ -102,6 +102,11 @@ async def run_bridge(directory, binary, bundle, owner):
                 print(op, result.get("error"), file=sys.stderr, flush=True)
             return result
         runtime._local_desktop_transport = LocalDesktopHelperTransport(send, file_store=runtime.device_file_transfer_store)
+        from voice_terminal.devices.materials import DeviceMaterials
+        from voice_terminal.session.reference_materials import ReferenceMaterials
+        runtime.request_local_desktop_operation = send
+        runtime.device_materials = DeviceMaterials(runtime, ReferenceMaterials())
+        runtime.device_materials.start("fixture-voice")
         from tests.test_observation_service import owner as observation_owner
         from voice_terminal.screen_observation.service import ScreenObservationService
         model_runtime, episode = observation_owner()

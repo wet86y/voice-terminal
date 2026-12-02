@@ -119,6 +119,7 @@ git diff --check
 | 能力就绪分档、探测去抖与能力级恢复 | `tests/test_state.py`、`tests/test_application_host.py`、`tests/test_capability_recovery.py`、`tests/test_listening_capability_gate.py`、`apps/frontend/src/product/application-host.test.ts`、`apps/frontend/src/product/ProductApp.test.ts` |
 | 便携路径、旧数据导入、组件校验与安全归档 | `tests/test_portable_paths.py`、`tests/test_desktop_packaging.py` |
 | 设备设置、名称、入站连接与缺组件本机管理 | `apps/frontend/src/management/DeviceSettings.test.ts`、`apps/frontend/src/product/device-display-name.test.ts`、`apps/frontend/src/product/remote-client-runtime.test.ts`；原生 `device_config`（设备配置）、`device_trust`（设备信任）、`device_management_contract`（管理契约）、`connection_control`（连接通知）测试；后端 `tests/test_product_api.py`（入站控制）及 `tests/test_startup_resource_readiness.py`（广播准入）。操作与状态定义见[设备连接指南](../guides/device-connection.md)。 |
+| 设备资料与桌面执行 | [快照刷新、分页与语音心跳](../../tests/test_device_materials.py)、[配对设备资料通道](../../tests/test_device_business_channels.py)、[DSH 正式工具注册与窗口引用](../../integrations/dsh/voice-terminal/test/bridge/computer-tools.test.mjs)。真实取屏和无窗口合成图的验收入口见[桌面验证指南](../guides/device-window-control.md#验证)。 |
 | 构建内容复用、同包交付、安装失败与进度 | `tests/test_desktop_pipeline.py`、`scripts/test-start-desktop-build-arguments.ps1`；执行规范见[同包交付流程](../development/desktop-pipeline.md) |
 | 桌面原生路径与启用组合 | `scripts/test-native.ps1`（原生测试入口），按测试名称使用 `-Filter` 筛选，复用受管工具链、特性与缓存 |
 | 资源下载、复制、摘要与首次安装启动 | `apps/frontend/src/management/ManagementApp.test.ts`（管理页状态回归）；原生资源与宿主测试按实际修改选择。隔离下载验收的 `qualification`（隔离验收特性）及构建组合见[同包交付流程](../development/desktop-pipeline.md) |

@@ -33,6 +33,7 @@ def observation(packet):
         if "width" in image and "height" in image:
             facts.update(reference_width=image["width"], reference_height=image["height"])
     description = ("指定窗口的无标注原图。" if packet.get("capture_scope") == "window"
+                   else "光标所在屏幕的坐标图，标记为本次采集的真实鼠标落点。" if packet.get("capture_scope") == "cursor"
                    else "第一张是桌面全局图，第二张是局部放大图，中心来源见捕获信息。")
     return {
         "message_id": packet["capture_id"],  # message_id（稳定观察消息标识）。

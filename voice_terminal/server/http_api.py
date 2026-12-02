@@ -2414,6 +2414,8 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
                 raise HTTPException(status_code=422, detail="设备配对操作或字段无效。")
         except DeviceTrustError as exc:
             raise HTTPException(status_code=409, detail=str(exc)[:240]) from exc
+        if materials := getattr(runtime, "device_materials", None):
+            materials.changed()
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     def registry_or_404() -> ModelRegistryService:
@@ -2523,7 +2525,7 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
                     "connection_generation": item.connection_generation,
                     "executor_generation": item.executor_generation,
                     "capabilities": sorted((set(item.capabilities) - {"screen_capture"})
-                                     | ({"desktop_control", "terminal_control", "file_transfer"} if item.device_id == "local"
+                                     | ({"desktop_control", "desktop_materials", "terminal_control", "file_transfer"} if item.device_id == "local"
                                         and getattr(runtime, "_local_desktop_transport", None) is not None else set())
                                      | ({"screen_capture"} if runtime.history.screen_capture.available_for(item.device_id) else set())),
                     "error": None, "interaction_active": bool(active and active.device_id == item.device_id),
@@ -2542,6 +2544,7 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
                 "capability_labels": {
                     "audio_stream": "语音音频流", "client_tts": "客户端在线语音合成",
                     "desktop_control": "桌面观察与控制",
+                    "desktop_materials": "桌面资料",
                     "terminal_control": "受限终端",
                     "file_transfer": "设备文件读写",
                     "screen_capture": "屏幕捕获"},
@@ -2833,6 +2836,36 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
         except KeyError as error:
             raise HTTPException(status_code=404, detail="当前周期没有指定拼图") from error
 
+    @app.post("/api/internal/dsh-bridge/device.materials")
+    async def dsh_device_materials(request: Request) -> Response:
+        payload, session = await dsh_callback_body(request)
+        activation = payload.get("activation_id")
+        if not activation or session.activation_id != activation:
+            raise HTTPException(status_code=409, detail="设备资料读取所属激活已失效")
+        materials = getattr(runtime, "device_materials", None)
+        if materials is None or materials.scope != session.voice_session_id:
+            raise HTTPException(status_code=503, detail="设备资料会话尚未就绪")
+        args = payload.get("input")
+        if not isinstance(args, dict):
+            raise HTTPException(status_code=422, detail="设备资料参数无效")
+        if args == {"source": "device", "action": "list"}:
+            return JSONResponse({"source": "device", "items": materials.directory})
+        if (args.get("source") != "device" or args.get("action") != "read" or
+                args.keys() - {"source", "action", "id", "section", "revision", "offset", "limit"}):
+            raise HTTPException(status_code=422, detail="设备资料只支持目录和阅读")
+        try:
+            result, image = await materials.read(args, reader="dsh:" + activation)
+        except (RuntimeError, ValueError) as error:
+            raise HTTPException(status_code=422, detail=str(error)[:240]) from error
+        if session.activation_id != activation or materials.scope != session.voice_session_id:
+            raise HTTPException(status_code=409, detail="读取期间设备资料作用域已变化")
+        if args.get("section") == "cursor":
+            packet = image["packet"] if image else {}
+            attachments = [{**{k: v for k, v in item.items() if k != "base64"}, "data": image["bytes"]}
+                           for item in packet.get("attachments", ())]
+            return capture_response({**packet, "material": result, "attachments": attachments})
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
     @app.post("/api/internal/dsh-bridge/device.list")
     async def dsh_device_list(request: Request) -> JSONResponse:
         """device.list（设备列表）：仅向当前绑定且活跃的根代理返回设备状态。"""
@@ -2866,6 +2899,9 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
                 raise HTTPException(status_code=403, detail="固定目标设备未声明所需的受管能力。")
             if runtime.device_router is None or not await runtime.device_router.has_transport(device_id):
                 raise HTTPException(status_code=503, detail="固定目标设备没有有效的已认证执行通道；不会改投本机。")
+        materials = getattr(runtime, "device_materials", None)
+        if materials and materials.scope == session.voice_session_id:
+            materials.select(device_id)
         return connection
 
     def valid_device_request_id(value: Any) -> bool:
@@ -4722,7 +4758,9 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
                 async with runtime._session_lock:
                     runtime.configure_dsh_approvals()
                     session = runtime.shadow_session
-                    if isinstance(session, DshShadowAgentSession):
+                    if isinstance(session, DshShadowAgentSession) and any(
+                        value[k] != previous[k] for k in ("voice_confirmation_enabled", "continuous_enabled")
+                    ):
                         await session.notify_voice_approval()
                     await runtime.bus.publish(runtime.snapshot())
             except Exception:
@@ -4730,7 +4768,7 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
                 runtime.configure_dsh_approvals()
                 raise
             return {"settings": {"approvals": value}, "effective_from": "immediate", "pending": False,
-                    "message": "授权确认设置已保存，连续提权仍需先明确同意本窗口的第一条请求。"}
+                    "message": "授权确认设置已保存并即时生效。"}
         except Exception as exc:
             registry_error(exc)
             raise AssertionError("unreachable")

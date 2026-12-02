@@ -48,6 +48,23 @@ mod local {
                 }
                 DeviceFileManager.execute(&req.op, args, req.connection, req.executor)?
             }
+            "material.cursor" => {
+                use base64::Engine as _;
+                let (raw, facts) = native_screen::capture_cursor_material(&native_screen::ScreenCaptureRuntime::default())?;
+                json!({"facts":facts,"jpeg":base64::engine::general_purpose::STANDARD.encode(raw)})
+            }
+            "material.metadata" => {
+                if !matches!(args["section"].as_str(), Some("overview" | "processes")) {
+                    return Err("剪贴板仅在隔离窗口站中读取".into());
+                }
+                let mut result = helper.call(&req.id, &req.op, args, Duration::from_secs(30))?;
+                let data = &mut result["result"];
+                let field = if args["section"] == "overview" { "windows" } else { "items" };
+                if let Some(items) = data[field].as_array_mut() {
+                    items.retain(|r| r["processId"] == owner || r["pid"] == owner);
+                }
+                return Ok(result);
+            }
             "windows" | "apps" | "process" | "displays" | "cursorPosition" => {
                 let kill_pid = std::env::var("VOICE_FIXTURE_KILL_PID").ok()
                     .and_then(|value| value.parse::<u32>().ok());
@@ -104,8 +121,31 @@ mod local {
         Ok(json!({"protocol_version":1,"request_id":req.id,"ok":true,"result":result}))
     }
 
+    #[cfg(feature="ssh-device-test-support")]
+    fn synthetic_samples() -> Result<(),Box<dyn std::error::Error>> {
+        use base64::Engine as _;
+        let runtime = native_screen::ScreenCaptureRuntime::default();
+        runtime.prepare()?;
+        let mut output = io::stdout().lock();
+        for line in io::stdin().lock().lines().take(24) {
+            let portrait = match line?.as_str() {
+                "portrait" => true, "landscape" => false, "finish" => break,
+                _ => return Err("未知合成画布方向".into()),
+            };
+            let start=std::time::Instant::now();
+            let (raw,facts)=native_screen::synthetic_cursor_material(&runtime,portrait)?;
+            serde_json::to_writer(&mut output,&json!({"facts":facts, "bytes":raw.len(),
+                "render_ms":start.elapsed().as_secs_f64()*1000., "jpeg":base64::engine::general_purpose::STANDARD.encode(raw)}))?;
+            writeln!(output)?;
+            output.flush()?;
+        }
+        Ok(())
+    }
+
     pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         let args: Vec<_> = std::env::args_os().skip(1).collect();
+        #[cfg(feature="ssh-device-test-support")]
+        if args.len() == 1 && args[0] == "--synthetic-cursor" { return synthetic_samples(); }
         if args.len() != 3 {
             return Err("需要打包辅助脚本、独立临时目录、测试窗口进程号".into());
         }

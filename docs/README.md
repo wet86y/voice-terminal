@@ -9,7 +9,7 @@
 | 首次安装、组件配置 | [统一正式程序与安装器](guides/unified-product-installer.md)、[组件设置](guides/component-settings.md)、[模型运行环境](guides/模型运行环境配置指南.md) |
 | 设备连接、配对及远程业务 | [设备操作指南](guides/device-connection.md)、[分布式设备架构](architecture/distributed-device-runtime.md)、[远程代理网页](architecture/remote-dsh-console.md)、[局域网版本同步](architecture/lan-version-sync.md) |
 | 文档结构、代理指令及提示词维护 | [文档维护与代理指引](development/documentation.md) |
-| 桌面读取、操控和持续观察 | [桌面执行指南](guides/device-window-control.md)、[屏幕双图输入](guides/screen-input.md)、[持续观察合同](architecture/screen-observation-principles.md) |
+| 桌面资料、操控和持续观察 | [设备资料与被动采集](guides/device-window-control.md#设备资料与被动采集)、[截图与窗口操作](guides/device-window-control.md#截图和动作)、[屏幕双图输入](guides/screen-input.md)、[持续观察合同](architecture/screen-observation-principles.md) |
 | 开发、界面资产及调试 | [代理调试入口](guides/agent-debug.md)、[UI（用户界面）规范](development/ui-standards.md)、[本机目录](guides/local-layout.md) |
 | 主语音、后台及协议开发 | [实时链路开发手册](development/realtime-voice.md)串起各阶段的源码和生产者／消费者边界；按行为查[上下文缓存契约](architecture/llm-context-cache-contract.md)、[后台桥接](architecture/bridge-2.0-protocol.md)与[设备协议](architecture/distributed-device-runtime.md) |
 | 构建、本机更新和公开发行 | [同包交付流程](development/desktop-pipeline.md)、[更新日志规范](development/release-notes.md)、[GitHub（代码托管平台）发行](development/github-release.md) |

@@ -38,6 +38,11 @@ use windows_sys::{
     },
 };
 
+mod cursor_material;
+pub use cursor_material::capture_cursor_material;
+#[cfg(any(test, feature="ssh-device-test-support"))]
+pub use cursor_material::synthetic_cursor_material;
+
 const RGB32: i32 = 0x0002_2009; // RGB32（GDI+ 32 位 RGB，不使用屏幕缓冲区的透明通道）。
 const JPEG: GUID = GUID::from_u128(0x557cf401_1a04_11d3_9a73_0000f81ef32e); // 系统 JPEG 编码器。
 const PNG: GUID = GUID::from_u128(0x557cf406_1a04_11d3_9a73_0000f81ef32e); // 系统 PNG 编码器。
@@ -626,12 +631,18 @@ struct ScreenPixels {
 
 impl ScreenPixels {
     fn allocate(width: i32, height: i32) -> Result<Self, String> {
+        Self::allocate_canvas(width, height, true)
+    }
+
+    fn allocate_canvas(width: i32, height: i32, with_display: bool) -> Result<Self, String> {
         let mut pixels = Self::default();
         // SAFETY: 逐步登记句柄，失败时由 Drop（作用域清理）按逆序释放。
         unsafe {
-            pixels.display = GetDC(null_mut());
-            if pixels.display.is_null() {
-                return Err("无法取得主屏幕设备上下文。".into());
+            if with_display {
+                pixels.display = GetDC(null_mut());
+                if pixels.display.is_null() {
+                    return Err("无法取得主屏幕设备上下文。".into());
+                }
             }
             pixels.memory = CreateCompatibleDC(pixels.display);
             if pixels.memory.is_null() {

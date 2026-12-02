@@ -35,7 +35,7 @@ export const DEFAULT_SETTINGS: ProductSettingsSnapshot = {
     },
   },
   custom_instructions: [],
-  approvals: { voice_confirmation_enabled: false, continuous_enabled: false },
+  approvals: { voice_confirmation_enabled: false, continuous_enabled: false, passive_collection_enabled: false },
   persona: { personality: '', user: '' },
   warnings: [],
 }
@@ -124,7 +124,7 @@ export function normalizeSettings(value: unknown): ProductSettingsSnapshot {
       name: typeof item.name === 'string' ? item.name : '',
       keywords: Array.isArray(item.keywords) ? [...item.keywords] : [],
     })),
-    approvals: { voice_confirmation_enabled: approvals.voice_confirmation_enabled === true, continuous_enabled: approvals.continuous_enabled === true },
+    approvals: { voice_confirmation_enabled: approvals.voice_confirmation_enabled === true, continuous_enabled: approvals.continuous_enabled === true, passive_collection_enabled: approvals.passive_collection_enabled === true },
     speaker: {
       ...Object.fromEntries(Object.entries(SPEAKER_DEFAULTS).map(([key, fallback]) => [key, typeof speaker[key] === "number" && Number.isFinite(speaker[key]) ? speaker[key] : fallback])),
       mode: typeof speaker.mode === 'string' && ['off', 'observe', 'filter'].includes(speaker.mode)

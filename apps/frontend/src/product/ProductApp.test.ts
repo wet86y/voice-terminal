@@ -446,6 +446,21 @@ describe('正式界面的真实控件交互', () => {
     expect(value.settings.approvals.voice_confirmation_enabled).toBe(true)
   })
 
+  it('被动采集可以独立于语音确认和连续提权保存并撤销', async () => {
+    const { value } = liveControls()
+    const prefs = { voice_confirmation_enabled: false, continuous_enabled: false, passive_collection_enabled: true }
+    const save = vi.spyOn(productApi, 'saveApprovals').mockResolvedValue({ settings: { approvals: prefs } } as never)
+    Object.assign(value.settings.approvals, prefs)
+    await value.saveApprovalSettings()
+    expect(save).toHaveBeenCalledWith(prefs)
+    expect(value.settings.approvals.passive_collection_enabled).toBe(true)
+    const disabled = { ...prefs, passive_collection_enabled: false }
+    save.mockResolvedValueOnce({ settings: { approvals: disabled } } as never)
+    value.settings.approvals.passive_collection_enabled = false
+    await value.saveApprovalSettings()
+    expect(save).toHaveBeenLastCalledWith(disabled)
+  })
+
   it('主人打断开关直接保存，待机时显示已启用并保留未保存的阈值', async () => {
     let value!: ReturnType<typeof useProductControls>
     const wrapper = render({ setup() { value = useProductControls(); provideProductContext(value); return () => h(SpeakerSettings) } })

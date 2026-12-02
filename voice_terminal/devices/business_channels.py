@@ -253,7 +253,7 @@ class FileChannel:
             completion = request.get("completion")
             task = self.runtime.device_remote_sessions.material_task(self.binding.device_id, completion, transfer)
             result = completion["result"]
-            if (task.operation not in {"screen.capture_file", "file.sftp.upload"}
+            if (task.operation not in {"screen.capture_file", "desktop.material", "file.sftp.upload"}
                     or not isinstance(result, dict) or result.get("transfer_id") != transfer
                     or type(result.get("bytes")) is not int or not 0 <= result["bytes"] <= DELIVERY_BYTES
                     or not isinstance(result.get("sha256"), str) or len(result["sha256"]) != 64

@@ -88,6 +88,54 @@ async def paired(context):
     return key, device, connection
 
 
+@pytest.mark.parametrize("section", ["cursor", "processes"])
+def test_device_material_read_uses_paired_channel_and_no_action_journal(context, section):
+    from io import BytesIO
+    from PIL import Image
+    from voice_terminal.devices.material_capture import sample
+
+    async def scenario():
+        key, device = Ed25519PrivateKey.generate(), "material-device"
+        context.runtime.device_trust_store.approve(device, context._ssh_public_key(key))
+        conn = await context.runtime.open_remote_device_session(device, ["file_transfer", "desktop_control", "desktop_materials", "screen_capture"])
+        sock = Socket(context)
+        await sock.open(key, device, "/v2/files", connection_generation=conn.connection_generation,
+                        executor_generation=conn.executor_generation)
+        read = asyncio.create_task(sample(context.runtime, conn, section, "voice", passive=False))
+        try:
+            task = await context.runtime.device_remote_sessions.poll(device, conn.connection_generation, conn.executor_generation, wait_ms=1000)
+            assert task and task.operation == "desktop.material" and not task.arguments["passive"]
+            facts = {"captured_at": 1701234567, "center_point": [-10, 45], "monitor_bounds": [-1280, 0, 0, 720],
+                     "monitor_id": "fixture", "content_rect": [0, 0, 1280, 720], "image_point": [1270, 45], "width": 1280, "height": 720}
+            if section == "cursor":
+                stream = BytesIO()
+                Image.new("RGB", (1280, 720)).save(stream, "JPEG")
+                raw = stream.getvalue()
+            else:
+                raw = json.dumps({"captured_at": facts["captured_at"], "items": [{"pid": 44, "name": "fixture"}]}).encode()
+            transfer = task.arguments["transfer_id"]
+            await sock.send({"id": "material", "action": "deliver", "transfer_id": transfer, "parent_request_id": task.task_id,
+                "completion": {"protocol_version": 1, "task_id": task.task_id, "core_session_id": task.core_session_id,
+                    "connection_generation": conn.connection_generation, "executor_generation": conn.executor_generation,
+                    "sequence": task.sequence, "succeeded": True, "result": {"transfer_id": transfer, "bytes": len(raw),
+                        "sha256": hashlib.sha256(raw).hexdigest(), "facts": facts}}})
+            await sock.data(transfer, 0, raw)
+            receipt = await sock.reply("material")
+            assert receipt["status"] == 200, receipt
+            result = await read
+            assert result["captured_at"] == facts["captured_at"]
+            if section == "cursor":
+                assert result["bytes"] == raw and len(result["packet"]["attachments"]) == 1
+            else:
+                assert result["items"][0]["pid"] == 44
+            assert context.runtime.device_task_journal.get(task.request_id) is None
+        finally:
+            read.cancel()
+            await asyncio.gather(read, return_exceptions=True)
+            await sock.close()
+    asyncio.run(scenario())
+
+
 def test_long_control_dispatches_fast_request_while_poll_is_waiting(context):
     async def scenario():
         key, device, connection = await paired(context)

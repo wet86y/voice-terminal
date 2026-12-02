@@ -13,7 +13,7 @@ from .router import (
 from .registry import DeviceConnection
 
 REMOTE_DESKTOP_CAPABILITY = "desktop_control"  # 远端桌面控制能力编号。
-REMOTE_CAPABILITIES = frozenset({"audio_stream", "client_tts", "desktop_control", "file_transfer", "screen_capture", "terminal_control"})  # REMOTE_CAPABILITIES（远端受管能力清单）。
+REMOTE_CAPABILITIES = frozenset({"audio_stream", "client_tts", "desktop_control", "desktop_materials", "file_transfer", "screen_capture", "terminal_control"})  # REMOTE_CAPABILITIES（远端受管能力清单）。
 MAX_REMOTE_SESSION_TASKS = 32  # 单个设备会话有界排队任务数。
 MAX_REMOTE_SESSION_PENDING = 64  # 单个设备会话最大在途请求数。
 REMOTE_SESSION_IDLE_SECONDS = 90.0  # 最后一次客户端回执或轮询后的空闲失效时限。
@@ -256,10 +256,9 @@ class RemoteDeviceSessionHub:
 
         # A timed-out router caller no longer awaits this future. Persist its
         # late receipt immediately so a process restart does not erase a known result.
-        await self.router.resolve_unknown_from_receipt(
-            request_id=original_request_id, device_id=device_id,
-            succeeded=succeeded, result=result,
-        )
+        if task.operation != "desktop.material":
+            await self.router.resolve_unknown_from_receipt(
+                request_id=original_request_id, device_id=device_id, succeeded=succeeded, result=result)
         return "accepted"
 
     def material_task(self, device_id, completion, transfer_id):
@@ -270,7 +269,7 @@ class RemoteDeviceSessionHub:
         task = pending.task if pending is not None else None
         if (task is None or not pending.claimed or pending.future.done()
                 or task.sequence != completion["sequence"] or task.core_session_id != completion["core_session_id"]
-                or task.operation not in {"screen.capture_file", "file.sftp.upload", "file.sftp.download"}
+                or task.operation not in {"screen.capture_file", "desktop.material", "file.sftp.upload", "file.sftp.download"}
                 or not isinstance(task.arguments, dict) or task.arguments.get("transfer_id") != transfer_id
                 or completion["succeeded"] is not True):
             raise DeviceUnavailable("材料交付没有匹配已领取的原任务。")
@@ -329,14 +328,15 @@ class RemoteDeviceSessionHub:
             try:
                 # This small bounded SQLite write must finish before the task becomes visible;
                 # offloading it here can consume the caller's short admission timeout.
-                self.router.journal.bind_remote_identity(
-                    request_id=task.task_id,
-                    device_id=task.device_id,
-                    run_id=task.core_session_id,
-                    connection_generation=task.connection_generation,
-                    executor_generation=task.executor_generation,
-                    sequence=task.sequence,
-                )
+                if task.operation != "desktop.material":
+                    self.router.journal.bind_remote_identity(
+                        request_id=task.task_id,
+                        device_id=task.device_id,
+                        run_id=task.core_session_id,
+                        connection_generation=task.connection_generation,
+                        executor_generation=task.executor_generation,
+                        sequence=task.sequence,
+                    )
             except Exception as exc:
                 raise DeviceUnavailable("远端任务代次未能持久绑定；任务未进入设备队列。") from exc
             future: asyncio.Future[DeviceResponse] = asyncio.get_running_loop().create_future()

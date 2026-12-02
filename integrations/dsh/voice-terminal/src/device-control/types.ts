@@ -1,6 +1,12 @@
+import type { ContentBlock } from '@deepseek-ai/dsh-llm'
+import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { Json } from '../shared/protocol.js'
 import type { ScreenImages } from '../shared/screen-images.js'
 import type { AttachmentConsumer } from '../shared/callback.js'
+
+/** 已绑定根代理的设备资料投影。图像通过同一次工具回执交付。 */
+export type ReadDeviceMaterials = (args: Record<string, Json>, exec: ToolRunContext) =>
+  Promise<{ value: Record<string, Json>; content?: ContentBlock[] }>
 
 /** DeviceTarget（设备目标）：由已认证设备管理器提供，不含连接凭据。 */
 export interface DeviceTarget {

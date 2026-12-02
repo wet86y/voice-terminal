@@ -146,6 +146,31 @@ class DeviceRouter:
             self._connections[device_id] = (connection, transport)
             return connection
 
+    @staticmethod
+    def _check_response(response, request):
+        if (not isinstance(response, DeviceResponse) or type(response.succeeded) is not bool
+                or any(getattr(response, k) != getattr(request, k) for k in
+                       ("request_id", "device_id", "core_session_id", "task_id", "connection_generation", "executor_generation"))):
+            raise DeviceOutcomeUnknown("设备回执与原请求或设备代次不匹配。")
+
+    async def read_material(self, connection, request_id, arguments):
+        """Read-only session snapshot. Reuse the authenticated transport without a durable action receipt."""
+        async with self._lock:
+            entry = self._connections.get(connection.device_id)
+            if entry is None or entry[0] != connection or self.registry.connection(connection.device_id) != connection:
+                raise DeviceTargetChanged("资料目标设备已变化")
+            transport = entry[1]
+        request = DeviceRequest(request_id, connection.device_id, self.run_id, request_id,
+                                connection.connection_generation, connection.executor_generation,
+                                "desktop.material", arguments)
+        response = await asyncio.wait_for(transport.execute(request), 30)
+        self._check_response(response, request)
+        if self.registry.connection(connection.device_id) != connection:
+            raise DeviceTargetChanged("资料回执所属设备已变化")
+        if not response.succeeded:
+            raise DeviceUnavailable(str(response.result)[:240])
+        return response.result
+
     async def execute(self, *, request_id: str, device_id: str, operation: str,
                       arguments: Any, timeout_seconds: float = 30.0,
                       expected_connection: DeviceConnection | None = None) -> TaskRecord:
@@ -219,12 +244,7 @@ class DeviceRouter:
                 if (current is None or current[0] != connection
                         or self.registry.connection(device_id) != connection):
                     raise DeviceOutcomeUnknown("设备连接已变化，不能确认旧回执。")
-            if (not isinstance(response, DeviceResponse) or type(response.succeeded) is not bool
-                    or response.request_id != request_id or response.device_id != device_id
-                    or response.core_session_id != self.run_id or response.task_id != request_id
-                    or response.connection_generation != connection.connection_generation
-                    or response.executor_generation != connection.executor_generation):
-                raise DeviceOutcomeUnknown("设备回执与原任务或设备代次不匹配。")
+            self._check_response(response, request)
             result = _snapshot_json(response.result)
             if not await asyncio.to_thread(self.journal.finish, request_id, self.run_id,
                                            succeeded=response.succeeded, result=result):

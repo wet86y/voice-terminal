@@ -12,13 +12,14 @@ import time
 from uuid import uuid4
 
 MAX_CONTROL_MESSAGE_BYTES = 512 * 1024  # MAX_CONTROL_MESSAGE_BYTES（父子宿主消息上限）。
+MAX_MATERIAL_RESPONSE_BYTES = 8 * 1024 * 1024  # 本机图像或整批资料沿用辅助进程的响应上限。
 MAX_DEVICE_ARGUMENT_BYTES = 256 * 1024  # MAX_DEVICE_ARGUMENT_BYTES（桌面操作参数上限）。
 DEVICE_HELPER_OPERATIONS = frozenset({
     "windows", "apps", "snapshot", "shot", "tree", "click", "type", "scroll", "key", "move",
     "windowControl", "invokePattern", "readText", "readTable", "clipboard", "process", "displays",
     "cursorPosition", "notify", "file.list", "file.read", "file.stat", "terminal.create", "terminal.input",
     "terminal.output", "terminal.status", "terminal.cancel", "terminal.close",
-    "window.capture",
+    "window.capture", "material.cursor", "material.metadata",
 })
 
 
@@ -137,15 +138,20 @@ class DesktopControl:
     def _read(self) -> None:
         try:
             while True:
-                line = sys.stdin.readline(MAX_CONTROL_MESSAGE_BYTES + 1)
+                line = sys.stdin.readline(MAX_MATERIAL_RESPONSE_BYTES + 1)
                 if not line:
                     break  # 父进程退出／管道关闭也进入同一退出流程。
-                if len(line.encode("utf-8")) > MAX_CONTROL_MESSAGE_BYTES:
+                size = len(line.encode("utf-8"))
+                if size > MAX_MATERIAL_RESPONSE_BYTES:
                     break
                 message = json.loads(line)
                 if not isinstance(message, dict):
                     break
                 kind = message.get("kind")
+                if size > MAX_CONTROL_MESSAGE_BYTES and not (
+                    kind == "device_helper_response" and str(message.get("request_id", "")).startswith("material-")
+                ):
+                    break
                 if message.get("protocol") != 1:
                     break
                 if kind == "start":

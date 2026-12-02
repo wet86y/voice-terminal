@@ -15,6 +15,7 @@ import { CallbackScope } from '../shared/callback.js'
 import { BRIDGE_NAME as name, MAX_OBSERVER_RECORDS } from '../shared/identity.js'
 import { createAttachedVoiceSession } from './settings.js'
 import { installRootTools } from './tools.js'
+import { installMaterialReader } from './material-reader.js'
 import { createUserMessage, createBridgeUserMessage } from './messages.js'
 import { enqueueAuthoritativeContext, holdAuthoritativeContext, releaseHeldContext, enqueueDeferredActivation, armRuntimeReminder, stopRuntimeReminder, discardResumedAuthoritativeContext } from './context.js'
 import { exportSessionPage, readSessionTelemetry } from './observer.js'
@@ -160,10 +161,11 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
             installRootTools(agentCtx, binding)
             const approvalJobs = binding.approvalJobs ??= new ApprovalJobs(ctx, binding)
             approvalJobs.installResultTool(agentCtx)
-            ctx.deviceControl.installAgentTools(agentCtx, binding,
+            const readMaterials = ctx.deviceControl.installAgentTools(agentCtx, binding,
               (callbackPath, payload, signal) => bindingCallback(binding, callbackPath, payload, signal),
               (callbackPath, payload, consume, signal) => bindingAttachment(binding, callbackPath, payload, consume, signal),
               approvalJobs.submit)
+            installMaterialReader(agentCtx, binding, readMaterials)
             installImageCapabilityGuard(agentCtx, binding)
             if (nativeTools) agentCtx.on('agent/created', ({ agent }) => {
               if (agent.id === binding.dshSessionId) nativeTools.install(agent, binding)
@@ -237,6 +239,10 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
                 }
                 const workspaceId = String(workspace.id)
                 await contexts.open({ root: binding.handle!.agent, rootId: binding.dshSessionId,
+                  registerResearchCards: tool => {
+                    binding.researchCards = tool
+                    return () => { if (binding.researchCards === tool) delete binding.researchCards }
+                  },
                   voiceSessionId: binding.voiceSessionId, epoch: binding.epoch, workspaceId, cwd: workspace.path }, strict)
               },
               closing: reason => contexts.close(binding.dshSessionId, reason),

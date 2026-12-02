@@ -31,6 +31,7 @@ pub(crate) const ALLOWED_OPS: &[&str] = &[
     "process",
     "displays",
     "cursorPosition",
+    "material.metadata",
     "notify",
 ];
 // launch（启动应用）暂不开放：受管作业关闭会结束其子进程，须先实现独立的应用进程生命周期。

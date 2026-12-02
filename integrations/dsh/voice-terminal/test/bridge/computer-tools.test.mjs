@@ -1,3 +1,4 @@
+import { installMaterialReader } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/bridge/material-reader.js'
 import { executeTool } from '../fixtures/execute-tool.mjs'
 import { ApprovalJobs } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/bridge/approval-jobs.js'
 import { approvalHarness } from '../fixtures/approval-harness.mjs'
@@ -33,7 +34,7 @@ function fixture({ structure = 'available', capture = true, images = true, denie
   const exec = { agent, callId: 'fixture', signal: new AbortController().signal }
   apply({ provide(name, service) {
     assert.equal(name, 'deviceControl')
-    service.installAgentTools({ tools: { register(tool) { tools.set(tool.name, tool) } },
+    const readDevice = service.installAgentTools({ tools: { register(tool) { tools.set(tool.name, tool) } },
       llm: { async resolveModelInfo() { return { inputModalities: images ? ['text', 'image'] : ['text'] } } },
       get() { return { async request(value) { approvals.push(value); return denied ? 'rejected' : 'allowed-once' } } } },
     binding, async (path, payload) => {
@@ -51,6 +52,12 @@ function fixture({ structure = 'available', capture = true, images = true, denie
       const snapshot = { windowId: 10, processId: 20, executablePath: 'sample.exe', title: state.title, className: 'Fixture',
         rect: { x: state.x, y: 10, width: 200, height: 100 }, foreground: true,
         treeHash: 'private-tree', shotHash: 'private-shot', elementCount: structure === 'available' ? 1 : 0 }
+      if (op === 'device.materials') {
+        if (payload.input.action === 'list') return { items: [{ id: 'remote', connected: true }] }
+        return { status: 'ready', id: payload.input.id, section: payload.input.section,
+          connection_generation: state.generation, executor_generation: state.executor, revision: 5,
+          items: [{ ...snapshot, visible: true }] }
+      }
       if (op === 'device.windows') return { ...route, windows: [{ ...snapshot, visible: true }] }
       if (op === 'device.observe') return { ...route, snapshot, elements: structure === 'available' ? [element] : [],
         structure_status: structure, image_error: capture ? '' : '窗口拒绝捕获', window_image: !capture || !payload.include_image ? null : {
@@ -66,6 +73,7 @@ function fixture({ structure = 'available', capture = true, images = true, denie
         result: op === 'device.auxiliary' ? { text: '读回内容', selectionText: '' } : state.receipt } }
       throw new Error('不应调用 ' + op)
     }, async () => { throw new Error('不应读取全局截图') }, approvalJobs.submit)
+    installMaterialReader({ tools: { register(tool) { tools.set(tool.name, tool) } } }, binding, readDevice)
   } })
   for (const tool of tools.values()) {
     const execute = tool.execute
@@ -90,7 +98,8 @@ for (const device of ['local', 'remote']) {
   test('实际插件入口使用同一界面在固定设备上查看、点击及读取正文：' + device, async () => {
     const f = fixture()
     const view = await f.observe(device)
-    assert.equal(f.tools.size, 18)
+    assert.equal([...f.tools.keys()].filter(n => n !== 'research_cards').length, 13)
+    for (const name of ['device_list','device_windows','device_apps','device_displays','device_cursor']) assert.ok(!f.tools.has(name))
     assert.equal(view.window.foreground, true)
     assert.deepEqual(view.controls[0].actions, ['click', 'type', 'read_text'])
     assert.equal(f.calls.length, 2)
@@ -114,6 +123,21 @@ for (const device of ['local', 'remote']) {
     assert.equal((await f.call('device_control', { target, action: { type: 'A' } })).status, '已确认')
   })
 }
+
+test('根代理同一阅读入口在研究模块卸载时继续提供设备资料，其他代理无法继承设备读取', async () => {
+  const f = fixture()
+  const reader = f.tools.get('research_cards')
+  const card = input => f.call('research_cards', {input: JSON.stringify(input)})
+  assert.equal((await card({action:'list'})).enabled, false)
+  assert.equal((await card({source:'device', action:'list'})).items[0].id, 'remote')
+  f.binding.researchCards = { execute: async args => ({handled:JSON.parse(args.input)}) }
+  assert.deepEqual((await card({action:'create',title:'fixture'})).handled, {action:'create',title:'fixture'})
+  assert.deepEqual((await card({source:'research_card',action:'list'})).handled, {action:'list'})
+  delete f.binding.researchCards
+  assert.equal((await card({source:'device', action:'list'})).items[0].id, 'remote')
+  await assert.rejects(reader.execute({input:'{"source":"device","action":"list"}'},
+    {...f.exec, agent:{id:'private-worker'}}), /根代理/)
+})
 
 for (const structure of ['empty', 'unavailable']) {
   test('无结构时标尺图可直接点击，回执不暴露截图字节及坐标换算：' + structure, async () => {
@@ -191,13 +215,14 @@ test('模型可见参数说明列出包装器实际执行的范围与默认值',
   assert.match(f.tools.get('device_control').parameters.properties.amount.description, /1～100.*默认 3/)
   assert.match(f.tools.get('device_read_text').parameters.properties.limit.description, /1～20000.*默认 20000/)
   assert.match(f.tools.get('device_read_table').parameters.properties.limit.description, /1～2000.*默认 500/)
-  assert.match(f.tools.get('device_apps').parameters.properties.offset.description, /0～2147483646.*默认 0/)
-  assert.match(f.tools.get('device_apps').parameters.properties.limit.description, /1～200.*默认 100/)
+  assert.deepEqual(f.tools.get('device_process').parameters.properties.action.enum, ['kill'])
+  assert.deepEqual(f.tools.get('device_clipboard').parameters.properties.action.enum, ['set'])
+  assert.match(f.tools.get('research_cards').parameters.properties.input.description, /offset.*limit/)
 })
 
 test('过期引用、跨设备、跨激活、重连或审批拒绝均不派发动作', async t => {
   const f = fixture({ denied: true })
-  const win = (await f.call('device_windows', { device_id: 'remote' })).windows[0].ref
+  const win = (await f.call('research_cards', { input: JSON.stringify({ source: 'device', action: 'read', id: 'remote', section: 'windows' }) })).items[0].ref
   await assert.rejects(f.call('device_observe', { device_id: 'local', target: win }), /不属于/)
   const view = await f.call('device_observe', { target: win })
   const action = { target: view.controls[0].ref, action: 'click' }
@@ -269,12 +294,12 @@ test('控件提供方超时并更换执行器时，同一连接可取得标尺�
 
 test('预览与清单不会启动陪伴，窗口观察复核后才绑定当前设备和窗口', async () => {
   const f = fixture()
-  const list = await f.call('device_windows', { device_id: 'remote' })
-  assert.deepEqual(f.calls.map(call => call.op), ['device.windows'])
-  const target = list.windows[0].ref
+  const list = await f.call('research_cards', { input: JSON.stringify({ source: 'device', action: 'read', id: 'remote', section: 'windows' }) })
+  assert.deepEqual(f.calls.map(call => call.op), ['device.materials'])
+  const target = list.items[0].ref
   const started = await f.call('screen_companion', { target, operation: 'start' })
   assert.equal(started.companion.state, 'running')
-  assert.deepEqual(f.calls.map(call => call.op), ['device.windows', 'observation.control'])
+  assert.deepEqual(f.calls.map(call => call.op), ['device.materials', 'observation.control'])
   assert.deepEqual(f.calls.at(-1).window, { window_id: 10, process_id: 20, class_name: 'Fixture' })
   assert.deepEqual(f.calls.at(-1).route, { device_id: 'remote', connection_generation: 2, executor_generation: 5 })
   assert.deepEqual((await f.call('screen_companion', { operation: 'stop' })).companion, { state: 'idle' })

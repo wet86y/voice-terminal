@@ -114,7 +114,7 @@ async function scenario(id, run) {
   const name = scenarioNames.get(id)
   const start = performance.now()
   try { await run(); cases.push({ id, name, passed: true }) }
-  catch (e) { cases.push({ id, name, passed: false, error: e.message }); process.exitCode = 1 }
+  catch (e) { cases.push({ id, name, passed: false, error: e.stack }); process.exitCode = 1 }
   cases.at(-1).ms = Math.round(performance.now() - start)
   console.log(JSON.stringify(cases.at(-1)))
 }
@@ -133,7 +133,7 @@ try {
     voiceSessionId: 'fixture-voice', epoch: 1, revision: 1, attachments: ctx.attachments }
   const approvalJobs = approvalHarness(binding, async request => { approvals.push(request.toolName); return holdApproval ? null : allow ? 'allowed-once' : 'rejected' }, ApprovalJobs)
   approvalJobs.jobs.installResultTool(ctx)
-  ctx.deviceControl.installAgentTools(ctx, binding, async (path, body) => {
+  const readDevice = ctx.deviceControl.installAgentTools(ctx, binding, async (path, body) => {
     const response = await rpc({ path, body })
     operations.push(...response.native)
     if (dropFinishedWrite && body.action === 'finish_upload') {
@@ -148,6 +148,8 @@ try {
     const contents = new AttachmentBody(new Response(Buffer.from(response.result.stream, 'base64')).body.getReader())
     try { return await consume(contents, signal) } finally { await contents.close() }
   }, approvalJobs.submit)
+  const { installMaterialReader } = await import('../../src/bridge/material-reader.ts')
+  installMaterialReader(ctx, binding, readDevice)
   let sequence = 0
   async function dispatch(name, args, expectedError, { waitForApproval = true } = {}) {
     const begin = performance.now(), cursor = operations.length
@@ -170,6 +172,17 @@ try {
   }
   const call = async (...args) => (await dispatch(...args)).value
   const localDevice = { device_id: 'local' }
+  const materials = async (section, extra = {}) => call('research_cards', { input: JSON.stringify({
+    action:'read', source:'device', id:'local', section, ...extra }) })
+  async function readyMaterial(section, extra = {}) {
+    const until = performance.now() + 15000
+    for (;;) {
+      const sample = await materials(section, extra)
+      if (sample.status !== 'preparing') return sample
+      assert.ok(performance.now() < until, section + ' 资料未就绪')
+      await delay(60)
+    }
+  }
   async function view(kind, image = false) {
     const summary = await call('device_observe', localDevice)
     const win = summary.windows.find(w => w.title === 'VoxLock ' + kind + ' ' + ready.pid)
@@ -191,10 +204,10 @@ try {
     return item.ref
   }
   await scenario('devices', async () => {
-    const devices = await call('device_list', {})
-    assert.ok(devices.devices.some(d => d.device_id === 'local' && d.connected))
-    const list = await call('device_windows', localDevice)
-    const selected = list.windows.find(w => w.title === 'VoxLock form ' + ready.pid)
+    const devices = await call('research_cards', {input:JSON.stringify({source:'device',action:'list'})})
+    assert.ok(devices.items.some(d => d.id === 'local' && d.connected))
+    const list = await readyMaterial('windows')
+    const selected = list.items.find(w => w.title === 'VoxLock form ' + ready.pid)
     assert.ok(selected)
     const cursor = operations.length
     const screenshot = await dispatch('capture_screen', {target:selected.ref})
@@ -209,24 +222,28 @@ try {
     assert.deepEqual(start.companion.region, region)
     assert.equal((await call('screen_companion', { operation: 'status' })).companion.requested, true)
     assert.equal((await call('screen_companion', { operation: 'stop' })).companion.requested, false)
-    assert.equal(list.windows.filter(w => w.title.startsWith('VoxLock ')).length, 2)
-    const apps = await call('device_apps', { ...localDevice, limit: 200 })
-    assert.ok(apps.apps.some(a => a.windows.some(w => w.title === 'VoxLock form ' + ready.pid)))
-    let offset = 0, found = false
+    assert.equal(list.items.filter(w => w.title.startsWith('VoxLock ')).length, 2)
+    const apps = await readyMaterial('apps', {limit:200})
+    assert.ok(apps.items.some(a => a.windows.some(w => w.title === 'VoxLock form ' + ready.pid)))
+    let offset = 0, found = false, revision
     do {
-      const p = await call('device_process', { ...localDevice, action: 'list', offset, limit: 200 })
-      assert.equal(p.status, 'succeeded')
-      found = p.data.processes.some(v => v.pid === ready.pid)
-      offset = p.data.nextOffset ?? 0
+      const p = await readyMaterial('processes', {offset, limit:200, revision})
+      assert.equal(p.status, 'ready')
+      revision = p.revision
+      found = p.items.some(v => v.pid === ready.pid)
+      offset = p.next_offset ?? 0
     } while (!found && offset)
     assert.ok(found, '进程清单缺少夹具进程')
-    const displays = await call('device_displays', localDevice)
-    const pointer = await call('device_cursor', localDevice)
-    assert.equal(displays.status, 'succeeded')
-    assert.equal(pointer.status, 'succeeded')
-    const { x, y } = pointer.data
-    assert.ok(displays.data.some(d => d.primary && d.monitor_id))
-    assert.ok(displays.data.some(({rect}) => x >= rect.x && x < rect.x + rect.width
+    const displays = await readyMaterial('displays')
+    const pointer = await readyMaterial('cursor')
+    assert.equal(displays.status, 'ready')
+    assert.equal(pointer.status, 'ready')
+    const [x, y] = pointer.center_point
+    assert.equal(pointer.width, 1280)
+    assert.equal(pointer.height, 720)
+    assert.ok(pointer.captured_at > 0)
+    assert.ok(displays.items.some(d => d.primary && d.monitor_id))
+    assert.ok(displays.items.some(({rect}) => x >= rect.x && x < rect.x + rect.width
       && y >= rect.y && y < rect.y + rect.height))
   })
   await scenario('controls', async () => {
@@ -267,8 +284,8 @@ try {
     assert.ok(JSON.stringify(result.data.cells).includes('Harbor'), JSON.stringify(result.data).slice(0,550))
   })
   await scenario('occluded-capture', async () => {
-    const list = await call('device_windows', localDevice)
-    const win = list.windows.find(w => w.title === 'VoxLock canvas ' + ready.pid)
+    const list = await readyMaterial('windows')
+    const win = list.items.find(w => w.title === 'VoxLock canvas ' + ready.pid)
     assert.ok(win)
     const request = join(work, 'cover-request')
     await writeFile(request, 'cover')
@@ -379,10 +396,10 @@ try {
   })
   await scenario('clipboard', async () => {
     const text = env.VOXLOCK_FIXTURE_CLIPBOARD
-    const read = () => call('device_clipboard', { ...localDevice, action:'get' })
+    const read = () => readyMaterial('clipboard')
     const empty = await read()
-    assert.equal(empty.status, 'succeeded')
-    assert.equal(empty.data.text, '')
+    assert.equal(empty.status, 'ready')
+    assert.equal(empty.items.length, 0)
     assert.equal((await call('device_clipboard', { ...localDevice, action:'set', text })).status, 'succeeded')
     const request = join(work, 'hold-clipboard')
     const held = join(work, 'clipboard-held')
@@ -396,14 +413,19 @@ try {
     await writeFile(request, 'hold')
     try {
       await waitForHolder('held')
-      const busy = await read()
-      assert.equal(busy.status, 'failed', '剪贴板不可访问时必须返回失败')
-      assert.ok(busy.detail)
+      let busy = await read()
+      const deadline = performance.now() + 8000
+      while (busy.refresh_pending && !busy.refresh_error && performance.now() < deadline) {
+        await delay(60)
+        busy = await read()
+      }
+      assert.equal(busy.status, 'ready', '即时刷新失败时沿用已保存的有效版本')
+      assert.ok(busy.refresh_error)
     } finally { await unlink(request) }
     await waitForHolder('')
     const result = await read()
-    assert.equal(result.status, 'succeeded')
-    assert.equal(result.data.text, text)
+    assert.equal(result.status, 'ready')
+    assert.equal(result.items.at(-1).text, text)
   })
   await scenario('pending-approval', async () => {
     const v = await view('form')
@@ -416,7 +438,7 @@ try {
       const start = operations.length
       const observation = await call('screen_companion', { operation: 'start', target: v.value.window.ref })
       assert.equal(observation.companion.requested, true)
-      assert.equal((await call('device_cursor', localDevice)).status, 'succeeded')
+      assert.equal((await readyMaterial('cursor')).status, 'ready')
       await view('form')
       assert.equal(operations.slice(start).includes('type'), false)
       const request = binding.pendingApprovals.get(pending.value.approval_id)
@@ -462,7 +484,7 @@ finally {
   await ctx.fiber.dispose()
   const used = new Set(measurements.map(r => r.tool))
   const executed = new Set(cases.filter(row => row.id).map(row => row.id))
-  if (complete && used.size !== 18) { cases.push({ name:'正式工具入口覆盖', passed:false, error:'实际覆盖 ' + used.size + '/18' }); process.exitCode = 1 }
+  if (complete && used.size !== 14) { cases.push({ name:'13 项桌面执行工具与资料阅读入口覆盖', passed:false, error:'实际覆盖 ' + used.size + '/14' }); process.exitCode = 1 }
   const report = { 说明:'本机测试专用窗体，真实插件调度、接口、台账、原生截图及设备执行器；审批响应和控件树失败可控注入。耗时单位为毫秒。',
     模式: complete ? '完整功能' : '定向场景', 选择场景: [...selected], 已执行场景: [...executed], 未执行场景: [...selected].filter(id => !executed.has(id)),
     性能采样: selected.has('latency'), 准备耗时: preparation,

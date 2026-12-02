@@ -1,5 +1,7 @@
 import type { SubmitApprovalJob } from '../shared/approval-job.js'
 import { installScreenCaptureTool } from './screenshot.js'
+import { prepareDirectScreenCapture, renderImageParts } from '../shared/screen-images.js'
+import type { ReadDeviceMaterials } from './types.js'
 import type { DeviceToolBinding } from './types.js'
 /** Computer tools（计算机操作入口）：仅在项目插件内装配模型接口，传输回执与观察校验留在执行层。 */
 import { randomUUID } from 'node:crypto'
@@ -20,7 +22,7 @@ const STALE_ACTION_CODES = new Set(['EXPIRED', 'UNKNOWN_OBSERVATION', 'STALE_DEV
 
 function explainStaleAction(error: unknown): Error | undefined {
   if (!(error instanceof DeviceActionError) || !STALE_ACTION_CODES.has(error.code)) return undefined
-  return new Error(`设备观察复核失败（${error.code}）：${error.message} 请重新观察后再操作。`, { cause: error })
+  return new Error(`设备观察复核失败（${error.code}）：${error.message} 原观察已失效，请重新观察后再操作。`, { cause: error })
 }
 
 function compactWindow(value: Row, ref: string): Row {
@@ -61,7 +63,7 @@ function imageResult(image: Row, original = false): Row {
 }
 
 export function installComputerTools(ctx: Context, binding: DeviceToolBinding, callback: DeviceToolCallback,
-  receiveAttachment: DeviceAttachmentCallback, submitApproval: SubmitApprovalJob): void {
+  receiveAttachment: DeviceAttachmentCallback, submitApproval: SubmitApprovalJob): ReadDeviceMaterials {
   const operations = new Map<string, ToolDefinition>()
   installDeviceTools(ctx, binding, callback, receiveAttachment, (exec, spec) => submitApproval(exec, {
     ...spec, execute: async (signal, id) => {
@@ -117,15 +119,15 @@ export function installComputerTools(ctx: Context, binding: DeviceToolBinding, c
     } })
   }
 
-  async function overview(deviceId: Json, exec: ToolRunContext, full = false) {
+  async function overview(deviceId: Json, exec: ToolRunContext) {
     const result = await run('device_windows', { device_id: deviceId }, exec)
     const route = row(result.target), windows = rows(result.windows)
     if (route.device_id !== deviceId) throw new Error('窗口清单与所选设备不匹配。')
     windows.sort((a, b) => Number(b.foreground === true) - Number(a.foreground === true))
-    const shown = full ? windows : windows.slice(0, 12)
+    const shown = windows.slice(0, 12)
     const group = views.add({ kind: 'windows', route, windows: shown })
     return { device_id: deviceId, windows: shown.map((win, i) => compactWindow(win, group + '.' + (i + 1))),
-      ...(shown.length < windows.length ? { more: '更多窗口可用 device_windows（窗口清单）查看。' } : {}) }
+      ...(shown.length < windows.length ? { more: '完整窗口清单可用 research_cards 读取设备的 windows 分项。' } : {}) }
   }
 
   async function companion(operation: string, activation: string, exec: ToolRunContext, route?: Row, window?: Row, selection: Row = {}) {
@@ -138,9 +140,6 @@ export function installComputerTools(ctx: Context, binding: DeviceToolBinding, c
     }, exec.signal)
     return row(result.companion)
   }
-
-  publish('device_windows', '查看指定设备的可见窗口与前台标记；选择窗口引用即可深入观察。', { device_id: { ...device, required: true } },
-    (args, exec) => overview(args.device_id!, exec, true))
 
   function selectedWindow(ref: Json) {
     const { page, index } = views.resolve(String(ref))
@@ -178,7 +177,7 @@ export function installComputerTools(ctx: Context, binding: DeviceToolBinding, c
   })
 
   publish('device_observe', '只给设备即可快速看窗口；给 window.ref 可读控件，默认同步展示该窗口的标尺图。', {
-    device_id: device, target: { ...target, description: '仅接受 device_windows 或上次观察返回的 window.ref；不能传 controls[].ref。' },
+    device_id: device, target: { ...target, description: '接受设备窗口资料或上次观察返回的 window.ref；不能传 controls[].ref。' },
     image: { type: 'boolean', description: '默认同时展示同次观察的窗口标尺图。' },
   }, async (args, exec) => {
     if (args.target === undefined) {
@@ -243,32 +242,70 @@ export function installComputerTools(ctx: Context, binding: DeviceToolBinding, c
     })
   }
 
-  publish('device_apps', '按应用查看窗口，窗口引用可直接用于观察。', {
-    device_id: { ...device, required: true },
-    offset: { type: 'integer', description: '起始条目：0～2147483646，默认 0；下一页使用回执中的 next_offset。' },
-    limit: { type: 'integer', description: '每页应用数量：1～200，默认 100。' },
+  publish('device_clipboard', '替换指定设备的文本剪贴板。读取剪贴板资料使用 research_cards。', {
+    device_id: { ...device, required: true }, action: { type: 'string', enum: ['set'], required: true },
+    text: { type: 'string', required: true, description: '替换正文，最多 20000 字符。' },
   }, async (args, exec) => {
-    const value = await run('device_apps', args, exec)
-    const task = row(value.task)
-    if (task.status !== 'succeeded') return taskSummary(task)
-    const data = row(task.result), apps = rows(data.apps)
-    const windows = apps.map(app => visibleWindows(app.windows))
-    const route = { device_id: value.device_id!, connection_generation: value.connection_generation!, executor_generation: value.executor_generation! }
-    const group = views.add({ kind: 'windows', route, windows: windows.flat() })
-    let index = 0
-    return { device_id: route.device_id, apps: apps.map((app, i) => ({ name: app.name!,
-      windows: windows[i]!.map(win => compactWindow(win, group + '.' + (++index))),
-      ...(app.windowsTruncated ? { more_windows: true } : {}) })), ...(data.truncated ? { next_offset: data.nextOffset! } : {}),
-      ...(data.metadataTruncated ? { truncated: true } : {}) }
+    if (args.action !== 'set') throw new Error('剪贴板读取使用 research_cards。')
+    return computerResult('device_clipboard', await run('device_clipboard', args, exec), args)
+  })
+  publish('device_process', '按进程编号终止进程。通过设备资料读取进程清单。', {
+    device_id: { ...device, required: true }, action: { type: 'string', enum: ['kill'], required: true },
+    pid: { type: 'integer', required: true, description: '要终止的进程编号。' },
+    force: { type: 'boolean', description: '强制终止，默认关闭。' },
+  }, async (args, exec) => {
+    if (args.action !== 'kill') throw new Error('进程清单使用 research_cards。')
+    return computerResult('device_process', await run('device_process', args, exec), args)
   })
 
   for (const tool of operations.values()) {
-    if (['device_windows', 'device_observe', 'device_observation_image', 'device_control', 'device_read_text', 'device_read_table', 'device_apps'].includes(tool.name)) continue
+    if (['device_list', 'device_displays', 'device_cursor', 'device_clipboard', 'device_process', 'device_windows', 'device_observe', 'device_observation_image', 'device_control', 'device_read_text', 'device_read_table', 'device_apps'].includes(tool.name)) continue
     // 文件图片及文件流使用宿主原生附件呈现，其规范引用也是后续写入所需输入。
     ctx.tools.register({ ...tool, async execute(args, exec) {
       const value = row(await tool.execute(args, exec))
       return computerResult(tool.name, value, row(args))
     } })
+  }
+  return async (args, exec) => {
+    const activation = views.scope(exec)
+    const payload = { request_id: randomUUID(), voice_session_id: binding.voiceSessionId,
+      dsh_session_id: binding.dshSessionId, epoch: binding.epoch, context_revision: binding.revision,
+      activation_id: activation, input: args }
+    const path = '/api/internal/dsh-bridge/device.materials'
+    if (args.section === 'cursor' && args.action === 'read') {
+      const model = exec.agent?.options
+      if (model?.provider && model.model) {
+        const info = await ctx.llm.resolveModelInfo(model.provider, model.model, exec.signal)
+        if (info.inputModalities && !info.inputModalities.includes('image')) throw new Error('当前模型不支持光标图。')
+      }
+      const result = await receiveAttachment(path, payload, async (body, signal) => {
+        const manifest = row(await body.readManifest())
+        const value = row(manifest.material)
+        if (value.status !== 'ready') { await body.expectEnd(); return { value } }
+        const { frame } = await prepareDirectScreenCapture(binding, body, signal, 'cursor', manifest)
+        return { value, content: renderImageParts(binding, row(row(frame).content).parts as Json[]) }
+      }, exec.signal)
+      if (views.scope(exec) !== activation) throw new Error('资料读取所属激活已结束。')
+      return result
+    }
+    const value = row(await callback(path, payload, exec.signal))
+    if (views.scope(exec) !== activation) throw new Error('资料读取所属激活已结束。')
+    if (value.status === 'ready' && ['windows', 'apps', 'overview'].includes(String(args.section ?? 'overview'))) {
+      const apps = args.section === 'apps' ? rows(value.items) : []
+      const windows = args.section === 'apps' ? apps.flatMap(app => visibleWindows(app.windows))
+        : args.section === 'windows' ? visibleWindows(value.items) : value.foreground ? visibleWindows([value.foreground]) : []
+      const route = { device_id: value.id!, connection_generation: value.connection_generation!, executor_generation: value.executor_generation! }
+      const group = views.add({ kind: 'windows', route, windows })
+      const compact = windows.map((w, i) => compactWindow(w, group + '.' + (i + 1)))
+      if (args.section === 'windows') value.items = compact
+      else if (args.section === 'apps') {
+        let index = 0
+        value.items = apps.map(app => ({ name: app.name!, windows: rows(app.windows).map(() => compact[index++]!) }))
+      } else value.foreground = compact[0] ?? null
+      delete value.connection_generation
+      delete value.executor_generation
+    }
+    return { value }
   }
 }
 

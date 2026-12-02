@@ -38,7 +38,7 @@ class RealtimeController(AudioEnhancementsMixin, InputOwnershipMixin, SpeechPipe
     """Realtime input orchestration used by the session runtime."""
 
     def __init__(self, *, options: InputOptions, analysis=None,
-                 shadow_waker=None, shadow_available: bool = False, research_port=None, **kwargs) -> None:
+                 shadow_waker=None, shadow_available: bool = False, research_port=None, device_materials=None, **kwargs) -> None:
         self.conversation = kwargs.pop("conversation")
         self._init_enhancements(kwargs.pop("audio_enhancements", AudioEnhancements(False, False, False)))
         self.hotwords = kwargs.pop("hotwords", None)  # hotwords（原文旁路的短句纠正服务）。
@@ -63,7 +63,7 @@ class RealtimeController(AudioEnhancementsMixin, InputOwnershipMixin, SpeechPipe
         self.analysis_health: dict = {}
         self.shadow_waker = shadow_waker
         self.registry = VoiceShadowRegistry(available=shadow_available,
-            research_port=research_port,
+            research_port=research_port, device_materials=device_materials,
             capture_service=self.history.screen_capture, supports_images=bool(getattr(self.llm, "supports_images", False)),
             observation_service=getattr(self.history, "screen_observation", None))
         self.workspace: TurnWorkspace | None = None

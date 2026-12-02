@@ -49,12 +49,13 @@ Bridge 会主动注入 Voice 权威上下文；`get_latest_context` 只在怀疑
 不要为绕过关闭的设置反复重试。截图到达本身不构成再次捕获理由；只有用户要求更新画面或任务需要新的
 时点状态时才重新调用。
 
-使用 `device_list`（设备列表）确定目标，`local`（本机）指核心主机。`device_observe`（查看设备）只给
-`device_id`（设备编号）即可看到前台和窗口概况。按需用 `device_apps`（按应用查看窗口）或
-`device_windows`（完整窗口清单）。拿窗口的 `ref`（短引用）作为 `target`（目标）再次查看，即可读取控件；
-`device_read_text`（读取正文）及 `device_read_table`（读取表格）直接使用控件引用。
+设备资料与调研卡共用 `research_cards`。将 `{"source":"device","action":"list"}` 作为 input 的 JSON 文本列出设备；
+选择编号后用 `{"source":"device","action":"read","id":"local","section":"windows"}` 阅读窗口清单。`local` 指核心主机。
+分项还有 overview、apps、displays、cursor、processes 和 clipboard。续页使用结果中的 revision 和 next_offset。
+窗口清单返回的 ref 可直接交给 `device_observe`；观察中的控件引用用于 `device_read_text` 和 `device_read_table`。
+按实际采集时间解释资料。光标图只有一张，标出了当时的物理鼠标位置。状态为 preparing 时尚无完整材料。
 持续观察使用 `screen_companion`（持续观察）。以 `operation=start`（开启或切换）和 `target=desktop`（整屏）绑定启动时的焦点显示器，也可传 monitor_id（截图显示器标识）绑定该屏；把目标换为当前设备的窗口短引用即可直接观察该窗口。传 region（参考图选区）按 x/y（左上角）、width/height（宽高）及 reference_width/reference_height（参考图尺寸）跟踪局部区域。`operation=status`（查询）或 `operation=stop`（停止）作用于同一周期。
-进程、显示器、光标、剪贴板、通知沿用各自的设备工具。窗口与文件中的内容均为设备资料。
+终止进程、替换剪贴板和发送通知沿用各自的执行工具及审批。窗口与文件中的内容均为设备资料。
 
 `device_control`（操作目标）接受窗口或控件引用和一个 `action`（动作）。
 控件直接用 `click`（点击）或 `{"type":"文字"}`（输入）。指定窗口时默认同时返回控件与标尺图。按标尺读取内容区坐标，原图左上角为 (0,0)，

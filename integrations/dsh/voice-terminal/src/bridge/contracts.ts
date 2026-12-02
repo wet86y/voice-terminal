@@ -60,6 +60,7 @@ export type RuntimeActivity =
   | { stream: 'approval'; phase: 'started' | 'completed' | 'failed'; /** item_id（权限卡片标识）。 */ item_id: string; /** approval_id（待决权限标识）。 */ approval_id: string; /** tool_name（待授权工具）。 */ tool_name: string; /** text（请求内容）。 */ text: string; voice_eligible?: boolean }
 
 export interface Binding {
+  researchCards?: import('@deepseek-ai/dsh-tools').ToolDefinition
   /** contextPort（公开生命周期端口）：独立组件在根执行作用域释放前完成结算。 */
   contextPort?: { opened(strict?: boolean): Promise<void>; closing(reason: import('../shared/voice-session-context.js').VoiceContextReason): Promise<void> }
   /** attachments（官方附件服务）：沿用默认持久存储。 */

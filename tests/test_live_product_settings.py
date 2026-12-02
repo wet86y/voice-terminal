@@ -150,7 +150,7 @@ def test_voice_approval_preferences_apply_without_rotating_the_episode(runtime, 
                                         context_source=FakeContext(), voice_session_id="voice-a", workspace=tmp_path)
         runtime.shadow_session = session
         original_conversation = runtime.conversation.conversation_id
-        preferences = {"voice_confirmation_enabled": True, "continuous_enabled": True}
+        preferences = {"voice_confirmation_enabled": True, "continuous_enabled": True, "passive_collection_enabled": False}
         response = await request(runtime, "approvals", preferences)
         assert response.status_code == 200
         assert response.json()["settings"]["approvals"] == preferences

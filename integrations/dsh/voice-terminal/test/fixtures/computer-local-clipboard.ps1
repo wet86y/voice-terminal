@@ -37,14 +37,14 @@ public static class FixtureDesktop {
     }
 
     // 仅在非交互窗口站且剪贴板为空时运行，结束时持锁清理本轮的唯一合成标记。
-    public static void ClearOwned(string marker) {
+    public static void ClearOwned(string[] markers) {
         OpenTestClipboard("清理测试标记时");
         try {
             IntPtr data = GetClipboardData(13);
             IntPtr text = data == IntPtr.Zero ? IntPtr.Zero : GlobalLock(data);
             bool ours = false;
             if (text != IntPtr.Zero) {
-                try { ours = Marshal.PtrToStringUni(text) == marker; } finally { GlobalUnlock(data); }
+                try { ours = Array.IndexOf(markers, Marshal.PtrToStringUni(text)) >= 0; } finally { GlobalUnlock(data); }
             }
             if (ours && !EmptyClipboard()) throw new Win32Exception();
         } finally { CloseClipboard(); }
@@ -141,7 +141,13 @@ try {
         [FixtureDesktop]::StartContentionTest($env:VOXLOCK_FIXTURE_CONTENTION_DIR)
     }
     try { & $env:VOXLOCK_FIXTURE_DEVICE_HELPER }
-    finally { [FixtureDesktop]::ClearOwned($env:VOXLOCK_FIXTURE_CLIPBOARD) }
+    finally {
+        $markers = @($env:VOXLOCK_FIXTURE_CLIPBOARD)
+        if ($env:VOXLOCK_FIXTURE_CLIPBOARD_VARIANTS) {
+            $markers += @(ConvertFrom-Json $env:VOXLOCK_FIXTURE_CLIPBOARD_VARIANTS)
+        }
+        [FixtureDesktop]::ClearOwned([string[]]$markers)
+    }
 } catch {
     [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
     [Console]::Error.WriteLine($_.Exception.GetBaseException().Message)

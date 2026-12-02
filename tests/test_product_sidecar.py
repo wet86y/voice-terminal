@@ -99,10 +99,13 @@ class ProductSidecarTests(unittest.TestCase):
 
     def test_approval_preferences_persist_without_a_continuous_grant(self) -> None:
         store = self.store()
-        self.assertEqual(store.settings_only()["approvals"], {"voice_confirmation_enabled": False, "continuous_enabled": False})
+        self.assertEqual(store.settings_only()["approvals"], {"voice_confirmation_enabled": False, "continuous_enabled": False, "passive_collection_enabled": False})
         preferences = {"voice_confirmation_enabled": True, "continuous_enabled": True}
         store.save_approvals(preferences)
-        self.assertEqual(self.store().settings_only()["approvals"], preferences)
+        self.assertEqual(self.store().settings_only()["approvals"], {**preferences, "passive_collection_enabled": False})
+        store.save_approvals({**preferences, "passive_collection_enabled": True})
+        self.assertTrue(store.save_approvals(preferences)["passive_collection_enabled"])
+        self.assertTrue(self.store().settings_only()["approvals"]["passive_collection_enabled"])
         with self.assertRaises(ProductSettingsError):
             store.save_approvals({**preferences, "continuous_enabled": "true"})
         with self.assertRaises(ProductSettingsError):

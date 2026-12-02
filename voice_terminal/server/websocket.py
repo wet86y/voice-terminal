@@ -1079,6 +1079,8 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
             await outbox.wait_output_progress(remaining)
 
     def device_state_changed(self) -> None:
+        if materials := getattr(self, "device_materials", None):
+            materials.changed()
         observation = getattr(getattr(self, "history", None), "screen_observation", None)
         if observation is not None:
             observation.check_target()
@@ -1952,6 +1954,10 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
         if self.product_settings is not None:
             await self.hotwords.configure(lambda: self.product_settings.settings_only().get("hotwords", self.hotwords.bank.settings))
         await self.instruction_matcher.configure(self._instruction_snapshot)
+        from ..devices.materials import DeviceMaterials
+        from ..session.reference_materials import ReferenceMaterials
+        references = getattr(self.shadow_session, "reference_materials", None) or ReferenceMaterials()
+        self.device_materials = DeviceMaterials(self, references) if self.device_router is not None else None
         self.controller = EpisodeController(
             audio_enhancements=self.config.audio_enhancements,
             hotwords=self.hotwords,
@@ -1969,6 +1975,7 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
             shadow_waker=self._wake_shadow if self.shadow_session else None,
             shadow_available=self.shadow_session is not None,
             research_port=self.shadow_session,
+            device_materials=self.device_materials,
             state=self.state,
             bus=self.bus,
             history=self.history,
@@ -2951,6 +2958,8 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
             if target_voice_session_id:
                 self.conversation.conversation_id = target_voice_session_id
             self._persist_voice_identity()
+            if materials := getattr(self, "device_materials", None):
+                materials.start(self.conversation.conversation_id)
             if isinstance(shadow_session, DshShadowAgentSession):
                 self.dsh.bridge_hub.unregister(shadow_session)
                 shadow_session.rotate_voice_session_id(self.conversation.conversation_id)
@@ -3148,10 +3157,14 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
         return True
 
     def configure_dsh_approvals(self) -> None:
+        store = getattr(self, "product_settings", None)
+        preferences = store.settings_only().get("approvals", {}) if store is not None else {}
+        if materials := getattr(self, "device_materials", None):
+            materials.configure(preferences.get("passive_collection_enabled") is True)
+            materials.start(self.conversation.conversation_id)
         session = self.shadow_session
         if not isinstance(session, DshShadowAgentSession):
             return
-        preferences = self.product_settings.settings_only().get("approvals", {}) if self.product_settings is not None else {}
         session.approvals.window_provider = self._approval_window
         session.approvals.history_watermark = lambda: int(self.history.conversation.entries[-1]["seq"]) if self.history.conversation.entries else 0
         session.approvals.delivered_provider = self._approval_batch_delivered

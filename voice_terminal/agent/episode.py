@@ -3316,7 +3316,7 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
         approval_actions = tuple(action for action in actions if action.name == "resolve_approvals")
         screen_actions = tuple(a for a in actions if a.name == "capture_screen")
         listening_actions = tuple(a for a in actions if a.name == "continue_listening")
-        observation_actions = tuple(a for a in actions if a.name in {"screen_companion", "record_observation_point", "recall_observation", "read_interaction_originals", "read_research_card", "resolve_approvals"})
+        observation_actions = tuple(a for a in actions if a.name in {"screen_companion", "record_observation_point", "recall_observation", "read_interaction_originals"})
         invalid = tuple(action for action in actions if action.name not in {"request_shadow", "capture_screen", "continue_listening", "screen_companion", "record_observation_point", "recall_observation", "read_interaction_originals", "read_research_card", "resolve_approvals"})
         if invalid:
             raise ActionContractError("unsupported action: " + ", ".join(action.name for action in invalid))
@@ -3415,7 +3415,8 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
         seen = getattr(self, "_research_read_pages", None)
         if seen is None:
             seen = self._research_read_pages = set()  # _research_read_pages（已处理页的去重集合）。
-        token = (identity, arguments["id"], arguments["revision"], arguments["offset"], arguments["limit"])
+        token = (identity, arguments.get("source", "research_card"), arguments["id"], arguments.get("section"),
+                 arguments.get("revision"), arguments["offset"], arguments["limit"])
         listening = getattr(self, "listening", None)
         if input_scope is None:
             input_scope = getattr(listening, "scope", None)
@@ -3425,6 +3426,18 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
         seen.add(token)
         # 二等评估也能按需阅读，后续机会归属其发起时的用户轮次。
         owner_turn = self.last_turn_id if turn_id in getattr(self, "_system_check_turn_ids", ()) else turn_id
+        if arguments.get("source") == "device":
+            error = None
+            try:
+                if arguments.get("section") == "cursor" and not self.registry.supports_images:
+                    raise ValueError("当前模型不支持光标图")
+                self.registry.device_materials.prepare(arguments)
+            except (RuntimeError, ValueError) as exc:
+                error = str(exc)
+            if self.last_turn_id == owner_turn:
+                self._device_read = (identity, owner_turn, input_scope, dict(arguments), error)
+                self._wake("RESEARCH_CARD_READY", turn_id=owner_turn)
+            return
         try:
             result = await self.registry.read_research(arguments, f"read-card:{identity[1]}")
         except Exception as exc:
@@ -3436,6 +3449,31 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
             executed_at=utc_now_iso(), conversation_id=identity[0], request_id=identity[1]))
         if self.last_turn_id == owner_turn:
             self._wake("RESEARCH_CARD_READY", turn_id=owner_turn)
+
+    def _freeze_device_read(self):
+        pending = getattr(self, "_device_read", None)
+        if pending is None:
+            return
+        self._device_read = None
+        identity, turn, scope, args, error = pending
+        if (self.closed or self.input_scope_closed or identity[0] != self.episode_id
+                or self.listening.scope != scope or turn != self.last_turn_id):
+            return
+        from ..session.contracts import ToolExchange
+        from ..core.events import utc_now_iso
+        try:
+            if error:
+                raise ValueError(error)
+            result, image = self.registry.device_materials.ready(args)
+            if image:
+                packet = self.ledger.live_screen_capture(image["packet"]["capture_id"])
+                if packet is None:
+                    packet = self.ledger.store_screen_capture(image["packet"], self.episode_id, turn or "")
+                self.ledger.commit_screen_capture(packet)
+        except (RuntimeError, ValueError) as exc:
+            result = {"error": str(exc)[:240]}
+        self.ledger.commit_tool(ToolExchange(name="read_research_card", arguments=args, result=result,
+            executed_at=utc_now_iso(), conversation_id=identity[0], request_id=identity[1]))
 
     async def _notify_research(self, request_id, reason, *, silent=False):
         notify = getattr(self.registry, "research_opportunity", None)
@@ -3728,6 +3766,8 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
             shadow_information = dict(self._retry_shadow_information_by_turn[retry_key])
         else:
             shadow_information = self.ledger.shadow_information_snapshot()
+        if not recovery and "LLM_RETRY" not in kinds:
+            self._freeze_device_read()
         self._prepare_screen_context(retry_key, kinds, recovery)
         self._claim_screen_context(retry_key)
         observation = getattr(self.ledger, "screen_observation", None)

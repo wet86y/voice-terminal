@@ -54,6 +54,7 @@ const REMOTE_DEVICE_OPERATIONS: &[&str] = &[
     "snapshot",
     "shot",
     "screen.capture_file",
+    "desktop.material",
     "window.capture",
     "observation.control",
     "tree",
@@ -2946,14 +2947,14 @@ impl SshDeviceManager {
         timeout: Duration,
     ) -> Result<RemoteDeviceSessionLease, String> {
         let valid_capabilities = !capabilities.is_empty()
-            && capabilities.len() <= 6
+            && capabilities.len() <= 7
             && capabilities.windows(2).all(|pair| pair[0] < pair[1])
             && capabilities.iter().all(|value| {
                 matches!(
                     value.as_str(),
                     "audio_stream"
                         | "client_tts"
-                        | "desktop_control"
+                        | "desktop_control" | "desktop_materials"
                         | "file_transfer"
                         | "screen_capture"
                         | "terminal_control"
@@ -2962,13 +2963,20 @@ impl SshDeviceManager {
         if !valid_capabilities {
             return Err("远端设备能力列表必须是固定清单中的排序子集。".into());
         }
-        let response = self
+        let mut response = self
             .post_json(
                 "/v1/session/open",
                 &serde_json::json!({"protocol_version":1,"capabilities":capabilities}),
                 timeout,
             )
             .await?;
+        // Older cores reject an unknown capability before creating a session.
+        if response.status == 422 && response.body["detail"] == "远端设备能力或编号无效。"
+            && capabilities.iter().any(|c| c == "desktop_materials") {
+            let compatible: Vec<_> = capabilities.iter().filter(|c| c.as_str() != "desktop_materials").collect();
+            response = self.post_json("/v1/session/open",
+                &serde_json::json!({"protocol_version":1,"capabilities":compatible}), timeout).await?;
+        }
         if response.status != 200 {
             return Err(format!(
                 "主机拒绝远端设备会话注册，HTTP 状态码 {}。",
@@ -3372,7 +3380,7 @@ impl SshDeviceManager {
                 result=async{match poll.as_mut(){Some(poll)=>poll.as_mut().await,None=>std::future::pending().await}}=>{
                     poll=None;
                     let Some(task)=result? else{continue;};
-                    let independent=matches!(task.operation.as_str(),"screen.capture_file"|"window.capture")
+                    let independent=matches!(task.operation.as_str(),"screen.capture_file"|"window.capture"|"desktop.material")
                         || task.operation.starts_with("file.")
                         || task.operation.starts_with("terminal.");
                     let future=(execute.lock().await)(task.clone());
@@ -3402,6 +3410,8 @@ impl SshDeviceManager {
         task: &RemoteDeviceTask,
         execution: Result<RemoteDeviceTaskResult, String>,
     ) -> Result<(), String> {
+        // Reference samples are read-only and live only in the current voice session.
+        let journal = journal.filter(|_| task.operation != "desktop.material");
         let mut outcome = bounded_task_receipt(task, execution?)?;
         #[cfg(test)]
         let measured = std::time::Instant::now();
@@ -3778,14 +3788,14 @@ fn validate_remote_session_lease(lease: &RemoteDeviceSessionLease) -> Result<(),
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
     let capabilities_valid = !lease.capabilities.is_empty()
-        && lease.capabilities.len() <= 6
+        && lease.capabilities.len() <= 7
         && lease.capabilities.windows(2).all(|pair| pair[0] < pair[1])
         && lease.capabilities.iter().all(|value| {
             matches!(
                 value.as_str(),
                 "audio_stream"
                     | "client_tts"
-                    | "desktop_control"
+                    | "desktop_control" | "desktop_materials"
                     | "file_transfer"
                     | "screen_capture"
                     | "terminal_control"

@@ -304,7 +304,7 @@ export class PresearchService implements VoiceContextListener {
     if (root) rt.disposeTools.push(agentCtx.systemPrompt.section({ name: 'voice-research-tools', order: 80, text:
       '研究卡片和任务由独立插件管理。默认预调研是一张卡片回答一个明确事实问题，输出简短结论；不要把综合设计、多个调研方向或完整风险报告捆绑为一次预搜索。只有用户明确要求深入研究时才用upgrade（升级）：提供id（原卡片编号）、revision（当前修订）和query（下一步方向），插件复用该卡片绑定代理，在成功后更新同一卡片为detailed（详细）。continue（继续）在同一卡片补充研究；retry（重试）接受失败任务或卡片编号，复用原输入及卡片。无需手动新建研究再合并。research_cards（卡片工具）与research_tasks（研究任务工具）只返回业务编号；不得把它们当作通用子代理句柄。研究任务开始并不代表结果完成；需要返回研究结论时，先用status（查询）或wait（等待）确认completed（已完成），再读取结果卡片。不主动转述监控代理状态。' }))
     for (const group of ['research_cards', 'research_tasks'] as const) {
-      const dispose = agentCtx.tools.register(defineTool({ name: group,
+      const tool = defineTool({ name: group,
         description: group === 'research_cards' ? '研究卡片工具：list/read/create/update/merge/archive（列表、分页读取、创建、修改、合并、归档）。资料按工作区共用。'
           : `研究任务工具：start/continue/upgrade/status/cancel/retry${root ? '/wait' : ''}（首次、同卡继续、同卡升级、状态、取消、同卡重试${root ? '、等待真实完成' : ''}）。卡片持有固定编号与绑定会话，插件优先复用代理，回收后恢复会话。所有搜索代理固定low（低强度思考），各搜索阶段同时提供已有卡片查询、读取与合并。预调研每项只查一个简短明确事实并组织基本信息，证据足够立即返回。每次搜索阶段最多5分钟，超时断网收尾。最多5并发，同一卡片不得同时研究。${root ? '' : '自动任务仅允许temporary（临时卡片），query（问题和必要语境）最多600字符；禁止自行upgrade（升级）。'}`,
         parameters: {
@@ -325,7 +325,9 @@ export class PresearchService implements VoiceContextListener {
           }
           return JSON.parse(JSON.stringify(await this.execute(rt.context.rootId, rt.context.epoch, `${group}:${exec.callId}`, parsed, root, exec.signal))) as Record<string, Json>
         },
-      }))
+      })
+      const dispose = root && group === 'research_cards' && rt.context.registerResearchCards
+        ? rt.context.registerResearchCards(tool) : agentCtx.tools.register(tool)
       if (root) rt.disposeTools.push(dispose)
     }
   }
