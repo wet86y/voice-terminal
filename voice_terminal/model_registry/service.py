@@ -747,6 +747,7 @@ class ModelRegistryService:
                 item.get("model_id") in provider_model_ids
                 for item in registry["tts_profiles"]
             )
+            retired_credential = None
             if (
                 provider_id
                 and not any(item.get("provider_id") == provider_id for item in registry["models"])
@@ -754,11 +755,11 @@ class ModelRegistryService:
             ):
                 provider = next((item for item in registry["providers"] if item.get("id") == provider_id), None)
                 if provider is not None and provider.get("origin") == "product_managed":
-                    reference = provider.get("credential_ref")
-                    if reference:
-                        self.vault.delete(str(reference))
+                    retired_credential = provider.get("credential_ref")
                     registry["providers"] = [item for item in registry["providers"] if item.get("id") != provider_id]
             self._write(registry)
+            if retired_credential:
+                self.vault.delete(str(retired_credential))
             return self._snapshot(registry)
 
     async def validate_connection(self, request: Mapping[str, Any]) -> dict[str, Any]:
@@ -834,8 +835,33 @@ class ModelRegistryService:
                 response = await client.post(f"{base_url}/{endpoint}", headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}, json=payload)
         except Exception as exc:
             raise ModelRegistryError(f"LLM 最小能力测试无法连接：{type(exc).__name__}。") from exc
-        if response.status_code >= 400:
+        if not 200 <= response.status_code < 300:
             raise ModelRegistryError(f"LLM 最小能力测试返回 HTTP {response.status_code}。")
+        try:
+            result = response.json()
+        except ValueError as exc:
+            raise ModelRegistryError("LLM 最小能力测试没有返回 JSON 推理结果。") from exc
+        if not isinstance(result, dict) or result.get("error"):
+            raise ModelRegistryError("LLM 最小能力测试未返回成功的推理结果。")
+        if endpoint == "responses":
+            output = result.get("output")
+            valid = result.get("status") == "completed" and isinstance(output, list) and any(
+                isinstance(item, dict) and item.get("type") == "message"
+                and isinstance(item.get("content"), list)
+                and any(isinstance(part, dict) and part.get("type") == "output_text"
+                        and isinstance(part.get("text"), str) and part["text"].strip()
+                        for part in item["content"]) for item in output
+            )
+        else:
+            choices = result.get("choices")
+            valid = isinstance(choices, list) and any(
+                isinstance(choice, dict) and isinstance(message := choice.get("message"), dict)
+                and message.get("role") == "assistant"
+                and isinstance(message.get("content"), str) and message["content"].strip()
+                for choice in choices
+            )
+        if not valid:
+            raise ModelRegistryError("LLM 最小能力测试没有返回所选协议的模型回答。")
 
     async def _probe_tts(self, base_url: str, protocol: str, api_key: str, model_id: str, request: Mapping[str, Any]) -> None:
         if protocol != "minimax":

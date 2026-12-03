@@ -144,11 +144,11 @@ DSH（后台代理）的原始完整事件由宿主继续保存在其会话目�
 项目唤醒任务已经成功完成并归档后，再调用取消工具会保留原完成状态和投递历史，返回“已完成，未执行取消”的回执；取消不能撤回已经发生的提醒。删除归档记录仍使用既有独立入口。
 
 统一插件中的 `voice-terminal-wake-tasks`（保留的唤醒任务加载行）组件独立保存并调度项目任务。任意 DSH 根会话均可用
-`wake_task_create/list/update/delete`（创建、列出、更新、删除语音链路任务工具）管理项目任务，快捷工具
+`wake_task_create/list/update/delete`（创建、列出、更新、取消语音链路任务工具）管理项目任务，快捷工具
 `schedule_wake`（创建简易唤醒任务）和 `cancel_wake`（取消简易唤醒任务）仍可用。任务与创建会话的存活状态无关，
-保存在 DSH home（DSH 用户数据目录）的 `storages/voice-terminal-wake-tasks.json`（项目任务文件）。插件在创建时
-冻结该会话的文本上下文，任务到期时只在消息中提供 `task_id`（任务标识），模型需要背景时调用
-`read_wake_reference`（读取冻结参考工具）。
+保存在 DSH home（DSH 用户数据目录）的 `storages/voice-terminal-wake-tasks.json`（项目任务文件）。
+
+根代理用 `schedule_wake` 或 `wake_task_create` 创建任务时，从当前会话最近 240 条模型可见消息中选取文字。序列化后的参考最多为 100,000 个字符，优先保留最新指令，再按时间正序保存。会话重置后，只有新上下文中仍可见的材料能进入新任务参考。工作台手动创建的任务使用空参考。到期消息包含任务标识、投递目标和任务正文，模型需要创建时的背景时可调用 `read_wake_reference`（读取冻结参考工具）。
 
 项目任务到期时，插件请求桥接层在 Voice 会话交接锁内解析当前语音关联 DSH 会话，并将任务作为普通
 `user/message`（用户消息）持久投递到该会话。旧会话已退役时使用新会话；投递暂时失败时保留项目任务并重试。
@@ -158,6 +158,7 @@ DSH（后台代理）的原始完整事件由宿主继续保存在其会话目�
 ### 投递幂等与执行状态
 
 - 每次触发复用 `occurrence_id`（任务发生标识）作为 `request_id`（请求标识）和 DSH `message.id`（消息标识）。同一任务发生重复投递时返回 `duplicate`（重复确认），不再生成第二条任务消息。
+- 插件收到 `accepted`（已接收）或 `duplicate` 后才记录本次投递、推进触发序号，然后按任务规则归档或安排下次触发。响应正文为空、无法解析或未确认接收时，保留待投递状态，以同一发生标识重试。重试期间保留有限任务的剩余次数。
 - 项目任务的定时消息 `source.kind = schedule`（来源类型为定时任务）表示普通 DSH 消息，不代表 Voice activation（语音激活），也不表示它由原生 Schedule（会话定时任务）创建。它可以使用 DSH Harness（执行环境）的全部现有工具和子代理能力。目标包含 Voice（语音模型）时，任务应调用 `publish_voice_event`（投递语音事件）；仅面向 Shadow Agent（影子代理）的任务可以普通完成。
 - `publish_voice_event`（投递语音事件）没有显式 `event_id`（事件标识）时，Wake Tasks（定时任务插件）使用现有 DSH 会话标识和 `callId`（工具调用标识）生成稳定事件标识。同一工具调用被恢复或重放时，Voice 持久信箱只收下一份事件。
 - `activation_id`（语音激活标识）只标识当前 Voice activation（语音激活）。`turn`（回合号）、`step`（步骤号）和 `callId`（工具调用标识）沿用 DSH 执行记录关联回合过程；不增加 `run_id`（运行标识）或任务字段。

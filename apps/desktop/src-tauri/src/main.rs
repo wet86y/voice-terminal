@@ -584,7 +584,7 @@ struct Desktop {
     instance_identifier: String, // instance_identifier（工作区单实例标识；演示单独隔离）。
     service: Mutex<Option<Service>>,
     #[cfg(feature = "ssh-device")]
-    media_receipt_journal: Mutex<Option<(PathBuf, Arc<voice_desktop_common::device_receipts::DeviceTaskReceiptJournal>)>>,
+    device_receipt_journal: Mutex<Option<(PathBuf, Arc<voice_desktop_common::device_receipts::DeviceTaskReceiptJournal>)>>,
     device_worker: Mutex<Option<voice_desktop_common::device_worker::ManagedWorker>>, // device_worker（设备工作进程）：独立于核心服务的受管生命周期。
     #[cfg(feature = "ssh-device")]
     window_capture: voice_desktop_common::native_screen::WindowCaptureRuntime,
@@ -688,6 +688,22 @@ struct Desktop {
 impl Desktop {
     fn context(&self) -> Option<LaunchContext> {
         self.context.lock().unwrap().clone()
+    }
+
+    #[cfg(feature = "ssh-device")]
+    fn receipt_journal_for(
+        &self,
+        data: &Path,
+    ) -> Result<Arc<voice_desktop_common::device_receipts::DeviceTaskReceiptJournal>, String> {
+        let mut slot = self.device_receipt_journal.lock().map_err(|error| error.to_string())?;
+        if let Some((root, journal)) = slot.as_ref() {
+            if root == data {
+                return Ok(journal.clone());
+            }
+        }
+        let journal = Arc::new(voice_desktop_common::device_receipts::DeviceTaskReceiptJournal::new(data.to_owned()));
+        *slot = Some((data.to_owned(), journal.clone()));
+        Ok(journal)
     }
 
     fn publish_recovery(&self, app: &tauri::AppHandle) {
@@ -6341,11 +6357,7 @@ async fn remote_task_channel_action(
     }
     let _starting = ResetFlag(&desktop.remote_task_channel_starting);
     let context = desktop.context().ok_or("缺少正式工作区")?;
-    let receipt_journal = Arc::new(
-        voice_desktop_common::device_receipts::DeviceTaskReceiptJournal::new(
-            context.data.clone(),
-        ),
-    );
+    let receipt_journal = desktop.receipt_journal_for(&context.data)?;
     let config = match voice_desktop_common::device_config::load_from_root(&context.data) {
         voice_desktop_common::device_config::LoadResult::Valid(config) => config,
         voice_desktop_common::device_config::LoadResult::Missing => {
@@ -9017,7 +9029,7 @@ fn run() -> Result<(), String> {
         instance_identifier,
         service: Mutex::new(None),
         #[cfg(feature = "ssh-device")]
-        media_receipt_journal: Mutex::new(None),
+        device_receipt_journal: Mutex::new(None),
         device_worker: Mutex::new(None),
         #[cfg(feature = "ssh-device")]
         window_capture: Default::default(),
@@ -9920,7 +9932,7 @@ mod tests {
             instance_identifier: "replacement-test".into(),
             service: std::sync::Mutex::new(None),
             #[cfg(feature = "ssh-device")]
-            media_receipt_journal: std::sync::Mutex::new(None),
+            device_receipt_journal: std::sync::Mutex::new(None),
             device_worker: std::sync::Mutex::new(None),
             #[cfg(feature = "ssh-device")]
             window_capture: Default::default(),

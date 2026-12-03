@@ -744,6 +744,10 @@ class ProductSettingsStore:
         return dict(value)
 
     @_settings_locked
+    def hotword_settings(self) -> dict:
+        return deepcopy(self._settings["hotwords"])
+
+    @_settings_locked
     def save_hotwords(self, payload: dict) -> dict:
         """save_hotwords（保存热词）：写入失败不改变内存配置。"""
         try:
@@ -1730,7 +1734,7 @@ def sanitize_runtime_snapshot(value: Mapping[str, Any]) -> dict[str, Any]:
             "delivery": {str(key): candidate for key, candidate in delivery.items()},
             "at": item.get("at"),
         })
-    return {
+    result = {
         "state": value.get("state"),
         "listening": bool(value.get("listening")),
         "can_start": bool(value.get("can_start")),
@@ -1773,7 +1777,7 @@ def sanitize_runtime_snapshot(value: Mapping[str, Any]) -> dict[str, Any]:
             "load_state": _safe_display_text(raw_local_tts.get("load_state"), limit=32),
             "pending_selection": ({"backend": pending.get("backend"), "local_model": pending.get("local_model")}
                                   if isinstance(pending := raw_local_tts.get("pending_selection"), Mapping)
-                                  and pending.get("backend") in {"minimax", "aniflive"}
+                                  and pending.get("backend") in ("minimax", "aniflive")
                                   and valid_local_model(pending.get("local_model")) else None),
             "error": (safe_voice_diagnostic(raw_local_tts.get("error"), "")
                       if raw_local_tts.get("error") else None),
@@ -1792,7 +1796,7 @@ def sanitize_runtime_snapshot(value: Mapping[str, Any]) -> dict[str, Any]:
                         if isinstance(item, Mapping) and isinstance(item.get("voice_id"), str)
                         and type(item.get("revision")) is int and item.get("revision") > 0 else None)
                 for model, item in active_voices.items()
-                if model == "aniflive"
+                if model == "aniflive" or valid_local_model(model)
             },
             "voice_capabilities": {
                 key: raw_local_tts.get("voice_capabilities", {}).get(key) is True

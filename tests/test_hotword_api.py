@@ -28,6 +28,15 @@ async def test_hotword_save_preview_and_reload(tmp_path):
             invalid = await client.put("/api/v1/product/settings/hotwords", json={**settings(), "threshold": 2})
             assert invalid.status_code == 422
             assert runtime.hotwords.bank.settings == settings()
+            # A 已打开词表编辑器，B 的全量保存先到；A 的提交只替换 entries。
+            changed = {**settings(), "enabled": False, "stream_enabled": False, "threshold": .93}
+            assert (await client.put("/api/v1/product/settings/hotwords", json=changed)).status_code == 200
+            entries = [{"word": "新词", "aliases": [], "blacklist": []}]
+            edited = await client.put("/api/v1/product/settings/hotwords", json={"entries": entries})
+            expected = {**changed, "entries": entries}
+            assert edited.status_code == 200 and edited.json()["settings"] == expected
+            assert runtime.hotwords.bank.settings == expected
+            assert ProductSettingsStore(path=store.path, config=config).hotword_settings() == expected
     finally:
         runtime.hotwords.close()
 

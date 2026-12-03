@@ -106,7 +106,7 @@ test('8 笔待批和 40 笔总作业达到上限时保留已有作业及回执',
     await Promise.resolve()
     assert.equal(f.binding.pendingApprovals.size, 8)
     assert.deepEqual(f.submit(`batch-${batch}-0`), rows[0])
-    assert.throws(() => f.submit('over-limit'), /达到上限/u)
+    assert.throws(() => f.submit('over-limit'), batch < 4 ? /达到上限，请先处理已有申请/u : /累计达到上限/u)
     const decisions = await Promise.all(rows.map(row => f.decide(row, 'allowed-once')))
     assert.deepEqual(decisions, Array(8).fill('accepted'))
     const outcomes = await Promise.all(rows.map(row => f.runs.get(row.job_id).done))
@@ -115,7 +115,7 @@ test('8 笔待批和 40 笔总作业达到上限时保留已有作业及回执',
   }
   assert.equal(f.runs.size, 40)
   assert.equal(new Set(f.executed).size, 40)
-  assert.throws(() => f.submit('over-limit-after-settlement'), /达到上限/u)
+  assert.throws(() => f.submit('over-limit-after-settlement'), /累计达到上限，已有作业仍可查询/u)
   assert.equal(f.submit('batch-0-0').status, 'completed')
   await f.binding.actionQueue
 })

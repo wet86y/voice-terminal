@@ -364,7 +364,8 @@ def test_stopping_listening_does_not_cancel_the_episode_output_scope(monkeypatch
 
         monkeypatch.setattr(RealtimeController, "stop_listening", base_stop)
         controller = object.__new__(EpisodeController)
-        controller.state = SimpleNamespace(listening=True)
+        controller.state = RuntimeState()
+        controller.state.listening = True
         controller.workspace = None
         controller.episode = Episode()
         controller.output = Output()
@@ -448,7 +449,7 @@ class RailWorkspace(SimpleNamespace):
         super().__init__(
             turn_id=turn_id, final_text=text, raw_partial=raw_partial, episode_id=episode_id,
             segments=[], audio_cues=[], analysis={}, refined_text="", refinement_available=False,
-            speaker_decision={}, transcript_updates=[], paraformer_final="", timings={},
+            speaker_decision={}, speaker_mode="off", transcript_updates=[], paraformer_final="", timings={},
             history_committed=False, settled=False,
         )
 
@@ -1714,7 +1715,7 @@ def test_streamed_cross_turn_completed_prefix_is_stripped_before_tts():
             item["content"] for item in context if item["role"] == "assistant"
         ]
         assert len(assistant_history) == 1
-        assert assistant_history[0].startswith("[") and assistant_history[0].endswith(
+        assert assistant_history[0].startswith("【交流历史，记录2】[") and assistant_history[0].endswith(
             '] <voice_delivery status="full">能听到，你说吧，我在。</voice_delivery>')
         packet = request_snapshot(context)
         speech_context = json.dumps(packet["speech"], ensure_ascii=False)

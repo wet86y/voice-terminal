@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import httpx
 import json
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from pathlib import Path
 
 from voice_terminal.config import AppConfig
@@ -137,6 +138,47 @@ class ModelRegistryTests(unittest.TestCase):
         self.assertEqual(second_provider["credential_ref"], first_reference)
         self.assertEqual(self.service.vault.get(first_reference), "fake-secret-updated")
         self.assertEqual(len(self.service.vault.values), 1)
+
+    def test_deleting_last_model_keeps_credential_until_registry_commit(self) -> None:
+        request = {"name": "Example", "base_url": "https://example.test", "protocol": "manual",
+                   "capability": "llm", "model_id": "m", "api_key": "test-secret"}
+        probe = {"ok": True, "discovery": "custom", "models": ["m"]}
+        with patch.object(self.service, "_probe", new=AsyncMock(return_value=probe)):
+            asyncio.run(self.service.create_verified_provider(request))
+        registry = self.service._load()
+        model_id = registry["models"][0]["id"]
+        reference = registry["providers"][0]["credential_ref"]
+        before = self.service.registry_path.read_bytes()
+        with patch.object(self.service, "_write", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            asyncio.run(self.service.delete_model(model_id))
+        self.assertEqual(self.service.registry_path.read_bytes(), before)
+        self.assertEqual(self.service.vault.get(reference), request["api_key"])
+        asyncio.run(self.service.delete_model(model_id))
+        self.assertIsNone(self.service.vault.get(reference))
+        self.assertFalse(self.service._load()["models"])
+
+    def test_llm_probe_requires_a_reply_in_the_selected_protocol(self) -> None:
+        chat_reply = {"choices": [{"message": {"role": "assistant", "content": "OK"}}]}
+        response_reply = {"status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": "OK"}]}]}
+        for protocol, response, expected in (
+            ("manual", httpx.Response(204), False),
+            ("manual", httpx.Response(200, text="<html>Gateway setup</html>"), False),
+            ("manual", httpx.Response(302), False),
+            ("manual", httpx.Response(200, json={"choices": []}), False),
+            ("manual", httpx.Response(200, json=chat_reply), True),
+            ("responses", httpx.Response(200, json=chat_reply), False),
+            ("responses", httpx.Response(200, json=response_reply), True),
+        ):
+            with self.subTest(protocol=protocol, status=response.status_code, expected=expected):
+                client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response))
+                with patch("httpx.AsyncClient", return_value=client):
+                    request = self.service._probe_llm("https://example.test", protocol, "dummy", "m")
+                    if expected:
+                        asyncio.run(request)
+                    else:
+                        with self.assertRaises(ModelRegistryError):
+                            asyncio.run(request)
 
     def test_moved_registry_reuses_existing_credential_reference(self) -> None:
         request = {

@@ -70,6 +70,18 @@ def test_frontend_rebuilds_for_version_logs_but_not_internal_delivery_receipts(t
     assert 'docs/releases/v1.1.0.md' in module.inventory(tmp_path, module.paths_for('frontend')[0])
 
 
+def test_root_typescript_config_invalidates_frontend_and_existing_package(tmp_path, monkeypatch):
+    module = load_script('desktop-build-state')
+    monkeypatch.setattr(module, 'ROOT', tmp_path)
+    config = tmp_path / 'tsconfig.base.json'
+    for stage in ('frontend', 'package'):
+        inputs, _ = module.paths_for(stage)
+        config.write_text('{"compilerOptions":{"strict":false}}')
+        before = module.inventory(tmp_path, inputs)
+        config.write_text('{"compilerOptions":{"strict":true}}')
+        assert before != module.inventory(tmp_path, inputs)
+
+
 def test_inventory_hashes_overlapping_inputs_once(tmp_path, monkeypatch):
     module = load_script('desktop-build-state')
     folder = tmp_path / 'source'; folder.mkdir()

@@ -3680,8 +3680,11 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
             session = runtime.shadow_session
             if not isinstance(session, DshShadowAgentSession):
                 raise HTTPException(status_code=503, detail="DSH 主线尚不可用。")
+            previous_busy = runtime._dsh_busy
+            activity_revision = runtime._dsh_activity_revision
             runtime.continuity.user_started()
             runtime._dsh_busy = True
+            accepted = False
             try:
                 async with session._wake_lock:
                     await session._ensure_open()
@@ -3698,13 +3701,15 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
                 })
                 if response.get("result") == "duplicate" and isinstance(response.get("original"), dict):
                     response = {**response["original"], "result": "duplicate"}
-            except Exception:
-                runtime._dsh_busy = False
-                if runtime._voice_silence_anchor is not None:
-                    runtime.continuity.arm(time.time(), runtime._continuity_snapshot)
-                raise
-            if response.get("result") not in {"accepted", "duplicate"}:
-                raise HTTPException(status_code=503, detail="DSH task delivery failed")
+                if response.get("result") not in {"accepted", "duplicate"}:
+                    raise HTTPException(status_code=503, detail="DSH task delivery failed")
+                accepted = response["result"] == "accepted"
+            finally:
+                # 重复或失败的投递没有新增作业。等待期间若收到真实活动，以新状态为准。
+                if not accepted and runtime._dsh_activity_revision == activity_revision:
+                    runtime._dsh_busy = previous_busy
+                    if not previous_busy and runtime._voice_silence_anchor is not None and not runtime._cleanup_in_progress:
+                        runtime.continuity.arm(runtime._voice_silence_anchor, runtime._continuity_snapshot)
             runtime._record_task_delivery(payload["occurrence_id"], response)
             return response
 
@@ -3839,10 +3844,8 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
 
     @app.get("/api/v1/product/settings/hotwords")
     async def get_hotwords() -> dict:
-        from ..asr.hotwords import DEFAULT_HOTWORDS
         store = product_store_or_404()
-        return {"settings": store.settings_only().get("hotwords", DEFAULT_HOTWORDS),
-                "status": runtime.hotwords.last_status}
+        return {"settings": store.hotword_settings(), "status": runtime.hotwords.last_status}
 
     @app.put("/api/v1/product/settings/audio-enhancements")
     async def save_audio_enhancements(body: dict[str, Any]) -> dict:
@@ -3858,10 +3861,17 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
     @app.put("/api/v1/product/settings/hotwords")
     async def save_hotwords(body: dict[str, Any]) -> dict:
         service = runtime.hotwords
+        store = product_store_or_404()
+
+        def prepare_bank():
+            # 词表编辑器只提交条目；与其它保存共用更新锁，保留已生效的开关与门槛。
+            settings = {**store.hotword_settings(), **body} if body.keys() == {"entries"} else body
+            return service.prepare_measured(settings)
+
         try:
             async with runtime_operation(runtime, "hotwords", "热词索引"), service.update_lock:
-                bank = await asyncio.to_thread(service.prepare_measured, body)
-                value = await asyncio.to_thread(product_store_or_404().save_hotwords, bank.settings)
+                bank = await asyncio.to_thread(prepare_bank)
+                value = await asyncio.to_thread(store.save_hotwords, bank.settings)
                 service.bank = bank  # 持久化成功后原子换入；已有轮次仍用原词表。
             return {"settings": value, "effective_from": "next_turn", "pending": False,
                     "message": "热词已保存，从下一轮发言生效，无需重启。"}

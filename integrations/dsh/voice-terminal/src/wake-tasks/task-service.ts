@@ -304,7 +304,6 @@ export class TaskService {
       const text = String(args.text ?? args.prompt ?? '').trim()
       const title = String(args.title ?? text.slice(0, 120)).trim()
       const target = taskTarget(args.target ?? 'shadow_agent')
-      if (!['voice_llm', 'shadow_agent', 'both'].includes(target)) throw new Error('target（任务目标）无效。')
       if (!text || !title || reference.length > 120_000) throw new Error('任务说明或参考上下文无效。')
       let rule = args.when !== undefined ? wakeRule(String(args.when), args.repeat === undefined ? undefined : String(args.repeat)) : args
       const initialAt = rule.initial_at
@@ -346,7 +345,6 @@ export class TaskService {
       } else if (args.change) record = recordFor(id, title, text, args.change as TaskInput, now)
       else record = decodeScheduleRecord({ ...row.record, title, prompt: text })
       const target = taskTarget(args.target ?? row.target)
-      if (!['voice_llm', 'shadow_agent', 'both'].includes(target)) throw new Error('target（任务目标）无效。')
       const recurrence = recurrenceSettings(args, record.kind === 'every', row)
       row.record = record
       row.text = text
@@ -426,10 +424,13 @@ export class TaskService {
             const receipt = await voiceApi('/api/internal/dsh-bridge/mainline.deliver', 'POST', {
               task_id: row.task_id, occurrence_id: occurrenceId, text: row.text, target: row.target,
             }, this.deliveryController.signal)
+            if (receipt.result !== 'accepted' && receipt.result !== 'duplicate') {
+              throw new Error('语音主线未确认本次任务投递。')
+            }
             const deliveredAt = new Date().toISOString()
             const updated: Row = { ...row, last_triggered_at: deliveredAt, updated_at: deliveredAt,
               history: [...row.history, { scheduledAt: row.record.scheduledAt, deliveredAt,
-                messageId: receipt.message_id ?? occurrenceId, dshSessionId: receipt.dsh_session_id, prompt: row.text }].slice(-200),
+                messageId: receipt.message_id, dshSessionId: receipt.dsh_session_id, prompt: row.text }].slice(-200),
               occurrence: row.occurrence + 1 }
             delete updated.retry_at
             delete updated.delivery_pending

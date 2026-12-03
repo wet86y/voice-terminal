@@ -928,15 +928,15 @@ def test_secondary_and_final_prompts_are_mutually_exclusive():
     assert "secondary_mailbox" not in _request_tail_by_kind(final_messages)
     assert "final_silence" not in _request_tail_by_kind(secondary_messages)
     assert SECONDARY_MAILBOX_PROMPT in secondary
-    assert "系统即将进入静默状态" not in secondary
-    assert "actions 必须为 []" not in secondary
-    assert "可以继续等待，也可以在输出空闲时适时回应或询问" in secondary
-    assert "没有必要的新内容时必须 wait（保持等待）" not in secondary
-    assert "actions（动作列表）与 speak（语音决策）独立判断" in secondary
+    assert "进入静默前的最后评估" not in secondary
+    assert "actions必须为[]" not in "".join(secondary.split())
+    assert "判断是否有必要表达的内容或自然衔接" in secondary
+    assert "其余wait" not in secondary
+    assert "动作按当前需要与目录独立判断" in secondary
     assert FINAL_SILENCE_PROMPT in final
     assert SECONDARY_MAILBOX_PROMPT not in final
-    assert "actions 必须为 []" in final
-    assert "进入静默本身不是需要播报的事件" in final
+    assert "actions必须为[]" in "".join(final.split())
+    assert "仅有尚未传达且必须现在说明的新信息或必要纠正" in final and "其余wait" in final
     assert SECONDARY_MAILBOX_PROMPT not in normal
     assert FINAL_SILENCE_PROMPT not in normal
 

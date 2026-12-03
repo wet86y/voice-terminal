@@ -2273,10 +2273,37 @@ class ProductApiTests(unittest.TestCase):
         self.assertFalse({"data", "base64", "token", "path"} & set(body["screen_observation"]))
         self.assertIn("current", body["conversation"])
         self.assertIn("services", body["runtime"])
+        local_tts = body["runtime"]["local_tts"]
+        expected = self.runtime.local_tts_status_payload()
+        self.assertEqual(local_tts["local_model"], expected["local_model"])
+        self.assertEqual(local_tts["load_state"], expected["load_state"])
+        self.assertFalse({"path", "token", "library_root"} & set(local_tts))
         rendered = repr(body).lower()
         self.assertNotIn("api_key", rendered)
         self.assertNotIn("credential_ref", rendered)
         self.assertNotIn("token=", rendered)
+
+    def test_snapshot_keeps_local_tts_readiness_and_only_public_voice_fields(self) -> None:
+        for state, error in (("ready", None), ("error", "模型加载失败")):
+            with self.subTest(state=state):
+                raw = {
+                    "backend": "aniflive", "local_model": "sample-model",
+                    "loaded_model": "sample-model" if state == "ready" else None,
+                    "load_state": state, "error": error,
+                    "active_voice_by_model": {
+                        "sample-model": {"voice_id": "v", "revision": 2, "private": "private-sentinel"},
+                    },
+                    "private": "private-sentinel",
+                }
+                with patch.object(self.runtime, "local_tts_status_payload", return_value=raw):
+                    response = asyncio.run(self._request("GET", "/api/v1/product/snapshot"))
+                self.assertEqual(response.status_code, 200)
+                projected = response.json()["runtime"]["local_tts"]
+                self.assertEqual(projected["load_state"], state)
+                self.assertEqual(projected["loaded_model"], raw["loaded_model"])
+                self.assertEqual(projected["error"], error)
+                self.assertEqual(projected["active_voice_by_model"], {"sample-model": {"voice_id": "v", "revision": 2}})
+                self.assertNotIn("private-sentinel", response.text)
 
     def test_screen_capture_settings_save_and_reject_invalid_values_atomically(self) -> None:
         value = {"enabled": False, "crop_width": 1200, "crop_height": 700, "global_max_edge": 1920,

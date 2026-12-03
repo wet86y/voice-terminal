@@ -17,7 +17,7 @@
 
 修改源码加载器、范围选择或观察专项包装时，在仓库根运行 `npm run test:dsh-entry` 验证实际入口。它使用现有锁定 DSH 开发环境，与普通前端及 Node 默认测试分开执行。
 
-安装包、预设、加载器或宿主组合变化时，运行 `npm run test:package`：保留原有类型检查、组件依赖检查、官方浏览器构建、全部回归及真实加载器和唤醒任务共存验收。源码测试不代表安装包验收。项目安装使用 `scripts/setup-dsh.ps1`；已有锁定宿主可使用 `-Offline -SkipInstall`（离线且跳过宿主依赖安装），最后用 `-Offline -ValidateOnly`（离线只校验）。
+安装包、预设、加载器或宿主组合变化时，运行 `npm run test:package`：保留原有类型检查、组件依赖检查、官方浏览器构建、全部回归及真实加载器和唤醒任务共存验收。源码测试不代表安装包验收。用户从正式程序的组件列表安装、更新和修复 DSH。维护源码宿主时使用 `scripts/setup-dsh.ps1`，已有锁定宿主可使用 `-Offline -SkipInstall`（离线且跳过宿主依赖安装），最后用 `-Offline -ValidateOnly`（离线只校验）。
 
 `npm run test:computer:local -- --list` 列出真实本机夹具场景，`--scenario table` 可定向执行，`--benchmark` 显式选择七轮采样。默认完整功能仍核对全部工具覆盖，定向结果声明实际范围。插件使用当前源码，原生测试程序复用正式 Cargo 配置及增量缓存；该入口会创建独立测试窗口与材料，不应把它作为普通桥接单元测试的前置。
 

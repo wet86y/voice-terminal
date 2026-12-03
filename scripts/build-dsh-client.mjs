@@ -1,4 +1,4 @@
-import { cp, mkdir, readFile, rm, writeFile, copyFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile, copyFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -9,7 +9,7 @@ const repoRoot = projectRoot(import.meta.url)
 const bridgeDir = resolve(process.argv[2] ?? resolve(repoRoot, 'integrations/dsh/voice-terminal'))
 const artifactDir = resolve(process.argv[3] ?? resolve(repoRoot, '.local/build/dsh/bundles/voice-terminal'))
 const sourceDir = resolve(process.argv[4] ?? resolve(repoRoot, '.local/build/dsh/source'))
-const stageRoot = resolve(sourceDir, 'packages/client/voice-terminal-build')
+const clientRoot = resolve(sourceDir, 'packages/client')
 
 function assertContained(parent, target) {
   const rel = relative(parent, target)
@@ -18,17 +18,17 @@ function assertContained(parent, target) {
   }
 }
 
-assertContained(resolve(sourceDir, 'packages/client'), stageRoot)
-if (existsSync(stageRoot)) {
-  throw new Error(`temporary DSH client build directory already exists; refusing to overwrite it: ${stageRoot}`)
-}
 const manifest = JSON.parse(await readFile(resolve(bridgeDir, 'package.json'), 'utf8'))
 if (manifest.name !== '@voice-terminal/dsh-plugin') {
   throw new Error(`unexpected DSH Bridge package name: ${manifest.name}`)
 }
 
+// 正式包沿用稳定路径生成源码映射和 CSS 名称；仅并行测试包使用独占的现场。
+const isolated = process.argv.includes('--test')
+const stageRoot = isolated ? await mkdtemp(resolve(clientRoot, 'voice-terminal-build-')) : resolve(clientRoot, 'voice-terminal-build')
+assertContained(clientRoot, stageRoot)
+if (!isolated) await mkdir(stageRoot)
 try {
-  await mkdir(stageRoot, { recursive: true })
   await cp(resolve(bridgeDir, 'src'), resolve(stageRoot, 'src'), { recursive: true })
   await copyFile(resolve(bridgeDir, 'package.json'), resolve(stageRoot, 'package.json'))
   // 官方 hostPhase（宿主构建阶段）也读取宿主入口；生成值须在临时源码内可用。

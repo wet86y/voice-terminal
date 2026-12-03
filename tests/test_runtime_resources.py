@@ -237,6 +237,7 @@ def test_audio_range_reuse_remains_bounded_and_invalidates_on_append(tmp_path, m
     ring = PcmRingBuffer(12)
     for chunk in (b"abcd", b"efgh", b"ijkl"):
         ring.append(chunk)
+    assert ring.read(0) == b""
     first = ring.read(5)
     assert first == b"hijkl" and ring.read(5) is first
     ring.append(b"mnop")

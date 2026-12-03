@@ -2,10 +2,11 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
+import { testBundle } from '../bundle-paths.mjs'
 
-const helper = fileURLToPath(new URL(process.env.VOICE_DSH_SOURCE_TEST === '1'
-  ? '../../native/win32/device-helper.ps1'
-  : '../../../../../.local/build/dsh/bundles/voice-terminal-test/native/win32/device-helper.ps1', import.meta.url))
+const helper = fileURLToPath(process.env.VOICE_DSH_SOURCE_TEST === '1'
+  ? new URL('../../native/win32/device-helper.ps1', import.meta.url)
+  : new URL('native/win32/device-helper.ps1', testBundle))
 
 function frame(value) {
   const payload = Buffer.from(JSON.stringify(value), 'utf8')

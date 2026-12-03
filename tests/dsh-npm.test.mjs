@@ -1,12 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFile, mkdtemp, writeFile, mkdir, access } from 'node:fs/promises'
+import { readFile, mkdtemp, writeFile, mkdir, access, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { targetSpec, isCurrent, safePath, npmArguments, checkPlugin, install, registriesForAttempt } from '../scripts/dsh-npm.mjs'
 import { registryCandidates, registryEnvironment, canRetryRegistry, selectedRegistry } from '../scripts/download-sources.mjs'
 const lock = JSON.parse(await readFile(new URL('../config/dsh/runtime.lock.json', import.meta.url), 'utf8'))
 const contract = JSON.parse(await readFile(new URL('./fixtures/dsh-adapter-cases.json', import.meta.url), 'utf8'))
+
+async function temporaryDirectory(t, prefix) {
+  const directory = await mkdtemp(join(tmpdir(), prefix))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  return directory
+}
 
 test('原生任务统一三轮处理，每轮只访问一个有序来源，维护工具保留原有回退', () => {
   const registries = ['https://registry.npmmirror.com', 'https://registry.npmjs.org']
@@ -17,8 +23,8 @@ test('原生任务统一三轮处理，每轮只访问一个有序来源，维�
   assert.deepEqual(registriesForAttempt([registries[0]], '2'), [registries[0]])
 })
 
-test('环境、项目和用户配置中的私有默认注册表不被公共镜像覆盖', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'private-npm-config-'))
+test('环境、项目和用户配置中的私有默认注册表不被公共镜像覆盖', async t => {
+  const root = await temporaryDirectory(t, 'private-npm-config-')
   const home = join(root, 'home'), project = join(root, 'project')
   await mkdir(home); await mkdir(project)
   await writeFile(join(home, '.npmrc'), 'registry = "https://private.example/"\n')
@@ -42,8 +48,8 @@ test('公开注册表有序回退，私有注册表独立，取消与构建错�
   assert.equal(canRetryRegistry({ installLog: 'C++ compile error' }), false)
 })
 
-test('镜像缺失后切回原站，子进程继承对应来源，不改变安装身份', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'dsh-source-fallback-'))
+test('镜像缺失后切回原站，子进程继承对应来源，不改变安装身份', async t => {
+  const root = await temporaryDirectory(t, 'dsh-source-fallback-')
   const program = join(root, 'app'), target = join(root, 'candidate'), spec = targetSpec(lock)
   await mkdir(join(program, 'config/dsh'), { recursive: true })
   await writeFile(join(program, 'config/dsh/runtime.lock.json'), JSON.stringify(lock))
@@ -103,16 +109,16 @@ test('安装使用工作区且不维护上游依赖锁文件', () => {
   assert.ok(npmArguments('target', targetSpec(lock), '11.17.0').includes('--dangerously-allow-all-scripts'))
   assert.ok(!npmArguments('target', targetSpec(lock), '10.0.0').includes('--dangerously-allow-all-scripts'))
 })
-test('未适配插件阻止安装', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'dsh-plugin-contract-'))
+test('未适配插件阻止安装', async t => {
+  const root = await temporaryDirectory(t, 'dsh-plugin-contract-')
   const spec = targetSpec(lock)
   const record = safePath(root, spec.plugin_record)
   await mkdir(join(record, '..'), { recursive: true })
   await writeFile(record, JSON.stringify({ dsh_version: 'unadapted' }))
   await assert.rejects(checkPlugin(root, spec), /尚未适配/u)
 })
-test('安装适配器调用精确依赖、生成入口并接入私有 pnpm', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'dsh-install-contract-'))
+test('安装适配器调用精确依赖、生成入口并接入私有 pnpm', async t => {
+  const root = await temporaryDirectory(t, 'dsh-install-contract-')
   const program = join(root, 'app'), target = join(root, 'runtime')
   const spec = targetSpec(lock)
   await mkdir(join(program, 'config/dsh'), { recursive: true })
@@ -148,8 +154,8 @@ test('安装适配器调用精确依赖、生成入口并接入私有 pnpm', asy
   }
 })
 
-test('安装失败保留现用组件与可复用缓存', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'dsh-install-failure-'))
+test('安装失败保留现用组件与可复用缓存', async t => {
+  const root = await temporaryDirectory(t, 'dsh-install-failure-')
   const program = join(root, 'app'), spec = targetSpec(lock)
   await mkdir(join(program, 'config/dsh'), { recursive: true })
   await writeFile(join(program, 'config/dsh/runtime.lock.json'), JSON.stringify(lock))

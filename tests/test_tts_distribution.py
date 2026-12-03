@@ -4,7 +4,6 @@ from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
-import wave
 import pytest
 from voice_terminal.config import AppConfig
 from voice_terminal.resource_distribution import ResourceCatalog, ResourceError
@@ -89,7 +88,7 @@ def test_unlisted_installer_receipt_is_rejected(tmp_path, registered_model_fixtu
         registry.resolve(BASE, verify_hashes=True)
 
 
-def test_catalog_pins_inputs_and_seed_instead_of_device_engines():
+def test_catalog_pins_model_inputs_without_distributing_reference_audio():
     root = Path(__file__).resolve().parents[1]
     catalog = ResourceCatalog(root)
     for old in ('tts-voxcpm1', 'tts-voxcpm2', 'tts-audiocpp-runtime'):
@@ -105,12 +104,50 @@ def test_catalog_pins_inputs_and_seed_instead_of_device_engines():
     for model in presets['models']:
         assert len(model['revision']) == 40 and len(model['weights']) == 2
         assert all(len(row['sha256']) == 64 and row['size_bytes'] > 0 for row in model['weights'])
-    seed = presets['models'][0]['reference']
-    path = root / 'config/resources' / seed['asset']
-    assert path.stat().st_size == seed['size_bytes'] and hashlib.sha256(path.read_bytes()).hexdigest() == seed['sha256']
-    with wave.open(str(path)) as recording:
-        assert recording.getframerate() == 32000 and recording.getnchannels() == 1
-    assert seed['text'] and seed['language'] == 'zh'
+    assert all('asset' not in model.get('reference', {}) for model in presets['models'])
+    assert len(presets['models'][0]['legacy_reference']['sha256']) == 64
+    assert not (root / 'config/resources/assets/aniflive/reference.wav').exists()
+
+
+def test_preset_requires_import_but_reuses_matching_historical_and_registered_inputs(tmp_path):
+    from voice_terminal.tts.aniflive_install import AnifLiveInstallTask
+    installer = AnifLiveInstallTask.__new__(AnifLiveInstallTask)
+    installer.local = tmp_path
+    cache = tmp_path / 'cache/aniflive-tts/inputs'
+    legacy = cache / BASE
+    legacy.mkdir(parents=True)
+    weights = [{'role': role, 'sha256': hashlib.sha256(role.encode()).hexdigest()} for role in ('gpt', 'sovits')]
+    reference = {'sha256': hashlib.sha256(b'legacy').hexdigest(), 'text': '准确转写', 'language': 'zh'}
+    installer.presets = {'models': [{'id': BASE, 'weights': weights, 'legacy_reference': reference}]}
+    with pytest.raises(ValueError, match='导入模型权重'):
+        installer.prepare_inputs(BASE)
+
+    def write_inputs(folder, audio):
+        folder.mkdir(parents=True, exist_ok=True)
+        values = {'model_id': BASE, 'reference_language': 'zh'}
+        for key, data in [('gpt', b'gpt'), ('sovits', b'sovits'), ('reference', audio), ('reference_text', '准确转写'.encode())]:
+            path = folder / key
+            path.write_bytes(data)
+            values[key] = str(path)
+        path = folder / 'input.json'
+        path.write_text(json.dumps(values), encoding='utf-8')
+        return path
+
+    historical = write_inputs(legacy, b'legacy')
+    assert installer.prepare_inputs(BASE) == historical
+    imported = write_inputs(cache / 'imports' / 'different-source', b'user recording')
+    identity = {row['role']: row['sha256'] for row in weights}
+    identity.update(reference=hashlib.sha256(b'user recording').hexdigest(), language='zh', reference_text='准确转写')
+    registry = AnifLiveModelRegistry(tmp_path)
+    registry.path.parent.mkdir(parents=True)
+    registry.path.write_text(json.dumps({'schema': 1, 'models': {BASE: {
+        'current_revision': 'custom', 'versions': {'custom': {'identity': identity}}}}}), encoding='utf-8')
+    assert installer.registered_inputs(BASE) == imported
+    assert installer.prepare_inputs(BASE) == imported
+    (imported.parent / 'reference_text').write_text('不匹配', encoding='utf-8')
+    with pytest.raises(ValueError, match='匹配的原始输入'):
+        installer.registered_inputs(BASE)
+    assert (historical.parent / 'reference').read_bytes() == b'legacy'
 
 
 def test_old_recordings_are_preserved_without_initializing_old_libraries(tmp_path, registered_model_fixtures):

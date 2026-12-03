@@ -19,7 +19,8 @@ class BackendTestReporter:
         if crash is not None:
             path, line, message = str(crash.path), crash.lineno, crash.message
         elif location is not None:
-            path, line = location[0], location[1] + 1
+            path = location[0]
+            line = location[1] + 1 if location[1] is not None else None
             message = str(report.longrepr)
         else:
             path, line, message = report.nodeid, None, str(report.longrepr)

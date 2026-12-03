@@ -93,7 +93,8 @@ for (const language of ['en', 'zh-CN']) {
   await mkdir(dirname(target), { recursive: true })
   await copyFile(resolve(here, `src/wake-tasks/locale/${language}.json`), target)
 }
-run([resolve(repo, 'scripts/build-dsh-client.mjs'), here, outputRoot, sourceRoot])
+run([resolve(repo, 'scripts/build-dsh-client.mjs'), here, outputRoot, sourceRoot,
+  ...(process.argv.includes('--test') ? ['--test'] : [])])
 // package exports（包导出）和组件声明均必须指向真实发布文件。
 for (const entry of [...Object.values(manifest.exports), ...JSON.parse(await readFile(resolve(here, 'components.json'), 'utf8')).components.map(component => component.runtime_entry)]) {
   if (!existsSync(resolve(outputRoot, entry))) throw new Error(`运行入口缺失：${entry}`)

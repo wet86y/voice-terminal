@@ -475,7 +475,8 @@ def test_media_receipt_after_interruption_only_retires_device_resources(unknown_
             assert old.playback_outcome_unknown and old.snapshot is None
             assert ledger.delivery_records[0]["delivery"]["status"] == "partial"
             unknown_history = ledger.model_context_messages()
-            assert len(unknown_history) == 2  # 时间基准与打断边界已经冻结的交付事实。
+            assert len(unknown_history) == 1
+            assert "[2026-11-28T20:00:01.000+08:00]" in unknown_history[0]["content"]
             assert unknown_history[-1]["role"] == "assistant"
             assert "voice_delivery" in unknown_history[-1]["content"]
             assert FIRST_TEXT[:2] in unknown_history[-1]["content"]
@@ -509,7 +510,7 @@ def test_media_receipt_after_interruption_only_retires_device_resources(unknown_
             assert after == before
             speech = next(frame for frame in after if frame["role"] == "assistant")
             assert FIRST_TEXT[:2] in speech["content"]
-            assert "[00:01]" in speech["content"]
+            assert "[2026-11-28T20:00:01.000+08:00]" in speech["content"]
             original_entry = next(entry for entry in ledger.entries if entry.kind == "speech")
             assert original_entry.metadata["occurred_at"] == "2026-11-28T20:00:01+08:00"
             assert len(ledger.delivery_records) == 1
@@ -601,7 +602,8 @@ def test_settlement_stays_busy_and_rejected_request_is_never_replayed():
 def test_cancel_with_text_replaces_busy_output_and_rejects_old_audio(monkeypatch):
     # 固定播放器时钟，避免机器负载决定本例是提前衔接还是旧音已自然到期。
     player_clock = [100.0]
-    monkeypatch.setattr("voice_terminal.audio.player.time", SimpleNamespace(monotonic=lambda: player_clock[0]))
+    monkeypatch.setattr("voice_terminal.audio.player.time", SimpleNamespace(
+        monotonic=lambda: player_clock[0], perf_counter=lambda: player_clock[0]))
     async def scenario():
         harness = ContinuationHarness()
         runtime = _agent(harness)

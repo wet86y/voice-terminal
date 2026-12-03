@@ -183,7 +183,7 @@ class BargeInCompletionGuardTests(unittest.IsolatedAsyncioTestCase):
         controller.state = SimpleNamespace(listening=True)
         controller._barge_trace_state = (True, False, "speech")
         controller.player = SimpleNamespace(progress=lambda _key: dict(progress))
-        workspace = SimpleNamespace(playback_started=True, playback_key="speech-1", generation=1)
+        workspace = SimpleNamespace(playback_started=True, playback_key="speech-1", generation=1, timings={})
         handle = SimpleNamespace(
             identity=("conversation-1", "request-1"), turn_id="turn-1", speech_id="speech-1",
             workspace=workspace, overlap_start_ms=None,

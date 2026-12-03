@@ -64,6 +64,7 @@ def test_remote_capture_matches_local_bound_and_preserves_overflow_gap():
     assert [frame.start_sample for frame in pending] == [sequence * 320 for sequence in range(1, capacity + 1)]
     assert pending[-1].captured_at == 20.0 + (capacity + 1) * .02
     assert pending[-1].clock_uncertainty_seconds == 0.004
+    assert capture.preroll(0) == b""
     assert capture.preroll(40) == bytes([capacity - 1, 0]) * 320 + bytes([capacity, 0]) * 320
 
 

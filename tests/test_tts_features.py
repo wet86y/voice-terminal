@@ -24,6 +24,35 @@ async def _record_async(target: list[str], value: str) -> None:
 
 
 class SchedulingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_generation_pending_limit_counts_waiters_and_releases_cancelled_slots(self) -> None:
+        entered, release = asyncio.Event(), asyncio.Event()
+        sent = []
+
+        async def send(text):
+            entered.set()
+            await release.wait()
+            sent.append(text)
+
+        scheduler = TtsGenerationScheduler(DirectStreamingPolicy(), send, PlaybackProgress, max_pending=2)
+        scheduler.begin("first")
+        first = asyncio.create_task(scheduler.send("first", "active"))
+        await asyncio.wait_for(entered.wait(), 1)
+        queued = asyncio.create_task(scheduler.send("first", "queued"))
+        await asyncio.sleep(0)
+        self.assertEqual(scheduler.snapshot().pending_text, 2)
+        with self.assertRaisesRegex(Exception, "上限"):
+            await asyncio.wait_for(scheduler.send("first", "overflow"), 1)
+        queued.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await queued
+        self.assertEqual(scheduler.snapshot().pending_text, 1)
+        scheduler.begin("next")
+        following = asyncio.create_task(scheduler.send("next", "new"))
+        release.set()
+        await asyncio.wait_for(asyncio.gather(first, following), 1)
+        self.assertEqual(sent, ["active", "new"])
+        self.assertEqual((scheduler.snapshot().pending_text, scheduler.snapshot().sent_text), (0, 1))
+
     async def test_direct_streaming_does_not_wait_for_audio_backlog(self) -> None:
         await DirectStreamingPolicy().wait_before_send(
             lambda: PlaybackProgress(returned_ms=20_000, played_ms=0), lambda: True
@@ -31,7 +60,7 @@ class SchedulingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_playback_window_releases_at_inclusive_lead_boundary(self) -> None:
         current = [PlaybackProgress(returned_ms=4000, played_ms=2000)]
-        await PlaybackWindowPolicy(lead_ms=2000).wait_before_send(lambda: current[0], lambda: True)
+        await PlaybackWindowPolicy(lead_ms=2000, timeout_seconds=0.2).wait_before_send(lambda: current[0], lambda: True)
 
     async def test_playback_window_uses_device_estimate_without_rewriting_callback_counter(self) -> None:
         current = [PlaybackProgress(returned_ms=4000, played_ms=2500, output_estimated_ms=1800)]

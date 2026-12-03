@@ -2,14 +2,13 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createHash } from 'node:crypto'
 import { createRequire } from 'node:module'
+import { dependencyManifest } from '../bundle-paths.mjs'
 import { AttachmentBody } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/shared/attachment-transport.js'
 import { prepareContextImages, freshFrames, installImageCapabilityGuard, frameKey, registerVoiceImageSummaryGuard } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/bridge/images.js'
 import { enqueueAuthoritativeContext } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/bridge/context.js'
 import { voiceContextProjection } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/bridge/image-history.js'
 import { installRootTools } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/bridge/tools.js'
-const { LlmError } = createRequire(new URL(process.env.VOICE_DSH_SOURCE_TEST === '1'
-  ? '../../../../../.local/build/dsh/source/apps/cli/package.json'
-  : '../../../../../.local/build/dsh/bundles/voice-terminal-test/package.json', import.meta.url))('@deepseek-ai/dsh-llm')
+const { LlmError } = createRequire(dependencyManifest)('@deepseek-ai/dsh-llm')
 
 function fixture() {
   const queue = [], history = [], saved = [], reads = []

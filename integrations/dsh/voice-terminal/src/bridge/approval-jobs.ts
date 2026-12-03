@@ -106,9 +106,10 @@ export class ApprovalJobs {
     }
     const unrestricted = fullAccess()
     if (!unrestricted && !allowedToAsk()) throw new Error('当前 DSH 执行权限需要本次审批，但审批策略未允许发起申请。')
-    if (this.jobs.size >= MAX_JOBS || !unrestricted && ((this.binding.pendingApprovals?.size ?? 0) >= MAX_PENDING
+    if (this.jobs.size >= MAX_JOBS) throw new Error('本次后台运行登记的审批作业累计达到上限，已有作业仍可查询。')
+    if (!unrestricted && ((this.binding.pendingApprovals?.size ?? 0) >= MAX_PENDING
         || [...this.jobs.values()].filter(row => row.status === 'waiting_approval').length >= MAX_PENDING)) {
-      throw new Error('当前任务的审批作业达到上限，请先处理已有申请。')
+      throw new Error('当前待批申请数量达到上限，请先处理已有申请。')
     }
     const registry = this.ctx.get('jobs')
     if (!registry) throw new Error('当前 DSH 会话没有可用的作业服务。')

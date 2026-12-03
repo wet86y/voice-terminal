@@ -18,7 +18,9 @@ describe('HotwordSettings（热词编辑页）', () => {
   })
 
   it('编辑与切换页面保留草稿，保存提交目标词和别名', async () => {
-    const save = vi.spyOn(productApi, 'saveHotwords').mockImplementation(async value => ({ settings: value, message: '已保存' }))
+    const save = vi.spyOn(productApi, 'saveHotwords').mockImplementation(async value => ({
+      settings: { enabled: true, stream_enabled: true, threshold: .85, ...value }, message: '已保存',
+    }))
     const wrapper = mount(HotwordSettings)
     await flushPromises()
     await wrapper.get('[aria-label="目标词 1"]').setValue('Claude Code')
@@ -49,6 +51,23 @@ describe('HotwordSettings（热词编辑页）', () => {
     expect(read).not.toHaveBeenCalled()
     expect(controls.hotwordForm.entries[0].word).toBe('未提交编辑')
     wrapper.unmount()
+  })
+
+  it('JSON 编辑只提交词表，接收其它客户端的开关变更并保留本页门槛草稿', async () => {
+    await controls.loadHotwords()
+    controls.hotwordForm.threshold = .9
+    await controls.loadHotwordJson()
+    controls.hotwordJsonText.value = '[{"word":"示例"}]'
+    const entries = [{ word: '示例', aliases: [], blacklist: [] }]
+    const save = vi.spyOn(productApi, 'saveHotwords').mockResolvedValue({
+      settings: { enabled: false, stream_enabled: true, threshold: .85, entries }, message: '已保存',
+    })
+    vi.mocked(productApi.hotwords).mockClear()
+    expect(await controls.saveHotwordJson()).toBe(true)
+    expect(save).toHaveBeenCalledWith({ entries })
+    expect(productApi.hotwords).not.toHaveBeenCalled()
+    expect(controls.hotwordForm).toEqual({ enabled: false, stream_enabled: true, threshold: .9, entries })
+    expect(controls.hotwordDirty.value).toBe(true)
   })
 
   it('导入合并相同目标，解析失败保留现有词表，试测不保存', async () => {

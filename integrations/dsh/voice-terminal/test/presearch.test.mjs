@@ -758,6 +758,10 @@ test('文档：图文解析、七日过期、并发上传合并、独立取消�
     release()
     const refs = await first
     assert.equal((await files.prepare(['report.pdf'], directory, new AbortController().signal))[0].file_id, refs[0].file_id)
+    await writeFile(join(directory, '..meeting.pdf'), 'isolated-document-bytes')
+    const [dotFile] = await files.prepare(['..meeting.pdf'], directory, shutdown.signal)
+    assert.equal(dotFile.file_id, refs[0].file_id)
+    assert.equal(dotFile.path, join(directory, '..meeting.pdf'))
     assert.equal(uploads, 1)
     assert.ok(refs[0].expires > Date.now() + 6 * 86400_000)
     store.forgetUploads([refs[0].file_id])
@@ -766,6 +770,8 @@ test('文档：图文解析、七日过期、并发上传合并、独立取消�
     secret = 'two'
     await files.prepare(['report.pdf'], directory, new AbortController().signal)
     assert.equal(uploads, 3, '换凭据不能复用别的凭据范围的文件编号')
-    await assert.rejects(files.prepare(['../outside.pdf'], directory, new AbortController().signal))
+    const child = join(directory, 'child')
+    await mkdir(child)
+    await assert.rejects(files.prepare(['../report.pdf'], child, shutdown.signal), /工作区内/u)
   } finally { globalThis.fetch = original; shutdown.abort(); await files.settled(); store.close(); await rm(directory, { recursive: true, force: true }) }
 })

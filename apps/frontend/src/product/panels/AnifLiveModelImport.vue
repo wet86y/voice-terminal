@@ -34,6 +34,7 @@ const open = computed({
 })
 const sourceType = ref<'local' | 'huggingface' | 'modelscope'>(remoteMode.value ? 'huggingface' : 'local')
 const sourceValue = ref('')
+const recommendedRepository = 'https://huggingface.co/shiqianyan/TangYuGe-GPT-SoVITS-v2ProPlus'
 const scanning = ref(false)
 const submitting = ref(false)
 const frameworkProgress = ref<ManagedResourceJob | null>(null) // frameworkProgress（框架配置进度）：复用组件公共进度条。
@@ -448,7 +449,10 @@ function sizeLabel(size?: number | null) {
     </div>
     <p class="instruction-hint">仅导入 GPT-SoVITS V2ProPlus（语音模型版本）权重配对；路径和文件名只用于识别候选，最终兼容性由现有安全检查器及转换验证确认。没有参考录音时可先保存为待补参考模型。</p>
     <p v-if="remoteMode" class="instruction-hint">远程模式不能直接访问客户端本地文件夹。请使用 Hugging Face 或 ModelScope 公共仓库；若来源是本地目录，须由服务端可见，本页面暂不提供服务器目录选择。</p>
-    <p class="instruction-hint">推荐可用模型：唐语歌（中文微调） · Hugging Face（模型托管平台） · <span class="model-recommendation-url">https://huggingface.co/shiqianyan/TangYuGe-GPT-SoVITS-v2ProPlus</span></p>
+    <p class="instruction-hint">请从模型作者处下载成对权重、有权使用的参考录音及转写，再选择本地文件夹导入。也可使用下方仓库地址扫描并选择文件。</p>
+    <p class="instruction-hint">推荐来源：唐语歌（中文微调） · <span class="model-recommendation-url">{{ recommendedRepository }}</span>
+      <button type="button" class="outline-button" :disabled="scanning || submitting" @click="sourceType = 'huggingface'; sourceValue = recommendedRepository; resetScan()">使用推荐仓库</button>
+    </p>
     <ManagedResourceProgress v-if="frameworkProgress" :job="frameworkProgress" label="AnifLive 推理框架" />
     <p v-if="scanError" class="instruction-error" role="alert">{{ scanError }}</p>
     <p v-if="scanMessage" class="instruction-hint" role="status">{{ scanMessage }}</p>

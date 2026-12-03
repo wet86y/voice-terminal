@@ -674,6 +674,18 @@ try {
   await privateChild.dispose()
   assert.ok(!JSON.stringify(persistentAgent.session.deriveMessages()).includes('重置前的真实历史标记'))
   assert.ok(JSON.stringify(persistentAgent.session.snapshotEvents()).includes('重置前的真实历史标记'))
+  persistentAgent.session.append('user/message', { id: 'new-wake-context', role: 'user', source: { kind: 'user' },
+    content: [{ type: 'text', text: '新代次任务参考' }] }, { surfaceOp: 'append' })
+  const taskTool = (name, args) => executeTool(persistentAgent.ctx.tools, {
+    callId: llm.ToolCallId(randomUUID()), signal: new AbortController().signal,
+    name, arguments: args, agent: persistentAgent,
+  })
+  const wakeReferenceTask = await taskTool('schedule_wake', { when: '1h', target: 'shadow_agent', text: '冻结新代次' })
+  assert.equal(wakeReferenceTask.isError, false)
+  const frozen = await taskTool('read_wake_reference', { task_id: wakeReferenceTask.value.id })
+  assert.equal(frozen.isError, false)
+  assert.match(frozen.value.reference, /新代次任务参考/u)
+  assert.doesNotMatch(frozen.value.reference, /重置前的真实历史标记/u)
   if (resetMonitor) {
     assert.equal(ctx.agents.get(resetMonitor.id), resetMonitor, '根重置清理监控模型上下文，保留原生层级和持久监控身份')
     assert.equal(resetMonitor.inbox.nextTurn.length + resetMonitor.inbox.nextStep.length, 0, '监控旧收件箱随根重置清空')

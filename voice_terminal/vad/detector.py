@@ -49,6 +49,7 @@ class FsmnVadDetector:
         self._model_chunk_ms = 200
         self._feed_count = 0
         self._samples = 0
+        self._last_final_sample = 0
         from ..resources import ResourcePolicy, registry
         policy = ResourcePolicy.load()
         registry.observe(self, "vad_pending_audio", lambda value: int(
@@ -107,6 +108,7 @@ class FsmnVadDetector:
         self._active = False
         self._feed_count = 0
         self._samples = 0
+        self._last_final_sample = 0
 
     @staticmethod
     def _segments(result: Any) -> list[Any]:
@@ -129,17 +131,26 @@ class FsmnVadDetector:
         input_rms = float(self._np.sqrt(self._np.mean(audio * audio))) if audio.size else 0.0
         input_peak = float(self._np.max(self._np.abs(audio))) if audio.size else 0.0
         try:
-            result = self._model.generate(
-                input=audio,
-                cache=self._cache,
-                is_final=is_final,
-                chunk_size=self._model_chunk_ms,
-                is_streaming_input=True,
-                **({"max_end_silence_time": self.end_silence_ms}
-                   if getattr(self, "end_silence_ms", None) is not None else {}),
-            )
+            if (is_final and self.backend == "funasr"
+                    and self._samples - self._last_final_sample < self._model.kwargs["frontend"].frame_sample_length):
+                # A complete recording shorter than one feature frame has no endpoint evidence.
+                # Discard any short non-final prefix too, so it cannot enter the next recording.
+                self._cache.clear()
+                result = []
+            else:
+                result = self._model.generate(
+                    input=audio,
+                    cache=self._cache,
+                    is_final=is_final,
+                    chunk_size=self._model_chunk_ms,
+                    is_streaming_input=True,
+                    **({"max_end_silence_time": self.end_silence_ms}
+                       if getattr(self, "end_silence_ms", None) is not None else {}),
+                )
         except Exception as exc:
             raise VadError(f"FSMN-VAD 推理失败：{exc}") from exc
+        if is_final:
+            self._last_final_sample = self._samples
 
         segments = self._segments(result)
         # In FunASR streaming mode an empty ``value`` means "no new VAD

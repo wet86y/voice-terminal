@@ -302,13 +302,13 @@ async def test_real_request_tail_contains_only_projected_candidates(tmp_path):
         candidates = runtime._request_instruction_candidates("turn", kinds)
         assert candidates
         frames = runtime.messages(kinds, instruction_candidates=candidates)
-        reminder = next(frame["content"] for frame in frames if "【本次自定义指令核对】" in str(frame["content"]))
+        reminder = next(frame["content"] for frame in frames if "【相关自定义条目提醒】" in str(frame["content"]))
         assert "用户要求进入静默" in reminder
         assert "荆墨" not in str(frames) and '"keywords"' not in str(frames)
         assert "使用提前静默工具" not in str(frames)  # 后台执行目标继续隔离。
-        assert "口头确认或 wait" in reminder
+        assert "是否适用仍结合本轮完整表达判断" in reminder
         system = runtime.messages({"SYSTEM_CHECK"}, prompt_kind="final_silence", instruction_candidates=candidates)
-        assert "【本次自定义指令核对】" not in str(system)
+        assert "【相关自定义条目提醒】" not in str(system)
         assert "静默" in runtime.inputs["turn"]["text"]
     finally:
         service.close()

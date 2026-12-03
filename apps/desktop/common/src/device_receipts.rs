@@ -312,13 +312,11 @@ impl DeviceTaskReceiptJournal {
 
     fn save_unlocked(&self, state: &ReceiptFile) -> Result<(), String> {
         let path = self.path()?;
-        let value = serde_json::to_value(state).map_err(|_| "设备回执日志编码失败。")?;
-        if serde_json::to_vec(&value)
-            .map_or(true, |bytes| bytes.len() as u64 > MAX_RECEIPT_FILE_BYTES)
-        {
+        let bytes = serde_json::to_vec(state).map_err(|_| "设备回执日志编码失败。")?;
+        if bytes.len() as u64 > MAX_RECEIPT_FILE_BYTES {
             return Err("设备回执日志超过文件大小上限；原回执保持未确认。".into());
         }
-        workspace::atomic_json(&path, &value)
+        workspace::atomic_bytes(&path, &bytes)
             .map_err(|error| format!("原子保存设备回执日志失败：{error}"))
     }
 }
@@ -416,6 +414,9 @@ mod tests {
         let journal = DeviceTaskReceiptJournal::new(root.clone());
         let result = media_result("command-a");
         journal.record_media_result(&result).unwrap();
+        let bytes = fs::read(journal.path().unwrap()).unwrap();
+        let stored: ReceiptFile = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(bytes, serde_json::to_vec(&stored).unwrap());
         let reopened = DeviceTaskReceiptJournal::new(root.clone());
         assert_eq!(
             reopened

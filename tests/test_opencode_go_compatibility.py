@@ -119,8 +119,8 @@ def test_opencode_go_responses_sse_maps_to_existing_decision_envelope():
                 return False
 
         class Http:
-            def stream(self, method, url, *, headers, json):
-                captured.update(method=method, url=url, headers=headers, json=json)
+            def stream(self, method, url, *, headers, content):
+                captured.update(method=method, url=url, headers=headers, json=json.loads(content))
                 return Context()
 
         client = DeepSeekClient(

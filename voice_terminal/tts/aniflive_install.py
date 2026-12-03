@@ -360,34 +360,20 @@ class AnifLiveInstallTask:
             cleanup_aliases(self.local)
 
     def prepare_inputs(self, model_id):
+        """旧预设入口仅复用用户本机已准备的输入；新模型由导入任务接收。"""
+        from .aniflive_models import AnifLiveModelRegistry
         preset = next((r for r in self.presets['models'] if r['id'] == model_id), None)
         if preset is None:
             raise ValueError('未知的 AnifLive 预设模型。')
-        root = contained(self.local, self.local / 'cache/aniflive-tts/inputs' / model_id)
-        records = {}
-        for row in [*preset['weights'], {**preset['reference'], 'role': 'reference'}]:
-            filename = Path(row.get('path') or row['asset']).name
-            spec = {'file': filename, 'size': row['size_bytes'], 'sha256': row['sha256']}
-            if row.get('asset'):
-                source = self.program / 'config/resources' / row['asset']
-                if digest(source) != row['sha256']:
-                    raise ValueError('默认音色种子摘要不匹配。')
-                destination = contained(self.local, root / filename)
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                if not destination.exists():
-                    shutil.copyfile(source, destination)
-                if digest(destination) != row['sha256']:
-                    raise ValueError('默认音色输入内容不匹配。')
-            else:
-                spec['url'] = f'https://huggingface.co/{preset["repository"]}/resolve/{preset["revision"]}/{row["path"]}'
-                destination = artifact(spec, root / filename, local=self.local, program=self.program)
-            records[row['role']] = str(destination)
-        text = root / 'reference.txt'
-        text.write_text(preset['reference']['text'] + '\n', encoding='utf-8')
-        records.update(reference_text=str(text), reference_language=preset['reference']['language'],
-                       model_id=model_id, metadata_recipe=preset.get('metadata_recipe'), reference_policy='independent-v1')
-        atomic_json(root / 'input.json', records)
-        return root / 'input.json'
+        if model_id in AnifLiveModelRegistry(self.local).read()['models']:
+            return self.registered_inputs(model_id)
+        reference = preset.get('legacy_reference') or preset['reference']
+        identity = {row['role']: row['sha256'] for row in preset['weights']}
+        identity.update(reference=reference['sha256'], reference_text=reference['text'], language=reference['language'])
+        path = self.local / 'cache/aniflive-tts/inputs' / model_id / 'input.json'
+        if self._matches_inputs(path, model_id, identity):
+            return path
+        raise ValueError('请在组件设置中从推荐仓库或本地目录导入模型权重、参考录音及准确转写。')
 
     def worker(self, role, operation, job: Path, **options):
         result = job / (operation + '-result.json')
@@ -556,21 +542,29 @@ class AnifLiveInstallTask:
         """复用已登记导入模型的本机原始输入；不借用另一模型的预设下载来源。"""
         from .aniflive_models import AnifLiveModelRegistry, validate_model_id
         validate_model_id(model_id)
-        if any(row['id'] == model_id for row in self.presets['models']):
-            return self.prepare_inputs(model_id)
         entry = AnifLiveModelRegistry(self.local).read()['models'].get(model_id)
         if not isinstance(entry, dict):
             raise ValueError('导入模型尚无受管登记。')
         identity = entry['versions'][entry['current_revision']]['identity']
-        root = contained(self.local, self.local / 'cache/aniflive-tts/inputs/imports')
-        for path in root.glob('*/input.json'):
-            contained(root, path)
-            values = json.loads(path.read_text(encoding='utf-8'))
-            if values.get('model_id') != model_id:
-                continue
-            if all(digest(contained(self.local, Path(values[key]))) == identity[key] for key in ('gpt', 'sovits', 'reference')):
+        root = contained(self.local, self.local / 'cache/aniflive-tts/inputs')
+        legacy = root / model_id / 'input.json'
+        if self._matches_inputs(legacy, model_id, identity):
+            return legacy
+        imports = contained(root, root / 'imports')
+        for path in imports.glob('*/input.json'):
+            if self._matches_inputs(path, model_id, identity):
                 return path
-        raise ValueError('已登记导入模型的原始输入缺失或内容已变化，请重新导入配对权重。')
+        raise ValueError('已登记模型缺少匹配的原始输入，请重新导入配对权重、参考录音及准确转写。')
+
+    def _matches_inputs(self, path, model_id, identity):
+        try:
+            values = json.loads(contained(self.local, path).read_text(encoding='utf-8'))
+            return (values['model_id'] == model_id and values['reference_language'] == identity['language']
+                    and contained(self.local, Path(values['reference_text'])).read_text(encoding='utf-8').strip() == identity['reference_text']
+                    and all(digest(contained(self.local, Path(values[key]))) == identity[key]
+                            for key in ('gpt', 'sovits', 'reference')))
+        except (OSError, ValueError, TypeError, KeyError):
+            return False
 
     def import_inputs(self, spec_path: Path):
         """显式选择的原始模型输入复制后转换；不执行输入中携带的代码。"""

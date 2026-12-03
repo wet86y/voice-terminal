@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import test from 'node:test'
+import { testBundle } from '../bundle-paths.mjs'
 
 const repo = resolve(fileURLToPath(new URL('../../../../../', import.meta.url)))
 const dshSource = fileURLToPath(new URL('../../../../../.local/build/dsh/source/', import.meta.url))
@@ -58,7 +59,7 @@ test('官方 schedule_*（会话任务工具）与项目 wake_task_*（语音链
 
   try {
     mkdirSync(bundleLib, { recursive: true })
-    const builtBundle = join(repo, '.local/build/dsh/bundles/voice-terminal-test')
+    const builtBundle = fileURLToPath(testBundle)
     for (const file of ['package.json', 'lib']) cpSync(join(builtBundle, file), join(bundleDir, file), { recursive: true })
     const scopedModules = join(bundleDir, 'node_modules/@deepseek-ai')
     mkdirSync(scopedModules, { recursive: true })
@@ -129,7 +130,7 @@ test('官方 schedule_*（会话任务工具）与项目 wake_task_*（语音链
 
       const agent = {
         id: 'root-agent',
-        session: { id: 'session-coexistence', header: { delegationDepth: 0 }, snapshotEvents: () => [] },
+        session: { id: 'session-coexistence', header: { delegationDepth: 0 }, deriveMessages: () => [] },
         options: {},
         model: { current: () => ({ provider: 'fixture', model: 'fixture' }) },
       }
@@ -221,12 +222,22 @@ test('官方 schedule_*（会话任务工具）与项目 wake_task_*（语音链
         `${field}（规则字段）应携带中文参数说明`)
     }
 
+    first.agent.session.deriveMessages = () => [
+      { role: 'assistant', content: [{ type: 'text', text: 'old-prefix' + '"'.repeat(100000) + 'old-tail' }] },
+      { role: 'user', content: [{ type: 'text', text: 'latest direction' }] },
+    ]
     const projectCron = await callTool(first.ctx, first.agent, 'wake_task_create', {
       title: 'Workday check', prompt: 'Check the task',
       cron: { expression: '0 9 * * 1-5', time_zone: 'Asia/Hong_Kong' },
     })
     assert.deepEqual(projectCron.cron_input, { expression: '0 9 * * 1-5', time_zone: 'Asia/Hong_Kong' },
       'wake_task_create（创建任务）应接受并返回与 DSH 官方调度器相同的 Cron 输入格式')
+    const frozen = await callTool(first.ctx, first.agent, 'read_wake_reference', { task_id: projectCron.id })
+    const rows = JSON.parse(frozen.reference)
+    assert.ok(frozen.reference.length <= 100000)
+    assert.ok(rows[0].text.endsWith('old-tail') && !rows[0].text.includes('old-prefix'))
+    assert.deepEqual(rows[1], { role: 'user', text: 'latest direction' })
+    first.agent.session.deriveMessages = () => []
 
     const singleAt = await callTool(first.ctx, first.agent, 'wake_task_create', {
       title: 'Single absolute time', prompt: 'Synthetic single absolute-time task',

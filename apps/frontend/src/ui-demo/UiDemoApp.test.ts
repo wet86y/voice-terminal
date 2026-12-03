@@ -174,10 +174,13 @@ describe('桌面样例回放交互', () => {
     const wrapper = renderDemo('?page=system')
     expect(wrapper.get('.settings-tabs button.active').text()).toContain('组件设置')
     const tabs = wrapper.findAll('.settings-tabs button')
-    expect(tabs).toHaveLength(7)
-    expect(tabs.map(tab => tab.attributes('aria-label'))).toContain('识别与修订')
-    expect(tabs.map(tab => tab.attributes('aria-label'))).not.toContain('热词替换')
-    expect(tabs.map(tab => tab.attributes('aria-label'))).toContain('关于')
+    expect(tabs.map(tab => tab.attributes('aria-label'))).toEqual([
+      '语音与音色', '唤醒与静默', '人格与指令', '识别与修订', '延迟监控', '唤醒任务', '组件设置', '关于',
+    ])
+    await wrapper.get('.settings-tabs button[aria-label="延迟监控"]').trigger('click')
+    expect(wrapper.get('#response-latency-title').text()).toBe('延迟监控')
+    expect(wrapper.get('.response-monitor').text()).toContain('等待播放耗时')
+    await wrapper.get('.settings-tabs button[aria-label="组件设置"]').trigger('click')
     expect(wrapper.get('#local-components-title').text()).toBe('组件设置')
     expect(wrapper.findAll('.local-component-detail')).toHaveLength(0)
     expect(wrapper.get('.local-memory-summary').text()).toContain('2.12 GB')

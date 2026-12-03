@@ -871,7 +871,7 @@ class ResourceManager:
             "fields": {
                 "source_path": "source_path（上游仓库中的相对文件路径）",
                 "resource_id": "资源稳定编号", "task_id": "资源任务编号", "transport": "传输适配器类型",
-                "destination_path": "下载暂存文件路径", "install_path": "事务安装目标路径",
+                "destination_path": "下载暂存文件路径",
                 "size_bytes": "预期文件字节数", "sha256": "SHA-256（文件摘要）十六进制值",
                 "sha512_base64": "SHA-512（文件摘要）Base64 编码值",
                 "version": "资源锁定版本", "kind": "资源类别", "stage_directory": "下载暂存目录",

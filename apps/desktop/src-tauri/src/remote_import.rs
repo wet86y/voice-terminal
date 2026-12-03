@@ -1086,13 +1086,6 @@ fn is_reparse_metadata(metadata: &fs::Metadata) -> bool {
     device_file_channel::metadata_is_reparse(metadata)
 }
 
-fn valid_sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
 fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()

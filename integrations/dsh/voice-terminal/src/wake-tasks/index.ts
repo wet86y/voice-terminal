@@ -10,8 +10,9 @@ import { voiceApi } from './voice-api.js'
 import { TaskService } from './task-service.js'
 import { isPrivateResearchAgent } from '../shared/voice-session-context.js'
 import { voiceScope } from '../shared/voice-scope.js'
+import { WAKE_TASKS_NAME } from '../shared/identity.js'
 
-export const name = 'voice-terminal-wake-tasks'
+export const name = WAKE_TASKS_NAME
 export const inject = ['agents', 'webServer', 'subagents']
 
 const MAX_REFERENCE_CHARS = 100_000
@@ -137,37 +138,45 @@ function responseToolOutput() {
   }
 }
 
-function textFrom(value: unknown, budget: { chars: number }): string {
-  if (budget.chars <= 0) return ''
-  if (typeof value === 'string') {
-    const result = value.slice(0, budget.chars)
-    budget.chars -= result.length
-    return result
+/** 裁剪最旧一条入选消息时保留其末尾，并计入引号、换行等 JSON 转义。 */
+function referenceRow(role: string, text: string, limit: number): string {
+  let row = JSON.stringify({ role, text })
+  if (row.length <= limit) return row
+  let low = 0, high = text.length
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2)
+    if (JSON.stringify({ role, text: text.slice(middle) }).length > limit) low = middle + 1
+    else high = middle
   }
-  if (Array.isArray(value)) {
-    return value.map(item => textFrom(item, budget)).filter(Boolean).join('\n')
-  }
-  if (typeof value !== 'object' || value === null) return ''
-  const record = value as Record<string, unknown>
-  if (typeof record.text === 'string') return textFrom(record.text, budget)
-  if (typeof record.content === 'string' || Array.isArray(record.content)) return textFrom(record.content, budget)
-  return ''
+  if (low < text.length && /[\uDC00-\uDFFF]/u.test(text.charAt(low))) low++
+  row = JSON.stringify({ role, text: text.slice(low) })
+  return low < text.length && row.length <= limit ? row : ''
 }
 
 function freezeCurrentContext(agent: Agent): string {
-  const events = agent.session.snapshotEvents().slice(-240)
-  const budget = { chars: MAX_REFERENCE_CHARS }
-  const rows: Array<{ role: string; text: string }> = []
-  for (const event of events) {
-    if (!['user/message', 'assistant/message', 'tool/result'].includes(String(event?.type))) continue
-    const data = event.data as Record<string, unknown>
-    const source = (data.message ?? data) as Record<string, unknown>
-    const role = event.type === 'user/message' ? 'user' : event.type === 'tool/result' ? 'tool' : 'assistant'
-    const text = textFrom(source?.content ?? source, budget).trim()
-    if (text) rows.push({ role, text })
-    if (budget.chars <= 0) break
+  const messages = agent.session.deriveMessages().slice(-240)
+  const rows: string[] = []
+  let remaining = MAX_REFERENCE_CHARS - 2 // 外层数组的方括号。
+  for (const { role, content } of messages.reverse()) {
+    if (role !== 'user' && role !== 'assistant' && role !== 'tool') continue
+    let available = remaining
+    const parts: string[] = []
+    for (let i = content.length - 1; i >= 0 && available > 0; i--) {
+      const block = content[i]!
+      if ((block.type !== 'text' && block.type !== 'reasoning') || !block.text) continue
+      const tail = block.text.slice(-available)
+      parts.push(tail)
+      available -= tail.length + 1
+    }
+    const text = parts.reverse().join('\n').trim()
+    if (!text) continue
+    const row = referenceRow(role, text, remaining)
+    if (!row) break
+    rows.push(row)
+    remaining -= row.length + 1 // 给前一条消息预留分隔逗号。
+    if (remaining <= 0) break
   }
-  return JSON.stringify(rows)
+  return '[' + rows.reverse().join(',') + ']'
 }
 
 function installAgentTools(agentCtx: Context, agent: Agent, service: TaskService): () => void {

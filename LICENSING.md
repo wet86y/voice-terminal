@@ -7,7 +7,7 @@
 | 本项目原创源码、桌面宿主、界面、独立适配器、构建与补丁编排逻辑 | `voice_terminal/`、`apps/`、`integrations/`、`scripts/` 及本项目文档；个别目录/文件另有声明时以其声明为准 | Apache-2.0；根目录 `LICENSE`（许可证文本）是这些原创内容的许可依据。当前是否随正式程序包交付见文末说明。 |
 | 上游源码片段及派生、补丁修改文件 | 见下方 dsh-windows-remote-ssh（社区远程桌面插件）来源说明与 AnifLive-TTS（本地语音引擎）补丁目标表 | 依源文件来源分别适用 PolyForm Noncommercial 1.0.0（非商业用途许可证）、MIT（宽松式许可证）或 Apache-2.0；本项目的根许可证不替换上游许可。 |
 | Vendored source（复制进仓库的第三方源码）及独立依赖 | `voice_terminal/vendor/asr_hotword/`、`config/dsh/`、`package-lock.json`、`apps/desktop/Cargo.lock` 及其他组件清单 | 保留各自许可证、版权与 NOTICE（第三方声明）；清单见本文件下方“第三方组件许可清单”。 |
-| Model weights（模型权重）、reference audio（参考录音）、生成的推理引擎和其他模型资产 | `config/resources/catalog.json`、`config/aniflive-presets.json` 及本机组件目录 | 不由源码许可证决定；逐项确认模型卡、来源许可、声音权利及分发条件。现有参考录音的分发授权尚未确认，见 [AnifLive 资源说明](config/resources/assets/aniflive/README.md)。 |
+| Model weights（模型权重）、reference audio（参考录音）、生成的推理引擎和其他模型资产 | `config/resources/catalog.json`、`config/aniflive-presets.json` 及本机组件目录 | 逐项核对模型卡、来源许可及声音权利。AnifLive 的参考录音由用户从作者来源取得或自行提供，分发包排除旧版开发录音和 VAD 测试录音。[模型与录音来源](config/resources/assets/aniflive/README.md) |
 
 ## 第三方组件许可清单
 

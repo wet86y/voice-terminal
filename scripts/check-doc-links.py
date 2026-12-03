@@ -62,9 +62,8 @@ def anchors(path):
 
 def documentation_files(root):
     # NUL 分隔保留中文、空格和换行文件名，不受 core.quotePath 设置影响。
-    tracked = subprocess.check_output(['git', '-C', str(root), 'ls-files', '-z'])
-    new_docs = subprocess.check_output(['git', '-C', str(root), 'ls-files', '-z', '--others', '--exclude-standard', '--', 'docs/'])
-    names = (tracked + new_docs).decode('utf-8').split('\0')
+    listed = subprocess.check_output(['git', '-C', str(root), 'ls-files', '-z', '--cached', '--others', '--exclude-standard'])
+    names = listed.decode('utf-8').split('\0')
     return {root / name for name in names if name.lower().endswith(('.md', '.mdx')) and (root / name).is_file()}
 
 

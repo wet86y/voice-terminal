@@ -8,12 +8,6 @@
 npm run desktop:start        # 与双击同一正式入口，读取已发布静态本体
 npm run dev                  # 显式源码调试，沿用正式环境与用户数据
 npm run dev:ui               # 构建演示宿主，只启动界面服务
-npm run desktop:build        # 构建到缓存，不换入正式本体
-npm run desktop:prepare      # 按内容准备统一程序包，不安装
-npm run desktop:publish      # 准备程序包并事务换入本机正式本体
-npm run desktop:dist         # 准备程序包并构建独立分发安装器
-npm run desktop:deliver      # 本机更新与安装器共用一份程序包
-npm run github:release:local # 同包本机更新并公开发行
 .\.local\Verify-Package.ps1  # 原生固定本体摘要校验，无后端环境也可执行
 ```
 
@@ -21,7 +15,7 @@ npm run github:release:local # 同包本机更新并公开发行
 
 ### 项目本地 Rust 工具链
 
-桌面原生构建使用项目本地的 Rustup（Rust 工具链管理器）和 Cargo（Rust 包管理与构建工具），位置为 `.local/tools/rust/`。`scripts/build-desktop.ps1`（桌面构建脚本）会直接调用 `.local/tools/rust/cargo/bin/cargo.exe`，并将 `CARGO_HOME`（Cargo 主目录）和 `RUSTUP_HOME`（Rustup 工具链状态目录）指向同一项目目录，因此不要求把 Cargo 永久加入系统 `PATH`（命令搜索路径）。优先使用上方的 `npm run desktop:build`（桌面构建命令），它会配置好这些路径。
+桌面原生构建使用项目本地的 Rustup（Rust 工具链管理器）和 Cargo（Rust 包管理与构建工具），位置为 `.local/tools/rust/`。`npm run desktop:build` 调用 `scripts/build-desktop.ps1`（桌面构建脚本），使用 `.local/tools/rust/cargo/bin/cargo.exe` 和项目内的 `CARGO_HOME`（Cargo 主目录）、`RUSTUP_HOME`（Rustup 工具链状态目录）。
 
 在未配置环境的 PowerShell（命令行）中直接运行 `cargo` 可能出现“找不到命令”；只调用项目里的 `cargo.exe`、却未设置项目的 `RUSTUP_HOME`，也可能因读取到用户级空工具链目录而报“未选择默认工具链”。这不代表项目本地工具链缺失。需要手动运行 Cargo 命令时，在项目根目录先为当前 PowerShell 配置项目路径：
 

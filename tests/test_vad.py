@@ -10,6 +10,8 @@ from voice_terminal.resources import ResourcePolicy
 
 class _FakeVadModel:
     def __init__(self, responses=None) -> None:
+        from types import SimpleNamespace
+        self.kwargs = {"frontend": SimpleNamespace(frame_sample_length=400)}
         self.calls: list[dict[str, object]] = []
         self.responses = list(responses or [[{"value": []}]])
 
@@ -24,11 +26,30 @@ class VadTests(unittest.TestCase):
         detector = FsmnVadDetector.__new__(FsmnVadDetector)
         detector._np = np
         detector._model = model
-        detector._cache = {}
-        detector._active = False
+        detector.backend = "funasr"
+        detector.reset()
         detector._model_chunk_ms = 200
-        detector._feed_count = 0
         return detector
+
+    def test_short_funasr_final_only_skips_recordings_without_a_feature_frame(self):
+        model = _FakeVadModel()
+        detector = self._detector(model)
+        silent = VadActivity(False, False, False)
+        self.assertEqual(detector.feed(bytes(640), is_final=True), silent)
+        self.assertEqual(model.calls, [])
+        detector.feed(bytes(400))
+        detector._cache["previous_samples"] = "fixture"
+        self.assertEqual(detector.feed(bytes(398), is_final=True), silent)
+        self.assertEqual(len(model.calls), 1)
+        self.assertEqual(detector._cache, {})
+        self.assertEqual(detector.feed(b"", is_final=True), silent)
+        detector.feed(bytes(400))
+        detector.feed(bytes(400), is_final=True)
+        self.assertEqual([call["is_final"] for call in model.calls], [False, False, True])
+        detector.feed(bytes(640))
+        detector.reset()
+        self.assertEqual(detector.feed(bytes(320), is_final=True), silent)
+        self.assertEqual(len(model.calls), 4)
 
     def test_feed_uses_fun_asr_streaming_window_and_cache(self) -> None:
         model = _FakeVadModel()

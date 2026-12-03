@@ -49,7 +49,7 @@ def test_main_voice_companion_tool_dispatches_with_feedback_and_retry_identity()
 
 def test_record_point_uses_registered_action_and_same_request_is_idempotent():
     async def run():
-        service = SimpleNamespace(enabled=True, cycle=SimpleNamespace(closed=False),
+        service = SimpleNamespace(enabled=True, has_materials=True, cycle=SimpleNamespace(closed=False),
             record_point=Mock(return_value={'changed':True,'cycle_id':'internal-cycle','attention_points':[
                 {'point_key':'构建','focus':'留意构建结果','at':'2026-11-23T09:00:00+08:00',
                  'reference':{'asset_id':'internal-image','sha256':'internal-digest','bytes':135341}}]}))

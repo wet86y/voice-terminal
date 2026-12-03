@@ -6,7 +6,8 @@ import logging
 from pathlib import Path
 import sys
 
-sys.path.insert(0, str(next(p for p in Path(__file__).resolve().parents if (p / 'pyproject.toml').is_file())))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from vad_validation_support import build_vad_detector
 
@@ -31,18 +32,31 @@ def main() -> int:
     parser.add_argument("--backend", choices=("funasr", "onnx"), required=True,
                         help="backend（检测后端）：明确选择原语音框架或轻量交换格式推理。")
     parser.add_argument("--model-dir", type=Path, required=True, help="model-dir（本次检测模型目录）。")
-    parser.add_argument("--model-root", type=Path, default=__import__('voice_terminal.paths', fromlist=['AppPaths']).AppPaths.resolve().install_root / 'models',
-                        help="model-root（录音来源模型根目录）。")
+    parser.add_argument("--model-root", type=Path, help="使用指定模型根下的上游 ASR、VAD 示例录音。")
+    parser.add_argument("--audio", type=Path, help="16 kHz 单声道测试音频；默认使用仓库内的语音样本。")
     parser.add_argument("--output", type=Path, required=True, help="output（流式验收报告位置）。")
     args = parser.parse_args()
     logging.disable(logging.CRITICAL)
     import soundfile as sf
-    detector = _build_detector(args.model_dir, args.backend)
-    def audio(path):
-        values, rate = sf.read(path, dtype="int16"); assert rate == 16000
+    if args.audio and args.model_root:
+        parser.error("--audio 与 --model-root 分别选择不同的测试音源，请只指定一个。")
+
+    def audio(path: Path) -> bytes:
+        if not path.is_file():
+            parser.error(f"测试录音不存在：{path}。可用 --audio 指定 16 kHz 单声道录音。")
+        values, rate = sf.read(path, dtype="int16")
+        if rate != 16000 or values.ndim != 1 or not values.size:
+            parser.error(f"验收需要非空的 16 kHz 单声道录音：{path}")
         return values.tobytes()
-    asr = audio(args.model_root / "funasr/paraformer-zh-streaming/example/asr_example.wav")
-    vad = audio(args.model_root / "funasr/fsmn-vad/example/vad_example.wav")
+    if args.model_root:
+        sources = [args.model_root / "funasr/paraformer-zh-streaming/example/asr_example.wav",
+                   args.model_root / "funasr/fsmn-vad/example/vad_example.wav"]
+        asr, vad = (audio(path) for path in sources)
+    else:
+        sources = [args.audio or ROOT / "config/resources/assets/tts/default.wav"]
+        asr = audio(sources[0])
+        vad = asr + bytes(16000)  # 500 ms 静音覆盖语音结束事件。
+    detector = _build_detector(args.model_dir, args.backend)
     cases = {"empty": b"", "silence20ms": bytes(640), "silence200ms": bytes(6400),
              "short10ms": asr[:320], "asr": asr, "vad": vad, "active_truncated": asr[:80000]}
     result = {
@@ -50,6 +64,7 @@ def main() -> int:
         "backend_zh": "本次流式验收所用推理后端",
         "backend_values_zh": {"funasr": "FunASR（语音识别框架）后端", "onnx": "ONNX（开放神经网络交换格式）后端"},
         "sample_rate": 16000,
+        "audio_sources": [str(path) for path in sources],
         "sample_rate_zh": "测试录音的采样率，单位为赫兹",
         "chunk_sizes_bytes": [640, 1280, 6400],
         "chunk_sizes_bytes_zh": "每次送入检测器的 PCM（脉冲编码调制）字节数，对应 20、40、200 毫秒",

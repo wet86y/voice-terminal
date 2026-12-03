@@ -38,16 +38,18 @@ class PcmRingBuffer:
                 self._size -= len(self._chunks.popleft())
 
     def read(self, max_bytes: int | None = None) -> bytes:
+        if max_bytes == 0:
+            return b""
         with self._lock:
             if not self._reuse_snapshots:
                 data = b"".join(self._chunks)
                 return data if max_bytes is None or len(data) <= max_bytes else data[-max_bytes:]
             if self._snapshot is not None and self._snapshot[0] == max_bytes:
                 return self._snapshot[1]
-            if max_bytes is None or max_bytes <= 0 or self._size <= max_bytes:
+            if max_bytes is None or max_bytes < 0 or self._size <= max_bytes:
                 data = b"".join(self._chunks)
                 if max_bytes is not None and len(data) > max_bytes:
-                    data = data[-max_bytes:]  # 保持原零及负数边界的切片语义。
+                    data = data[-max_bytes:]  # 保持负数边界的切片语义。
             else:
                 selected, remaining = [], max_bytes
                 for chunk in reversed(self._chunks):

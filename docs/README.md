@@ -91,7 +91,7 @@
 - [WebRTC AEC（回声消除）适配层](../apps/desktop/common/native/webrtc_aec/README.md)
 - [WebRTC VAD（语音活动检测）源码](../apps/desktop/common/native/webrtcvad/README.md)
 - [原生音频第三方声明](../licenses/native-audio/README.md)
-- [参考录音种子及权利边界](../config/resources/assets/aniflive/README.md)
+- [本地语音模型与参考录音来源](../config/resources/assets/aniflive/README.md)
 - [离线分词词表](../config/resources/assets/tokenizers/README.md)
 - [项目许可与第三方范围](../LICENSING.md)
 

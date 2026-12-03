@@ -180,6 +180,16 @@ npm --prefix integrations/dsh/voice-terminal run test:package
 
 修改事件顺序、字段、错误码或 session（会话）生命周期时，核对受影响的 Web（网页端）类型、Product adapter（产品数据适配器）及对应回归。候选入口包括 `tests/test_dsh_bridge.py`、`tests/test_bridge_v2_information.py`、`tests/test_secondary_mailbox.py`、`tests/test_scheduler_staircase.py` 和 `tests/test_durable_shadow_mailbox.py`，按实际影响选取。协议契约见[Bridge 2.0 可替换信息协议](../architecture/bridge-2.0-protocol.md)。
 
+## 流式语音活动检测的边界回归
+
+从仓库根目录运行下列命令，可用仓库内的 16 kHz 单声道录音核对不同分块大小和结束方式。将 `--backend funasr` 改为 `--backend onnx` 可检查另一后端，另选输出文件即可保留两份结果。使用自己的录音时传入 `--audio`。
+
+```powershell
+.\.local\runtimes\python\python.exe -B -X utf8 scripts/validate_vad_streaming.py --backend funasr --model-dir .local/models/funasr/fsmn-vad --output .local/cache/reports/vad-streaming-funasr.json
+```
+
+FunASR 收到显式结束标记时，若整段录音不足一个特征帧（当前模型为 25 毫秒），应清除余样并返回空的端点结果。长录音最后一包不足 25 毫秒时仍需刷新此前累计的音频。在线连续采集和播放打断的确认条件见[播放期间的用户打断](../guides/tts-runtime.md#播放期间的用户打断)。
+
 ## 专项性能基准
 
 `scripts/benchmark_asr_streaming.py`（真实流式识别回放工具）使用本地录音，通过本机网络连接按实际时钟发送音频，收包与模型执行相互独立；最终包会排在先前音频之后。工具输出逐轮结果、首字时间、最终等待及模型窗口统计，不启用麦克风，也不访问在线模型。比较不同构建时固定录音摘要、模型、分块、发送节奏和测量环境，核对实际设备；设备回退时该基准应判失败。

@@ -106,8 +106,11 @@ describe('ManagementApp（组件管理）启动校验与并行配置', () => {
   it('仅有 MiniMax 密钥时，启动前选择 MiniMax 即可通过推理与在线合成门禁', async () => {
     inventory = inventory.map(item => ({ ...item, can_start: true, files_installed: true, runtime_ready: true }))
     configured = { deepseek: false, minimax: true }
+    const port = desktop.desktopPort() as desktop.DesktopPort & desktop.DesktopCredentialsPort
+    vi.spyOn(port, 'fixedCredentials').mockRejectedValueOnce(new Error('临时读取凭据失败'))
     wrapper = mount(ManagementApp)
     await flushPromises()
+    expect(wrapper.get('[data-error-source="credentials"]').text()).toContain('临时读取凭据失败')
     expect(wrapper.get('.start-program').attributes('disabled')).toBeDefined()
     const provider = await expandComponent('deepseek', 'inference')
     await provider.get('select[id="inference-deepseek"]').setValue('minimax')
@@ -116,6 +119,7 @@ describe('ManagementApp（组件管理）启动校验与并行配置', () => {
     await provider.get('.local-device-editor button').trigger('click'); await flushPromises()
     expect(inferenceBackend).toBe('minimax')
     expect(wrapper.get('.start-program').attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('[data-error-source="credentials"]').exists()).toBe(false)
     expect(start).not.toHaveBeenCalled()
   })
 

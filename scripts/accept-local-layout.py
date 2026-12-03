@@ -17,7 +17,6 @@ import websockets
 from voice_terminal.local_layout import read_portable
 from voice_terminal.paths import atomic_json
 from voice_terminal.distribution import require_stopped
-from voice_terminal.local_files import remove_tree
 
 
 async def evaluate(url, expression):
@@ -39,20 +38,30 @@ async def run(mode, timeout):
     if mode == 'headless':
         await run_headless(local, selected, timeout)
         return
+    # CDP 端口随本次进程环境传递。Session 0 的正式入口会改由计划任务跨桌面启动。
+    import ctypes
+    from ctypes import wintypes
+    session_id = wintypes.DWORD()
+    if not ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(session_id)):
+        raise ctypes.WinError()
+    if session_id.value == 0:
+        raise RuntimeError('请在已登录的交互式桌面会话运行界面验收，服务会话可运行 headless 模式。')
     with socket.socket() as reservation:
         reservation.bind(('127.0.0.1', 0))
         port = reservation.getsockname()[1]
     env = dict(os.environ)
     env['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] = f'--remote-debugging-port={port} --remote-allow-origins=http://127.0.0.1'
-    if mode == 'formal':
-        command = [str(local / 'VoiceTerminal.exe')]
-    elif mode == 'demo':
+    expected = (local / selected['app'] / 'VoiceTerminalDesktop.exe').resolve()
+    if mode == 'demo':
         command = [str(local / 'VoiceTerminalUIDemo.exe')]
+        expected = (local / 'build/desktop/product/debug/VoiceTerminalDesktop.exe').resolve()
     else:
-        command = [str(local / 'build/desktop/debug/VoiceTerminalDesktop.exe'), '--root', str(ROOT), '--dev']
-    registry = local / 'data/state/application/instance.json'
+        command = [str(local / 'VoiceTerminal.exe')]
+        if mode == 'development':
+            command.extend(['--dev', '--source-root', str(ROOT)])
+    registry = local / selected['data_dir'] / 'state/application/instance.json'
     previous = registry.read_bytes() if registry.exists() else b''
-    launch = subprocess.Popen(command, cwd=local / 'tmp', env=env, creationflags=subprocess.CREATE_NO_WINDOW)
+    launch = subprocess.Popen(command, cwd=local, env=env, creationflags=subprocess.CREATE_NO_WINDOW)
     started = time.monotonic()
     native = None
     manager = None
@@ -60,12 +69,12 @@ async def run(mode, timeout):
     result = {'mode': mode, 'fields': {'mode': '实际启动入口', 'seconds': '启动等待秒数', 'state': '组件终态', 'core_available': '核心语音能力可用', 'components': '组件状态', 'exited': '正常退出且所属进程回收'}}
     try:
         while time.monotonic() - started < timeout:
-            for process in psutil.process_iter(['pid', 'exe', 'create_time']):
-                value = process.info['exe']
-                if value and process.info['create_time'] >= time.time() - (time.monotonic() - started) - 3:
-                    expected = local / ('app/VoiceTerminalDesktop.exe' if mode == 'formal' else 'build/desktop/debug/VoiceTerminalDesktop.exe')
-                    if Path(value).resolve() == expected:
+            if native is None:
+                for process in psutil.process_iter(['ppid', 'exe']):
+                    if (process.info['ppid'] == launch.pid and process.info['exe']
+                            and Path(process.info['exe']).resolve() == expected):
                         native = process
+                        break
             try:
                 with urllib.request.urlopen(f'http://127.0.0.1:{port}/json/list', timeout=1) as response:
                     pages = json.load(response)
@@ -80,7 +89,10 @@ async def run(mode, timeout):
                             break
                     elif registry.exists() and registry.read_bytes() != previous:
                         registration = json.loads(registry.read_text(encoding='utf-8-sig'))
-                        manager = psutil.Process(registration['pid'])
+                        candidate = psutil.Process(registration['pid'])
+                        if candidate.parent() != native or abs(candidate.create_time() - registration['created_at']) >= .01:
+                            raise ValueError('实例登记与本次宿主不匹配')
+                        manager = candidate
                         snapshot = await evaluate(browser_url, "fetch('/api/v1/application/snapshot').then(r=>r.json())")
                         if snapshot and snapshot.get('startup_complete'):
                             result.update(state=snapshot['state'], core_available=snapshot['core_available'],
@@ -97,10 +109,15 @@ async def run(mode, timeout):
         assert native is not None and browser_url
         owned = [native, *native.children(recursive=True)]
         if mode == 'demo':
-            assert not any(p.name().lower().startswith('python') for p in owned), '演示启动了业务解释器'
+            assert not any(p.name().lower().startswith('python') or '--worker-host' in p.cmdline() for p in owned), '演示启动了业务解释器'
             assert not registry.exists() or registry.read_bytes() == previous, '演示改写了业务实例登记'
         else:
-            assert manager and Path(manager.exe()).resolve() == local / selected['python']
+            interpreter = (local / selected['python']).resolve()
+            assert manager is not None
+            if interpreter.with_name('python312.dll').is_file():
+                assert Path(manager.exe()).resolve() == expected and '--worker-host' in manager.cmdline()
+            else:
+                assert Path(manager.exe()).resolve() == interpreter
             environment = manager.environ()
             assert Path(environment['VOICE_MODEL_DIR']).resolve() == local / selected['models']
             assert Path(environment['VOICE_DATA_DIR']).resolve() == local / selected['data_dir']
@@ -123,10 +140,6 @@ async def run(mode, timeout):
             await asyncio.sleep(.25)
         else:
             raise RuntimeError('桌面退出后仍存在本实例所属进程')
-        # 实机验收成功后回收本次渲染配置；业务数据保存在独立持久目录。
-        require_stopped(ROOT, local)
-        profile = {'formal': 'webview2', 'development': 'webview2-source', 'demo': 'ui-demo'}[mode]
-        remove_tree(local / 'cache' / profile, local)
     finally:
         if native and native.is_running():
             # 仅验收失败时按确认的父子身份回收本次进程；不能影响别的应用。
@@ -149,8 +162,10 @@ async def run_headless(local, selected, timeout):
     import uuid
     from voice_terminal.paths import AppPaths
     from voice_terminal.application.windows import ShutdownEvent
+    source_paths = AppPaths(ROOT, local, local / selected['data_dir'])
+    env = {**os.environ, **source_paths.environment(), 'VOICE_SOURCE_DEBUG': '1'}
     event = ShutdownEvent('Local\\VoiceTerminal-acceptance-' + uuid.uuid4().hex)
-    env = {**os.environ, **AppPaths.resolve(ROOT).environment(), 'VOICE_APP_SHUTDOWN_EVENT': event.name}
+    env['VOICE_APP_SHUTDOWN_EVENT'] = event.name
     report = {'mode': 'headless', 'fields': {'mode': '实际启动入口', 'seconds': '启动等待秒数', 'state': '组件终态', 'core_available': '核心能力可用', 'exited': '正常退出且子进程回收'}}
     output = local / 'cache/acceptance/headless.log'
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -162,7 +177,7 @@ async def run_headless(local, selected, timeout):
             while time.monotonic() - started < timeout:
                 if launch.poll() is not None:
                     raise RuntimeError('无界面宿主提前退出')
-                snapshot = local / 'data/state/startup-result.json'
+                snapshot = local / selected['data_dir'] / 'state/startup-result.json'
                 if snapshot.exists():
                     value = json.loads(snapshot.read_text(encoding='utf-8'))
                     if value.get('pid') == launch.pid:

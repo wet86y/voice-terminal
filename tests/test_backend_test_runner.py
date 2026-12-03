@@ -1,6 +1,8 @@
 """后端正式入口的范围、失败反馈及日志隔离，不启动产品或模型。"""
 import json
+import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 
@@ -10,10 +12,29 @@ ENTRY = ROOT / 'scripts/test-backend.py'
 
 
 def run_entry(report, *arguments):
+    # Only this fixture directory owns the generated tests, including failed-node replays.
+    # Walking other concurrent jobs' temporary directories races their normal cleanup.
+    options = shlex.join(["--confcutdir", str(report.parent)])
     return subprocess.run(
         [sys.executable, '-B', '-X', 'utf8', str(ENTRY), '--report-file', str(report), *arguments],
+        env={**os.environ, "PYTEST_ADDOPTS": f"{os.environ.get('PYTEST_ADDOPTS', '')} {options}"},
         cwd=ROOT, capture_output=True, text=True, encoding='utf-8', timeout=30,
     )
+
+
+def test_collection_failure_without_line_keeps_the_original_error():
+    from types import SimpleNamespace
+    from scripts.backend_test_reporter import BackendTestReporter
+
+    reporter = BackendTestReporter()
+    reporter.pytest_collectreport(SimpleNamespace(
+        failed=True, nodeid="tests/test_sample.py", location=("tests/test_sample.py", None, ""),
+        longrepr="IndentationError: unexpected indent",
+    ))
+    assert reporter.collection_errors == ["tests/test_sample.py"]
+    assert reporter.failures == [{"nodeid": "tests/test_sample.py", "phase": "collect",
+                                 "file": "tests/test_sample.py", "line": None,
+                                 "message": "IndentationError: unexpected indent"}]
 
 
 def test_summary_keeps_complete_output_and_reruns_exact_failed_nodes(tmp_path):

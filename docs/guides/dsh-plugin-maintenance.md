@@ -50,13 +50,13 @@ graph LR
 | 契约 | 保留值及维护要求 |
 | --- | --- |
 | 加载行 | `voice-terminal-device-control`（设备控制行）、`voice-terminal-shadow-bridge`（桥接行）、`voice-terminal-wake-tasks`（任务行）、`voice-terminal-presearch`（研究行）、`preset-shadow-agent`（预设行）；包名变化不能改变行标识 |
-| 设置命名空间 | `voice-terminal-shadow-bridge`（桥接设置）；保留已有工作区、模型、推理强度和恢复提示 |
+| 设置命名空间 | `voice-terminal-shadow-bridge`（桥接设置）；保存工作区选择、默认工作区和回退提示。模型及推理强度使用宿主的 `agent-default-model` 设置 |
 | 消息来源 | `plugin:voice-terminal-shadow-bridge`（桥接消息来源）；语音端和客户端依赖此值 |
 | 预设标识 | `shadow-agent`（影子代理预设）。工具选择、压缩、子代理及工作流以项目预设声明为准 |
 | 包导出 | `./device-control`（设备控制）、`./wake-tasks`（任务）、`./presearch`（研究）由宿主加载。`./compaction`（项目节点压缩器）由根预设配置，研究模块在各自的会话作用域挂载同一能力。构建收据记录各入口的运行路径 |
 | 网络接口 | `/api/voice-terminal-shadow/v1`（桥接接口）、`/api/voice-terminal-wake/v1`（任务接口）、`/api/internal/dsh-bridge/`（语音回调前缀，含 `screen.capture`（DSH 按需截屏）） |
 | 任务存储 | `storages/voice-terminal-wake-tasks.json`（项目任务文件）；`schema_version: 1`（存储格式版本）、`tasks`（任务记录）、`deleted_task_ids`（删除确认标识） |
-| 会话映射 | `.local/build/dsh/session-mappings.json`（语音与 DSH 会话映射）；`schema_version: 2`（映射格式版本） |
+| 会话映射 | `所选数据目录/dsh/session-mappings.json`（语音与 DSH 会话映射）；`schema_version: 2`（映射格式版本） |
 | 桥接信封 | `protocol_version`（协议版本）、`request_id`（幂等请求标识）、`voice_session_id`（语音会话标识）、`dsh_session_id`（DSH 会话标识）、`epoch`（会话世代） |
 | 激活与上下文 | `activation_id`（激活标识）、`context_revision`（上下文版本）；过期调用必须保持拒绝，不能用新激活替代旧请求水位 |
 | 实时运行轨迹 | `shadow.activity`（内部活动回调）的 `action_seq`（动作序号）在激活内递增，思考、工具和运行状态串行发送；`activity`（实时活动正文）只使用绑定根代理的公开实时流及工具事件，字段与拒收规则见 [桥接活动协议](../architecture/bridge-2.0-protocol.md) |
@@ -72,7 +72,7 @@ graph LR
 
 Voice 激活中的用户澄清使用 `request_user_input`（请求语音澄清），根代理误用等待后台界面的 `ask_user_question` 时返回可纠正提示。独立控制台和定时普通消息沿用各自的问答路径。`recall_observation`（周期画面回顾）的路由限制见[观察合同](../architecture/screen-observation-principles.md#上下文和模型)，窗口及控件引用、即时读回与失败恢复见[桌面执行指南](device-window-control.md)。
 
-8 个任务工具为 `schedule_wake`（简易创建）、`cancel_wake`（取消）、`read_wake_reference`（按需读取冻结参考）、`publish_voice_event`（发布语音事件）、`wake_task_create`（创建）、`wake_task_list`（查询）、`wake_task_update`（更新）、`wake_task_delete`（删除）。保留完整任务标识、历史、删除确认、写入失败恢复及重启恢复。
+8 个任务工具为 `schedule_wake`（简易创建）、`cancel_wake`（取消）、`read_wake_reference`（按需读取冻结参考）、`publish_voice_event`（发布语音事件）、`wake_task_create`（创建）、`wake_task_list`（查询）、`wake_task_update`（更新）、`wake_task_delete`（取消并保留任务及历史）。保留完整任务标识、历史、删除确认、写入失败恢复及重启恢复。
 
 任务变更统一先原子保存候选快照，再替换生效状态。`delivery_pending`（投递结果待确认）是第 1 版任务存储的可选布尔字段，旧记录缺省为未投递；发送前持久化此标记，直到收到回执并保存结算前固定本次正文、目标和触发标识。回执不确定时拒绝修改，仍允许取消后续重试；已确认回执但结算写盘失败时先完成待保存结算，再接受用户变更。进程内只重试结算写盘，重启后沿用原触发标识取得重复确认，避免将新正文错误记入旧投递历史。旧语音任务文件仍由插件迁入，已退休的 Python（后端语言）调度器不再参与生产链路。
 
@@ -188,9 +188,9 @@ node scripts/dsh-diagnose/compare-build-state-hashes.mjs
 再按项目维护流程重启 Voice Server（语音服务）和 DSH（后台执行宿主）。仅审阅源码或文档不要求安装和重启。完成部署后新会话使用新配置；
 已经开始的语音会话继续使用它原有的冻结提示词。
 
-`build-state.json`（构建记录）格式更新为 `schema_version: 6`（格式版本），记录 `plugin_bundle_version`（统一插件版本）、`plugin_runtime_artifacts_sha256`（运行产物摘要）、`plugin_build_inputs_sha256`（构建输入摘要）、`shadow_prompt_sha256`（提示词摘要）及宿主身份。源码新鲜度检查覆盖全部组件源码、预设、清单、声明、构建和检查脚本、宿主补丁及两套类型配置；运行摘要覆盖包清单、生成补丁、组件声明和完整编译目录，包括源码映射。文档与测试不参与运行新鲜度判断。
+运行时读取所选 DSH 组件的 `manifest.json` 和 `runtime.json`，按发行身份装配项目 profile。开发构建根据输入决定是否重建；本机安装诊断 `scripts/dsh-diagnose/compare-build-state-hashes.mjs` 调用正式的 `verify-install` 清单校验。
 
-公共桥接指令仍由 `config/shadow_agent/instructions.md`（公共指令）与 `config/dsh/shadow-agent.rules.md`（DSH 专属规则）按原顺序生成，不要复制出第二份受管桥接指令。`persona.prefix`（人设系统提示前缀）是项目预设的系统提示配置，按预设源码及运行产物摘要跟踪。新增运行文件必须进入编译目录或显式加入构建输入和运行摘要；PowerShell（安装脚本）、Python（运行校验）及 Node.js（诊断脚本）三处摘要算法必须一致。
+公共桥接指令仍由 `config/shadow_agent/instructions.md`（公共指令）与 `config/dsh/shadow-agent.rules.md`（DSH 专属规则）按原顺序生成，不要复制出第二份受管桥接指令。`persona.prefix`（人设系统提示前缀）是项目预设的系统提示配置，按预设源码及运行产物摘要跟踪。新增运行文件须纳入对应的构建输入及安装清单。
 
 ## 维护完成标准
 

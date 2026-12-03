@@ -1,16 +1,11 @@
 /** Source tests（源码测试）：按需执行工作区 TypeScript，不构建安装包。 */
 import { spawnSync } from 'node:child_process'
-import { readdirSync } from 'node:fs'
 import { relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { allTests, packageTests } from './test-files.mjs'
 
 const here = fileURLToPath(new URL('.', import.meta.url))
-// 这两项读取/安装真实功能包，继续由原完整测试入口负责。
-const packageTests = new Set(['test/loader-composition.test.mjs', 'test/wake-tasks/coexistence.test.mjs'])
-const allFiles = ['test', 'test/bridge', 'test/wake-tasks'].flatMap(directory =>
-  readdirSync(resolve(here, directory)).filter(name => /\.test\.(mjs|ts)$/u.test(name))
-    .map(name => `${directory}/${name}`))
-const files = allFiles.filter(path => !packageTests.has(path))
+const files = allTests.filter(path => !packageTests.has(path))
 const args = process.argv.slice(2).filter(value => value !== '--full-output')
 const fullOutput = process.argv.includes('--full-output')
 if (args.includes('--help')) {

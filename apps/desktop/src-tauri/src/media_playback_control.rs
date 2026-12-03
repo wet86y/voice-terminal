@@ -9,20 +9,7 @@ fn journal(
     state: &Desktop,
 ) -> Result<Arc<voice_desktop_common::device_receipts::DeviceTaskReceiptJournal>, String> {
     let data = state.context().ok_or("设备工作区尚未就绪")?.data;
-    let mut slot = state
-        .media_receipt_journal
-        .lock()
-        .map_err(|error| error.to_string())?;
-    if let Some((root, value)) = slot.as_ref() {
-        if root == &data {
-            return Ok(value.clone());
-        }
-    }
-    let value = Arc::new(
-        voice_desktop_common::device_receipts::DeviceTaskReceiptJournal::new(data.clone()),
-    );
-    *slot = Some((data, value.clone()));
-    Ok(value)
+    state.receipt_journal_for(&data)
 }
 
 pub(super) fn replay_results(
@@ -1446,6 +1433,7 @@ mod tests {
 
     #[tokio::test]
     async fn early_reject_and_cached_terminal_use_the_background_receipt_journal() {
+        use voice_desktop_common::ssh_device::{RemoteDeviceTask, RemoteDeviceTaskResult};
         let state = super::super::tests::replacement_test_desktop();
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../../.local/tmp")
@@ -1467,6 +1455,17 @@ mod tests {
             node: None,
             dev: false,
             diagnostic: false,
+        });
+        let task_journal = state.receipt_journal_for(&data).unwrap();
+        assert!(Arc::ptr_eq(&task_journal, &journal(&state).unwrap()));
+        let task_write = tokio::task::spawn_blocking(move || {
+            let task = RemoteDeviceTask {
+                request_id: "task-a".into(), task_id: "task-a".into(), device_id: "device-a".into(),
+                core_session_id: "core-a".into(), connection_generation: 1, executor_generation: 1,
+                sequence: 1, operation: "notify".into(), arguments: json!({}),
+            };
+            let outcome = RemoteDeviceTaskResult { succeeded: true, result: json!({"ok":true}), material: None };
+            task_journal.record(&task, &outcome).unwrap()
         });
         let mut initial = control();
         let old = Command::parse(wire("previous", "stop"), &identity()).unwrap();
@@ -1522,6 +1521,10 @@ mod tests {
         })
         .await
         .unwrap();
+        let recorded = task_write.await.unwrap();
+        let reopened = voice_desktop_common::device_receipts::DeviceTaskReceiptJournal::new(data);
+        assert_eq!(reopened.pending_for_device("device-a").unwrap(), vec![recorded]);
+        assert_eq!(reopened.pending_media_results_for_device("device-a").unwrap().len(), 2);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

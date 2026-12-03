@@ -11,11 +11,7 @@
 | `.local/VoiceTerminal.exe` | 本地正式入口，双击读取工作区内已发布本体 |
 | `npm run desktop:start` | 与双击同一正式入口，不重新构建或加载源码 |
 | `npm run dev` | 同一正式入口显式启用源码热更新，传入 `--dev`（调试开关）与 `--source-root`（源码目录） |
-| `npm run desktop:publish` | 构建并组装统一程序包，事务替换正式本体，保留用户数据与组件 |
-| `npm run desktop:dist` | 先组装正式包，再嵌入独立安装器 |
-| `npm run desktop:prepare` | 按输入与产物内容准备产品包，不安装 |
-| `npm run desktop:deliver` | 产品包、分发安装器和本机更新统一完成一次 |
-| `npm run github:release:local` | 同一发行包更新本机并公开发行，自动回下载核验 |
+| 构建、本机更新和分发 | [开发、构建与同包交付流程](../development/desktop-pipeline.md)维护各入口的命令和产物范围 |
 | `scripts/distribute-desktop.ps1 -SkipProductBuild` | 使用上次本地发布的同一程序包构建安装器 |
 | `npm run dev:ui` | 构建并运行隔离的前端演示，不启动业务后端 |
 | `VoiceTerminal.exe --exit` | 正常退出同一工作区的实例并等待释放工作区 |
@@ -25,7 +21,7 @@
 
 正式程序包在 `.local/build/program-package/program.zip`（统一本体归档），只交付正式入口、宿主、界面、业务及支持文件。`app/release.json`（本体清单）的 `components`（组件登记）属于工作区状态，重装保留。安装器不内嵌完整后端环境、代理宿主或用户数据；本体换入后检查组件状态并交接正式程序，不下载或安装组件。随包种子和原生补丁保留在本体资源内，组件安装更新由正式程序组件列表执行。产品和安装器继续复用原生依赖编译缓存。
 
-本地发布使用统一程序包事务更新 `.local`（本地工作区）的本体；分发发布把同一程序包嵌入 `.local/releases/installer/VoiceTerminalSetup.exe`（普通分发安装器）。两条入口保留本体及既有配置维护，并记录及交接组件问题。普通更新不自动下载一般待更新组件；原有声纹及原生语音离线迁移由本体组件任务使用随包资源执行。主动强制完整性校验确认非法或损坏时先保存交接、按登记路径清除，再由本体组件列表重新下载修复。必要性门禁与普通启动轻量检查保持原有流程。源码修订重新构建交付后生效，已交付产物仍以[当前交付](../releases/current-release.md)为准。
+本地发布使用统一程序包事务更新 `.local`（本地工作区）的本体；分发发布把同一程序包嵌入 `.local/releases/installer/VoiceTerminalSetup.exe`（普通分发安装器）。两条入口保留本体及既有配置维护，并记录及交接组件问题。普通更新不自动下载一般待更新组件；本体组件任务执行已登记的 CAM++ 声纹离线迁移，并跳过已退役的 audio.cpp 迁移项。主动强制完整性校验确认非法或损坏时先保存交接、按登记路径清除，再由本体组件列表重新下载修复。必要性门禁与普通启动轻量检查保持原有流程。源码修订重新构建交付后生效，已交付产物仍以[当前交付](../releases/current-release.md)为准。
 
 ## 路径与接口
 

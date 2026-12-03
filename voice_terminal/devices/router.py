@@ -285,15 +285,12 @@ class DeviceRouter:
                     if (isinstance(remote, dict) and remote.get("status") == "completed"
                             and type(remote.get("succeeded")) is bool):
                         result = _snapshot_json(remote.get("result"))
-                        resolved = await asyncio.to_thread(
+                        await asyncio.to_thread(
                             self.journal.resolve_unknown, request_id, device_id=device_id,
                             request_digest=record.request_digest,
                             succeeded=remote["succeeded"], result=result,
                         )
-                        if resolved:
-                            record = await asyncio.to_thread(self.journal.get, request_id)
-                        else:
-                            record = await asyncio.to_thread(self.journal.get, request_id)
+                        record = await asyncio.to_thread(self.journal.get, request_id)
                 except Exception:
                     # 原设备没有可查询回执、连接已变或台账结算失败时仍保留 unknown。
                     record = await asyncio.to_thread(self.journal.get, request_id)

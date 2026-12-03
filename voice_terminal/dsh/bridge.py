@@ -383,7 +383,12 @@ class DshBridgeClient:
         )
         try:
             with urllib.request.urlopen(request, timeout=self.timeout_s) as response:
-                value = json.loads(response.read(2 * 1024 * 1024 + 1))
+                # 任务目录包含各项的有界历史，合计可以超过单条回执的读取上限。
+                catalog = method == "GET" and path == "tasks"
+                raw = response.read() if catalog else response.read(2 * 1024 * 1024 + 1)
+                if not catalog and len(raw) > 2 * 1024 * 1024:
+                    raise DshBridgeError("DSH task response exceeds size limit")
+                value = json.loads(raw)
         except urllib.error.HTTPError as exc:
             try:
                 detail = json.loads(exc.read(8192)).get("detail", "任务请求失败。")

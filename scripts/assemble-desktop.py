@@ -25,10 +25,12 @@ from voice_terminal.paths import atomic_json
 CORE_MODELS = ("kws/sherpa-onnx-kws-zipformer-zh-en-3M", "funasr/paraformer-zh-streaming", "funasr/fsmn-vad", "funasr/punc_ct-transformer_zh-cn-common-vad_realtime-vocab272727", "analysis/smart-turn", "speaker/campplus-zh-cn-common")
 
 
-def copy_tree(source: Path, target: Path, *, excludes=()) -> None:
+def copy_tree(source: Path, target: Path, *, excludes=(), exclude_trees=()) -> None:
     for path in files(source):
         relative = path.relative_to(source)
-        if any(part in {"__pycache__", ".cache", ".git", "node_modules", *excludes} for part in relative.parts) or path.suffix == ".pyc":
+        if (any(relative.is_relative_to(tree) for tree in exclude_trees)
+                or any(part in {"__pycache__", ".cache", ".git", "node_modules", *excludes} for part in relative.parts)
+                or path.suffix == ".pyc"):
             continue
         copy = target / relative
         copy.parent.mkdir(parents=True, exist_ok=True)
@@ -194,8 +196,11 @@ def collect_program(program: Path, desktop: Path, *, include_desktop: bool = Tru
     startup_assets.mkdir(parents=True)
     for name in ("startup.css", "app-icon.svg"):
         shutil.copy2(ROOT / "apps/desktop/boot" / name, startup_assets / name)
-    for relative in ("voice_terminal", "apps/server", "config/dsh", "config/shadow_agent", "config/templates", "config/resources", "config/runtime", "assets/smart-turn"):
-        copy_tree(ROOT / relative, program / relative)
+    for relative in ("voice_terminal", "apps/server", "config/dsh", "config/shadow_agent", "config/templates", "config/resources", "config/runtime"):
+        local_audio = ("assets/aniflive", "assets/tts") if relative == "config/resources" else ()
+        copy_tree(ROOT / relative, program / relative, exclude_trees=local_audio)
+    # 旧安装路径与组件目录使用同一份预处理配置。
+    copy_tree(ROOT / "config/resources/assets/smart-turn", program / "assets/smart-turn")
     (program / "scripts").mkdir()
     for name in ("backend-entry.py", "managed-node.cjs", "check-desktop-environment.py", "prepare-webview2.ps1", "local-context.ps1",
                  "manage-resources.py", "package-resources.py", "install-official-dsh.py", "dsh-npm.mjs", "relocate-workspace.py", "voice-environment-worker.py",

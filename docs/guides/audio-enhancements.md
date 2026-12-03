@@ -36,7 +36,7 @@ Windows 本机及远端设备使用默认输出端点的 WASAPI 系统播放回�
 | `emotion` | 情绪背景 | emotion2vec+ base（基础版情绪模型）组件卡中的左右开关 |
 | `acoustic_events` | 声学事件信箱 | YAMNet（声学事件模型）组件卡中的左右开关 |
 
-新安装默认全部开启。旧工作区没有这一分区时，先从 YAML（配置文件）的 `smart_turn.sensevoice`（旧精修总开关）迁移初值；以后由三个独立开关决定。持久化设置格式为第 17 版。旧 `compute.devices.sensevoice`（旧模型设备偏好）迁移为 `compute.devices.emotion`（情绪模型设备偏好），缺省为处理器。
+新安装默认全部开启。旧工作区没有这一分区时，先从 YAML（配置文件）的 `smart_turn.sensevoice`（旧精修总开关）迁移初值；以后由三个独立开关决定。这三个独立开关在第 17 版引入，现行设置格式为第 20 版。旧 `compute.devices.sensevoice`（旧模型设备偏好）迁移为 `compute.devices.emotion`（情绪模型设备偏好），缺省为处理器。
 
 运行中通过 `PUT /api/v1/product/settings/audio-enhancements`（统一保存接口）提交需要修改的字段，例如 `{"emotion":false}`。启动前管理页使用原生 `audio_enhancements_settings`（音频增强设置命令），读写同一个产品设置文件。
 

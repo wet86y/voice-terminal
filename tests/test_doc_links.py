@@ -36,17 +36,18 @@ def test_chinese_tracked_names_outside_docs_are_checked(repository):
     assert report['failures'] == [{'source': '模块/说明.MD', 'target': '不存在.md'}]
 
 
-def test_only_new_docs_join_tracked_files_without_scanning_local_artifacts(repository):
+def test_untracked_module_docs_join_tracked_files_without_scanning_ignored_artifacts(repository):
     write(repository, 'README.md', '# 项目\n')
     track(repository, 'README.md')
     write(repository, 'docs/new.md', '[坏链接](missing.md)\n')
     write(repository, '.local/large-tree/report.md', '[示例](missing-local.md)\n')
-    write(repository, 'untracked.md', '[其他任务](missing-other.md)\n')
-    write(repository, '.gitignore', 'docs/ignored/\n')
+    write(repository, 'modules/example/README.md', '[模块资料](missing-module.md)\n')
+    write(repository, '.gitignore', '/.local/\ndocs/ignored/\n')
     write(repository, 'docs/ignored/report.md', '[被忽略](missing-ignored.md)\n')
     report = doc_links.check_links(repository)
-    assert report['files'] == 2
-    assert report['failures'] == [{'source': 'docs/new.md', 'target': 'missing.md'}]
+    assert report['files'] == 3
+    assert report['failures'] == [{'source': 'docs/new.md', 'target': 'missing.md'},
+                                  {'source': 'modules/example/README.md', 'target': 'missing-module.md'}]
 
 
 def test_code_examples_and_comments_are_not_links(repository):

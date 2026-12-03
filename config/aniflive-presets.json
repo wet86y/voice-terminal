@@ -45,13 +45,10 @@
         }
       ],
       "metadata_recipe": "known-v2proplus-base-v1",
-      "reference": {
-        "asset": "assets/aniflive/reference.wav",
-        "size_bytes": 320044,
+      "legacy_reference": {
         "sha256": "5ff48d3254e051594bfc114a964b6b3ff1c7fd3f56f0becfe32b9f1836898699",
         "language": "zh",
-        "text": "你好，这是一段用于测试流式语音生成的较长中文文本。",
-        "origin": "MiniMax speech-2.8-hd / female-shaonv，2026-11-04 本机生成；裁取 0.25–5.25 秒；本次授权仅为本地随包验证。"
+        "text": "你好，这是一段用于测试流式语音生成的较长中文文本。"
       }
     },
     {
@@ -106,7 +103,7 @@
     "sha256": "固定输入内容摘要",
     "metadata_recipe": "仅适用于精确已知底模的元数据兼容配方",
     "reference": "默认参考条件",
-    "asset": "随本体提供的种子相对路径",
+    "legacy_reference": "仅用于识别本机旧版转换输入的内容身份",
     "language": "参考录音语言",
     "text": "参考录音准确转写",
     "origin": "素材来源及适用范围",

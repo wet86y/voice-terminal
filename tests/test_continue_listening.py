@@ -399,7 +399,7 @@ async def test_final_dispatch_suspends_refill_and_settlement_clears_plan():
     assert runtime.listening.remaining == 2
     await _finish_blocking_request(runtime, provider)
     assert runtime.listening.snapshot() == {"remaining": 0, "pending": False}
-    assert 'actions 必须为 []' in FINAL_SILENCE_PROMPT
+    assert 'actions必须为[]' in ''.join(FINAL_SILENCE_PROMPT.split())
 
 
 @pytest.mark.asyncio

@@ -597,11 +597,10 @@ class AnifLiveImportService:
             presets_path = Path(__file__).resolve().parents[2] / 'config/aniflive-presets.json'
             presets = json.loads(presets_path.read_text(encoding='utf-8'))
             preset = next((row for row in presets.get('models', []) if row.get('id') == model_id), None)
-            if not preset or not preset.get('repository') or not (preset.get('reference', {}).get('path') or preset.get('reference', {}).get('asset')):
+            if not preset or not preset.get('repository') or not preset.get('reference', {}).get('path'):
                 raise ValueError('该模型没有可用的预设参考来源，请先扫描原始模型目录或公开仓库。')
             task['preset_source'] = {'repository': preset['repository'], 'revision': preset['revision']}
             default_path = preset['reference'].get('path')
-            task['bundled_reference_only'] = bool(preset['reference'].get('asset') and not default_path)
         task['selected_reference_files'] = body.get('selected_reference_files')
         _atomic_json(self._job_path(task_id), task)
         thread = threading.Thread(target=self._existing_reference_worker,

@@ -22,7 +22,7 @@ fn start() -> Result<(), String> {
     let root = voice_desktop_common::canonical_path(&source_root(
         &std::env::current_exe().map_err(|e| e.to_string())?,
     )?)?;
-    let desktop = root.join(".local/build/desktop/debug/VoiceTerminalDesktop.exe");
+    let desktop = root.join(".local/build/desktop/product/debug/VoiceTerminalDesktop.exe");
     if !desktop.is_file() {
         return Err(
             "演示主程序尚未构建。请先执行 npm run dev:ui（演示开发），再双击演示入口。".into(),

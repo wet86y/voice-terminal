@@ -1,16 +1,86 @@
 from __future__ import annotations
 
 import asyncio
+import io
+import json
 from pathlib import Path
 
 import httpx
 import os
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
+
+import pytest
+from voice_terminal.dsh.bridge import DshBridgeClient, DshBridgeError, DshShadowAgentSession
 
 from voice_terminal.config import AppConfig, PersonaConfig
 from voice_terminal.server.product import ProductSettingsStore
 from voice_terminal.server.snapshot import ProtocolSequencer
 from voice_terminal.server.websocket import SessionRuntime, create_app
+
+
+def test_task_catalog_can_read_combined_history_larger_than_a_single_receipt():
+    client = DshBridgeClient(origin="http://127.0.0.1:3081", token="test-token" * 8, timeout_ms=1000)
+    rows = [{"task_id": str(i), "history": [{"prompt": "x" * 500}] * 200} for i in range(24)]
+    raw = json.dumps({"tasks": rows}).encode()
+    with patch("urllib.request.urlopen", return_value=io.BytesIO(raw)):
+        assert client._task_api_sync("GET", "tasks", None)["tasks"] == rows
+    with patch("urllib.request.urlopen", return_value=io.BytesIO(raw)):
+        with pytest.raises(DshBridgeError, match="size limit"):
+            client._task_api_sync("GET", "tasks/0", None)
+
+
+def test_delivery_write_failure_can_retry_without_publishing_an_uncommitted_receipt(tmp_path):
+    runtime = SessionRuntime(AppConfig(), runtime_data_dir=tmp_path)
+    receipt = {"result": "accepted", "message_id": "event"}
+    with patch("voice_terminal.server.websocket.os.replace", side_effect=OSError("write failed")):
+        with pytest.raises(OSError):
+            runtime._record_task_delivery("event", receipt)
+    assert "event" not in runtime._task_deliveries
+    assert not list(runtime._task_delivery_path.parent.glob(f".{runtime._task_delivery_path.name}.*.tmp"))
+    runtime._record_task_delivery("event", receipt)
+    assert json.loads(runtime._task_delivery_path.read_text(encoding="utf-8"))["receipts"] == {"event": receipt}
+
+
+def test_redelivery_only_restores_idle_if_no_new_dsh_activity_arrived(tmp_path):
+    async def run():
+        runtime = SessionRuntime(AppConfig(), runtime_data_dir=tmp_path)
+        session = Mock(spec=DshShadowAgentSession)
+        session._wake_lock = asyncio.Lock()
+        session._gate_enabled = False
+        session.voice_session_id, session.dsh_session_id, session.epoch = "voice", "dsh", 1
+        session._ensure_open = AsyncMock()
+        session._sync_context = AsyncMock()
+        runtime.shadow_session = session
+        runtime._voice_silence_anchor = 123.0
+        auth = {"Authorization": f"Bearer {runtime.dsh._bridge_token}"}
+        route = "/api/internal/dsh-bridge/mainline.deliver"
+        transport = httpx.ASGITransport(app=create_app(runtime), client=("127.0.0.1", 12000))
+        try:
+            with patch.object(runtime.continuity, "arm") as arm:
+                with patch("voice_terminal.server.websocket.time.time", return_value=456.0):
+                    await runtime.note_dsh_activity({"dsh_session_id": "dsh", "epoch": 1, "state": "idle"})
+                arm.assert_called_once_with(456.0, runtime._continuity_snapshot)
+                arm.reset_mock()
+                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+                    for index, result in enumerate(("duplicate", "conflict", "duplicate")):
+                        async def deliver(operation, payload):
+                            if index == 2:
+                                await runtime.note_dsh_activity({"dsh_session_id": "dsh", "epoch": 1, "state": "running"})
+                            return {"result": result}
+                        runtime.dsh.bridge.call = deliver
+                        response = await client.post(route, headers=auth, json={"task_id": "task", "occurrence_id": str(index), "text": "测试"})
+                        assert response.status_code == (503 if result == "conflict" else 200)
+                        assert runtime._dsh_busy is (index == 2)
+                        if index < 2:
+                            arm.assert_called_once_with(456.0, runtime._continuity_snapshot)
+                        else:
+                            arm.assert_not_called()
+                        arm.reset_mock()
+        finally:
+            runtime.shadow_session = None
+            await runtime.close_background_services()
+            await runtime.dsh.close()
+    asyncio.run(run())
 
 
 def test_dsh_task_creation_callback_publishes_only_the_task_id(tmp_path: Path):

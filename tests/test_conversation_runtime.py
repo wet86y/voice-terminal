@@ -23,7 +23,7 @@ def test_context_projection_excludes_runtime_identity_and_keeps_semantics() -> N
     # A short generation such as 17 can also occur in legitimate history times.
     runtime_generation = 987654321
     ledger.commit_input("turn_a", "查上海天气")
-    ledger.commit_tool(ToolExchange("web_search", {"q": "上海天气"}, {"text": "晴"}, "now",
+    ledger.commit_tool(ToolExchange("web_search", {"q": "上海天气"}, {"text": "晴"}, "2026-11-28T20:00:01+08:00",
                                     "conversation-secret", "decision-secret", runtime_generation))
     messages = LLMContextProjector().project(ledger, CurrentInput("改成明天", True, False, ("input.finalized",)))
     rendered = "\n".join(str(message["content"]) for message in messages)
@@ -58,7 +58,7 @@ def test_context_projection_keeps_identical_text_for_a_new_turn() -> None:
     user_messages = [message for message in messages if message.get("role") == "user"]
     assert len(user_messages) == 2
     assert user_messages[0]["context_lane"] == ContextLane.HISTORY
-    assert user_messages[0]["content"].startswith("[")
+    assert user_messages[0]["content"].startswith("【交流历史，记录1】[")
     assert user_messages[0]["content"].endswith(" 重复文本")
     assert "asr_final" not in user_messages[0]["content"]
     assert user_messages[1] == {"role": "user", "content": "重复文本", "context_lane": ContextLane.REQUEST_TAIL,

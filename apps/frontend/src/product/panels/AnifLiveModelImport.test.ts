@@ -245,7 +245,9 @@ it('远程公开仓库导入使用服务端框架任务和后台转换调度，�
 
   const wrapper = mount(AnifLiveModelImport, { props: { open: true } })
   await flushPromises()
-  await wrapper.get('input[type="url"]').setValue('https://huggingface.co/user/model')
+  await wrapper.findAll('button').find(button => button.text() === '使用推荐仓库')!.trigger('click')
+  expect(wrapper.get('input[type="url"]').element).toHaveProperty('value', 'https://huggingface.co/shiqianyan/TangYuGe-GPT-SoVITS-v2ProPlus')
+  expect(productApi.scanAnifLiveImport).not.toHaveBeenCalled()
   await wrapper.findAll('button').find(button => button.text() === '扫描文件')!.trigger('click')
   await flushPromises()
   await wrapper.findAll('button').find(button => button.text() === '确认下载并转换')!.trigger('click')

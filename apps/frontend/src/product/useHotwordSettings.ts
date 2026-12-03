@@ -52,7 +52,7 @@ export function useHotwordSettings(notify: (message: string) => void) {
     hotwordSaving.value = true
     hotwordError.value = ''
     const revision = editRevision
-    const submitted = structuredClone(JSON.parse(JSON.stringify(hotwordForm))) as HotwordSettings
+    const submitted = JSON.parse(JSON.stringify(hotwordForm)) as HotwordSettings
     try {
       const result = await productApi.saveHotwords(submitted)
       hotwordBaseline.value = JSON.stringify(result.settings)
@@ -87,9 +87,11 @@ export function useHotwordSettings(notify: (message: string) => void) {
     hotwordJsonSaving.value = true
     hotwordJsonError.value = ''
     try {
-      // 只覆盖词表；开关和门槛使用保存时最新的设置，页面上的其它草稿不会被顺带写入。
-      const current = await productApi.hotwords()
-      const result = await productApi.saveHotwords({ ...current.settings, entries })
+      const result = await productApi.saveHotwords({ entries })
+      const previous = JSON.parse(hotwordBaseline.value) as HotwordSettings
+      if (hotwordForm.enabled === previous.enabled) hotwordForm.enabled = result.settings.enabled
+      if (hotwordForm.stream_enabled === previous.stream_enabled) hotwordForm.stream_enabled = result.settings.stream_enabled
+      if (hotwordForm.threshold === previous.threshold) hotwordForm.threshold = result.settings.threshold
       hotwordBaseline.value = JSON.stringify(result.settings)
       hotwordForm.entries = result.settings.entries.map(entry => ({
         word: entry.word,
@@ -116,12 +118,20 @@ export function useHotwordSettings(notify: (message: string) => void) {
     try {
       const result = await productApi.importHotwords(text)
       const merged = hotwordForm.entries.map(entry => ({ ...entry, aliases: [...entry.aliases], blacklist: [...entry.blacklist] }))
+      const byWord = new Map<string, HotwordEntry>()
+      for (const row of merged) {
+        const word = row.word.trim()
+        if (!byWord.has(word)) byWord.set(word, row)
+      }
       for (const entry of result.entries) {
-        const previous = merged.find(row => row.word.trim() === entry.word)
+        const previous = byWord.get(entry.word)
         if (previous) {
           previous.aliases = [...new Set([...previous.aliases, ...entry.aliases])]
           previous.blacklist = [...new Set([...previous.blacklist, ...entry.blacklist])]
-        } else merged.push(entry)
+        } else {
+          merged.push(entry)
+          byWord.set(entry.word, entry)
+        }
       }
       if (merged.length > 5000) throw new Error('合并后的热词超过 5000 条，请先减少词条。')
       for (const [index, entry] of merged.entries()) {

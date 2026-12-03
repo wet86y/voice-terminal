@@ -43,7 +43,7 @@ def test_context_projects_current_input_as_tail_and_runtime_time_excludes_schedu
     rendered = LLMContextProjector.runtime_tail(current=current, speak_state={"state": "empty"})
     assert messages[-1]["context_lane"] == ContextLane.REQUEST_TAIL
     assert messages[-1]["content"] == "现在几点"
-    assert '"local_time"' in rendered and '"precision":"second"' in rendered
+    assert '"local_time"' in rendered and '"precision":"millisecond"' in rendered
     assert '"input_status":"speaking"' in rendered
     assert "SPEECH_STARTED" not in rendered
 
@@ -150,7 +150,7 @@ def test_late_delivery_appends_original_playback_time_without_rewriting_new_inpu
     assert after[:len(before)] == before
     assert len(after) == len(before) + 1
     assert after[-1]["role"] == "assistant"
-    assert "[2026-11-28T20:00:01+08:00]" in after[-1]["content"]
+    assert "[2026-11-28T20:00:01.000+08:00]" in after[-1]["content"]
     assert "之前已经听到。" in after[-1]["content"]
     assert "其余未知。" not in after[-1]["content"]
 

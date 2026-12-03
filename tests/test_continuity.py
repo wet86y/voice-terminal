@@ -143,7 +143,8 @@ def test_voice_request_includes_continuity_and_scheduled_wake_in_request_tail():
         rendered = "\n".join(item["content"] for item in tail)
         # 整份交接进入请求；尾部的恢复条件和归档路径不能被前 800 字符裁掉。
         assert len(document) > 800 and document in rendered
-        assert "历史摘要，不是本次用户发言" in rendered
+        assert "【会话衔接资料】以下是历史背景" in rendered
+        assert "当前用户表达、设置和运行快照决定本次处理" in rendered
         assert "提醒用户检查发布状态" in rendered
         static = [item for item in messages if item.get("context_lane") == ContextLane.STATIC_INSTRUCTIONS]
         assert all(document not in item["content"] for item in static)

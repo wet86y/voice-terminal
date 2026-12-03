@@ -246,6 +246,42 @@ test('投递成功但结算写盘失败时保留同次触发，重启重试沿�
   }
 })
 
+test('空正文和未确认的成功状态均保留原触发，收到同次投递回执再结算', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.parse('2026-10-05T00:00:00Z') })
+  mkdirSync(temporary, { recursive: true })
+  const originalFetch = globalThis.fetch
+  const replies = [new Response(''), Response.json({}), Response.json({ result: 'rejected' }), Response.json({ result: 'duplicate', message_id: 'accepted-id' })]
+  const calls = []
+  globalThis.fetch = async (_url, options) => {
+    calls.push(JSON.parse(options.body).occurrence_id)
+    return replies.shift()
+  }
+  const service = new TaskService()
+  try {
+    const task = await service.create({ when: '1s', text: '等待真实回执' })
+    for (const delay of [1000, 30_000, 30_000]) {
+      t.mock.timers.tick(delay)
+      await service.chain
+      const row = service.list()[0]
+      assert.equal(row.status, 'pending')
+      assert.equal(row.occurrence, 1)
+      assert.deepEqual(row.delivery_history, [])
+    }
+    t.mock.timers.tick(30_000)
+    await service.chain
+    const row = service.list()[0]
+    assert.equal(row.status, 'archived')
+    assert.equal(row.occurrence, 2)
+    assert.equal(row.delivery_history[0].messageId, 'accepted-id')
+    assert.deepEqual(calls, Array(4).fill(task.id + '-1'))
+  } finally {
+    await service.close()
+    globalThis.fetch = originalFetch
+    unlinkSync(store)
+    rmdirSync(temporary)
+  }
+})
+
 for (const repeated of [false, true]) {
   test(`${repeated ? '重复' : '单次'}任务结算恢复后再接受用户变更，已确认投递不在进程内重发`, async t => {
     t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.parse('2026-10-05T00:00:00Z') })

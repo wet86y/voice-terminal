@@ -9,7 +9,12 @@ export function useStartupCredentials(port: DesktopCredentialsPort, afterSave?: 
   const configured = ref({ deepseek: false, minimax: false }) // configured（两家在线服务是否已配置）。
   const loading = ref(true) // loading（正在读取凭据状态）。
   const saving = ref(false) // saving（正在保存单个服务密钥）。
-  const error = ref('') // error（可展示的启动或保存错误）。
+  const readError = ref('')
+  const operationError = ref('') // 启动和保存错误由对应操作清除。
+  const error = computed({
+    get: () => operationError.value || readError.value,
+    set: (message: string) => { operationError.value = message },
+  })
   const notice = ref('') // notice（最近一次保存说明）。
   const disabled = computed(() => loading.value || saving.value)
   const ttsBackend = ref<'minimax' | 'aniflive'>('minimax') // ttsBackend（持久化语音后端）。
@@ -25,12 +30,13 @@ export function useStartupCredentials(port: DesktopCredentialsPort, afterSave?: 
     ttsLocalModel.value = result.tts_local_model ?? 'minimax-female-shaonv-zh'
     localTtsSnapshot.value = result.local_tts_ready === true
     configured.value = { deepseek: result.providers.deepseek.configured, minimax: result.providers.minimax.configured }
+    readError.value = ''
   }
 
   async function refresh() {
     loading.value = true
     try { update(await port.fixedCredentials()) }
-    catch (failure) { error.value = String(failure) }
+    catch (failure) { readError.value = String(failure) }
     finally { loading.value = false }
   }
   onMounted(refresh)

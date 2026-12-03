@@ -152,7 +152,7 @@ def test_pending_identity_keeps_agent_input_without_dispatch_or_veto():
     async def scenario():
         agent = object.__new__(AgentEpisodeRuntime)
         agent.scheduler = SimpleNamespace(
-            window_index=0, final_pending=False, interval=0.4,
+            window_index=0, secondary_window_index=0, final_pending=False, interval=0.4,
             heartbeat=lambda _at: None, secondary_due=lambda _previous: False,
             normal_due=lambda _meaningful, *, at_heartbeat: at_heartbeat,
         )

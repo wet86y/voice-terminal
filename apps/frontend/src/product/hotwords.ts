@@ -16,6 +16,7 @@ export interface HotwordSettings {
   threshold: number // threshold（音素相似度门槛）。
   entries: HotwordEntry[] // entries（热词列表）。
 }
+export type HotwordUpdate = HotwordSettings | Pick<HotwordSettings, 'entries'>
 export interface HotwordPreview {
   text: string // text（纠正文本）。
   raw_text: string // raw_text（试测原文）。

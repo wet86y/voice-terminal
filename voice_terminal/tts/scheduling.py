@@ -231,7 +231,8 @@ class TtsGenerationScheduler:
         self._ended = False
         self._cancelled = False
         self._waiting_reason = None
-        self._wake.clear()
+        self._wake.set()
+        self._wake = asyncio.Event()
 
     def _valid(self, generation_id: str | int) -> bool:
         return self._generation_id == generation_id and not self._cancelled and not self._ended
@@ -239,45 +240,43 @@ class TtsGenerationScheduler:
     async def send(self, generation_id: str | int, text: str) -> None:
         if not text:
             return
-        async with self._send_lock:
-            if not self._valid(generation_id):
-                raise TtsSchedulingError("TTS generation 已失效")
-            if self._pending >= self._max_pending:
-                raise TtsSchedulingError("TTS 文本待发送队列已达到上限")
-            self._waiting_reason = "playback_window" if isinstance(self.policy, PlaybackWindowPolicy) else None
-            self._pending += 1
-            policy_task: asyncio.Task[None] | None = None
-            wake_task: asyncio.Task[bool] | None = None
-            try:
-                policy_task = asyncio.create_task(
-                    self.policy.wait_before_send(
-                        self._progress,
-                        lambda: self._valid(generation_id),
-                    )
-                )
-                wake_task = asyncio.create_task(self._wake.wait())
-                done, _pending_tasks = await asyncio.wait(
-                    {policy_task, wake_task},
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                if wake_task in done and policy_task not in done:
+        if not self._valid(generation_id):
+            raise TtsSchedulingError("TTS generation 已失效")
+        if self._pending >= self._max_pending:
+            raise TtsSchedulingError("TTS 文本待发送队列已达到上限")
+        wake = self._wake
+        self._pending += 1
+        try:
+            async with self._send_lock:
+                if wake.is_set():
                     raise TtsSchedulingError("TTS generation 在等待期间被取消")
+                self._waiting_reason = "playback_window" if isinstance(self.policy, PlaybackWindowPolicy) else None
+                try:
+                    await self._wait_before_send(wake)
+                    if wake.is_set():
+                        raise TtsSchedulingError("TTS generation 在等待期间被取消")
+                    await self._send_text(text)
+                    if wake is self._wake:
+                        self._sent += 1
+                finally:
+                    if wake is self._wake:
+                        self._waiting_reason = None
+        finally:
+            if wake is self._wake:
+                self._pending -= 1
+
+    async def _wait_before_send(self, wake: asyncio.Event) -> None:
+        policy_task = asyncio.create_task(self.policy.wait_before_send(self._progress, lambda: not wake.is_set()))
+        wake_task = asyncio.create_task(wake.wait())
+        try:
+            done, _ = await asyncio.wait((policy_task, wake_task), return_when=asyncio.FIRST_COMPLETED)
+            if policy_task in done:
                 await policy_task
-                if not self._valid(generation_id):
-                    raise TtsSchedulingError("TTS generation 在等待期间被取消")
-                await self._send_text(text)
-                self._sent += 1
-            finally:
-                for task in (policy_task, wake_task):
-                    if task is not None and not task.done():
-                        task.cancel()
-                if policy_task is not None or wake_task is not None:
-                    await asyncio.gather(
-                        *(task for task in (policy_task, wake_task) if task is not None),
-                        return_exceptions=True,
-                    )
-                self._pending = max(0, self._pending - 1)
-                self._waiting_reason = None
+        finally:
+            for task in (policy_task, wake_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(policy_task, wake_task, return_exceptions=True)
 
     def end(self, generation_id: str | int) -> None:
         if self._generation_id == generation_id and not self._cancelled:

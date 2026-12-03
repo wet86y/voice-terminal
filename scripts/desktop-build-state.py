@@ -94,7 +94,7 @@ def paths_for(stage: str, optimization='release', components='desktop,bootstrap'
               '.local/tools/rust/cargo/config.toml']
     if stage == 'frontend':
         release_notes = [path.relative_to(ROOT).as_posix() for path in sorted((ROOT / 'docs/releases').glob('v*.md'))]  # release_notes（随界面打包的版本日志）。
-        return (['apps/frontend', 'apps/desktop/boot', 'package.json', 'package-lock.json', *release_notes],
+        return (['apps/frontend', 'apps/desktop/boot', 'tsconfig.base.json', 'package.json', 'package-lock.json', *release_notes],
                 ['.local/build/frontend'])
     if stage == 'plugin':
         return (['integrations/dsh/voice-terminal', 'config/dsh', 'config/shadow_agent',
@@ -126,8 +126,8 @@ def paths_for(stage: str, optimization='release', components='desktop,bootstrap'
                  'apps/desktop/bootstrap', 'apps/desktop/src-tauri', 'apps/desktop/Cargo.toml',
                  'apps/desktop/Cargo.lock', 'integrations/dsh/voice-terminal',
                  '.local/build/update-kit/native',
-                 'config', 'assets/smart-turn', 'scripts', 'LICENSE', 'LICENSING.md', 'licenses/native-audio', 'licenses/screen-observation',
-                 'package.json', 'pyproject.toml', 'docs/guides/模型运行环境配置指南.md',
+                 'config', 'scripts', 'LICENSE', 'LICENSING.md', 'licenses/native-audio', 'licenses/screen-observation',
+                 'package.json', 'pyproject.toml', 'tsconfig.base.json', 'docs/guides/模型运行环境配置指南.md',
                  'apps/desktop/boot', '.local/build/frontend', '.local/build/dsh/bundles/voice-terminal',
                  '.local/build/desktop/product/release/VoiceTerminal.exe',
                  '.local/build/desktop/product/release/VoiceTerminalDesktop.exe',

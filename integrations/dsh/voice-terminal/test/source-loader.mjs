@@ -3,8 +3,11 @@ import { readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { dirname, resolve as resolvePath } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { defaultBundle, testBundle } from './bundle-paths.mjs'
 
-const bundle = new URL('../../../../.local/build/dsh/bundles/voice-terminal-test/lib/', import.meta.url).href
+const bundle = new URL('lib/', defaultBundle).href
+const packageLib = process.env.VOICE_DSH_SOURCE_TEST !== '1' && process.env.VOICE_DSH_TEST_BUNDLE
+  ? new URL('lib/', testBundle) : undefined
 const source = new URL('../src/', import.meta.url)
 const plugin = new URL('../', import.meta.url).href
 const repo = new URL('../../../../', import.meta.url)
@@ -32,6 +35,7 @@ export async function resolve(specifier, context, nextResolve) {
   if (specifier.startsWith('.') || specifier.startsWith('file:')) {
     const target = new URL(specifier, context.parentURL).href
     if (target.startsWith(bundle)) {
+      if (packageLib) return nextResolve(new URL(target.slice(bundle.length), packageLib).href, context)
       return nextResolve(new URL(target.slice(bundle.length).replace(/\.js$/u, '.ts'), source).href, context)
     }
   }

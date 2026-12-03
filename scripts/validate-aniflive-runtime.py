@@ -118,10 +118,10 @@ async def run(args, report):
         assert report['performance_prewarm']['status'] == 'DISABLED'
         await client.configure_optimization(gpu_max_performance=False, local_optimization=True)
         # 验证库与真实用户资料隔离；使用同一个正式参考桥接与高保真素材实现。
-        asset = library.put_import((PROGRAM / 'config/resources/assets/aniflive/reference.wav').read_bytes(), 'reference.wav')
-        text = '你好，这是一段用于测试流式语音生成的较长中文文本。'
+        asset = library.put_import(args.reference_audio.read_bytes(), args.reference_audio.name)
+        text = args.reference_text.strip()
         voice = library.create_voice({'name': '本机验证参考', 'source': 'import',
-            'reference_asset_id': asset['asset_id'], 'reference_text': text, 'reference_language': 'zh'})
+            'reference_asset_id': asset['asset_id'], 'reference_text': text, 'reference_language': args.reference_language})
         selected = {'voice_id': voice['id'], 'revision': voice['revision']}
         library.activate(selected)
         snapshot = library.resolve('aniflive', selected)
@@ -216,9 +216,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, default=PROGRAM / '.local', help='root（受管安装目录）')
     parser.add_argument('--model', default='tangyuge-v2pp-d78cf598', help='model（已登记模型编号）')
+    parser.add_argument('--reference-audio', type=Path, required=True, help='验证用参考录音，使用自己有权使用的 3–10 秒素材')
+    parser.add_argument('--reference-text', required=True, help='参考录音的准确转写')
+    parser.add_argument('--reference-language', choices=['zh', 'yue', 'en', 'ja', 'ko'], default='zh', help='参考录音的语言')
     parser.add_argument('--output', type=Path, default=PROGRAM / '.local/cache/reports/aniflive-runtime', help='output（验证报告目录）')
     parser.add_argument('--play', action='store_true', help='play（实际通过默认扬声器播放短句）')
     args = parser.parse_args()
+    if not args.reference_audio.is_file() or not args.reference_text.strip():
+        parser.error('请提供可读的参考录音及准确转写。')
     args.root = args.root.absolute()
     args.output = contained(args.root, args.output.absolute()); args.output.mkdir(parents=True, exist_ok=True)
     report = {'ok': False}

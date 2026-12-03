@@ -441,9 +441,21 @@ def test_session_reset_blocks_audio_during_async_cleanup_and_releases_on_failure
                 await release.wait()
                 if failed:
                     raise RuntimeError("模拟重置失败")
-            controller = SimpleNamespace(_reset_session_state=reset_state)
-            reset = asyncio.create_task(EpisodeController.reset_session(controller))
-            await entered.wait()
+            controller = object.__new__(EpisodeController)
+            controller.state = RuntimeState()
+            controller._reset_session_state = reset_state
+            controller._revoke_asr_stream = lambda: None
+            reset = asyncio.create_task(controller.reset_session())
+            started = asyncio.create_task(entered.wait())
+            try:
+                done, _ = await asyncio.wait({started, reset}, timeout=1,
+                                             return_when=asyncio.FIRST_COMPLETED)
+                if reset in done:
+                    await reset
+                assert started in done, "重置未进入异步清理"
+            finally:
+                started.cancel()
+                await asyncio.gather(started, return_exceptions=True)
             # 未配置识别/检测器；重置期间真实入口应直接丢弃过渡帧。
             await RealtimeController.handle_frame(controller, AudioFrame(b"\0\0" * 320, 0, 0))
             assert controller._input_resetting

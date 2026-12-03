@@ -317,6 +317,7 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
             max_document_chars=config.continuity.max_document_chars,
         )
         self._dsh_busy = False
+        self._dsh_activity_revision = 0
         self._voice_silence_anchor: float | None = None
         self._cleanup_in_progress = False
         self._handoff_marker = self.paths.config / "continuity-handoff.json"
@@ -2501,15 +2502,19 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
         os.replace(temporary, path)
 
     def _record_task_delivery(self, occurrence_id: str, receipt: dict[str, Any]) -> None:
-        self._task_deliveries[occurrence_id] = receipt
-        if len(self._task_deliveries) > 4096:
-            self._task_deliveries = dict(list(self._task_deliveries.items())[-4096:])
+        receipts = {**self._task_deliveries, occurrence_id: receipt}
+        if len(receipts) > 4096:
+            receipts = dict(list(receipts.items())[-4096:])
         path = self._task_delivery_path
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
-        temporary.write_text(json.dumps({"schema_version": 1, "receipts": self._task_deliveries},
-                                        ensure_ascii=False), encoding="utf-8")
-        os.replace(temporary, path)
+        try:
+            temporary.write_text(json.dumps({"schema_version": 1, "receipts": receipts},
+                                            ensure_ascii=False), encoding="utf-8")
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+        self._task_deliveries = receipts
 
     def _on_voice_activity(self) -> None:
         self._voice_silence_anchor = None
@@ -2527,6 +2532,7 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
                 or payload.get("epoch") != session.epoch):
             return "stale"
         state = str(payload.get("state") or "")
+        self._dsh_activity_revision += 1
         if state != "idle":
             self._dsh_busy = True
             self.continuity.user_started()
@@ -2536,9 +2542,10 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
             controller = self.controller
             if anchor is None and not bool(getattr(getattr(controller, "output", None), "busy", False)):
                 anchor = time.time()
-                self._voice_silence_anchor = anchor
-            if anchor is not None and not self._cleanup_in_progress:
-                self.continuity.arm(max(anchor, time.time()), self._continuity_snapshot)
+            if anchor is not None:
+                self._voice_silence_anchor = max(anchor, time.time())
+                if not self._cleanup_in_progress:
+                    self.continuity.arm(self._voice_silence_anchor, self._continuity_snapshot)
         return "accepted"
 
     def _continuity_snapshot(self) -> list[dict[str, Any]]:

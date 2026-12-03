@@ -31,12 +31,15 @@ pub struct Locator {
 }
 
 pub fn atomic_json(path: &Path, value: &Value) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
+    atomic_bytes(path, &bytes)
+}
+
+pub(crate) fn atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     fs::create_dir_all(path.parent().ok_or("记录缺少父目录")?).map_err(|e| e.to_string())?;
     let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
     let mut stream = fs::File::create(&temporary).map_err(|e| e.to_string())?;
-    stream
-        .write_all(&serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
+    stream.write_all(bytes).map_err(|e| e.to_string())?;
     stream.sync_all().map_err(|e| e.to_string())?;
     drop(stream);
     #[cfg(windows)]

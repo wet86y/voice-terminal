@@ -1,6 +1,6 @@
 /** Document preparation（文档预处理）：只预读指定工作区文件，缓存仅登记本模块上传的编号。 */
 import { readFile, realpath, stat } from 'node:fs/promises'
-import { basename, extname, isAbsolute, relative, resolve } from 'node:path'
+import { basename, extname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { createHash } from 'node:crypto'
 import { attributionHeaders } from '@deepseek-ai/dsh-llm'
 import { digest } from '../shared/protocol.js'
@@ -23,7 +23,7 @@ export class ResearchFiles {
     for (const path of paths) {
       signal.throwIfAborted()
       const full = await realpath(resolve(root, path)), rel = relative(root, full)
-      if (rel.startsWith('..') || isAbsolute(rel)) throw new Error('指定文件必须位于当前工作区内。')
+      if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) throw new Error('指定文件必须位于当前工作区内。')
       const parsed = /\.(pdf|docx?|pptx?|png|jpe?g|webp|gif|bmp|tiff?)$/iu.test(extname(full))
       const maximum = /\.(png|jpe?g|webp|gif|bmp|tiff?)$/iu.test(extname(full)) ? 64 : parsed ? 100 : 32
       const metadata = await stat(full)

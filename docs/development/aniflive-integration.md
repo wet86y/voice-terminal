@@ -16,7 +16,7 @@
 
 上游固定为 v1.5.0-beta，提交 `9bc349d3a71362b3bfdccbc630983809800954fd`。来源见[官方说明](https://github.com/Hiruynk/AnifLive-TTS/blob/9bc349d3a71362b3bfdccbc630983809800954fd/README_ZH_CN.md)、[官方转换器](https://github.com/Hiruynk/AnifLive-TTS/blob/9bc349d3a71362b3bfdccbc630983809800954fd/src/aniflive_tts/converter.py)。转换退出成功只说明命令完成；本项目另外执行九个引擎加载、中文合成及 48／96 标记分块流式验证。
 
-许可证按源码来源区分：本项目独立编写的适配器与补丁编排逻辑采用 Apache-2.0（Apache 2.0 开源许可证）；被修改的 AnifLive-TTS 原创文件、GPT-SoVITS 派生文件及 Minimal Inference（最小推理实现）文件继续适用各自许可证。完整补丁目标表、第三方组件许可清单、必留版权声明及正式程序包当前没有携带根目录许可证文档的事实，统一见[许可证范围与第三方声明](../../LICENSING.md)。
+许可证按源码来源区分：本项目独立编写的适配器与补丁编排逻辑采用 Apache-2.0（Apache 2.0 开源许可证）；被修改的 AnifLive-TTS 原创文件、GPT-SoVITS 派生文件及 Minimal Inference（最小推理实现）文件继续适用各自许可证。完整补丁目标表、第三方组件许可清单、必留版权声明及各项声明的交付范围，统一见[许可证范围与第三方声明](../../LICENSING.md)。程序包将项目根许可证保存为 `app/LICENSE.txt`。
 
 补丁权威为 `voice_terminal/tts/aniflive_native.py`（固定源码准备模块），主程序及隔离运行源码当前均为修订 5；唐语歌已登记引擎仍保留其修订 3 的真实构建身份，并由下述精确兼容规则接入。官方归档 SHA-256（内容摘要）为 `67929fedc70df998a6006028b6385743611c5d5a78a5ede3b6713f64435eada2`。每处替换检查官方原文件摘要，准备后保留完整源码文件清单和补丁前后摘要；不接受摘要不符的任意本机源码。
 
@@ -42,12 +42,11 @@
 ```powershell
 # 准备隔离运行依赖及固定官方兼容源码。
 .\.local\runtimes\python\python.exe -B -X utf8 scripts/install-aniflive.py --prepare-runtime
-# 从固定原始输入转换、真实验证并登记；不会改变播放目标。
-.\.local\runtimes\python\python.exe -B -X utf8 scripts/install-aniflive.py --prepare-runtime --preset tangyuge-v2pp-d78cf598 --convert
-.\.local\runtimes\python\python.exe -B -X utf8 scripts/install-aniflive.py --prepare-runtime --preset minimax-female-shaonv-zh --convert
-# 外部配对权重导入；文件中使用下表七个字段。
+# 从已下载的配对权重和参考录音转换、验证并登记；规格中使用下表七个字段。
 .\.local\runtimes\python\python.exe -B -X utf8 scripts/install-aniflive.py --prepare-runtime --input-spec <规格文件路径> --convert
 ```
+
+新工作区请先在组件设置中扫描本地模型目录，或用“使用推荐仓库”选择作者的权重、录音和转写。未提供录音时，导入任务可待补参考后继续。旧工作区可通过 `--registered-model` 复用与已登记模型身份匹配的本机输入，`--preset` 仅兼容已经准备过输入的工作区。独立运行 `scripts/validate-aniflive-runtime.py` 时传入 `--reference-audio`、`--reference-text` 以及相应的 `--reference-language`。[输入来源与范围](../../config/resources/assets/aniflive/README.md)
 
 | 导入字段 | 中文说明 |
 | --- | --- |

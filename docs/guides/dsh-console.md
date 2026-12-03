@@ -20,9 +20,7 @@ pwsh -NoProfile -File .\scripts\setup-dsh.ps1 -ValidateOnly
 
 脚本使用 UTF-8（统一字符编码）源码，由 PowerShell 7 的 `pwsh` 运行。`-ValidateOnly`（仅校验）检查固定宿主身份、Node 环境、插件运行包、浏览器入口、预设及安装状态，不部署。其他模式属于直接操作生产宿主及配置的源码维护工具，不替代正式组件任务。修改插件输入后，先按[插件维护手册](dsh-plugin-maintenance.md#构建与项目安装)构建和验证，再经正式程序发布及必要的组件更新部署；不能用重启掩盖构建指纹漂移。
 
-运行时 freshness check（新鲜度校验）覆盖统一插件的全部源码、预设、包清单、组件声明、构建与检查脚本、
-宿主补丁、两套类型配置及 `scripts/build-dsh-client.mjs`（浏览器构建脚本）。文档和测试不参与启动检查。
-产物 hash（哈希值）覆盖实际加载的包清单、Cordis patch（配置补丁）、组件声明和完整编译目录，包括 source map（源码映射）。
+启动时按工作区的组件选择读取已安装的宿主清单、运行元数据和插件配置。源码改动是否需要重建由开发构建入口判断。安装产物的核验与修复见[组件设置](component-settings.md)。
 
 当前 DSH 的 Agent 预设只从 Cordis Bundle（Cordis 功能包）中的 `@deepseek-ai/dsh-agent-preset`
 声明加载，不再扫描 DSH_HOME 的 `.agent-presets/<id>/` 目录。安装脚本从
@@ -126,13 +124,9 @@ Voice 停止监听时，事件保留到下次手动启动处理，不会自动�
 普通 DSH 助手正文不会自动转成语音事件。完整工具字段、规则格式和交接恢复行为见
 [跨会话衔接与 DSH 定时任务](../architecture/continuity-foundation.md)。
 
-项目私有运行数据位于 `.local/build/dsh`：
+会话、设置和凭据位于所选数据目录下的 `dsh/`（DSH_HOME）。开发默认目录为 `.local/data/dsh/`，其中 `session-mappings.json` 保存语音会话到 DSH 会话的映射。备份和恢复时以工作区 `portable.json` 的 `data_dir` 为准。
 
-- `source`：固定上游源码和构建物；
-- `home`：项目 DSH_HOME、正式/retired Session、Harness 设置和凭据；
-- `session-mappings.json`：不含正文、凭据或 token 的 Voice↔DSH 映射；
-- `build-state.json`：不含秘密的构建与 hash 审计；
-- `web.dump-config.yml`：最后一次受管配置展开结果。
+开发用的固定上游源码位于 `.local/build/dsh/source/`，构建缓存可重新生成。诊断工具按安装清单核验现用产物。
 
 ## 通信与安全边界
 
