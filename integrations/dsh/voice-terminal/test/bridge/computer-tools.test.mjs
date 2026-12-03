@@ -11,7 +11,7 @@ import { pathToFileURL } from 'node:url'
 import test from 'node:test'
 import { apply } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/device-control/plugin.js'
 
-function fixture({ structure = 'available', capture = true, images = true, denied = false, lost = false, replaceHelper = false } = {}) {
+function fixture({ structure = 'available', capture = true, images = true, denied = false, lost = false, replaceHelper = false, finishApprovals = true } = {}) {
   const tools = new Map(), calls = [], approvals = [], contents = new WeakMap()
   const agent = { id: 'root', options: { provider: 'fixture', model: 'isolated' } }
   const binding = { handle: { agent }, state: 'active', activationId: 'first', dshSessionId: 'dsh',
@@ -44,6 +44,8 @@ function fixture({ structure = 'available', capture = true, images = true, denie
       if (payload.connection_generation !== undefined && payload.connection_generation !== state.generation) throw new Error('设备连接已变化')
       if (op === 'observation.control') return { companion: { state: payload.operation === 'stop' ? 'idle' : 'running' } }
       if (op === 'device.list') return { devices: [{ ...route, device_id: 'remote', connected: true }] }
+      if (op === 'device.file' && payload.action === 'list') return { task: { request_id: payload.request_id,
+        device_id: route.device_id, operation: 'file.list', status: 'succeeded', result: { path: payload.path, ...state.directory } } }
       if (op === 'device.observe' && replaceHelper && !payload.visual_only) {
         state.executor++
         throw new Error('callback rejected (409): 动作复核期间设备代次变化。')
@@ -54,6 +56,7 @@ function fixture({ structure = 'available', capture = true, images = true, denie
         treeHash: 'private-tree', shotHash: 'private-shot', elementCount: structure === 'available' ? 1 : 0 }
       if (op === 'device.materials') {
         if (payload.input.action === 'list') return { items: [{ id: 'remote', connected: true }] }
+        if (payload.input.section === 'processes' && state.processPage) return state.processPage
         return { status: 'ready', id: payload.input.id, section: payload.input.section,
           connection_generation: state.generation, executor_generation: state.executor, revision: 5,
           items: [{ ...snapshot, visible: true }] }
@@ -75,11 +78,13 @@ function fixture({ structure = 'available', capture = true, images = true, denie
     }, async () => { throw new Error('不应读取全局截图') }, approvalJobs.submit)
     installMaterialReader({ tools: { register(tool) { tools.set(tool.name, tool) } } }, binding, readDevice)
   } })
-  for (const tool of tools.values()) {
-    const execute = tool.execute
-    tool.execute = async (args, exec) => approvalJobs.finish(await execute(args, exec), exec)
+  if (finishApprovals) {
+    for (const tool of tools.values()) {
+      const execute = tool.execute
+      tool.execute = async (args, exec) => approvalJobs.finish(await execute(args, exec), exec)
+    }
   }
-  return { tools, state, calls, approvals, binding, exec, contents,
+  return { tools, state, calls, approvals, binding, exec, contents, approvalJobs,
     nextCallId() { return 'fixture-call-' + (++callSequence) },
     async call(name, args, callId = this.nextCallId()) {
       const tool = tools.get(name), context = { ...exec, callId, arguments: args }
@@ -138,6 +143,74 @@ test('根代理同一阅读入口在研究模块卸载时继续提供设备资�
   assert.equal((await card({source:'device', action:'list'})).items[0].id, 'remote')
   await assert.rejects(reader.execute({input:'{"source":"device","action":"list"}'},
     {...f.exec, agent:{id:'private-worker'}}), /根代理/)
+})
+
+test('根代理按页呈现进程表，保留程序可读的对象、同名进程和续页依据', async () => {
+  const f = fixture()
+  const items = Array.from({ length: 8 }, (_, i) => ({
+    name: 'editor', mainWindowTitle: i === 6 ? '目标报告' : '', pid: 300 + i, executablePath: null,
+  }))
+  const first = { source: 'device', section: 'processes', status: 'ready', id: 'remote',
+    revision: 5, captured_at: 123, total: 9, next_offset: 8, items }
+  const query = { source: 'device', action: 'read', id: 'remote', section: 'processes' }
+  const read = async (page, paging) => {
+    f.state.processPage = structuredClone(page)
+    const value = await f.call('research_cards', { input: JSON.stringify({ ...query, ...paging }) })
+    assert.deepEqual(value, page)
+    return JSON.parse(f.contents.get(value)[0].text)
+  }
+  const projected = await read(first, {})
+  const { columns, rows } = projected.items
+  assert.deepEqual(columns, ['pid', 'name', 'executablePath', 'mainWindowTitle'])
+  const restored = rows.map(cells => Object.fromEntries(columns.map((key, i) => [key, cells[i]])))
+  assert.deepEqual({ ...projected, items: restored }, first)
+  assert.equal(restored.find(item => item.mainWindowTitle === '目标报告').pid, 306)
+
+  const { next_offset, ...last } = first
+  last.items = [{ ...items[0], pid: 308 }]
+  assert.deepEqual(await read(last, { revision: projected.revision, offset: projected.next_offset }), last)
+  assert.deepEqual(f.calls.at(-1).input, { ...query, revision: first.revision, offset: next_offset })
+
+  const render = page => JSON.parse(f.tools.get('research_cards').output.render({}, page)[0].text)
+  for (const page of [
+    { ...first, items: items.slice(0, 7) },
+    { ...first, items: [...items.slice(0, 7), { ...items[7], cpu: 0 }] },
+    { ...first, items: [...items.slice(0, 7), { pid: 307, name: 'editor', executablePath: null, other: '' }] },
+    { ...first, status: 'preparing' }, { ...first, section: 'windows' }, { ...first, source: 'research_card' },
+  ]) assert.deepEqual(render(page), page)
+})
+
+test('设备目录的直接呈现、批准后领取及作业完成通知共用列名，规范回执保留对象', async () => {
+  const f = fixture({ finishApprovals: false })
+  const entries = Array.from({ length: 8 }, (_, i) => ({
+    name: '条目' + i, kind: ['file', 'directory', 'link', 'other'][i % 4], bytes: i % 4 === 0 ? 0 : null,
+  }))
+  f.state.directory = { entries, truncated: true }
+  const args = { action: 'list', device_id: 'remote', path: 'C:\\fixture', limit: 8 }
+  const tool = f.tools.get('device_file')
+  const pending = await tool.execute(args, f.exec)
+  assert.equal(pending.status, 'waiting_approval')
+  assert.deepEqual(JSON.parse(tool.output.render(args, pending)[0].text), pending)
+  const completed = await f.approvalJobs.completion(pending.job_id)
+  assert.equal(completed.status, 'completed')
+  const lookup = { job_id: pending.job_id }
+  const resultTool = f.approvalJobs.resultTool
+  const receipt = await resultTool.execute(lookup, f.exec)
+  assert.equal(receipt.status, 'completed')
+  assert.deepEqual(receipt.outcome.entries, entries)
+  assert.equal(receipt.outcome.path, args.path)
+  assert.equal(receipt.outcome.truncated, true)
+  const table = { columns: ['name', 'kind', 'bytes'], rows: entries.map(e => [e.name, e.kind, e.bytes]) }
+  const shown = { ...receipt.outcome, entries: table }
+  assert.deepEqual(JSON.parse(tool.output.render(args, receipt.outcome)[0].text), shown)
+  assert.deepEqual(JSON.parse(resultTool.output.render(lookup, receipt)[0].text), shown)
+  assert.deepEqual(JSON.parse(completed.result), { ...receipt, outcome: shown })
+  assert.equal(f.calls.filter(call => call.op === 'device.file').length, 1)
+  for (const page of [
+    { ...receipt.outcome, entries: entries.slice(0, 7) },
+    { ...receipt.outcome, entries: [...entries.slice(0, 7), { ...entries[7], modified: 1 }] },
+    { ...receipt.outcome, action: 'write' }, { ...receipt.outcome, result: 'failed' },
+  ]) assert.deepEqual(JSON.parse(tool.output.render(args, page)[0].text), page)
 })
 
 for (const structure of ['empty', 'unavailable']) {

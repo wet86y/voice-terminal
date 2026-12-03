@@ -155,7 +155,9 @@ export class ApprovalJobs {
           }
           row.result = value
           row.status = 'completed'
-          return { status: 'completed', result: JSON.stringify(this.project(row)) }
+          const receipt = this.project(row)
+          const noticeOutcome = spec.projectNoticeOutcome?.(value)
+          return { status: 'completed', result: JSON.stringify(noticeOutcome ? { ...receipt, outcome: noticeOutcome } : receipt) }
         }).catch((error: unknown): JobOutcome => {
           row.status = 'failed'
           row.error = redactSensitive(error instanceof Error ? error.message : String(error)).slice(0, 3000)

@@ -11,7 +11,8 @@ function fixture(provider, queryResult = { cycle_id: 'cycle-1', assets: [] }) {
     voiceSessionId: 'voice-session', dshSessionId: 'dsh-session', epoch: 1,
     callbacks: { async send(path, payload) {
       callbacks.push({ path, payload })
-      return { query_result: queryResult }
+      return { protocol_version: '2.0', result: 'accepted',
+        query_result: typeof queryResult === 'function' ? queryResult(payload.parameters) : queryResult }
     } },
   }
   const ctx = { tools: { register(tool) { tools.set(tool.name, tool) } } }
@@ -59,6 +60,38 @@ test('DeepSeek observation route returns the cycle reference, while interaction 
   assert.equal(readOriginals.output.render({}, result).some(block => block.type !== 'text'), false)
 })
 
+
+test('交互原文大页可逐字还原，下一页沿用最后一条原文的字符偏移', async () => {
+  const items = Array.from({ length: 8 }, (_, i) => {
+    const text = '相同的“原话”\n📁'
+    const end = Array.from(text).length
+    return { sequence: i + 1, item_id: `${i + 1}:0:${end}`, role: i % 2 ? 'user' : 'assistant',
+      at: i === 0 ? null : '2026-12-03T12:00:00.123+08:00', start_offset: 0, end_offset: end, text }
+  })
+  const cursor = { start_seq: 8, start_offset: items[7].end_offset }
+  const first = { items, next_cursor: cursor }
+  const end = cursor.start_offset + 1
+  const last = { items: [{ ...items[7], item_id: `8:${cursor.start_offset}:${end}`,
+    start_offset: cursor.start_offset, end_offset: end, text: '。' }], next_cursor: null }
+  const f = fixture(OBSERVATION_PROVIDER, params => params.start_offset === 0 ? structuredClone(first) : last)
+  const read = f.tools.get('read_interaction_originals')
+  const args = { item_id: '', start: '', end: '', start_seq: 1, start_offset: 0, limit: 8 }
+  const value = await read.execute(args, f.exec)
+  const format = envelope => JSON.parse(read.output.render(args, envelope)[0].text)
+  const seen = format(value)
+  assert.deepEqual(value.query_result, first)
+  const { columns, rows } = seen.query_result.items
+  assert.deepEqual(columns, ['sequence', 'item_id', 'role', 'at', 'start_offset', 'end_offset', 'text'])
+  const restored = rows.map(cells => Object.fromEntries(columns.map((key, index) => [key, cells[index]])))
+  assert.deepEqual({ ...seen, query_result: { ...seen.query_result, items: restored } }, value)
+  const more = await read.execute({ ...args, ...seen.query_result.next_cursor }, f.exec)
+  assert.deepEqual(f.callbacks.at(-1).payload.parameters, { ...args, ...cursor })
+  assert.deepEqual(format(more).query_result, last)
+  for (const envelope of [
+    { ...value, result: 'failed' },
+    { ...value, query_result: { ...first, items: [...items.slice(0, 7), { ...items[7], new_fact: 0 }] } },
+  ]) assert.deepEqual(format(envelope), envelope)
+})
 
 test('public observation point uses the bound shared callback and keeps metadata textual', async () => {
   const f = fixture(OBSERVATION_PROVIDER, { changed: true, attention_points: [] })

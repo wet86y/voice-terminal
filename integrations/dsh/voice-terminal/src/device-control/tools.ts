@@ -6,6 +6,7 @@ import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { AttachmentId, type FileAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { Context } from '../shared/services.js'
 import type { Json } from '../shared/protocol.js'
+import { compactModelRows } from '../shared/json-record.js'
 import type { SubmitApprovalJob } from '../shared/approval-job.js'
 import type { DeviceAttachmentCallback, DeviceToolBinding, DeviceToolCallback } from './types.js'
 import { CallbackError } from '../shared/callback.js'
@@ -60,6 +61,14 @@ function sanitizeAuxiliaryTask(task: Record<string, unknown> | undefined): void 
   task.result = cleanMetadata(task.result)
 }
 
+const directoryColumns = ['name', 'kind', 'bytes'] as const
+
+function compactDirectory(value: Record<string, Json>) {
+  if (value.result !== 'accepted' || value.action !== 'list') return
+  const entries = compactModelRows(value.entries, directoryColumns)
+  return entries && { ...value, entries }
+}
+
 export function contentBlocks(value: Record<string, Json>): ContentBlock[] {
   const presentation = value.presentation
   if (presentation === 'text' && typeof value.text === 'string') return [{ type: 'text', text: value.text }]
@@ -80,7 +89,7 @@ export function contentBlocks(value: Record<string, Json>): ContentBlock[] {
     return [{ type: 'text', text: `已读取设备文件：${sanitizePath(label, 240)}（${attachment.bytes} 字节${value.sha256 ? '，SHA-256 ' + String(value.sha256) : ''}）。` },
       { type: 'file', attachment: { attachmentId: AttachmentId(attachment.attachmentId), name: attachment.name, bytes: attachment.bytes } }]
   }
-  return [{ type: 'text', text: JSON.stringify(value) }]
+  return [{ type: 'text', text: JSON.stringify(compactDirectory(value) ?? value) }]
 }
 
 function exactArgs(value: unknown, fields: string[]): Record<string, unknown> {
@@ -837,6 +846,7 @@ export function installDeviceTools(agentCtx: Context, binding: DeviceToolBinding
         : `请求在设备 ${deviceId} 上${action === 'list' ? '列出目录' : '读取文件'}「${path}」${action === 'read' ? `，最多读取 ${values.max_bytes} 字节` : ''}。`
       return submitApproval(exec, {
         toolName: 'device_file', operation: values, reason, render: contentBlocks,
+        ...(action === 'list' ? { projectNoticeOutcome: compactDirectory } : {}),
         serialKey: 'file:' + deviceId + ':' + path,
         async execute(signal, requestId) {
           const response = await post('/api/internal/dsh-bridge/device.file', exec, activationId, values, requestId, signal)

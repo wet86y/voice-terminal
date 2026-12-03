@@ -125,6 +125,10 @@ VOICE AUTHORITATIVE CONTEXT r7 (delta)
 
 `r7` 表示桥接上下文修订号，供补读时的 `since_revision` 使用；用户引用保留原 `turn_id`（轮次标识），不会将上下文修订误作新用户轮次，也不另建引用映射。渲染实现见[语义文本渲染](../../integrations/dsh/voice-terminal/src/shared/voice-context-rendering.ts)，合并和精修边界见[上下文回归](../../integrations/dsh/voice-terminal/test/bridge/context-merge.test.mjs)。原生图片块和观察引用仍在原位置交付，既有 DSH 消息不因新格式回写。
 
+项目绑定的 DSH 根代理调用 `read_interaction_originals`（读取交互原文），或根代理和预调研监控从语音快照读到这项查询的结果时，至少 8 条且字段齐全一致的原文页在模型文本中使用 `items.columns`（列名）与 `items.rows`（逐行原值）。列顺序为 `sequence`、`item_id`、`role`、`at`、`start_offset`、`end_offset`、`text`。原文逐字保留，续读使用与 `items` 同级的 `next_cursor`。小页、缺列或带额外字段的页沿用对象列表。
+
+模型按同页列名解释每一行。原文条目的身份由 `item_id` 定位，即使用户和助手说过相同文字，也按各自的角色和字符偏移分别保留。设备进程页与文件目录采用相同的表格约定，具体列及回执见[桌面资料与操作](../guides/device-window-control.md)。
+
 ## DeepSeek Responses API 上下文约束
 
 DeepSeek Responses API（响应接口）是无状态接口；每次多轮请求都须在 `input`（输入字段）中发送本次需要的完整对话历史。`instructions`（系统指令字段）会作为首条 system（系统角色）消息加入上下文。当前实现按稳定指令、历史消息、当前请求尾部构造输入，未依赖服务端保存上一轮响应。`input` 与 `instructions` 至少提供其一。

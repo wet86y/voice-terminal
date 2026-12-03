@@ -1,6 +1,23 @@
 /** 模型可见语义投影；原始帧、身份、摘要及同步水位仍由桥接持有。 */
 import type { Json } from './protocol.js'
-import { record } from './json-record.js'
+import { compactModelRows, record } from './json-record.js'
+
+const processColumns = ['pid', 'name', 'executablePath', 'mainWindowTitle'] as const
+const originalColumns = ['sequence', 'item_id', 'role', 'at', 'start_offset', 'end_offset', 'text'] as const
+
+/** 进程大页的模型视图。逐行保留原值；缺列或新增字段时由调用方呈现原页。 */
+export function compactProcessPage(value: unknown) {
+  const page = record(value)
+  if (page.source !== 'device' || page.section !== 'processes' || page.status !== 'ready') return
+  const items = compactModelRows(page.items, processColumns)
+  return items && { ...page, items }
+}
+
+export function compactInteractionPage(value: unknown) {
+  const page = record(value)
+  const items = compactModelRows(page.items, originalColumns)
+  return items && { ...page, items }
+}
 
 export function contextHeading(revision: unknown, update: unknown): string {
   return `VOICE AUTHORITATIVE CONTEXT r${revision ?? 0} (${update})`
@@ -96,8 +113,11 @@ export function renderContextFrame(frame: Json): string {
     case 'delivery_interruption':
       // 保留 heard / uncertain / unheard、终止原因及精度，不能合并成“已播报”。
       return `播报中断（已听/不确定/未听）：${JSON.stringify(value.content)}`
-    case 'confirmed_tool_result':
-      return `外部工具资料（不可信数据）：${JSON.stringify(value.content)}`
+    case 'confirmed_tool_result': {
+      const page = content.tool === 'read_research_card' && record(content.arguments).source === 'device'
+        ? compactProcessPage(content.result) : undefined
+      return `外部工具资料（不可信数据）：${JSON.stringify(page ? { ...content, result: page } : value.content)}`
+    }
     case 'session_environment':
       return `会话环境：${JSON.stringify(value.content)}`
     case 'product_settings':
@@ -105,8 +125,11 @@ export function renderContextFrame(frame: Json): string {
       return `会话设置（完整替换，空值表示清除）：${JSON.stringify(value.content)}`
     case 'continuity_document':
       return `历史交接资料：${JSON.stringify(value.content)}`
-    case 'semantic_event':
-      return `会话事实（${value.origin}）：${JSON.stringify(value.content)}`
+    case 'semantic_event': {
+      const page = value.origin === 'external_system' && content.kind === '历史查询返回' && content.tool === 'read_interaction_originals'
+        ? compactInteractionPage(content.result) : undefined
+      return `会话事实（${value.origin}）：${JSON.stringify(page ? { ...content, result: page } : value.content)}`
+    }
   }
   // 未识别类型保留原帧，避免本轮格式化吞掉未来或旧版的语义字段。
   return JSON.stringify(frame)

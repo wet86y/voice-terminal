@@ -8,6 +8,7 @@ import type { Json } from '../shared/protocol.js'
 import { bindingCallback } from './callbacks.js'
 import { observationReference, OBSERVATION_PROVIDER } from './observation-reference.js'
 import { record } from '../shared/json-record.js'
+import { compactInteractionPage } from '../shared/voice-context-rendering.js'
 
 export function installObservationTools(ctx: Context, binding: Binding, ensure: (exec: ToolRunContext) => string): void {
   const text = (description: string) => ({ type: 'string' as const, description, required: true as const })
@@ -49,7 +50,8 @@ export function installObservationTools(ctx: Context, binding: Binding, ensure: 
           return [{ type: 'text' as const, text: JSON.stringify({ cycle_id: result.cycle_id,
             next_offset: result.next_offset ?? null, images: assets.length }) }, observationReference(reference)]
         }
-        return [{ type: 'text' as const, text: JSON.stringify(value) }]
+        const page = query.query === 'interaction' && value.result === 'accepted' ? compactInteractionPage(result) : undefined
+        return [{ type: 'text' as const, text: JSON.stringify(page ? { ...value, query_result: page } : value) }]
       } },
     async execute(args, exec: ToolRunContext) {
       const activation = ensure(exec)

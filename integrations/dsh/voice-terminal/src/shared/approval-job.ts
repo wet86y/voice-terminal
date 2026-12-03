@@ -11,6 +11,8 @@ export interface ApprovalJob {
   requestId?: string
   execute(signal: AbortSignal, requestId: string): Promise<Record<string, Json>>
   render?(value: Record<string, Json>): ContentBlock[]
+  /** 仅投影宿主完成通知中的 outcome（操作结果）；作业持有原始结构化值。 */
+  projectNoticeOutcome?(value: Record<string, Json>): Record<string, unknown> | undefined
 }
 
 export type SubmitApprovalJob = (exec: ToolRunContext, job: ApprovalJob) => Record<string, Json>

@@ -22,11 +22,12 @@ export function approvalHarness(binding, approve, ApprovalJobs) {
   } }
   const jobs = new ApprovalJobs(context, binding)
   jobs.installResultTool({ tools: { register(tool) { tools.set(tool.name, tool) }, guard() {} } })
-  return { submit: jobs.submit, jobs,
+  const resultTool = tools.get('approval_job_result')
+  return { submit: jobs.submit, jobs, resultTool, completion: id => pending.get(id),
     async finish(value, exec) {
       if (!value.job_id) return value
       await pending.get(value.job_id)
-      const result = await tools.get('approval_job_result').execute({ job_id: value.job_id }, exec)
+      const result = await resultTool.execute({ job_id: value.job_id }, exec)
       if (result.status !== 'completed') throw new Error(result.error ?? '设备操作未获授权；未获一次性批准')
       return result.outcome
     },

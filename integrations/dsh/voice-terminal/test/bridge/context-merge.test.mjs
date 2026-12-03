@@ -290,6 +290,47 @@ test('中断、设置清空及外部资料事实保留，未知帧沿用无损�
   assert.ok(rendered.includes(JSON.stringify(unknown)))
 })
 
+test('权威语音帧只压缩设备进程页的正文，保留回执来源、调用参数和原帧', () => {
+  const { binding, nextStep } = fixture()
+  const items = Array.from({ length: 8 }, (_, i) => ({ pid: i, name: '同名', executablePath: '', mainWindowTitle: null }))
+  const result = { source: 'device', section: 'processes', status: 'ready', items, next_offset: 8, revision: 4 }
+  const content = { source: 'external_untrusted', tool: 'read_research_card', executed_at: '2026-12-03T10:00:00+08:00',
+    arguments: { source: 'device', id: 'local', section: 'processes' }, result }
+  const other = { ...content, tool: 'unrelated' }
+  const frames = [content, other].map((entry, i) => ({
+    revision: i + 1, origin: 'external_system', kind: 'confirmed_tool_result', content: entry,
+  }))
+  const original = structuredClone(frames)
+  enqueueAuthoritativeContext(binding, envelope(2, frames), 'snapshot')
+  const [page, unchanged] = nextStep[0].content.slice(1).map(block => block.text)
+  const prefix = '外部工具资料（不可信数据）：'
+  assert.equal(page, prefix + JSON.stringify({ ...content, result: { ...result, items: {
+    columns: ['pid', 'name', 'executablePath', 'mainWindowTitle'], rows: items.map(item => [item.pid, item.name, '', null]),
+  } } }))
+  assert.equal(unchanged, prefix + JSON.stringify(other))
+  assert.deepEqual(frames, original)
+})
+
+test('根代理和监控共用的语音帧只对已登记的交互原文查询呈现表格', () => {
+  const { binding, nextStep } = fixture()
+  const items = Array.from({ length: 8 }, (_, i) => ({ sequence: i + 1, role: 'user', at: null,
+    item_id: `${i + 1}:0:2`, start_offset: 0, end_offset: 2, text: '原文' }))
+  const event = { kind: '历史查询返回', tool: 'read_interaction_originals', query_id: 'q1',
+    result: { items, next_cursor: { start_seq: 8, start_offset: 2 } } }
+  const other = { ...event, tool: 'recall_observation' }
+  const frames = [event, other].map((content, i) => ({ revision: i + 1, origin: 'external_system', kind: 'semantic_event', content }))
+  const saved = structuredClone(frames)
+  enqueueAuthoritativeContext(binding, envelope(2, frames), 'snapshot')
+  const prefix = '会话事实（external_system）：'
+  const [shown, unchanged] = nextStep[0].content.slice(1).map(block => block.text)
+  assert.equal(shown, prefix + JSON.stringify({ ...event, result: { ...event.result, items: {
+    columns: ['sequence', 'item_id', 'role', 'at', 'start_offset', 'end_offset', 'text'],
+    rows: items.map(item => [item.sequence, item.item_id, item.role, item.at, item.start_offset, item.end_offset, item.text]),
+  } } }))
+  assert.equal(unchanged, prefix + JSON.stringify(other))
+  assert.deepEqual(frames, saved)
+})
+
 test('同轮精修改回旧文本仍是一次有效修订，原始识别参照不改变当前转写', () => {
   const { binding, nextStep } = fixture()
   enqueueAuthoritativeContext(binding, envelope(1, [{ revision: 1, origin: 'user', kind: 'user_input', content: {
