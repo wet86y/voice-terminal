@@ -65,7 +65,7 @@ def test_subscribe_snapshot_carries_the_ordered_conversation(tmp_path):
     assert payload["recent_inputs"] == []
 
 
-@pytest.mark.parametrize("operation", ["reset", "clear"])
+@pytest.mark.parametrize("operation", ["compact", "reset", "clear"])
 @pytest.mark.parametrize("fails", [False, True])
 def test_manual_session_commands_return_correlated_completion_or_failure(tmp_path, operation, fails):
     from fastapi.testclient import TestClient
@@ -73,7 +73,7 @@ def test_manual_session_commands_return_correlated_completion_or_failure(tmp_pat
 
     runtime = SessionRuntime(AppConfig(), runtime_data_dir=tmp_path / "runtime")
     action = AsyncMock(side_effect=RuntimeError("archive unavailable") if fails else None)
-    setattr(runtime, f"{operation}_session", action)
+    setattr(runtime, "clear_session" if operation == "clear" else "compact_session", action)
     with TestClient(create_app(runtime)) as client:
         with client.websocket_connect("/ws") as socket:
             socket.send_json({"type": "command", "request_id": "operation-request",
@@ -83,7 +83,7 @@ def test_manual_session_commands_return_correlated_completion_or_failure(tmp_pat
             if fails:
                 assert response["type"] == "error"
                 assert response["payload"]["code"] == (
-                    "HANDOFF_RESET_FAILED" if operation == "reset" else "SESSION_CLEAR_FAILED")
+                    "SESSION_CLEAR_FAILED" if operation == "clear" else "SESSION_COMPACT_FAILED")
             else:
                 assert response["type"] == "session.operation"
                 assert response["payload"]["operation"] == operation

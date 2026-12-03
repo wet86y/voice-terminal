@@ -9,7 +9,7 @@ import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
 import type { Context } from '../shared/services.js'
 import type { VoiceContextListener, VoiceContextReason, VoiceSessionContext } from '../shared/voice-session-context.js'
 import { markPrivateResearchAgent } from '../shared/voice-session-context.js'
-import { bindResearchCompaction } from '../shared/compaction.js'
+import { bindResearchCompaction, registerCompactionMonitor } from '../shared/compaction.js'
 import type { VoiceSessionBoundary } from '../shared/voice-session-boundary.js'
 import { callback } from '../shared/callback.js'
 import { record } from '../shared/json-record.js'
@@ -322,6 +322,8 @@ export class PresearchService implements VoiceContextListener {
     if (rt.evaluated >= through && rt.pending > through && !rt.closing) await this.evaluate(rt)
   }
   private installTools(agentCtx: Context, agent: Agent, rt: RootRuntime, root: boolean): void {
+    if (root) rt.disposeTools.push(registerCompactionMonitor(agent,
+      () => compactionContext(rt) && rt.monitor?.agent))
     if (root) rt.disposeTools.push(agentCtx.systemPrompt.section({ name: 'voice-research-tools', order: 80, text:
       '研究卡片和任务由独立插件管理。默认预调研是一张卡片回答一个明确事实问题，输出简短结论；不要把综合设计、多个调研方向或完整风险报告捆绑为一次预搜索。只有用户明确要求深入研究时才用upgrade（升级）：提供id（原卡片编号）、revision（当前修订）和query（下一步方向），插件复用该卡片绑定代理，在成功后更新同一卡片为detailed（详细）。continue（继续）在同一卡片补充研究；retry（重试）接受失败任务或卡片编号，复用原输入及卡片。无需手动新建研究再合并。research_cards（卡片工具）与research_tasks（研究任务工具）只返回业务编号；不得把它们当作通用子代理句柄。研究任务开始并不代表结果完成；需要返回研究结论时，先用status（查询）或wait（等待）确认completed（已完成），再读取结果卡片。不主动转述监控代理状态。' }))
     for (const group of ['research_cards', 'research_tasks'] as const) {

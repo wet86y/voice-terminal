@@ -309,10 +309,8 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
         self._shadow_user_profile = shadow_user_profile
         self.continuity = ContinuityManager(
             self.paths.config / "continuity-state.json",
-            self._summarize_continuity,
+            on_idle=self._compact_idle_session,
             on_document_changed=self._continuity_document_changed,
-            on_organized=self._commit_continuity_cleanup,
-            on_failure=self._handoff_failed,
             max_document_chars=config.continuity.max_document_chars,
         )
         self._dsh_busy = False
@@ -2530,7 +2528,7 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
     def _on_voice_silence_anchor(self, anchor: float) -> None:
         self._voice_silence_anchor = float(anchor)
         if not self._dsh_busy and not self._cleanup_in_progress:
-            self.continuity.arm(anchor, self._continuity_snapshot)
+            self.continuity.arm(anchor)
 
     async def note_dsh_activity(self, payload: dict[str, Any]) -> str:
         session = self.shadow_session
@@ -2552,7 +2550,7 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
             if anchor is not None:
                 self._voice_silence_anchor = max(anchor, time.time())
                 if not self._cleanup_in_progress:
-                    self.continuity.arm(self._voice_silence_anchor, self._continuity_snapshot)
+                    self.continuity.arm(self._voice_silence_anchor)
         return "accepted"
 
     def _continuity_snapshot(self) -> list[dict[str, Any]]:
@@ -2909,9 +2907,6 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
             target_voice_session_id = target_voice_session_id or f"conversation-{uuid4().hex}"
             next_epoch = target_context_epoch or self.history.shadow_context_epoch + 1
             continuity = getattr(self, "continuity", None)
-            capture_snapshot = getattr(continuity, "capture_before_reset", None)
-            if callable(capture_snapshot):
-                capture_snapshot(self._continuity_snapshot())
             if self.controller is not None and hasattr(self.controller, "reset_session"):
                 await self.controller.reset_session()
             shadow_session = getattr(self, "shadow_session", None)
@@ -3089,6 +3084,7 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
             await asyncio.gather(self._quiet_clock_task, return_exceptions=True)
         await asyncio.gather(
             self.continuity.close(),
+            *self._transfer_commits,
             return_exceptions=True,
         )
         if not await asyncio.to_thread(self.history.close_storage):

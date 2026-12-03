@@ -177,7 +177,7 @@ class SessionLedger:
             semantic_keys = set(self._semantic_entry_keys)
             if state:
                 # 恢复阶段一次准备身份索引；普通冻结和查询不再冷读全历史。
-                for entry in prepared["entries"].select_kinds(("screen_observation", "observation_note", "event")):
+                for entry in prepared["entries"].select_kinds(("screen_observation", "observation_note", "event", "pending_transfer")):
                     semantic_keys.update(self._entry_keys(entry))
         except Exception:
             self._storage_restoring = False
@@ -238,6 +238,8 @@ class SessionLedger:
     @staticmethod
     def _entry_keys(entry):
         metadata = entry.metadata
+        if entry.kind == "pending_transfer":
+            return (("pending_transfer", metadata["transfer_id"]),)
         if entry.kind == "screen_observation":
             return (("screen_observation", metadata.get("request_id")),)
         if entry.kind == "observation_note":
@@ -1031,6 +1033,7 @@ class SessionLedger:
             prepared._model_generation = copy(manager)
             prepared._model_generation.items = list(manager.items)
             prepared._model_generation.input_sequences = dict(manager.input_sequences)
+            prepared._model_generation.transfer_sequences = dict(manager.transfer_sequences)
         else:
             from .context_generation import ContextGeneration
             prepared._model_generation = ContextGeneration()
@@ -1049,6 +1052,7 @@ class SessionLedger:
         else:
             # 保留权威代次对象及其压缩任务，仅发布准备好的历史增量。
             manager.items = prepared._model_generation.items
+            manager.transfer_sequences = prepared._model_generation.transfer_sequences
             manager.adopt_prepared_projection(prepared._model_generation)
         self._model_entry_cursor = prepared._model_entry_cursor
 
@@ -1095,6 +1099,9 @@ class SessionLedger:
                 if facts.get('executed_at'):
                     facts['executed_at'] = event_time(facts['executed_at'])
                 text = "外部工具资料（不可信数据）：" + json.dumps(facts, ensure_ascii=False)
+            elif entry.kind == "pending_transfer":
+                text = "尚未向用户传达的材料（保留其待传达状态）：" + str(entry.content)
+                role = "system"
             elif entry.kind == "delivery_notice":
                 text = self._interruption_history_content(entry.content)
             elif entry.kind in {"speaker_annotation", "event", "shadow_event"}:
@@ -1106,15 +1113,24 @@ class SessionLedger:
                                            cycle_id=entry.metadata.get("cycle_id", entry.metadata.get("source_cycle_id")), parts=parts,
                                            turn_id=entry.metadata.get('turn_id', '') if entry.kind == 'input' else '',
                                            capture_sort_at=entry.metadata.get('capture_sort_at'),
-                                           capture_sequence=entry.metadata.get('capture_sequence')))
+                                           capture_sequence=entry.metadata.get('capture_sequence'),
+                                           pending_transfer_id=entry.metadata.get('transfer_id', '')))
             self._model_entry_cursor += 1
         if manager.through_seq > len(self.entries):
             raise ValueError("摘要水位超出已恢复台账，保留原始记录")
         return manager.project()
 
+    def stage_pending_transfers(self, entries):
+        """私有条目只供摘要输入，ID 与原文序号随台账恢复。"""
+        for entry in entries:
+            if ("pending_transfer", entry["id"]) not in self._semantic_entry_keys:
+                self._append_entry(SessionLedgerEntry("pending_transfer", entry["text"], {"transfer_id": entry["id"]}))
+
     def _persist_model_summary(self, candidate):
         # 存储线程将检查点与依赖正文原子提交；内存发布不等待磁盘。
         self.persist_state(context_checkpoint=candidate)
+        if self._model_generation.transfer_sequences and (notify := getattr(self, "on_transfers_published", None)):
+            notify(self._model_generation, candidate["through_seq"])
 
     def context_messages(self, current_input: str) -> list[dict[str, Any]]:
         # The stable voice/JSON contract belongs to the single Agent prompt.

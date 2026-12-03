@@ -27,6 +27,8 @@ Bridge（桥接层）控制工具只允许当前 Voice Session（语音会话）
 `persistent_session_context`（同会话上下文持久化）。`dsh_session_id`（后台会话标识）跨重置、清除及静默交接保持稳定，
 语音逻辑身份与 `epoch`（上下文代次）仍逐轮推进。
 
+`session.compact` 接受绑定信封及 `mode=idle|manual`。DSH 并行分发给绑定的根代理和已启动的预调研监控，返回 `outcomes.root` 和 `outcomes.monitor`。静默请求返回派发回执，候选在各端的步骤检查点发布。手动请求等待所有参与端的全量已闭合历史提交，部分失败返回 `conflict` 并保留各端结果。冷恢复已有根会话可使用 `session.resume` 的 `compact_only=true`，监控在后续正式输入时按已有设置启用。
+
 `session.reset`（同会话上下文重置）使用旧绑定的标准信封，并增加 `target_voice_session_id`（目标语音身份）和
 `target_epoch`（目标上下文代次，必须大于旧代次）。请求先取消并结算当前代理、释放旧回调，再在官方维护边界内追加
 模型表面替换消息并确认落盘；第一个系统节点和完整原始事件保留。重置释放旧执行作用域并恢复同一持久会话，

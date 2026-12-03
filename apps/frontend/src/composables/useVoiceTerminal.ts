@@ -902,7 +902,7 @@ export function useVoiceTerminal(options: UseVoiceTerminalOptions = {}) {
     if (Array.isArray(payload.runtime_operations)) runtimeOperations.value = payload.runtime_operations
     inputPaused.value = payload.input_paused === true
     listeningRequested.value = payload.listening_requested ?? payload.listening
-    if (payload.session_operation === 'reset' || payload.session_operation === 'clear' || payload.session_operation === null) {
+    if (payload.session_operation === 'compact' || payload.session_operation === 'clear' || payload.session_operation === null) {
       serverSessionOperation.value = payload.session_operation
     }
     syncAudioGeneration(payload)
@@ -1479,14 +1479,14 @@ export function useVoiceTerminal(options: UseVoiceTerminalOptions = {}) {
     pendingSessionOperation.value = operation
     sessionOperationRequestId = `req_${String(requestSequence + 1).padStart(6, '0')}`
     connectionError.value = ''
-    if (sendCommand(operation === 'reset' ? 'session.reset' : 'session.clear')) return true
+    if (sendCommand(operation === 'compact' ? 'session.compact' : 'session.clear')) return true
     pendingSessionOperation.value = null
     sessionOperationRequestId = null
     return false
   }
 
-  function resetSession() {
-    return performSessionOperation('reset')
+  function compactSession() {
+    return performSessionOperation('compact')
   }
 
   function clearSession() {
@@ -1578,7 +1578,7 @@ export function useVoiceTerminal(options: UseVoiceTerminalOptions = {}) {
     injectReplay,
     toggleListening,
     setListening,
-    resetSession,
+    compactSession,
     clearSession,
     setReasoningMode,
     dispose,

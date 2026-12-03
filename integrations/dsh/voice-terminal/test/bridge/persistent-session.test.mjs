@@ -10,6 +10,7 @@ const require = createRequire(dependencyManifest)
 const { Session, SessionId } = require('@deepseek-ai/dsh-session')
 const { createBridgeRoute } = await import(`${build}/lib/bridge/http.js`)
 const { voiceBoundaryProjection } = await import(`${build}/lib/bridge/session-lifecycle.js`)
+const { voiceContextProjection } = await import(`${build}/lib/bridge/image-history.js`)
 const { voiceScope } = await import(`${build}/lib/shared/voice-scope.js`)
 const { markPrivateResearchAgent } = await import(`${build}/lib/shared/voice-session-context.js`)
 const { TOKEN } = await import(`${build}/lib/shared/protocol.js`)
@@ -39,7 +40,10 @@ function fixture() {
     agentPresets: { resolve: async () => ({ id: 'shadow-agent' }) },
     agentDefaultModel: { currentSelection: () => ({ provider: 'test', model: 'test' }) },
     sessionTitle: { rename() {} }, sessions: { flush: async () => flush },
-    voiceProjections: { boundary: { stateOf: () => session.snapshotEvents().reduce((state, event) => voiceBoundaryProjection.apply(state, event), null) } },
+    voiceProjections: {
+      boundary: { stateOf: () => session.snapshotEvents().reduce((state, event) => voiceBoundaryProjection.apply(state, event), null) },
+      context: { stateOf: () => session.snapshotEvents().reduce((state, event) => voiceContextProjection.apply(state, event), voiceContextProjection.init()) },
+    },
     workspaceRegistry: { archivedSessionIds: archived, resolveByPath: async () => workspace,
       archiveSession: async id => { if (!archived.includes(id)) archived.push(id) } },
     get: key => key === 'subagents' ? { listDescendants: async () => descendants } : key === 'sessionPersistence' ? { stat: async () => {
@@ -221,4 +225,21 @@ test('归档准备的执行作用域恢复失败后，可继续原准备请求�
   assert.equal(f.disposed(), disposals)
   assert.equal(f.bindings.get('dsh').runtimePrepared, true)
   assert.equal(f.creates(), 1)
+})
+
+
+test('压缩专用冷恢复只接回已有根，普通输入才激活正式上下文', async () => {
+  const f = fixture()
+  const managed = () => f.agent.session.snapshotEvents().filter(e => e.type === 'user/message'
+    && JSON.stringify(e.data).includes('MANAGED VOICE SHADOW INSTRUCTIONS')).length
+  assert.equal((await f.call('session.resume', f.envelope({ compact_only: true }))).body.result, 'accepted')
+  assert.equal(managed(), 0)
+  assert.equal(typeof f.bindings.get('dsh').resumeForInput, 'function')
+  const input = f.envelope({ context_revision: 1, frames: [] })
+  const accepted = (await f.call('context.snapshot', input)).body
+  assert.equal(accepted.result, 'accepted', JSON.stringify(accepted))
+  assert.equal(managed(), 1)
+  assert.equal(f.bindings.get('dsh').resumeForInput, undefined)
+  assert.equal((await f.call('context.snapshot', input)).body.result, 'duplicate')
+  assert.equal(managed(), 1)
 })

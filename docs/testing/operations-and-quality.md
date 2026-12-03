@@ -258,7 +258,7 @@ npm run desktop:start
    检查交回 `input_owner=kws`（日志依次出现 `SCHEDULER_FINAL_PENDING window_index=225`、
    `prompt_kind=final_silence`（最终静默检查请求类型），且交接完成后调度器不再派发检查请求）；
 7. `session.stop` 停止输入但不误取消已经进入 TTS 的输出；
-8. `session.reset` 清理 conversation、Shadow 和 speech 临时状态。
+8. `session.compact` 在已绑定的三端分别压缩，手动操作完成后解除启动互斥。静默压缩验证各端独立的 35% 门槛，以及准备期间对话继续、检查点发布后新输入保留。`session.clear` 单独验证归档与身份轮换。
 
 提前静默的现场验收：在 ASR（自动语音识别）活跃期明确要求影子代理调用
 `request_early_silence({})`（请求提前进入静默），确认工具先返回受理状态，随后日志出现

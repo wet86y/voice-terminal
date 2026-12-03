@@ -692,14 +692,14 @@ describe('远程 Host 管理代次', () => {
     expect(adapter.setReasoningMode('deep')).toBe(true)
     socket.push('runtime.snapshot', 9, { state: 'IDLE', listening: false, can_start: true,
       session_operation: null, current: { turn_id: 'live-turn' } }, { turn_id: 'live-turn' })
-    expect(adapter.resetSession()).toBe(true)
-    const resetRequest = JSON.parse(socket.sent.filter(row => JSON.parse(row).command === 'session.reset').at(-1)!)
-    socket.push('runtime.snapshot', 10, { session_operation: 'reset', can_start: false })
-    socket.push('session.operation', 11, { request_id: resetRequest.request_id, operation: 'reset', status: 'completed' })
+    expect(adapter.compactSession()).toBe(true)
+    const resetRequest = JSON.parse(socket.sent.filter(row => JSON.parse(row).command === 'session.compact').at(-1)!)
+    socket.push('runtime.snapshot', 10, { session_operation: 'compact', can_start: false })
+    socket.push('session.operation', 11, { request_id: resetRequest.request_id, operation: 'compact', status: 'completed' })
     socket.push('runtime.snapshot', 12, { session_operation: null, can_start: true, conversation: { entries: [], latest_seq: 0 } })
     expect(adapter.clearSession()).toBe(true)
     expect(socket.sent.map(row => JSON.parse(row).command)).toEqual([
-      'subscribe', 'session.start', 'session.stop', 'session.reasoning_mode', 'session.reset', 'session.clear',
+      'subscribe', 'session.start', 'session.stop', 'session.reasoning_mode', 'session.compact', 'session.clear',
     ])
 
     adapter.wakeForm.keywords = ['断线期间保留设置草稿']

@@ -43,17 +43,13 @@ def test_session_freezes_entries_until_reset(tmp_path):
     store = ProductSettingsStore(path=tmp_path / "config" / "product-settings.json", config=config)
     store.save_custom_instructions([VOICE])
     runtime = SessionRuntime(config, product_settings=store, runtime_data_dir=tmp_path / ".local")
-    from voice_terminal.handoff import OrganizedHandoff
-
-    async def organize(archive, previous, entries):
-        return OrganizedHandoff(previous, [], [], archive)
-
-    runtime._organize_archive = organize
     assert runtime._instruction_snapshot == [VOICE]
     store.save_custom_instructions([SHADOW])
     assert runtime._instruction_snapshot == [VOICE]
     assert "custom_instructions" not in runtime.shadow_context.shadow_context_snapshot().frames[0].content
-    asyncio.run(runtime.reset_session())
+    asyncio.run(runtime.compact_session())
+    assert runtime._instruction_snapshot == [VOICE]
+    asyncio.run(runtime.clear_session())
     assert runtime._instruction_snapshot == [SHADOW]
     environment = runtime.shadow_context.shadow_context_snapshot().frames[0].content
     assert environment["custom_instructions"] == shadow_projection([SHADOW])

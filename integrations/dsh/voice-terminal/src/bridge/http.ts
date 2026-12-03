@@ -24,7 +24,7 @@ import { stopRuntimeActivity } from './events.js'
 import { prepareContextImages, installImageCapabilityGuard } from './images.js'
 import { sessionUnavailable, releaseVoiceBinding, resetSessionContext, sessionBoundary, reopenVoiceRuntime } from './session-lifecycle.js'
 import { registerVoiceScope } from '../shared/voice-scope.js'
-import VoiceCompaction from '../shared/compaction.js'
+import VoiceCompaction, { compactBoundSessions } from '../shared/compaction.js'
 import { hasRunningOwnedWork } from './runtime-details.js'
 import { ApprovalJobs } from './approval-jobs.js'
 import type { NativeApprovalTools } from './native-approval-tools.js'
@@ -252,13 +252,23 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
               },
               closing: reason => contexts.close(binding.dshSessionId, reason),
             }
-            if (body.archive_only !== true) await binding.contextPort.opened()
           }
           const voiceLabel = binding.voiceSessionId.replace(/^conversation[-_]/, '').slice(0, 8)
           ctx.sessionTitle.rename(handle.agent.session, `Voice Shadow · ${voiceLabel} · epoch ${binding.epoch}`)
-          if (body.archive_only !== true) handle.agent.inject(createBridgeUserMessage([
-            { type: 'text', text: `MANAGED VOICE SHADOW INSTRUCTIONS\nSource: config/shadow_agent/instructions.md\n\n${GENERATED_SHADOW_PROMPT}` },
-          ]))
+          if (body.archive_only !== true) {
+            const activate = async () => {
+              await binding.contextPort?.opened()
+              handle.agent.inject(createBridgeUserMessage([
+                { type: 'text', text: `MANAGED VOICE SHADOW INSTRUCTIONS\nSource: config/shadow_agent/instructions.md\n\n${GENERATED_SHADOW_PROMPT}` },
+              ]))
+            }
+            if (path === 'session.resume' && body.compact_only === true) {
+              // 压缩可恢复持久根记录。监控及输入只在下一次正式业务使用时启用。
+              let starting: Promise<void> | undefined
+              binding.resumeForInput = () => starting ??= activate().then(() => { delete binding.resumeForInput },
+                error => { starting = undefined; throw error })
+            } else await activate()
+          }
           const response = result('accepted', { dsh_session_id: binding.dshSessionId })
           binding.requests.set(body.request_id, { digest: bodyDigest, response })
           json(res, 200, response); return
@@ -279,6 +289,9 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
           const replay = existing.requests.get(body.request_id)
           if (replay) { json(res, 200, replay.digest === bodyDigest ? result('duplicate', { original: replay.response }) : result('conflict')); return }
           if (record(existing).state === 'retired' || existing.epoch !== body.epoch || Number(body.control_generation) !== existing.controlGeneration) { json(res, 409, result('stale')); return }
+        }
+        if (existing.resumeForInput && ['wake', 'task.deliver', 'context.snapshot', 'context.update'].includes(path)) {
+          await existing.resumeForInput()
         }
         let response: Json
         if (path === 'approval.decide') {
@@ -464,6 +477,15 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
           existing.pendingToolActivations.clear()
           existing.toolArguments?.clear()
           response = result('accepted')
+        } else if (path === 'session.compact') {
+          if (body.mode !== 'manual' && body.mode !== 'idle') { json(res, 422, result('conflict')); return }
+          const controller = new AbortController()
+          const disconnect = () => controller.abort()
+          res.once('close', disconnect)
+          try {
+            const { outcomes, errors } = await compactBoundSessions(ctx, existing.handle!.agent, body.mode, controller.signal)
+            response = errors.length ? result('conflict', { outcomes, message: errors.join('；') }) : result('accepted', { outcomes })
+          } finally { res.off('close', disconnect) }
         } else if (path === 'session.state') {
           response = result('accepted', {
             state: existing.state,

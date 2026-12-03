@@ -232,6 +232,9 @@ try {
   const adapter = new class extends llm.LlmAdapter {
     async resolveModel(provider, model) { return { provider, id: model, name: model } }
     async *stream(options) {
+      if (options.purpose === 'compaction' && researchCompaction.manual.has(options.sessionId)) {
+        yield* researchCompaction.manualSummary(options); return
+      }
       if (options.sessionId === managedProbe.id) { yield* managedProbe.stream(options); return }
       if (researchEnabled && options.purpose === 'compaction') { yield* researchCompaction.monitorSummary(options); return }
       if (researchEnabled && options.messages.some(message => message.content.some(block => block.type === 'text' && block.text.includes('你是插件私有的研究监控代理')))) {
@@ -540,7 +543,9 @@ try {
     assert.ok(resumedWorker, '回收后使用原有持久会话恢复代理')
     assert.notEqual(resumedWorker, firstWorker)
     assert.equal(resumedWorker.options.subagentDepth, 2, '空闲句柄回收后恢复原卡片代理深度')
-    await researchCompaction.verify(monitor, resumedWorker, card.id, research, waitTask)
+    await researchCompaction.verify(monitor, resumedWorker, card.id, research, waitTask,
+      () => api(prefix + 'session.compact', { ...envelope(), mode: 'idle' }))
+    await researchCompaction.verifyManual(agent, monitor, resumedWorker, () => api(prefix + 'session.compact', { ...envelope(), mode: 'manual' }))
     console.log('RESEARCH_SESSION_COMPACTION_PASSED')
     researchTree = await ctx.subagents.listDescendants(agent.id)
     assert.equal(researchTree.filter(entry => entry.id === firstWorker.id).length, 1, '恢复不重复插入原生子代理目录')

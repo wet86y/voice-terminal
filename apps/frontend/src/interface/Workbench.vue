@@ -34,7 +34,7 @@ const presentedConversation = computed(() => {
 });
 const emit = defineEmits<{
   action: [];
-  reset: [];
+  compact: [];
   clear: []; // clear（归档旧会话并开启全新会话）。
   mode: [value: ReasoningMode]; // mode（切换运行模式）。
   settings: []; // settings（打开设置页面）。
@@ -46,6 +46,8 @@ const conversationStream = ref<HTMLElement | null>(null); // conversationStream�
 const trace = ref<HTMLElement | null>(null);
 const pendingApproval = computed(() => pendingApprovals(props.model.shadow.trace)[0]);
 const voiceColumn = ref<HTMLElement | null>(null);
+const sessionActionLabel = computed(() => props.model.sessionOperation === 'compact' ? '会话压缩中'
+  : props.model.sessionOperation === 'clear' ? '会话清除中' : props.model.action);
 const sessionActive = computed(() => props.model.sessionActive ?? ['listening', 'thinking', 'speaking'].includes(props.model.state));
 const runtimeLabels: Record<string, string> = { // runtimeLabels（运行状态的中文名称）。
   standby: '等待中', listening: '聆听中', thinking: '思考中', speaking: '说话中', offline: '已关闭', error: '需检查',
@@ -249,13 +251,13 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div class="voice-controls">
-          <UiButton class="voice-session-action" :class="{ 'voice-stop-button': sessionActive }" :aria-label="model.action" :disabled="model.disabled" :busy="Boolean(model.sessionOperation)" @click="emit('action')">
+          <UiButton class="voice-session-action" :class="{ 'voice-stop-button': sessionActive }" :aria-label="sessionActionLabel" :disabled="model.disabled" :busy="Boolean(model.sessionOperation)" @click="emit('action')">
             <i v-if="model.sessionOperation" class="voice-session-spinner" aria-hidden="true"></i>
             <i v-else-if="sessionActive" class="voice-stop-icon" aria-hidden="true"></i>
-            <span role="status" aria-live="polite">{{ model.sessionOperation === 'reset' ? '上下文整理中' : model.sessionOperation === 'clear' ? '会话清除中' : model.action }}</span>
+            <span role="status" aria-live="polite">{{ sessionActionLabel }}</span>
           </UiButton>
           <div v-if="model.canReset && !sessionActive" class="voice-session-options">
-            <button type="button" class="ghost-action" :disabled="Boolean(model.sessionOperation)" title="归档当前会话并整理上下文，保留需要延续的信息" @click="emit('reset')">重置当前会话</button>
+            <button type="button" class="ghost-action" :disabled="Boolean(model.sessionOperation)" title="压缩当前语音、关联后台和已启动监控的会话历史" @click="emit('compact')">压缩会话</button>
             <button type="button" class="ghost-action" :disabled="Boolean(model.sessionOperation)" title="归档语音与后台会话，清除旧上下文并开启全新会话" @click="emit('clear')">清除会话</button>
           </div>
           <div

@@ -76,6 +76,9 @@ class PersistedBridgeClient:
             self.boundaries[identity] = payload["request_id"]
             self.bindings[identity].update(voice_session_id=payload["target_voice_session_id"],
                 epoch=payload["target_epoch"], context_revision=0, activation_id="")
+        elif operation == "session.compact":
+            outcome = "published" if payload["mode"] == "manual" else "dispatched"
+            return {"result": "accepted", "outcomes": {"root": outcome, "monitor": "inactive"}}
         elif operation == "session.export":
             return {"result": "accepted", "records": [], "total": 0, "record_start": 0, "next_offset": None}
         elif operation in {"context.snapshot", "context.update"}:
@@ -487,9 +490,14 @@ def test_reset_mapping_write_failure_resumes_same_remote_boundary(tmp_path, rest
         original = session.dsh_session_id
         original_epoch = session.epoch
         runtime.history.commit_input("old-input", "需要交接的事项")
-        async def organize(archive, previous, entries):
-            return OrganizedHandoff("交接后仍需继续核对事项", [], [], archive, tuple(runtime._archive_backlog))
-        runtime._organize_archive = organize
+        # 旧版手动交接在结算后归档；本用例从已准备的旧事务验证恢复。
+        await runtime._settle_session_for_archive()
+        runtime._cleanup_in_progress = True
+        try:
+            archive = await runtime._export_paired_archive(runtime._continuity_snapshot())
+        finally:
+            runtime._cleanup_in_progress = False
+        previous_handoff = OrganizedHandoff("交接后仍需继续核对事项", [], [], archive, tuple(runtime._archive_backlog))
         save = session.mapping_store.save
         failed = False
         async def fail_target_once(mapping):
@@ -501,7 +509,7 @@ def test_reset_mapping_write_failure_resumes_same_remote_boundary(tmp_path, rest
         session.mapping_store.save = fail_target_once
         try:
             with pytest.raises(OSError):
-                await runtime.reset_session()
+                await runtime._commit_handoff(previous_handoff)
             assert runtime._handoff_marker.exists()
             marker = json.loads(runtime._handoff_marker.read_text(encoding="utf-8"))
             if restart:
@@ -615,4 +623,28 @@ def test_lost_wake_receipt_followed_by_archival_rebinds_without_replaying_unknow
             client.call = call
             await session.close()
             assert runtime.history.close_storage()
+    asyncio.run(scenario())
+
+
+def test_compaction_resumes_only_a_preexisting_root_without_starting_monitor_or_wake(tmp_path):
+    async def scenario():
+        runtime = make_runtime(tmp_path)
+        client = PersistedBridgeClient()
+        session = shadow_session(runtime, client, tmp_path)
+        await session.compact_context(manual=True)
+        assert not client.calls
+        await session.reconnect()
+        identity = session.dsh_session_id
+        client.bindings.clear()
+        client.calls.clear()
+        restored = shadow_session(runtime, client, tmp_path)
+        await restored.compact_context(manual=True)
+        assert [name for name, _ in client.calls] == ["session.state", "session.resume", "session.compact"]
+        assert client.calls[1][1]["compact_only"] is True
+        assert client.calls[-1][1]["mode"] == "manual" and restored.dsh_session_id == identity
+        client.calls.clear()
+        await restored.compact_context(manual=False)
+        assert [name for name, _ in client.calls] == ["session.compact"]
+        assert client.calls[0][1]["mode"] == "idle"
+        assert runtime.history.close_storage()
     asyncio.run(scenario())

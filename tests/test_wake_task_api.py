@@ -59,7 +59,7 @@ def test_redelivery_only_restores_idle_if_no_new_dsh_activity_arrived(tmp_path):
             with patch.object(runtime.continuity, "arm") as arm:
                 with patch("voice_terminal.server.websocket.time.time", return_value=456.0):
                     await runtime.note_dsh_activity({"dsh_session_id": "dsh", "epoch": 1, "state": "idle"})
-                arm.assert_called_once_with(456.0, runtime._continuity_snapshot)
+                arm.assert_called_once_with(456.0)
                 arm.reset_mock()
                 async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
                     for index, result in enumerate(("duplicate", "conflict", "duplicate")):
@@ -72,7 +72,7 @@ def test_redelivery_only_restores_idle_if_no_new_dsh_activity_arrived(tmp_path):
                         assert response.status_code == (503 if result == "conflict" else 200)
                         assert runtime._dsh_busy is (index == 2)
                         if index < 2:
-                            arm.assert_called_once_with(456.0, runtime._continuity_snapshot)
+                            arm.assert_called_once_with(456.0)
                         else:
                             arm.assert_not_called()
                         arm.reset_mock()

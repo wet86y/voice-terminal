@@ -28,7 +28,7 @@
 - [能力就绪与能力级恢复](architecture/capability-readiness-and-recovery.md)
 - [兼容性组件与更新交接](architecture/compatibility-component.md)
 - [上下文与工具契约](architecture/context-and-tools.md)
-- [连续性底座：上下文衔接与定时唤醒](architecture/continuity-foundation.md)
+- [三端会话压缩、清除与定时唤醒](architecture/continuity-foundation.md)
 - [分布式设备运行架构与开发进度](architecture/distributed-device-runtime.md)
 - [局域网正式版本同步](architecture/lan-version-sync.md)
 - [LLM（大语言模型）上下文缓存契约](architecture/llm-context-cache-contract.md)

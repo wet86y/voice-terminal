@@ -30,6 +30,8 @@ for (const file of ['tsconfig.host.json', 'tsconfig.client.json']) {
   if (config.compilerOptions.typeRoots) config.compilerOptions.typeRoots = config.compilerOptions.typeRoots.map(rewrite)
   const inputs = compiler.parseJsonConfigFileContent(config, compiler.sys, here)
   if (!inputs.fileNames.length || inputs.errors.length) throw new Error(`类型检查输入无效：${file}，源码文件数${inputs.fileNames.length}`)
+  // 公开的范围提交源码与插件使用同一个锁定宿主。
+  inputs.options.paths['@deepseek-ai/dsh-compaction-basic/src/*'] = inputs.options.paths['@deepseek-ai/dsh-compaction-basic'].map(path => path + '/*')
   const program = compiler.createProgram({ rootNames: inputs.fileNames, options: inputs.options,
     projectReferences: inputs.projectReferences })
   const errors = compiler.getPreEmitDiagnostics(program).filter(item => item.category === compiler.DiagnosticCategory.Error)

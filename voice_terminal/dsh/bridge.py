@@ -406,6 +406,27 @@ class DshBridgeClient:
     async def _request(
         self, method: str, operation: str, payload: dict[str, Any] | None,
     ) -> dict[str, Any]:
+        if operation == "session.compact" and payload and payload.get("mode") == "manual":
+            # 一次连接等待两个真实提交回执；正常桥接的短读取超时不截断全量模型请求。
+            import httpx
+            timeout = httpx.Timeout(self.timeout_s, read=None)
+            try:
+                async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+                    async with client.stream(method, f"{self.origin}/api/voice-terminal-shadow/v1/{operation}",
+                            json=payload, headers={"Authorization": f"Bearer {self._token}"}) as response:
+                        if response.status_code >= 500:
+                            raise DshBridgeError(f"DSH Bridge HTTP failure: {response.status_code}", transport=True)
+                        raw = bytearray()
+                        async for block in response.aiter_bytes():
+                            raw.extend(block)
+                            if len(raw) > 2 * 1024 * 1024:
+                                raise DshBridgeError("DSH Bridge response exceeds limit")
+                value = json.loads(raw)
+                if not isinstance(value, dict):
+                    raise DshBridgeError("DSH Bridge returned a non-object response")
+                return value
+            except (httpx.HTTPError, ValueError) as exc:
+                raise DshBridgeError(f"DSH 压缩回执读取失败：{type(exc).__name__}", transport=True) from exc
         return await asyncio.to_thread(self._request_sync, method, operation, payload)
 
     def _request_sync(
@@ -938,7 +959,26 @@ class DshShadowAgentSession:
             await self._ensure_open()
             await self._sync_context(force_snapshot=True, hold=True)
 
-    async def _ensure_open(self) -> None:
+    async def compact_context(self, *, manual: bool) -> None:
+        if not self._opened:
+            async with self._wake_lock:
+                if not self._opened:
+                    await self._ensure_open(compact_only=True)
+                    if not self._opened:
+                        return
+        response = await self.client.call("session.compact", self._envelope(
+            request_id=str(uuid.uuid4()), mode="manual" if manual else "idle"))
+        if response.get("result") == "duplicate":
+            response = response.get("original") or {}
+        if response.get("result") != "accepted":
+            raise DshBridgeError(f"后台会话压缩未完成：{response.get('message') or response.get('result')}")
+        if manual:
+            outcomes = response.get("outcomes")
+            if (not isinstance(outcomes, dict) or outcomes.get("root") not in {"published", "empty"}
+                    or outcomes.get("monitor") not in {"published", "empty", "inactive"}):
+                raise DshBridgeError("未收到后台和监控的手动压缩完成回执。")
+
+    async def _ensure_open(self, *, compact_only: bool = False) -> None:
         operation = "session.open"
         if not self._binding_restore_checked:
             mapping = await self.mapping_store.load(self.voice_session_id)
@@ -963,6 +1003,8 @@ class DshShadowAgentSession:
                 raise DshBridgeError("DSH（后台代理）会话代次与语音恢复状态不一致，保留旧绑定")
             self._binding_restore_checked = True
             self._mapping_checked = True
+        if compact_only and not (self._session_created or self._resume_existing):
+            return
         if self._resume_existing or self._opened or self._candidate_saved:
             try:
                 state = await self.client.call("session.state", self._envelope())
@@ -987,6 +1029,8 @@ class DshShadowAgentSession:
             if state.get("result") != "not_found":
                 raise DshBridgeError(f"DSH（后台代理）绑定恢复状态异常：{state.get('result')}")
             if self._is_unavailable(state) and (self._session_created or self._resume_existing):
+                if compact_only:
+                    return
                 await self._replace_unavailable_binding()
             elif self._session_created or self._resume_existing:
                 operation = "session.resume"
@@ -1000,11 +1044,13 @@ class DshShadowAgentSession:
             self._envelope(
                 request_id=str(uuid.uuid4()), cwd=str(self.workspace),
                 runtime_reminder_interval_ms=self.runtime_reminder_interval_ms,
-                voice_approval_batches=True,
+                voice_approval_batches=True, **({"compact_only": True} if compact_only else {}),
             ),
             expected_context_revision=0,
         )
         if self._is_unavailable(response):
+            if compact_only:
+                return
             await self._replace_unavailable_binding()
             return await self._ensure_open()
         if response.get("result") not in {"accepted", "duplicate"}:

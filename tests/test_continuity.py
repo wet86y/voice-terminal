@@ -16,92 +16,54 @@ from voice_terminal.session.runtime import ConversationRuntime
 def test_continuity_keeps_complete_document_and_clears_explicit_empty(tmp_path: Path):
     async def scenario() -> None:
         changed = asyncio.Event()
-        results = ["甲" * 900, ""]
-
-        async def summarize(_snapshot, _previous):
-            return results.pop(0)
-
-        manager = ContinuityManager(
-            tmp_path / "continuity.json", summarize,
-            on_document_changed=lambda _document: changed.set(),
-            idle_seconds=0,
-        )
-        manager.document = "旧文档"
-        manager.arm(time.time() - 1, lambda: [{"kind": "input", "content": "新内容"}])
-        await asyncio.wait_for(changed.wait(), timeout=1)
+        path = tmp_path / "continuity.json"
+        manager = ContinuityManager(path, on_idle=changed.wait, on_document_changed=lambda _: changed.set())
+        manager._replace_document("甲" * 900)
+        assert changed.is_set()
         assert len(manager.document) == 900
-        assert json.loads((tmp_path / "continuity.json").read_text(encoding="utf-8"))["document"] == manager.document
-
+        assert json.loads(path.read_text(encoding="utf-8"))["document"] == manager.document
         changed.clear()
-        manager.arm(time.time() - 1, lambda: [])
-        await asyncio.wait_for(changed.wait(), timeout=1)
-        assert manager.document == ""
-        assert json.loads((tmp_path / "continuity.json").read_text(encoding="utf-8"))["document"] == ""
+        manager._replace_document("")
+        assert changed.is_set() and manager.document == ""
+        assert json.loads(path.read_text(encoding="utf-8"))["document"] == ""
         await manager.close()
-
     asyncio.run(scenario())
 
 
-def test_continuity_uses_pre_reset_snapshot_and_user_activity_cancels_summary(tmp_path: Path):
-    async def scenario() -> None:
-        started = asyncio.Event()
-        release = asyncio.Event()
-        captured: list[dict] = []
-
-        async def summarize(snapshot, _previous):
-            captured.extend(snapshot)
-            started.set()
-            await release.wait()
-            return "过期整理结果"
-
-        manager = ContinuityManager(
-            tmp_path / "continuity.json", summarize, idle_seconds=0,
-        )
-        manager.document = "仍有效"
-        manager.arm(time.time() - 1, lambda: [{"content": "重置后的空窗口"}])
-        manager.capture_before_reset([{"content": "窗口重置前快照"}])
-        await asyncio.wait_for(started.wait(), timeout=1)
-        assert captured == [{"content": "窗口重置前快照"}]
-
+def test_idle_activity_cancels_timer_before_dispatch(tmp_path):
+    async def scenario():
+        called = asyncio.Event()
+        async def dispatch():
+            called.set()
+        manager = ContinuityManager(tmp_path / "continuity.json", on_idle=dispatch, idle_seconds=0)
+        manager.arm(time.time())
+        first = manager._idle_task
         manager.user_started()
-        release.set()
-        await asyncio.sleep(0)
-        assert manager.document == "仍有效"
+        await asyncio.gather(first, return_exceptions=True)
+        assert not called.is_set()
+        manager.arm(time.time())
+        await asyncio.wait_for(called.wait(), 1)
+        assert not manager.path.exists()
         await manager.close()
-
     asyncio.run(scenario())
 
 
-def test_continuity_delegates_commit_and_rejects_activity_during_summary(tmp_path: Path):
-    async def scenario() -> None:
-        started = asyncio.Event()
-        release = asyncio.Event()
-        committed: list[str] = []
-        manager: ContinuityManager
-
-        async def summarize(_snapshot, _previous):
+def test_activity_during_dispatched_compaction_keeps_work_and_old_document(tmp_path):
+    async def scenario():
+        started, release, completed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        async def dispatch():
             started.set()
             await release.wait()
-            return "不应提交"
-
-        async def commit(document: str, generation: int) -> bool:
-            if manager.commit_document(document, generation):
-                committed.append(document)
-                return True
-            return False
-
-        manager = ContinuityManager(
-            tmp_path / "continuity.json", summarize, on_organized=commit, idle_seconds=0,
-        )
-        manager.arm(time.time() - 1, list)
-        await asyncio.wait_for(started.wait(), timeout=1)
+            completed.set()
+        manager = ContinuityManager(tmp_path / "continuity.json", on_idle=dispatch, idle_seconds=0)
+        manager._replace_document("已有历史背景")
+        manager.arm(time.time())
+        await asyncio.wait_for(started.wait(), 1)
         manager.user_started()
         release.set()
-        await asyncio.sleep(0)
-        assert committed == []
-        assert not (tmp_path / "continuity.json").exists()
+        await asyncio.wait_for(completed.wait(), 1)
+        assert json.loads(manager.path.read_text(encoding="utf-8"))["document"] == "已有历史背景"
         await manager.close()
-
     asyncio.run(scenario())
 
 

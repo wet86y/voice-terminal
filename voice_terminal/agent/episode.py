@@ -637,6 +637,8 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
                 or (manager is not None and manager.epoch != owner[2])):
             return
         self._context_budget_epoch = owner[2]
+        if manager is not None:
+            manager.measured_usage = (manager.epoch, tokens)
         self.context_token_estimate = tokens
         self.context_usage_percent = (
             tokens * 100 / self.options.max_context_tokens

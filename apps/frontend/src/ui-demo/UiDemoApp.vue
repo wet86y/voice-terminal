@@ -99,8 +99,8 @@ function performSessionOperation(operation: SessionOperation) {
   sessionOperationTimer = setTimeout(() => {
     sessionOperationTimer = undefined;
     sessionOperation.value = null;
-    notify(operation === 'reset' ? '上下文整理完成，会话已重置' : '旧会话已归档，全新会话已就绪');
-  }, operation === 'reset' ? 1800 : 350);
+    notify(operation === 'compact' ? '上下文整理完成，会话已重置' : '旧会话已归档，全新会话已就绪');
+  }, operation === 'compact' ? 1800 : 350);
 }
 // effectiveRuntimeState（有效运行状态）：错误场景优先，其次固定回放状态。
 const effectiveRuntimeState = computed<DemoRuntimeState>(() =>
@@ -263,7 +263,7 @@ const workbenchModel = computed<WorkbenchModel>(() => ({
       @settings="page = 'wake'"
       @console="notify('控制台入口')"
       @action="toggleVoiceSession"
-      @reset="performSessionOperation('reset')"
+      @compact="performSessionOperation('compact')"
       @clear="performSessionOperation('clear')"
       @mode="reasoningMode = $event"
     />

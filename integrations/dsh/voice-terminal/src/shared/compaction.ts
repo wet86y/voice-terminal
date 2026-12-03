@@ -1,8 +1,9 @@
+import { compactSurfaceRegion } from './compaction-region.js'
 import type { Context } from './services.js'
 import schema from '@deepseek-ai/schemastery'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { BasicCompactionEngine, type BasicCompactionConfig } from '@deepseek-ai/dsh-compaction-basic'
-import { toolPairingBalancedAfter, type CompactionTrigger } from '@deepseek-ai/dsh-compaction'
+import { isCompactCheckpointSource, toolPairingBalancedAfter, type CompactionTrigger } from '@deepseek-ai/dsh-compaction'
 import { BlockAssembler, LlmError, type ContentBlock, type Message, type TokenUsage, type ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { SessionSeq } from '@deepseek-ai/dsh-session'
 import { voiceScope, VOICE_CONTEXT_TOKENS } from './voice-scope.js'
@@ -21,6 +22,7 @@ interface ResearchScope {
 export interface NodeRange { start: SessionSeq; end: SessionSeq }
 interface ResearchMount extends ResearchScope {
   settings: SessionCompactionSettings
+  engine: () => Context['compaction'] | undefined
   dispose: () => Promise<void>
   replacing?: Promise<void>
 }
@@ -37,12 +39,39 @@ export async function bindResearchCompaction(ctx: Context, agent: Agent, setting
   if (previous?.settings === settings) return
   const mount = () => {
     if (!settings) return
-    const fiber = ctx.isolate('compaction').plugin(VoiceCompaction, settings)
-    research.set(agent, { ...scope, settings, dispose: fiber.dispose })
+    const scoped = ctx.isolate('compaction')
+    const fiber = scoped.plugin(VoiceCompaction, settings)
+    research.set(agent, { ...scope, settings, engine: () => scoped.get('compaction'), dispose: fiber.dispose })
   }
   if (!previous) { mount(); return }
   previous.replacing = previous.dispose().then(() => { research.delete(agent); mount() })
   try { await previous.replacing } finally { delete previous.replacing }
+}
+
+export type SessionCompressionMode = 'idle' | 'manual'
+const monitors = new WeakMap<Agent, () => Agent | undefined>()
+
+export function registerCompactionMonitor(root: Agent, read: () => Agent | undefined) {
+  monitors.set(root, read)
+  return () => { if (monitors.get(root) === read) monitors.delete(root) }
+}
+
+export async function compactBoundSessions(ctx: Context, root: Agent, mode: SessionCompressionMode, signal: AbortSignal) {
+  const monitor = monitors.get(root)?.()
+  const targets = [{ name: 'root', agent: root }, ...(monitor ? [{ name: 'monitor', agent: monitor }] : [])]
+  const settled = await Promise.allSettled(targets.map(async ({ agent }) => {
+    const engine = research.get(agent)?.engine() ?? ctx.agentPresets.serviceFor(agent, 'compaction')
+    if (!(engine instanceof VoiceCompaction)) throw new Error('当前会话没有挂载项目压缩器。')
+    return engine.requestSessionCompaction(agent, mode, signal)
+  }))
+  const outcomes: Record<string, string> = { monitor: 'inactive' }
+  const errors: string[] = []
+  settled.forEach((item, index) => {
+    const name = targets[index]!.name
+    if (item.status === 'fulfilled') outcomes[name] = item.value
+    else { outcomes[name] = 'failed'; errors.push(name + '：' + String(item.reason)) }
+  })
+  return { outcomes, errors }
 }
 
 function boundary(agent: Agent) {
@@ -89,6 +118,7 @@ export default class VoiceCompaction extends BasicCompactionEngine {
   private readonly scheduled = new WeakSet<Agent>()
   private readonly candidates = new Map<Agent, Candidate>()
   private readonly committing = new WeakMap<Agent, Candidate>()
+  private readonly manual = new WeakMap<Agent, Promise<string>>()
   private disposed = false
 
   constructor(ctx: Context, settings: CompactionConfig = {}) {
@@ -126,7 +156,7 @@ export default class VoiceCompaction extends BasicCompactionEngine {
   }
 
   private schedule(agent: Agent) {
-    if (this.scheduled.has(agent) || this.candidates.get(agent)?.ready) return
+    if (this.manual.has(agent) || this.scheduled.has(agent) || this.candidates.get(agent)?.ready) return
     this.scheduled.add(agent)
     setImmediate(() => {
       this.scheduled.delete(agent)
@@ -135,7 +165,8 @@ export default class VoiceCompaction extends BasicCompactionEngine {
     })
   }
 
-  private async prepareCandidate(agent: Agent) {
+  private async prepareCandidate(agent: Agent, idle = false) {
+    if (this.disposed || this.manual.has(agent)) return
     const session = agent.session, scope = boundary(agent), header = session.requestHeader()
     if (!scope || !header) return
     const prior = this.candidates.get(agent)
@@ -145,8 +176,8 @@ export default class VoiceCompaction extends BasicCompactionEngine {
     const role = research.get(agent)
     const budget = role ? this.settings.researchContextTokens : this.settings.rootContextTokens
     const soft = Math.min(window ?? budget, budget)
-    let threshold = Math.floor(soft * this.config.thresholdRatio)
-    if (window !== undefined) {
+    let threshold = idle ? Math.floor(soft * 35 / 100) + 1 : Math.floor(soft * this.config.thresholdRatio)
+    if (!idle && window !== undefined) {
       const available = window - (header.config.maxTokens ?? 0)
       if (available <= 0) return
       const safe = available - this.config.headroomTokens
@@ -179,7 +210,7 @@ export default class VoiceCompaction extends BasicCompactionEngine {
       start = range.start
       end = range.end
     }
-    if (prior && this.current(agent, prior) && prior.start === start && prior.end === end) return
+    if (!idle && prior && this.current(agent, prior) && prior.start === start && prior.end === end) return
     this.discard(agent)
     const candidate: Candidate = { scope, generation: session.surface.contentGeneration, provider: header.config.provider,
       model: header.config.model, tools: header.tools, selection: agent.model.current(), start, end, controller: new AbortController() }
@@ -199,12 +230,69 @@ export default class VoiceCompaction extends BasicCompactionEngine {
     }
   }
 
+  async requestSessionCompaction(agent: Agent, mode: SessionCompressionMode, signal: AbortSignal): Promise<string> {
+    if (mode === 'idle') {
+      this.owners.add(agent)
+      setImmediate(() => { void this.prepareCandidate(agent, true).catch((error: unknown) =>
+        this.ctx.logger.warn('静默压缩失败，保留当前历史：%s', error)) })
+      return 'dispatched'
+    }
+    const pending = this.manual.get(agent)
+    if (pending) return pending
+    const task = this.compactFullHistory(agent, signal)
+    this.manual.set(agent, task)
+    try { return await task } finally { this.manual.delete(agent) }
+  }
+
+  private async compactFullHistory(agent: Agent, signal: AbortSignal) {
+    const session = agent.session, scope = boundary(agent)
+    if (!scope) throw new Error('会话绑定已失效。')
+    const nodes = session.surface.nodes
+    const first = nodes[0] !== undefined && session.eventAt(nodes[0])?.type === 'system/message' ? 1 : 0
+    const open = this.ctx.agents.turnBoundaryOf(session).lastStepBoundary
+    let last = nodes.length - 1
+    while (last >= first && (open?.kind === 'start' && nodes[last]! >= open.seq
+      || !toolPairingBalancedAfter(session, nodes[last]!))) last--
+    if (last < first) return 'empty'
+    const head = session.eventAt(nodes[first]!)
+    if (last === first && head?.type === 'user/message' && isCompactCheckpointSource(head.data.source)) return 'empty'
+    const start = nodes[first]!, end = nodes[last]!
+    this.discard(agent)
+    await agent.whenIdle()
+    signal.throwIfAborted()
+    const checkBinding = () => {
+      const current = boundary(agent)
+      if (this.disposed || current?.epoch !== scope.epoch || current.voice_session_id !== scope.voice_session_id) {
+        throw new Error('已选会话在压缩期间发生切换。')
+      }
+    }
+    checkBinding()
+    return agent.runMaintenance(async agentSignal => {
+      const abort = AbortSignal.any([agentSignal, signal])
+      await compactSurfaceRegion({
+        meter: this.ctx.tokenMeter,
+        summarize: async (input, owner, stop) => {
+          const summary = await this.generate(owner, input, stop)
+          checkBinding()
+          return summary
+        },
+        recover: (error, owner, sourceEventSeqs, stop) => this.ctx.waterfall('compaction/summary-error', {
+          session: owner.session, sourceEventSeqs, error, ...(stop ? { signal: stop } : {}),
+        }, () => false),
+      }, session, start, end, agent, { owner: null, stability: 'selected-span', flush: async () => {
+        if (!await this.ctx.sessions.flush(session)) throw new Error('会话压缩检查点保存失败。')
+      } }, abort)
+      return 'published'
+    })
+  }
+
   override async compactIfNeeded(agent: Agent, trigger: CompactionTrigger, signal: AbortSignal) {
     if (!boundary(agent)) return research.has(agent) ? null : super.compactIfNeeded(agent, trigger, signal)
     if (trigger === 'context-overflow') {
       this.discard(agent)
       return super.compactIfNeeded(agent, trigger, signal)
     }
+    if (this.manual.has(agent)) return null
     if (!this.owners.has(agent)) {
       this.owners.add(agent)
       this.schedule(agent)

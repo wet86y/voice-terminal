@@ -28,7 +28,7 @@ DeepSeek 默认 profile（供应商配置档案）的 `llm.model`（LLM 请求�
 .\scripts\start.ps1 -LlmProvider opencode_go
 ```
 
-需要 `OPENCODE_GO_API_KEY`。调试 profile 的 upstream session 绑定当前 `conversation_id`；`session.reset` 必须生成新的 upstream session identity。provider 元数据不得进入公共 WebSocket 事件。
+需要 `OPENCODE_GO_API_KEY`。调试 profile 的 upstream session 绑定当前 `conversation_id`；`session.clear` 开启新会话时生成新的 upstream session identity，压缩保留原身份。provider 元数据不得进入公共 WebSocket 事件。
 
 `VOICE_LLM_PROVIDER` 可以覆盖进程级 provider。切换必须显式完成，不能让同一个用户轮次自动同时发送到两个 provider。
 

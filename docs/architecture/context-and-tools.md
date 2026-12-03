@@ -204,7 +204,7 @@ Shadow（影子代理）在权威会话环境中读取启用的影子条目及�
 
 - 相同 `turn_id + text + refinement` 必须幂等；
 - 多次 wake 合并到最新 cursor，不丢中间事实；
-- `session.reset` 增加 source epoch 并从 revision 0 开始；epoch 或 cursor 不匹配时返回完整 snapshot；
+- 清除会话经 DSH 桥接的 `session.reset` 增加 source epoch 并从 revision 0 开始；epoch 或 cursor 不匹配时返回完整 snapshot；
 - 当前未结算输入使用 `current_dispatch_input` 保留原始用户证据，不转换为主模型生成的任务摘要。
 
 实验性 context gate（上下文门禁）默认关闭。DSH（影子代理执行环境）模式下，关闭时沿用现有上下文直通路径；开启后，运行中的后续 `request_shadow`（请求影子代理）可将新引导延迟到下一回合。每次请求都可重新判断完整未引导区间，允许连续多次暂缓；权威正文始终同步且可读取，不删除、改写或重排。门禁异常、超时、关闭或不确定时放行待处理正文。

@@ -5,11 +5,11 @@ import asyncio
 from dataclasses import replace
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 import pytest
 
-from voice_terminal.config import AppConfig, ContinuityConfig, DshConfig, PersonaConfig
+from voice_terminal.config import AppConfig, DshConfig, PersonaConfig
 from voice_terminal.handoff import ContinuityOrganizer, PairedArchiveStore
 from voice_terminal.server.websocket import SessionRuntime
 
@@ -240,12 +240,11 @@ def test_failed_parallel_request_cancels_and_collects_other_requests():
     asyncio.run(scenario())
 
 
-def test_reset_deadline_releases_lock_and_preserves_archive_document_and_pending(tmp_path):
+def test_compaction_timeout_releases_lock_and_preserves_history_document_and_pending(tmp_path):
     async def scenario():
         cfg = AppConfig(
             persona=PersonaConfig(directory=tmp_path / "persona"),
             dsh=replace(DshConfig(), home_dir=tmp_path / "dsh"),
-            continuity=ContinuityConfig(organize_timeout_ms=10),
         )
         runtime = SessionRuntime(cfg, runtime_data_dir=tmp_path / "data")
         runtime._restore_or_persist_voice_identity()
@@ -259,18 +258,19 @@ def test_reset_deadline_releases_lock_and_preserves_archive_document_and_pending
                 await asyncio.Event().wait()
             finally:
                 cancelled.set()
-        provider = SimpleNamespace(complete=complete, close=AsyncMock())
-        runtime._api_key = lambda _: "isolated-test-key"
-        with patch("voice_terminal.server.handoff_runtime.AuxiliaryResponsesProvider", return_value=provider):
-            with pytest.raises(RuntimeError, match="超过等待上限"):
-                await runtime.reset_session()
+        async def expired(side):
+            async with asyncio.timeout(.01):
+                await complete()
+        runtime._compact_voice_session = expired
+        runtime._compact_dsh_sessions = AsyncMock()
+        with pytest.raises(RuntimeError):
+            await runtime.compact_session()
         assert cancelled.is_set()
-        provider.close.assert_awaited_once()
+        runtime._compact_dsh_sessions.assert_awaited_once_with(True)
         assert runtime._session_operation is None and not runtime._session_lock.locked()
         assert runtime.conversation.conversation_id == identity
         assert runtime.continuity.document == "原事项仍需确认"
         assert runtime.pending_transfer.snapshot()[0]["id"] == "pending"
-        assert runtime._archive_backlog and not runtime._handoff_marker.exists()
-        for archive_id in runtime._archive_backlog:
-            PairedArchiveStore.require_complete(runtime.paired_archives.root / archive_id)
+        assert not runtime._archive_backlog and not runtime._handoff_marker.exists()
+        assert "用户有效输入" in str(runtime._continuity_snapshot())
     asyncio.run(scenario())

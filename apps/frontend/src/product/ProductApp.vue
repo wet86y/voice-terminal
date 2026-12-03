@@ -54,7 +54,7 @@ const {
   noticeVisible,
   systemNoticeId,
   runtimeAction,
-  resetSession,
+  compactSession,
   clearSession,
   setReasoningMode,
   setNotice,
@@ -298,7 +298,7 @@ function exportLogs() {
       @settings="activePage = 'settings'"
       @console="openDshConsole"
       @action="runtimeAction"
-      @reset="resetSession"
+      @compact="compactSession"
       @clear="clearSession"
       @mode="setReasoningMode"
       @approval="decideDshApproval"

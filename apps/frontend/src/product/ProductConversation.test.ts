@@ -297,7 +297,7 @@ describe('会话气泡跨流式与结算阶段的连续显示', () => {
     await socket.push('input.completed', { transcript: '第一轮' })
     expect(wrapper.findAll('.user-message')[1].get('.message-text-source').text()).toBe('第二轮正在识别')
     await socket.push('session.state', { state: 'IDLE', listening: false }, 'input-b')
-    expect(controls.voice.resetSession()).toBe(true)
+    expect(controls.voice.compactSession()).toBe(true)
     expect(wrapper.findAll('.user-message')).toHaveLength(2)
     const request = JSON.parse(socket.sent.at(-1)!)
     await socket.push('runtime.snapshot', {

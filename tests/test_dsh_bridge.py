@@ -236,6 +236,20 @@ class DshBridgeSessionTests(unittest.IsolatedAsyncioTestCase):
     async def _events(self, values) -> None:
         self.events.extend(values)
 
+    async def test_manual_compaction_requires_published_receipts_including_on_replay(self):
+        self.session._opened = True
+        async def command(operation, body):
+            self.assertEqual(operation, "session.compact")
+            self.assertEqual(body["mode"], "manual")
+            return {"result": "duplicate", "original": response}
+        self.client.call = command
+        for response in ({"result": "conflict"},
+                         {"result": "accepted", "outcomes": {"root": "published", "monitor": "dispatched"}}):
+            with self.assertRaises(DshBridgeError):
+                await self.session.compact_context(manual=True)
+        response = {"result": "accepted", "outcomes": {"root": "published", "monitor": "empty"}}
+        await self.session.compact_context(manual=True)
+
     def _runtime_activity_payload(self, action_seq: int = 1) -> dict[str, Any]:
         """Runtime activity envelope（实时活动信封），使用当前有效绑定。"""
         return {

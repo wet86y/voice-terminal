@@ -4,7 +4,7 @@
 
 ## 连接和安全边界
 
-运行快照新增 `quiet_hours`（被动静默状态），包含 `passive_quiet`（当前抑制主动语音）、`user_interaction`（用户交互窗口开启）、`within_quiet_hours`（当前处于配置时段）三个布尔值。旧客户端可以忽略。待传达槽位没有正文事件或读取命令；`session.reset`（重置会话）先完成成对归档和交接整理，失败返回 `HANDOFF_RESET_FAILED`（会话重置失败）并保留旧会话；`session.clear`（清除会话）将旧衔接材料随会话归档，失败返回 `SESSION_CLEAR_FAILED`（会话清除失败）并通过原有恢复标记继续提交。设置接口与恢复规则见[交接说明](continuity-foundation.md)。
+运行快照新增 `quiet_hours`（被动静默状态），包含 `passive_quiet`（当前抑制主动语音）、`user_interaction`（用户交互窗口开启）、`within_quiet_hours`（当前处于配置时段）三个布尔值。待传达材料及清除恢复规则见[会话压缩与清除](continuity-foundation.md)。
 
 正式受管服务由系统分配回环端口，客户端从宿主端点表读取当前地址。独立后端调试采用配置端口时，连接示例如下：
 
@@ -48,7 +48,7 @@ ws://127.0.0.1:8765/ws
 }
 ```
 
-`seq`（事件序号）只在当前 conversation（会话）内递增；`session.reset`（重置会话）后重新开始。`timestamp`（事件时间）、`conversation_id`（会话编号）、`turn_id`（轮次编号）和 `payload.type`（事件类型）描述事件归属。客户端应按事件序号应用事件，不能根据本地到达时间重排服务端记录。
+`seq`（事件序号）只在当前 conversation（会话）内递增；`session.clear`（清除并新建会话）后重新开始。`timestamp`（事件时间）、`conversation_id`（会话编号）、`turn_id`（轮次编号）和 `payload.type`（事件类型）描述事件归属。客户端应按事件序号应用事件，不能根据本地到达时间重排服务端记录。
 
 ## 客户端命令
 
@@ -57,7 +57,7 @@ ws://127.0.0.1:8765/ws
 | `subscribe` | 对象，可为空 | 获取 runtime、conversation、Shadow 和指标快照，并开始接收事件。 |
 | `session.start` | 对象，可为空 | 用户手动开始会话后直接连接 ASR（自动语音识别）；静默最终检查完成后仍按现有流程交回 KWS（关键词唤醒）待机。 |
 | `session.stop` | 对象，可为空 | 停止新的麦克风输入，不自动取消已经进入 Agent/TTS 队列的输出。 |
-| `session.reset` | 对象，可为空 | 清理当前会话临时状态、Shadow trace、TTS 事务和 conversation epoch。 |
+| `session.compact` | 对象，可为空 | 全量压缩主语音、当前 DSH 根会话与已运行的预调研监控，保留会话身份。旧命令 `session.reset` 仍可触发同一操作。 |
 | `session.reasoning_mode`（设置运行模式） | `{"mode":"fast\|deep"}`，`mode`（运行模式） | 修改后续主 Agent（主代理）请求模式：`fast`（快速，关闭思考）或 `deep`（深度，低强度思考），新设置默认快速。用户仍可选择深度；暂停后切换并恢复无需重置会话，已经派发的请求保留原推理强度。切换期间的首个运行状态快照已包含新模式，不先发布旧模式。 |
 
 未知命令返回结构化错误，不应关闭主 session。
@@ -93,9 +93,9 @@ HTTP API 和 WebSocket 事件都应尽量保留结构化错误码：
 - `conversation.snapshot`：当前 conversation 的权威全量列表；
 - `error`：当前命令或运行链路的结构化错误。
 
-`session.stop`（停止监听）只关闭输入作用域。已经派发的 LLM（语言模型）、TTS（语音合成）和 Shadow（后台代理）工作按既有生命周期继续结算。`session.reset`（重置会话）归档两侧记录并整理衔接文档；`session.clear`（清除会话）归档旧语音和关联后台会话，并将旧衔接文档与待传达材料归档后停止带入新会话，跳过模型整理。新的逻辑会话等待 `session.start`（开始监听）。
+`session.stop`（停止监听）只关闭输入作用域。已经派发的 LLM（语言模型）、TTS（语音合成）和 Shadow（后台代理）工作按既有生命周期继续结算。`session.compact` 在原会话内发布摘要。`session.clear`（清除会话）归档旧语音和关联后台会话，并将旧衔接文档与待传达材料归档后停止带入新会话，跳过模型整理。新的逻辑会话等待 `session.start`（开始监听）。
 
-`runtime.snapshot`（全量运行快照）中的 `session_operation`（当前手动会话操作）为 `reset`（上下文整理）、`clear`（清除归档）或 `null`（无操作）。操作期间 `can_start=false`（禁止开始监听）。前端本地发出请求后立即锁定，等待完成或失败回执，并同步后端快照；重连依赖后端快照恢复锁定状态。
+`runtime.snapshot`（全量运行快照）中的 `session_operation`（当前手动会话操作）为 `compact`（会话压缩）、`clear`（清除归档）或 `null`（无操作）。操作期间 `can_start=false`（禁止开始监听）。前端本地发出请求后立即锁定，等待完成或失败回执，并同步后端快照；重连依赖后端快照恢复锁定状态。 压缩失败返回 `SESSION_COMPACT_FAILED`，清除失败返回 `SESSION_CLEAR_FAILED`。
 
 服务端通过 `runtime.snapshot` 的可选字段 `speaker_profile_notice`（声纹重新登记提示）同步资料状态。非空字符串是主页要显示的提示，空字符串清除该状态。局部快照省略该字段时，客户端保留本次连接最近一次收到的值。提示条件见[声纹模型、登记与资料](../guides/speaker-enhancement.md#模型登记与资料)。
 

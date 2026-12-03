@@ -1264,9 +1264,9 @@ export function useProductAdapter(options: { webSocketUrl?: string } = {}) {
     return voice.toggleListening()
   }
 
-  function resetSession() {
+  function compactSession() {
     if (!voiceReady.value || application.snapshot.value?.startup_complete === false) return false
-    return voice.resetSession()
+    return voice.compactSession()
   }
 
   function clearSession() {
@@ -1947,7 +1947,7 @@ export function useProductAdapter(options: { webSocketUrl?: string } = {}) {
     removeWakeTask,
     refreshRegistry,
     runtimeAction,
-    resetSession,
+    compactSession,
     clearSession,
     setReasoningMode,
     setListening,

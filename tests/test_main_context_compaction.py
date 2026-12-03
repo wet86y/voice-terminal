@@ -317,3 +317,99 @@ def test_reset_during_compaction_preparation_cannot_publish_or_persist_old_resul
         assert '旧会话' not in str(ledger.model_context_messages())
 
     asyncio.run(scenario())
+
+
+def test_session_compaction_threshold_publishes_at_checkpoint_and_preserves_later_input(tmp_path):
+    from voice_terminal.agent.context_compaction import compact_session_context
+    from voice_terminal.handoff import PendingTransferStore
+    async def scenario():
+        ledger = SessionLedger()
+        ledger.commit_input("old", "静默前已经结算的输入")
+        ledger.model_context_messages()
+        manager = ledger._model_generation
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def summarize(messages):
+            assert "静默前已经结算" in str(messages)
+            entered.set()
+            await release.wait()
+            return {"interaction_summary": "静默前的摘要", "observation_summary": ""}
+        runtime = SimpleNamespace(provider=SimpleNamespace(summarize_context=summarize), ledger=ledger,
+            options=SimpleNamespace(max_context_tokens=272000), active_request_source_turn_id=None,
+            last_turn_id="old", _closed_model_turns={"old"}, input_scope_closed=False,
+            context_token_estimate=95201, _background_tools=set())
+        store = PendingTransferStore(tmp_path / "slots.json")
+        manager.measured_usage = (manager.epoch, 95200)
+        assert await compact_session_context(runtime, manual=False, pending_transfers=store) == "below_threshold"
+        assert manager.task is None
+        manager.measured_usage = (manager.epoch, 95201)
+        assert await compact_session_context(runtime, manual=False, pending_transfers=store) == "scheduled"
+        await asyncio.wait_for(entered.wait(), 1)
+        ledger.commit_input("new", "摘要期间到达的新话")
+        assert "摘要期间到达的新话" in str(ledger.model_context_messages()) and manager.through_seq == 0
+        release.set()
+        await manager.task
+        assert manager.through_seq == 0 and manager.pending_result is not None
+        assert manager.publish_pending()
+        assert manager.through_seq == 1 and "摘要期间到达的新话" in str(ledger.model_context_messages())
+    asyncio.run(scenario())
+
+
+def test_manual_compresses_full_current_history_and_consumes_only_published_private_material(tmp_path):
+    from voice_terminal.config import AppConfig
+    from voice_terminal.server.websocket import SessionRuntime
+    async def scenario():
+        owner = SessionRuntime(AppConfig(), runtime_data_dir=tmp_path)
+        identity = owner.conversation.conversation_id
+        ledger, slots = owner.history, owner.pending_transfer
+        ledger.commit_input("a", "原始第一条")
+        ledger.commit_input("b", "末条也要压缩")
+        slots.append("s1", "已生成但未传达的私有结果", voice_session_id=identity, source_ref="t1")
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def summarize(messages):
+            assert "末条也要压缩" in str(messages)
+            assert "尚未向用户传达" in str(messages) and "私有结果" in str(messages)
+            entered.set()
+            await release.wait()
+            return {"interaction_summary": "本轮已结束，结果仍待传达", "observation_summary": ""}
+        episode = SimpleNamespace(provider=SimpleNamespace(summarize_context=summarize), ledger=ledger,
+            options=SimpleNamespace(max_context_tokens=272000), active_request_source_turn_id=None,
+            last_turn_id="b", _closed_model_turns=set(), input_scope_closed=True, context_token_estimate=10,
+            _background_tools=set())
+        owner.controller = SimpleNamespace(episode=episode)
+        task = asyncio.create_task(owner._compact_voice_session(True))
+        await asyncio.wait_for(entered.wait(), 2)
+        assert "私有结果" not in str(ledger.model_context_messages())
+        assert "私有结果" not in str(ledger.context_messages("")) and slots.snapshot()
+        slots.append("s2", "压缩期间新增", voice_session_id=identity, source_ref="t2")
+        release.set()
+        assert await task == "published"
+        await asyncio.gather(*owner._transfer_commits)
+        assert [entry["id"] for entry in slots.snapshot()] == ["s2"]
+        assert owner.conversation.conversation_id == identity and not owner._archive_backlog
+        assert ledger._model_generation.through_seq == len(ledger.entries)
+        assert "仍待传达" in str(ledger.model_context_messages()) and "末条也要压缩" not in str(ledger.model_context_messages())
+        assert [entry["text"] for entry in ledger._model_generation.original_items()] and ledger.close_storage()
+    asyncio.run(scenario())
+
+
+def test_idle_compaction_estimates_restored_context_including_static_frames_off_loop(tmp_path, monkeypatch):
+    from voice_terminal.agent.context_compaction import compact_session_context
+    from voice_terminal.handoff import PendingTransferStore
+    async def scenario():
+        ledger = SessionLedger()
+        ledger.commit_input("old", "恢复的模型历史")
+        parent_thread = get_ident()
+        schema = {"type": "object"}
+        provider = SimpleNamespace(supports_decision_schema=True)
+        def estimate(actual_provider, messages, actual_schema):
+            assert actual_provider is provider and actual_schema == schema
+            assert "固定提示" in str(messages) and "恢复的模型历史" in str(messages)
+            assert get_ident() != parent_thread
+            return 95200
+        monkeypatch.setattr("voice_terminal.agent.context_budget.estimate_context", estimate)
+        runtime = SimpleNamespace(ledger=ledger, provider=provider, options=SimpleNamespace(max_context_tokens=272000),
+            _static_context_frames=lambda: [{"role": "system", "content": "固定提示"}], _decision_schema=lambda: schema)
+        assert await compact_session_context(runtime, manual=False,
+            pending_transfers=PendingTransferStore(tmp_path / "slots.json")) == "below_threshold"
+        assert ledger._model_generation.task is None
+    asyncio.run(scenario())

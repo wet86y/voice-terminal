@@ -526,22 +526,20 @@ def test_missing_archive_file_prevents_document_reference_and_consumption(tmp_pa
     asyncio.run(scenario())
 
 
-def test_auto_result_discarded_on_activity_and_manual_failure_preserves_history(tmp_path):
+def test_manual_compaction_failure_preserves_identity_history_and_other_participants(tmp_path):
     async def scenario():
         runtime = make_runtime(tmp_path)
-        archive = make_archive(tmp_path)
-        assert not await runtime._commit_continuity_cleanup(OrganizedHandoff("过时",[],[],archive), -1)
         runtime.history.commit_input("turn-a", "这个问题暂缓")
         original = runtime._continuity_snapshot()
-        runtime._organize_archive = AsyncMock(side_effect=RuntimeError("high unavailable"))
-        with pytest.raises(RuntimeError):
-            await runtime.reset_session()
-        assert runtime._continuity_snapshot()[:len(original)] == original
-        assert any("已取消的工作不自动重跑" in row["content"] for row in runtime._continuity_snapshot())
-        assert runtime._archive_backlog
-        assert not runtime._handoff_marker.exists()
-        assert runtime.conversation.conversation_id == json.loads(
-            (runtime.paired_archives.root / runtime._archive_backlog[0] / "manifest.json").read_text(encoding="utf-8"))["voice_session_id"]
+        identity = runtime.conversation.conversation_id
+        runtime._compact_voice_session = AsyncMock(side_effect=RuntimeError("语音压缩失败"))
+        runtime._compact_dsh_sessions = AsyncMock()
+        with pytest.raises(RuntimeError, match="语音压缩失败"):
+            await runtime.reset_session()  # 旧嵌入入口也走新的会话内压缩。
+        runtime._compact_dsh_sessions.assert_awaited_once_with(True)
+        assert runtime._continuity_snapshot() == original
+        assert not runtime._archive_backlog and not runtime._handoff_marker.exists()
+        assert runtime.conversation.conversation_id == identity
     asyncio.run(scenario())
 
 
@@ -581,11 +579,11 @@ def test_clear_archives_both_sessions_and_context_without_organizer_or_later_rev
         runtime.shadow_session = session
         await runtime._voice_mailbox.publish(DurableVoiceEvent("old-event", "旧后台待投递", old_dsh_id))
         await runtime._voice_mailbox.publish(DurableVoiceEvent("other-event", "其他会话通知", "other-dsh"))
-        runtime._organize_archive = AsyncMock(side_effect=AssertionError("清除不能调用模型"))
+        runtime._dispatch_session_compaction = AsyncMock(side_effect=AssertionError("清除不能调用模型"))
 
         await runtime.clear_session()
 
-        runtime._organize_archive.assert_not_called()
+        runtime._dispatch_session_compaction.assert_not_called()
         assert "session.export" in operations and "session.reset" in operations
         assert "session.retire" not in operations
         assert runtime.conversation.conversation_id != old_voice_id
@@ -624,7 +622,7 @@ def test_clear_retirement_failure_resumes_saved_transaction_without_reviving_old
         runtime.pending_transfer.append("old-slot", "旧材料", voice_session_id="old", source_ref="old")
         original_rotate = runtime._rotate_session
         runtime._rotate_session = AsyncMock(side_effect=RuntimeError("retire unavailable"))
-        runtime._organize_archive = AsyncMock(side_effect=AssertionError("清除不调用整理模型"))
+        runtime._dispatch_session_compaction = AsyncMock(side_effect=AssertionError("清除不调用整理模型"))
         with pytest.raises(RuntimeError, match="retire unavailable"):
             await runtime.clear_session()
         assert runtime._handoff_marker.exists()
@@ -638,7 +636,7 @@ def test_clear_retirement_failure_resumes_saved_transaction_without_reviving_old
         assert runtime.conversation.conversation_id == marker["target_voice_session_id"]
         assert runtime.continuity.document == "" and not runtime.pending_transfer.snapshot()
         assert not runtime._archive_backlog
-        runtime._organize_archive.assert_not_called()
+        runtime._dispatch_session_compaction.assert_not_called()
     asyncio.run(scenario())
 
 
@@ -689,25 +687,30 @@ def test_clear_archive_failure_preserves_original_identity_document_and_pending_
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("operation", ["reset", "clear"])
+@pytest.mark.parametrize("operation", ["compact", "clear"])
 def test_manual_operation_snapshot_blocks_start_until_transaction_finishes(tmp_path, operation):
     async def scenario():
         runtime = make_runtime(tmp_path)
         reached, release = asyncio.Event(), asyncio.Event()
-        runtime._organize_archive = AsyncMock(side_effect=AssertionError("本测试不调用模型"))
+        runtime._dispatch_session_compaction = AsyncMock(side_effect=AssertionError("本测试不调用模型"))
 
-        async def settle():
+        async def settle(**_kwargs):
             reached.set()
             await release.wait()
 
         runtime._settle_session_for_archive = settle
-        task = asyncio.create_task(runtime.reset_session() if operation == "reset" else runtime.clear_session())
+        if operation == "compact":
+            async def failed_compression(**kwargs):
+                await settle(**kwargs)
+                raise RuntimeError("本次压缩失败")
+            runtime._dispatch_session_compaction = failed_compression
+        task = asyncio.create_task(runtime.compact_session() if operation == "compact" else runtime.clear_session())
         await reached.wait()
         snapshot = runtime.snapshot().payload
         assert snapshot["session_operation"] == operation and snapshot["can_start"] is False
         release.set()
-        if operation == "reset":
-            with pytest.raises(AssertionError):
+        if operation == "compact":
+            with pytest.raises(RuntimeError, match="本次压缩失败"):
                 await task
         else:
             await task

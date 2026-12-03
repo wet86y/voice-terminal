@@ -22,6 +22,7 @@ export function managedRootProbe(llm) {
   const slow = Promise.withResolvers(), independent = Promise.withResolvers()
   const summary = Promise.withResolvers(), summarizing = Promise.withResolvers(), ack = Promise.withResolvers()
   const cancelled = Promise.withResolvers(), failedSummary = Promise.withResolvers()
+  const idleStarted = Promise.withResolvers(), releaseIdle = Promise.withResolvers()
   const killStarted = Promise.withResolvers(), releaseKill = Promise.withResolvers(), killDelivered = Promise.withResolvers()
   let phase = 'tools', steps = 0, slowCalls = 0, summaries = 0, lastSummaryInput = ''
   const slowCallId = llm.ToolCallId(randomUUID())
@@ -44,6 +45,7 @@ export function managedRootProbe(llm) {
     async *stream(options) {
       if (options.purpose === 'compaction') {
         summaries++
+        if (phase === 'idle-high') { idleStarted.resolve(); await releaseIdle.promise }
         if (phase === 'failure') { failedSummary.resolve(); throw Error('模拟摘要供应方中断') }
         lastSummaryInput = JSON.stringify(options.messages)
         summarizing.resolve()
@@ -81,7 +83,7 @@ export function managedRootProbe(llm) {
       } else {
         yield* call('return_shadow_result', { text: '根会话验收 ' + phase })
       }
-      yield { type: 'usage', usage: { inputTokens: ['high', 'failure'].includes(phase) ? 419_430 : 200, outputTokens: 10 } }
+      yield { type: 'usage', usage: { inputTokens: phase === 'idle-low' ? 183_500 : phase === 'idle-high' ? 183_501 : ['high', 'failure'].includes(phase) ? 419_430 : 200, outputTokens: 10 } }
       yield { type: 'finish', reason: { kind: tools ? 'tool-calls' : 'stop' } }
     },
     receipt(body) {
@@ -183,9 +185,31 @@ export function managedRootProbe(llm) {
         await api(prefix + 'session.cancel', request())
         await reached(cancelled.promise, '取消未传给原作业')
         assert.equal((await ctx.jobs.wait(running.id, 5000, agent.id)).status, 'killed')
+        const compressed = () => agent.session.snapshotEvents().filter(event => event.type === 'compaction/summary').length
+        const baseline = compressed(), attempts = summaries
+        phase = 'idle-low'
+        await wake()
+        const low = await api(prefix + 'session.compact', request({ mode: 'idle' }))
+        assert.deepEqual(low.outcomes, { root: 'dispatched', monitor: 'inactive' })
+        await tick()
+        assert.equal(summaries, attempts)
+        phase = 'idle-high'
+        await wake()
+        await api(prefix + 'session.compact', request({ mode: 'idle' }))
+        await reached(idleStarted.promise, '共同静默未按根会话自己的 35% 门槛分发')
+        phase = 'during-idle'
+        inject('静默摘要生成期间的新输入')
+        await wake()
+        assert.equal(compressed(), baseline)
+        releaseIdle.resolve()
+        await tick()
+        await wake()
+        assert.equal(compressed(), baseline + 1)
+        assert.match(JSON.stringify(agent.session.deriveMessages()), /静默摘要生成期间的新输入/u)
       } finally {
         slow.resolve()
         releaseKill.resolve()
+        releaseIdle.resolve()
         summary.resolve()
         await api(prefix + 'session.retire', request())
       }

@@ -6,14 +6,12 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
 import json
 import logging
-import time
 from pathlib import Path
 from uuid import uuid4
 
-from ..handoff import (ContinuityOrganizer, OrganizedHandoff, PairedArchive,
+from ..handoff import (OrganizedHandoff, PairedArchive,
                        PairedArchiveStore, PendingTransferStore, RecordView, atomic_json, stable_id)
 from ..quiet_hours import QuietHoursConfig, QuietHoursPolicy
-from ..providers.auxiliary_responses import AuxiliaryResponsesProvider
 from ..core.events import event
 from ..dsh import DshShadowAgentSession
 
@@ -33,15 +31,69 @@ class HandoffRuntimeMixin:
                     await output.cancel_confirmed(handle.speech_id, "passive_quiet")
         loop.call_soon_threadsafe(lambda: asyncio.create_task(suppress(), name="quiet-playback-cancel"))
 
+    def _transfers_published(self, manager, through):
+        if not self.pending_transfer.entry_ids():
+            return
+        async def consume():
+            ids = {key for key in self.pending_transfer.entry_ids()
+                   if 0 < manager.transfer_sequences.get(key, 0) <= through}
+            if not ids:
+                return
+            try:
+                journal = self.history.journal
+                if journal is None or await asyncio.to_thread(journal.flush):
+                    await self.pending_transfer.consume_published(ids)
+            except OSError:
+                logger.exception("session.compaction_transfer_commit_failed")
+        task = asyncio.create_task(consume(), name="compaction-transfer-commit")
+        self._transfer_commits.add(task)
+        task.add_done_callback(self._transfer_commits.discard)
+
+    async def _compact_voice_session(self, manual: bool):
+        from ..agent.context_compaction import compact_session_context
+        episode = getattr(self.controller, "episode", None)
+        if episode is None:
+            if manual and (len(self.history.entries) or self.pending_transfer.entry_ids()):
+                raise RuntimeError("语音压缩模型尚未就绪。")
+            return "empty"
+        return await compact_session_context(episode, manual=manual, pending_transfers=self.pending_transfer)
+
+    async def _compact_dsh_sessions(self, manual: bool):
+        session = self.shadow_session
+        if not isinstance(session, DshShadowAgentSession):
+            return
+        await session.compact_context(manual=manual)
+
+    async def _dispatch_session_compaction(self, *, manual: bool):
+        results = await asyncio.gather(self._compact_voice_session(manual), self._compact_dsh_sessions(manual),
+                                       return_exceptions=True)
+        errors = [result for result in results if isinstance(result, BaseException)]
+        if errors:
+            raise RuntimeError("；".join(str(error) for error in errors)) from errors[0]
+
+    async def _compact_idle_session(self):
+        await self._dispatch_session_compaction(manual=False)
+
+    async def compact_session(self, *, _lock_held=False):
+        async with self._session_operation_scope("compact", _lock_held=_lock_held):
+            if self.state.listening:
+                raise RuntimeError("请先停止监听再压缩会话。")
+            self.continuity.user_started()
+            if self._handoff_marker.exists():
+                await self._resume_handoff()
+            await self._dispatch_session_compaction(manual=True)
+
     async def _handoff_failed(self, exc: Exception) -> None:
         await self.bus.publish(event("error", code="HANDOFF_ORGANIZER_FAILED",
-            message=f"高强度交接整理失败（{type(exc).__name__}），原会话、归档及待传达材料已保留。",
+            message=f"旧会话交接恢复失败（{type(exc).__name__}），原会话、归档及待传达材料已保留。",
             recoverable=True))
 
     def _init_handoff(self) -> None:
         root = self.paths.history
         self.pending_transfer = PendingTransferStore(root / "pending-transfer.json")
         self.pending_transfer.recover_captures()
+        self.history.on_transfers_published = self._transfers_published
+        self._transfer_commits = set()
         self.paired_archives = PairedArchiveStore(root / "archives")
         self._archive_backlog_path = root / "archive-backlog.json"
         try:
@@ -226,101 +278,6 @@ class HandoffRuntimeMixin:
         self.history._shadow_context_epoch = envelope["epoch"]
         self.dsh.bridge_hub.register(session)
 
-    async def _organize_archive(self, archive: PairedArchive, previous: str, entries: list[dict]) -> OrganizedHandoff:
-        cfg = self.config.continuity
-        provider_cfg = cfg.provider or self.config.shadow_agent.provider
-        key = self._api_key(provider_cfg.api_key_env)
-        if not key:
-            raise RuntimeError(f"未配置交接整理模型凭据 {provider_cfg.api_key_env}")
-        provider = AuxiliaryResponsesProvider(
-            base_url=provider_cfg.base_url, model=provider_cfg.model, api_key=key,
-            timeout_ms=provider_cfg.timeout_ms)
-        archive_ids = tuple(self._archive_backlog)
-        archives = []  # archives（按归档顺序读取的完整快照）。
-        for archive_id in archive_ids:
-            if archive_id == archive.archive_id:
-                continue
-            directory = self.paired_archives.root / archive_id
-            self.paired_archives.require_complete(directory)
-            raw = json.loads((directory / "source.json").read_text(encoding="utf-8"))
-            archives.append(PairedArchive(archive_id, directory, raw["voice"],
-                                          self.paired_archives.filter_dsh(raw["dsh"])))
-        archives.append(archive)
-        material = self.paired_archives.organizer_material(archives)
-        try:
-            try:
-                # organize_timeout_ms（整理整体期限）不继承后台任务的无期限策略。
-                async with asyncio.timeout(cfg.organize_timeout_ms / 1000):
-                    result = await ContinuityOrganizer(
-                        provider, max_document_chars=cfg.max_document_chars,
-                        max_output_tokens=cfg.max_output_tokens,
-                        max_context_tokens=cfg.max_context_tokens).organize(material, previous, entries)
-            except TimeoutError as exc:
-                raise RuntimeError("上下文整理超过等待上限，已保留原会话、完整归档和待传达材料，可重试。") from exc
-            return replace(result, archive=archive, related_archive_ids=archive_ids)
-        finally:
-            await provider.close()
-
-    async def _summarize_continuity(self, snapshot: list[dict], previous_document: str) -> OrganizedHandoff:
-        if self._handoff_marker.exists():
-            marker = json.loads(self._handoff_marker.read_text(encoding="utf-8"))
-            if marker.get("schema_version") == 2:
-                if marker.get("phase") not in {"prepared", "document_saved", "consumed"}:
-                    raise RuntimeError("交接恢复阶段无效，保留事务。")
-                directory = Path(marker["archive"]["manifest_path"]).parent
-                raw = json.loads((directory / "source.json").read_text(encoding="utf-8"))
-                archive = PairedArchive(marker["archive"]["archive_id"], directory,
-                    raw["voice"], self.paired_archives.filter_dsh(raw["dsh"]))
-                return OrganizedHandoff(marker["document"], marker["extracted_items"],
-                    marker["consumed_entry_ids"], archive, tuple(marker.get("related_archive_ids", [])))
-        started = time.monotonic()
-        logger.info("continuity.archive_started voice_session_id=%s snapshot_records=%s",
-                    self.conversation.conversation_id, len(snapshot))
-        archive = await self._export_paired_archive(snapshot)
-        logger.info("continuity.archive_finished archive_id=%s elapsed_ms=%.1f backlog=%s",
-                    archive.archive_id, (time.monotonic() - started) * 1000, len(self._archive_backlog))
-        entries = self.pending_transfer.snapshot()
-        return await self._organize_archive(archive, previous_document, entries)
-
-    async def _commit_continuity_cleanup(self, result: OrganizedHandoff, generation: int) -> bool:
-        async with self._session_lock:
-            if (generation != self.continuity._generation or self._dsh_busy
-                    or self._voice_silence_anchor is None):
-                return False
-            episode = getattr(self.controller, "episode", None)
-            output = getattr(self.controller, "output", None)
-            if getattr(episode, "active_request", None) or getattr(output, "busy", False):
-                self.continuity.arm(time.time(), self._continuity_snapshot)
-                return False
-            session = self.shadow_session
-            if isinstance(session, DshShadowAgentSession) and session._opened and not self._handoff_marker.exists():
-                state = await session.client.call("session.state", session._envelope(request_id=str(uuid4())))
-                manifest = json.loads((result.archive.directory / "manifest.json").read_text(encoding="utf-8"))
-                missing = getattr(self, "_dsh_archive_unavailable", None)
-                unavailable_unchanged = (missing and session._is_unavailable(state)
-                    and missing["dsh_session_id"] == session.dsh_session_id and missing["reason"] == state.get("reason"))
-                if not unavailable_unchanged and (state.get("result") != "accepted" or state.get("ready_for_handoff") is not True
-                        or state.get("record_count") != manifest["dsh_record_count"]):
-                    self.continuity.arm(time.time(), self._continuity_snapshot)
-                    return False
-                if generation != self.continuity._generation:
-                    return False
-            was_listening = bool(self.state.listening)
-            try:
-                if self.controller is not None:
-                    await self.controller.stop_listening()
-                if generation != self.continuity._generation:
-                    return False
-                if self._handoff_marker.exists():
-                    await self._resume_handoff()
-                else:
-                    await self._commit_handoff(result)
-                self._voice_silence_anchor = None
-                return True
-            finally:
-                if was_listening and self.controller is not None and not self._handoff_marker.exists() and not getattr(getattr(self, "_runtime_operations", None), "holds", 0):
-                    await self.controller.start_listening()
-
     async def _commit_handoff(self, result: OrganizedHandoff, *, cleared_voice_event_ids: list[str] | None = None) -> None:
         marker = {"schema_version": 2, "phase": "prepared",
                   "target_voice_session_id": f"conversation-{uuid4().hex}",
@@ -430,7 +387,7 @@ class HandoffRuntimeMixin:
                     yield
             return
         from .runtime_operations import runtime_operation
-        async with runtime_operation(self, "session", "重置会话" if operation == "reset" else "清除会话", phase="processing"):
+        async with runtime_operation(self, "session", "压缩会话" if operation == "compact" else "清除会话", phase="processing"):
             self._session_operation = operation  # _session_operation（正在执行的重置或清除）。
             try:
                 await self.bus.publish(self.snapshot())
@@ -457,27 +414,7 @@ class HandoffRuntimeMixin:
         # Legacy embedding（旧嵌入调用）不创建新的私有存储。
         if not hasattr(self, "pending_transfer"):
             return await self._rotate_session(_lock_held=_lock_held, _strict_shadow=_strict_shadow)
-        async with self._session_operation_scope("reset", _lock_held=_lock_held):
-            await self._reset_session()
-
-    async def _reset_session(self) -> None:
-        if self._handoff_marker.exists():
-            return await self._resume_handoff()
-        self.continuity.user_started()
-        self._cleanup_in_progress = True
-        was_listening = bool(self.state.listening)
-        try:
-            await self._settle_session_for_archive()
-            self.history.commit_semantic_event("manual_reset_boundary", {
-                "text": "手动重置已结束本轮运行；已取消的工作不自动重跑，未完成事项需核对当前用户意图。"})
-            self.quiet_policy.user_interaction = False
-            result = await self._summarize_continuity(self._continuity_snapshot(), self.continuity.document)
-            await self._commit_handoff(result)
-        finally:
-            self._cleanup_in_progress = False
-            if was_listening and self.controller is not None and not self._handoff_marker.exists() and not getattr(getattr(self, "_runtime_operations", None), "holds", 0):
-                self.controller.set_reasoning_mode(self.reasoning_mode)
-                await self.controller.start_listening()
+        await self.compact_session(_lock_held=_lock_held)
 
     async def clear_session(self) -> None:
         """clear session（清除会话）：完整归档后开启无旧衔接材料的新会话，跳过模型整理。"""

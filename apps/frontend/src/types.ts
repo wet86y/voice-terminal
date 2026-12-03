@@ -429,9 +429,9 @@ export type ServerMessageType =
 
 /** ReasoningMode（运行模式）：快速不思考，深度直接使用低强度思考。 */
 export type ReasoningMode = 'fast' | 'deep'
-/** SessionOperation（会话操作）：重置整理上下文，清除归档并开启全新会话。 */
-export type SessionOperation = 'reset' | 'clear'
-export type CommandName = 'subscribe' | 'session.start' | 'session.stop' | 'session.reset' | 'session.clear' | 'session.reasoning_mode' | 'conversation.image.read' | 'display.mode' | 'display.receipt'
+/** SessionOperation（会话操作）：压缩当前上下文，清除归档并开启全新会话。 */
+export type SessionOperation = 'compact' | 'clear'
+export type CommandName = 'subscribe' | 'session.start' | 'session.stop' | 'session.compact' | 'session.clear' | 'session.reasoning_mode' | 'conversation.image.read' | 'display.mode' | 'display.receipt'
 
 export interface MessageEnvelope<TType extends string = string, TPayload = unknown> {
   type: TType

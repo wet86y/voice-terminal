@@ -776,7 +776,8 @@ class VoiceSocketCommand(StrEnum):
     CONVERSATION_IMAGE_READ = "conversation.image.read"
     SESSION_START = "session.start"
     SESSION_STOP = "session.stop"
-    SESSION_RESET = "session.reset"
+    SESSION_COMPACT = "session.compact"
+    SESSION_RESET = "session.reset"  # 兼容已安装客户端的主页命令。
     SESSION_CLEAR = "session.clear"
     SESSION_REASONING_MODE = "session.reasoning_mode"
     DISPLAY_MODE = "display.mode"
@@ -3673,8 +3674,7 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
                 return {**prior, "result": "duplicate"}
             if runtime._handoff_marker.exists():
                 try:
-                    await runtime.reset_session(_lock_held=True, _strict_shadow=True)
-                    runtime._handoff_marker.unlink(missing_ok=True)
+                    await runtime._resume_handoff()
                 except Exception as exc:
                     raise HTTPException(status_code=503, detail="会话交接尚未完成。") from exc
             session = runtime.shadow_session
@@ -3709,7 +3709,7 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
                 if not accepted and runtime._dsh_activity_revision == activity_revision:
                     runtime._dsh_busy = previous_busy
                     if not previous_busy and runtime._voice_silence_anchor is not None and not runtime._cleanup_in_progress:
-                        runtime.continuity.arm(runtime._voice_silence_anchor, runtime._continuity_snapshot)
+                        runtime.continuity.arm(runtime._voice_silence_anchor)
             runtime._record_task_delivery(payload["occurrence_id"], response)
             return response
 
@@ -5305,7 +5305,7 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
                     await writer.close(code=1008)
                     return
                 if (getattr(runtime, "application_initializing", False) is True
-                        and command in {VoiceSocketCommand.SESSION_START, VoiceSocketCommand.SESSION_RESET, VoiceSocketCommand.SESSION_CLEAR, VoiceSocketCommand.SHADOW_DEBUG_WAKE}):
+                        and command in {VoiceSocketCommand.SESSION_START, VoiceSocketCommand.SESSION_COMPACT, VoiceSocketCommand.SESSION_RESET, VoiceSocketCommand.SESSION_CLEAR, VoiceSocketCommand.SHADOW_DEBUG_WAKE}):
                     await _send_error(writer, sequencer, "RUNTIME_STARTING", "组件仍在加载，请等待启动完成。", None, True,
                                       request_id=message["request_id"])
                     continue
@@ -5364,11 +5364,11 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
                         await writer.send_json(sequencer.envelope(event(
                             "device.intent", request_id=request_id, result="rejected", detail="正在启动录制。",
                         )))
-                elif command in {VoiceSocketCommand.SESSION_RESET, VoiceSocketCommand.SESSION_CLEAR}:
-                    operation = "reset" if command == VoiceSocketCommand.SESSION_RESET else "clear"
+                elif command in {VoiceSocketCommand.SESSION_COMPACT, VoiceSocketCommand.SESSION_RESET, VoiceSocketCommand.SESSION_CLEAR}:
+                    operation = command.split(".")[1]
                     try:
-                        if operation == "reset":
-                            await runtime.reset_session()
+                        if operation != "clear":
+                            await runtime.compact_session()
                         else:
                             await runtime.clear_session()
                         await writer.send_json(sequencer.envelope(event("session.operation",
@@ -5376,8 +5376,8 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
                     except Exception:
                         logger.exception("handoff.manual_%s_failed", operation)
                         await _send_error(writer, sequencer,
-                            "HANDOFF_RESET_FAILED" if operation == "reset" else "SESSION_CLEAR_FAILED",
-                            "会话操作未完成，已保存的材料与归档已保留，可重试以完成会话切换。", None, True,
+                            "SESSION_CLEAR_FAILED" if operation == "clear" else "SESSION_COMPACT_FAILED",
+                            "会话清除未完成，原有材料已保留。" if operation == "clear" else "会话压缩未全部完成，原始记录已保留，可以重试。", None, True,
                             request_id=message["request_id"])
                 elif command == VoiceSocketCommand.SESSION_REASONING_MODE:
                     mode = _payload.get("mode")

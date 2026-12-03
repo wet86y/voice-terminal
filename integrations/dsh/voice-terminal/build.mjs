@@ -64,6 +64,13 @@ if (sourcePackage.version !== hostLock.version
   throw new Error('插件源码、兼容范围或 DSH（代理宿主）依赖尚未同步至目标版本')
 }
 await compile(resolve(here, 'src'))
+// 宿主的公开源码子路径含 TypeScript；发布包在安装时直接加载 JS。
+const { build: bundleRegion } = await import('esbuild')
+await bundleRegion({ entryPoints: [resolve(sourceRoot, 'packages/compaction/compaction-basic/src/region.ts')],
+  outfile: resolve(outputRoot, 'lib/shared/compaction-region.js'), bundle: true, platform: 'node',
+  format: 'esm', external: ['@deepseek-ai/dsh-compaction', '@deepseek-ai/dsh-llm', '@deepseek-ai/dsh-session'],
+  tsconfigRaw: {}, sourcemap: true,
+  banner: { js: '/*!\n' + (await readFile(resolve(sourceRoot, 'LICENSE'), 'utf8')).trim() + '\n*/' } })
 await rm(resolve(outputRoot, 'dsh-compatibility.json'), { force: true })
 
 const prompt = `${await readFile(resolve(repo, 'config/shadow_agent/instructions.md'), 'utf8')}\n\n${await readFile(resolve(repo, 'config/dsh/shadow-agent.rules.md'), 'utf8')}`

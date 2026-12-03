@@ -28,6 +28,7 @@ class HistoryItem:
     turn_id: str = ""  # 仅用于后台建立本轮交流记录引用，不向模型暴露运行标识。
     capture_sort_at: float | None = None  # 显示可截为毫秒；内部排序保留实际采集精度。
     capture_sequence: int | None = None
+    pending_transfer_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -65,6 +66,8 @@ class ContextGeneration:
         self.retained_frames = ()
         self.retained_version = 0
         self.input_sequences = {}
+        self.transfer_sequences: dict[str, int] = {}
+        self.measured_usage: tuple[int, int] | None = None
         self._attempted: tuple[int, int] | None = None
         self.task: asyncio.Task | None = None
         self.last_error: str | None = None
@@ -110,6 +113,8 @@ class ContextGeneration:
             if value.tzinfo is None:
                 raise ValueError("历史时间必须携带时区")
         self.items.append(deepcopy(item))
+        if item.pending_transfer_id:
+            self.transfer_sequences[item.pending_transfer_id] = item.sequence
         if item.turn_id:
             self.input_sequences[item.turn_id] = item.sequence
         if item.observation:
@@ -121,6 +126,9 @@ class ContextGeneration:
         # 已压缩原文仍供查询使用，不再逐轮复制进投影缓存。
         start = bisect_right(self.items, self.through_seq, key=lambda row: row.sequence)
         items = tuple(self.items[start:])
+        # 私有记录按台账序号追加。水位覆盖最后一项后，普通投影直接复用尾段。
+        if self.transfer_sequences and next(reversed(self.transfer_sequences.values())) > self.through_seq:
+            items = tuple(row for row in items if not row.pending_transfer_id)
         state = (self.epoch, self.through_seq, self.interaction_summary, self.observation_summary, self.retained_version)
         # 私有快照隔离可变图片块；稳定多模态历史也复用就绪投影，不因旧交互截图重排观察。
         cacheable = True
@@ -294,10 +302,10 @@ class ContextGeneration:
         return True
 
     def maybe_compact(self, tokens: int, through_seq: int,
-                      summarize: Callable[[CompactionSnapshot], Awaitable[dict]]) -> bool:
-        if tokens < self.TRIGGER_TOKENS or through_seq <= self.through_seq or self.pending_result is not None or (self.task and not self.task.done()):
+                      summarize: Callable[[CompactionSnapshot], Awaitable[dict]], *, force: bool = False) -> bool:
+        if (not force and tokens < self.TRIGGER_TOKENS) or through_seq <= self.through_seq or self.pending_result is not None or (self.task and not self.task.done()):
             return False
-        if self._attempted == (self.epoch, through_seq):
+        if self._attempted == (self.epoch, through_seq) and not force:
             return False
         view = self._compaction_view()
         self._attempted = (self.epoch, through_seq)

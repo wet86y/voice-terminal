@@ -75,6 +75,8 @@ class PendingTransferStore:
         if not isinstance(value.get("entries"), dict) or not isinstance(value.get("captures"), dict):
             raise ValueError("待传达槽位记录无效。")
         self._value = value
+        seen = set(value["seen"])
+        self._unorganized_captures = dict.fromkeys(key for key in value["captures"] if key not in seen)
 
     def _commit(self, value: dict) -> None:
         atomic_json(self.path, value)
@@ -91,6 +93,8 @@ class PendingTransferStore:
                 "source_ref": source_ref, "heard_text": heard_text}
         value["captures"][entry_id] = item
         self._commit(value)
+        if entry_id not in value["seen"]:
+            self._unorganized_captures[entry_id] = None
         return deepcopy(item)
 
     def append(self, entry_id: str, text: str, *, voice_session_id: str,
@@ -106,10 +110,12 @@ class PendingTransferStore:
         }
         value["seen"].append(entry_id)
         self._commit(value)
+        self._unorganized_captures.pop(entry_id, None)
         return True
 
     def recover_captures(self) -> None:
-        for item in list(self._value["captures"].values()):
+        for entry_id in tuple(self._unorganized_captures):
+            item = self._value["captures"][entry_id]
             self.append(item["id"], item["text"], voice_session_id=item["voice_session_id"],
                         source_ref=item["source_ref"], unorganized=True)
 
@@ -119,6 +125,27 @@ class PendingTransferStore:
     def captures(self, voice_session_id: str) -> list[dict]:
         return deepcopy([item for item in self._value["captures"].values()
                          if item["voice_session_id"] == voice_session_id])
+
+    def entry_ids(self):
+        return self._value["entries"].keys()
+
+    async def consume_published(self, entry_ids):
+        """原子替换前核对原快照；并发新捕获仍保留，磁盘编码和写入在后台。"""
+        staged = self.path.with_name(f".{self.path.name}.{uuid4().hex}.ready")
+        try:
+            while True:
+                original = self._value
+                if not any(key in original["entries"] for key in entry_ids):
+                    return
+                value = {**original, "entries": {key: item for key, item in original["entries"].items()
+                                                   if key not in entry_ids}}
+                await asyncio.to_thread(atomic_json, staged, value)
+                if self._value is original:
+                    os.replace(staged, self.path)
+                    self._value = value
+                    return
+        finally:
+            staged.unlink(missing_ok=True)
 
     def consume(self, entry_ids: list[str]) -> None:
         value = deepcopy(self._value)
