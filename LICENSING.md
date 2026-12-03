@@ -14,6 +14,7 @@
 | Component（组件） | Use（用途） | License and retained notice（适用许可及保留声明） |
 | --- | --- | --- |
 | [dsh-windows-remote-ssh](https://github.com/pureexe/dsh-windows-remote-ssh)（社区远程桌面插件） | 设备控制中观察缓存、动作复核、脱敏、文件类型判断及 Windows（操作系统）辅助进程的选择性派生源码；具体接入边界见[统一插件说明](integrations/dsh/voice-terminal/README.md)。 | 上游为 MIT（宽松开源许可证），版权归 dsh-windows-remote-ssh contributors（上游贡献者）；保留 [原始许可证与版权声明](licenses/dsh-windows-remote-ssh-MIT.txt)，固定来源与本项目二次开发版权边界见下节。构建 DSH（代理执行宿主）功能包时复制该许可证。 |
+| [dsh-see-now](https://github.com/SAOS-3624/dsh-see-now) 0.2.6 | 持续屏幕观察拼图中的画面变化评分和代表帧筛选，已移植到 Rust。 | Apache-2.0，`Copyright 2026 SAOS-3624`。固定来源、许可证及版权声明见[持续屏幕观察算法](#持续屏幕观察算法)。 |
 | tiktoken（分词器）词表 | 固定摘要的 o200k_base（分词词表）随程序交付，避免首次运行下载。 | MIT；保留 [词表许可证](config/resources/assets/tokenizers/LICENSE) 和原始文件；来源及摘要见 `config/download-sources.json`（下载来源配置）。 |
 | [DesktopUpdateKit](https://github.com/wet86y/DesktopUpdateKit) | 固定版本的 Windows 本机 WinHTTP（Windows 网络通信接口）传输层，用于资源下载、取消、续传和摘要校验。应用更新仍由 Voice Terminal（语音终端）的工作区安装事务处理。 | MIT；见 [许可证文本](licenses/DesktopUpdateKit-MIT.txt)。上游修订记录见 [config/update-kit.lock.json](config/update-kit.lock.json)（更新组件锁）。 |
 | [audio.cpp](https://github.com/0xShug0/audio.cpp/tree/v0.9.1)（已退役） | 旧 provider、补丁及资源配置已从当前源码移除。旧实现可在 Git 提交 `d71183115554c5a4522c923af79ca8dadda33176` 追溯。 | 历史许可 Apache-2.0，保留[许可证文本](licenses/audio.cpp-Apache-2.0.txt)。 |
@@ -70,4 +71,8 @@ PolyForm Noncommercial 1.0.0 仅许可符合该许可证定义的非商业用途
 
 ## 持续屏幕观察算法
 
-原生评分与筛帧选择性移植自 dsh-see-now 0.2.6，固定来源见 [来源清单](licenses/screen-observation/source.json)。上游采用 Apache-2.0；[许可证](licenses/screen-observation/LICENSE.txt)和[版权声明](licenses/screen-observation/NOTICE.txt)随本体及客户端交付。JavaScript 参考实现仅用于开发对照，生产采集使用 Windows 原生接口。
+本项目在持续屏幕观察的生产实现中仅采用 [dsh-see-now](https://github.com/SAOS-3624/dsh-see-now) 0.2.6 的核心算法，将画面变化评分和代表帧筛选移植到 Rust，用于生成观察拼图。固定上游提交见[来源清单](licenses/screen-observation/source.json)。保留的 JavaScript 参考实现用于开发对照。
+
+上游代码采用 Apache-2.0，版权声明为 `Copyright 2026 SAOS-3624`。[上游许可证](licenses/screen-observation/LICENSE.txt)和[版权声明](licenses/screen-observation/NOTICE.txt)随本体及客户端交付。
+
+本项目保留对自行开发的 Windows 原生采集接入、拼图封定与交付、程序音处理、观察记录存储和应用集成等项目特有代码的版权。这些代码按根目录 [LICENSE](LICENSE) 采用 Apache-2.0 授权。
