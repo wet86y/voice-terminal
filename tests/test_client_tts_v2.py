@@ -45,6 +45,49 @@ def _outbox() -> RemoteClientTtsOutbox:
     return RemoteClientTtsOutbox(lease=_lease(), core_session_id="core-a", stream_id="media-a")
 
 
+def test_alignment_uses_transaction_origins_and_survives_cache_rollover():
+    from voice_terminal.tts.alignment import DeliveryResolver
+    async def scenario():
+        outbox = _outbox()
+        session = RemoteClientTtsSession(runtime=SimpleNamespace(), lease=outbox.lease, outbox=outbox,
+            playback_key='alignment', credential='test-key', model='speech-2.8-turbo',
+            voice_id='voice', sample_rate=32000, emotion=None)
+        auth = await outbox.authorize(playback_key='alignment', credential='test-key')
+        await outbox.next_control()
+        outbox.accept_control(_receipt(outbox, 'media.tts.authorization_accepted', authorization_id=auth, playback_key='alignment'))
+        resolver, cursor = DeliveryResolver(), 0
+        def consume():
+            nonlocal cursor
+            events = session.alignment_events
+            offset = max(0, cursor - (session.alignment_event_count - len(events)))
+            for event in events[offset:]: resolver.add_provider_alignment(event)
+            cursor = session.alignment_event_count
+        session.alignment_listener = consume
+        for index, text in enumerate('甲乙'):
+            state = await outbox.submit(authorization_id=auth, playback_key='alignment', request_id=f'r{index}',
+                segment_index=index, playback_start_sample=index * 32000, text=text, model='speech-2.8-turbo',
+                voice_id='voice', sample_rate=32000, speed=1, volume=1, emotion=None,
+                alignment_listener=lambda value, base=index: session._alignment_received(value, base))
+            await outbox.next_control()
+            identity = dict(authorization_id=auth, playback_key='alignment', request_id=state.request_id, segment_index=index)
+            outbox.accept_control(_receipt(outbox, 'media.tts.accepted', **identity, accepted=True))
+            outbox.accept_control(_receipt(outbox, 'media.tts.started', **identity))
+            for _ in range(520):
+                outbox.accept_control(_receipt(outbox, 'media.tts.alignment', **identity, event='task_continued',
+                    sample_cursor=(index + 1) * 32000, generated_samples=32000, sentence_index=0,
+                    sentence_start_sample=index * 32000, alignment={'word':text,'start_ms':0,'end_ms':500}))
+            outbox.accept_control(_receipt(outbox, 'media.tts.segment_finished', **identity,
+                text_chars=1, start_sample=index * 32000, end_sample=(index + 1) * 32000))
+        assert cursor == session.alignment_event_count == 1040
+        assert len(session.alignment_events) == 512
+        assert len(resolver.spans) == 2
+        assert [span.start_ms for span in resolver.spans] == [0, 1000]
+        result = resolver.resolve({'started':True,'output_estimated_ms':1200}, '甲乙', overlap_start_ms=1100)
+        assert result['heard_text'] == '甲' and result['uncertain_text'] == '乙'
+        await outbox.close()
+    asyncio.run(scenario())
+
+
 def test_client_tts_segment_with_no_terminal_receipt_expires(monkeypatch) -> None:
     monkeypatch.setattr("voice_terminal.devices.client_tts._SEGMENT_STALL_SECONDS", 0.01)
 

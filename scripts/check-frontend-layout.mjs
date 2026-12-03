@@ -13,7 +13,7 @@ import { projectRoot } from './project-root.mjs'
 import { LayoutBrowserClient, closeLayoutResources } from './layout-browser-client.mjs'
 
 const root = projectRoot(import.meta.url) // root（源码根目录）。
-const sceneNames = { history: '版本日志', resource: '资源清单', hotword: '热词编辑器', workspace: '工作区清理', sync: '版本同步', image: '图片查看器', long: '长说明' }
+const sceneNames = { caption: '悬浮字幕', history: '版本日志', resource: '资源清单', hotword: '热词编辑器', workspace: '工作区清理', sync: '版本同步', image: '图片查看器', long: '长说明' }
 const { values } = parseArgs({ options: {
   scene: { type: 'string', multiple: true }, viewport: { type: 'string', multiple: true },
   screenshots: { type: 'string', default: 'all' }, list: { type: 'boolean' }, help: { type: 'boolean' },
@@ -176,6 +176,27 @@ try {
       if (scene === 'resource' || scene === 'long') assert.ok(bounds.contentScroll > bounds.contentHeight)
       await screenshot(`${scene}-${width}x${height}.png`)
       checks.push(`${sceneNames[scene]} ${width}×${height}：内容、滚动及操作区完整`)
+    }
+  }
+  if (selectedScenes.includes('caption')) {
+    for (const [width, height] of viewports([[390, 600], [800, 360]])) {
+      await viewport(width, height)
+      await show('caption')
+      await evaluate('window.__UI_LAYOUT__.caption(5000,750)')
+      await delay(80)
+      const geometry = () => evaluate(`(()=>{const v=document.querySelector('.floating-caption-viewport'),f=document.querySelector('.floating-caption-focus'),a=v.getBoundingClientRect(),b=f.getBoundingClientRect();return {left:v.scrollLeft,text:f.textContent,visible:b.left>=a.left-1&&b.right<=a.right+1,width:a.width}})()`)
+      const initial = await geometry()
+      await delay(500)
+      const advanced = await geometry()
+      assert.ok(initial.visible && advanced.visible, JSON.stringify({ initial, advanced }))
+      assert.ok(advanced.left > initial.left && advanced.text !== initial.text)
+      await screenshot(`caption-${width}x${height}.png`)
+      await evaluate('window.__UI_LAYOUT__.caption(5500,0)')
+      await delay(200)
+      const paused = await geometry()
+      await delay(800)
+      assert.equal((await geometry()).text, paused.text)
+      checks.push(`悬浮字幕 ${width}×${height}：句内推进、阅读范围可见、暂停保持`)
     }
   }
   await pressEscape()

@@ -77,6 +77,18 @@ class AnifLiveAudioSession:
             end = self._map_frame(base + round(value['end_ms'] * rate / 1000)) if value['end_ms'] is not None else None
             item = {**event, 'value': {**value, 'start_ms': start * 1000 / rate,
                                       'end_ms': end * 1000 / rate if end is not None else None}}
+            if 'uncertain_ranges' in value:
+                item['value']['prediction_key'] = repr((self._values, id(getattr(self._raw, 'voice_snapshot', None))))
+                item['value']['prediction_ms_per_weight'] = 185 / (self._values[0] if self._values else 1)
+                ranges = []
+                for left, right in value['uncertain_ranges']:
+                    mapped_left = self._map_frame(base + round(left * rate / 1000))
+                    mapped_right = self._map_frame(base + round(right * rate / 1000))
+                    if mapped_left is None or mapped_right is None:
+                        item['value']['valid'] = False
+                    else:
+                        ranges.append([mapped_left * 1000 / rate, mapped_right * 1000 / rate])
+                item['value']['uncertain_ranges'] = ranges
             if item != self._last_alignments.get(key):
                 self._alignments.append(item)
                 self._last_alignments[key] = item

@@ -127,7 +127,7 @@ async def test_controller_projects_short_sentences_without_changing_source():
     try:
         await service.configure(settings())
         ws = TurnWorkspace("input", generation=1)
-        controller = SimpleNamespace(workspace=ws, segmenter=TranscriptSegmenter(), speaker_mode="off",
+        controller = SimpleNamespace(workspace=ws, state=SimpleNamespace(current={}), segmenter=TranscriptSegmenter(), speaker_mode="off",
                                      hotwords=service, _detail=AsyncMock())
         await RealtimeController._segment(controller, "请让克劳得检查一下。")
         assert ws.segments[0]["text"] == "请让Claude检查一下。"

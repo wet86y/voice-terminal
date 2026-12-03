@@ -2,7 +2,7 @@ import { computed, ref, watch, type Ref } from 'vue'
 import type { useVoiceTerminal } from '../composables/useVoiceTerminal'
 import type { WorkbenchModel } from '../interface/workbench'
 import { isRecord } from '../record'
-import type { FloatingCaption, FloatingWindowProjection } from '../interface/floating/floating-window'
+import { readCaptionPlayback, type FloatingCaption, type FloatingWindowProjection } from '../interface/floating/floating-window'
 
 /** FloatingWorkbench（动效来源）：仅开放主页面动效与控件状态，不开放聊天列表。 */
 type FloatingWorkbench = Pick<WorkbenchModel, 'state' | 'sessionActive' | 'audioLevels' | 'disabled' | 'controlReady'>
@@ -38,22 +38,30 @@ export function userCaption(key: string, text: string, active: boolean, previous
 }
 
 /** playbackCaption（播放字幕）：只消费后端按实际音频位置对齐的纯文本范围。 */
-export function playbackCaption(key: string, value: unknown): FloatingCaption | null {
+export function playbackCaption(key: string, value: unknown, receivedAt = performance.timeOrigin + performance.now()): FloatingCaption | null {
   if (!isRecord(value) || typeof value.text !== 'string' || !value.text.trim()
     || 'attachments' in value || 'images' in value
-    || !['word', 'sentence'].includes(String(value.precision))) return null
+    || !['word', 'sentence', 'unit', 'segment_estimated', 'predicted'].includes(String(value.precision))) return null
   const points = Array.from(value.text)
   if (typeof value.start !== 'number' || !Number.isInteger(value.start) || value.start < 0
     || typeof value.end !== 'number' || !Number.isInteger(value.end) || value.end <= value.start || value.end > points.length) return null
   // Python（后端语言）按字符计数，浏览器按 UTF-16（双字节编码单元）计数；表情符号也需正确定位。
-  const start = points.slice(0, value.start).join('').length
-  const end = points.slice(0, value.end).join('').length
+  const offsets = [0]
+  for (const point of points) offsets.push(offsets[offsets.length - 1]! + point.length)
+  const start = offsets[value.start]!
+  const end = offsets[value.end]!
   let offset = Math.max(0, start - 16000)
   if (splitSurrogate(value.text, offset)) offset++
   let limit = Math.min(value.text.length, offset + 32000)
   if (splitSurrogate(value.text, limit)) limit--
   const text = value.text.slice(offset, limit)
-  return { key, role: 'assistant', text, focusStart: start - offset, focusEnd: Math.min(end - offset, text.length), active: true }
+  const ranges = Array.isArray(value.ranges) ? value.ranges.filter(isRecord).map(range => ({
+    start: offsets[Number(range.start)]! - offset, end: offsets[Number(range.end)]! - offset,
+    startMs: range.start_ms, endMs: range.end_ms, precision: range.precision,
+  })).filter(range => range.start >= 0 && range.end <= text.length) : []
+  const playback = readCaptionPlayback({ revision: value.revision, receivedAt, positionMs: value.position_ms,
+    advanceMs: value.advance_ms, ranges }, text.length)
+  return { key, role: 'assistant', playback, text, focusStart: start - offset, focusEnd: Math.min(end - offset, text.length), active: true }
 }
 
 /** useFloatingWindowProjection（悬浮窗投影）：只读取语音输入与播放队列，截图聊天列表不参与。 */
@@ -71,18 +79,35 @@ export function useFloatingWindowProjection(voice: ReturnType<typeof useVoiceTer
       Boolean(voice.current.partial_text), user.value)
     lastRole.value = 'user'
   }, { immediate: true, flush: 'sync' })
-  watch(() => voice.playbackQueue.value.find(item => item.state === 'playing')?.speech_id, value => {
-    output.value = null
-    if (value) lastRole.value = 'assistant'
-  }, { flush: 'sync' })
-  watch(() => voice.speechProgress.value, value => {
-    const playing = voice.playbackQueue.value.find(item => item.state === 'playing')
-    if (!playing || !value || value.speech_id !== playing.speech_id || value.conversation_id !== playing.conversation_id
-      || (value.output_generation !== undefined && playing.output_generation !== undefined
-        && value.output_generation !== playing.output_generation)) return
-    const caption = playbackCaption(`speech:${playing.conversation_id}:${playing.speech_id}`, value.playback_caption)
-    if (caption) output.value = caption
-  }, { flush: 'sync' })
+  let previousKey = ''
+  let lastProgress: unknown = null
+  let receivedAt = 0
+  let pending: { progress: Record<string, unknown>; caption: FloatingCaption } | null = null
+  watch([
+    () => voice.playbackQueue.value.find(item => item.state === 'playing'),
+    () => voice.speechProgress.value,
+  ], ([playing, value]) => {
+    const key = playing ? `speech:${playing.conversation_id}:${playing.speech_id}:${playing.output_generation ?? ''}` : ''
+    if (key !== previousKey) {
+      output.value = null
+      previousKey = key
+      if (playing) lastRole.value = 'assistant'
+    }
+    if (value !== lastProgress) {
+      receivedAt = performance.timeOrigin + performance.now()
+      lastProgress = value
+      if (!value) pending = null
+      if (value && typeof value.conversation_id === 'string' && typeof value.speech_id === 'string') {
+        const caption = playbackCaption(`speech:${value.conversation_id}:${value.speech_id}`, value.playback_caption, receivedAt)
+        if (caption) pending = { progress: value, caption }
+      }
+    }
+    const progress = pending?.progress
+    if (!playing || !progress || progress.speech_id !== playing.speech_id || progress.conversation_id !== playing.conversation_id
+      || (progress.output_generation !== undefined && playing.output_generation !== undefined
+        && progress.output_generation !== playing.output_generation)) return
+    output.value = pending!.caption
+  }, { immediate: true, flush: 'sync' })
   return computed<FloatingWindowProjection>(() => {
     const playing = voice.playbackQueue.value.find(item => item.state === 'playing')
     const key = playing ? `speech:${playing.conversation_id}:${playing.speech_id}` : ''

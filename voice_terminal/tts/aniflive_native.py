@@ -15,7 +15,7 @@ import zipfile
 
 UPSTREAM_COMMIT = "9bc349d3a71362b3bfdccbc630983809800954fd"
 ARCHIVE_SHA256 = "67929fedc70df998a6006028b6385743611c5d5a78a5ede3b6713f64435eada2"
-PATCH_REVISION = 5  # PATCH_REVISION（本机兼容补丁修订）。
+PATCH_REVISION = 6  # PATCH_REVISION（本机兼容补丁修订）。
 PATCHED_SHA256 = {
     "scripts/setup_shared_assets.py": "13c89086b7a499b0be3d408f476032832c7961e5840fbd3c9764ee98a430dc84",
     "minimal_inference/export_onnx.py": "da5f9bc8dff89c38ec2a297b6754736d529a2a9fb401456efcb39ff4dc7b9bbf",
@@ -23,9 +23,13 @@ PATCHED_SHA256 = {
     "src/aniflive_tts/service.py": "ba3ed25c5eac40522af6986450e2e4f03407bfa531770517edd6ecf3d56be29e",
     "src/aniflive_tts/backend/trt_builder.py": "70f8b41a9f71dc0311cadcc3bc48a4a5fcb9da2951ef2e2a63cd490e3f1d7753",
 }  # PATCHED_SHA256（本修订的固定补丁结果摘要）。
-PREVIOUS_PATCHED_SHA256 = {3: {**PATCHED_SHA256, 'minimal_inference/export_onnx.py':
+PREVIOUS_PATCHED_SHA256 = {5: dict(PATCHED_SHA256), 3: {**PATCHED_SHA256, 'minimal_inference/export_onnx.py':
     'f554f3f3cc36c24650a31dde5fb4313179340fd1024653b8ae10ba32e764c4a8'}}
 # PREVIOUS_PATCHED_SHA256（允许事务升级的已审阅旧补丁完整结果摘要）。
+PATCHED_SHA256.update({
+    'src/aniflive_tts/streaming.py': 'b2f5b5be9e0344d67e1fa892a3c89411e225cd5c200e134fbf316b1227a4a6d4',
+    'src/aniflive_tts/service.py': 'dba072ffc6aacb7dc8e2ee791d3ecc747d186bd2272446a14435caead1e85b65',
+})
 
 
 def digest(path: Path) -> str:
@@ -152,6 +156,10 @@ def patch_source(source: Path) -> dict:
     replace("scripts/setup_shared_assets.py",
             'sorted(item for item in path.rglob("*") if item.is_file())',
             'sorted((item for item in path.rglob("*") if item.is_file()), key=lambda item: item.relative_to(path).as_posix())')
+    from .aniflive_units import source_replacements
+    for relative, replacements in source_replacements().items():
+        for old, new in replacements:
+            replace(relative, old, new)
     return {"schema": 1, "upstream_commit": UPSTREAM_COMMIT, "patch_revision": PATCH_REVISION,
             "archive_sha256": ARCHIVE_SHA256, "files": records,
             "fields": {"schema": "源码收据格式", "upstream_commit": "官方源码提交",
@@ -172,7 +180,7 @@ def prepare_source(archive: Path, local: Path, *, allow_upgrade=False, before_ac
     if target.exists():
         receipt = json.loads((target / "windows-source-receipt.json").read_text(encoding="utf-8"))
         revision = receipt.get('patch_revision')
-        upgrading = allow_upgrade and revision == 3 and PATCH_REVISION == 5
+        upgrading = allow_upgrade and revision in PREVIOUS_PATCHED_SHA256
         if receipt.get("upstream_commit") != UPSTREAM_COMMIT or (revision != PATCH_REVISION and not upgrading):
             raise ValueError("现用源码需要通过组件更新事务升级。")
         if receipt.get("archive_sha256") != ARCHIVE_SHA256 or not isinstance(receipt.get("inventory"), dict):

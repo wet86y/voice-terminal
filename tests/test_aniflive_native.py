@@ -24,6 +24,9 @@ def archive_fixture(tmp_path, monkeypatch):
         "src/aniflive_tts/backend/trt_builder.py": "if not parser.parse_from_file(str(source)):\n    pass\n",
         "scripts/setup_shared_assets.py": 'sorted(item for item in path.rglob("*") if item.is_file())\n',
     }
+    from voice_terminal.tts.aniflive_units import source_replacements
+    for name, replacements in source_replacements().items():
+        files[name] = files.get(name, '') + '\n'.join(old for old, _ in replacements)
     with zipfile.ZipFile(archive, "w") as bundle:
         for name, text in files.items():
             bundle.writestr(f"AnifLive-TTS-{native.UPSTREAM_COMMIT}/{name}", text)
@@ -75,7 +78,7 @@ def test_vram_boundary_is_bounded_and_preserves_real_amount(windows):
 def test_fixed_archive_prepares_once_and_detects_modified_patch(tmp_path, monkeypatch):
     archive, local = archive_fixture(tmp_path, monkeypatch)
     receipt = native.prepare_source(archive, local)
-    assert len(receipt["files"]) == 5
+    assert len(receipt["files"]) == 6
     assert native.prepare_source(archive, local) == receipt
     source = local / "runtimes/aniflive-tts/source"
     path = source / receipt["files"][0]["path"]

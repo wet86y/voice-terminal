@@ -246,6 +246,18 @@ class HotwordService:
         self._turn(key)["sealed"] = projected
         return projected
 
+    def live_text(self, text: str, key) -> str:
+        """Reuse the ready corrected prefix and retain the current admitted tail."""
+        cursor = 0
+        prefix = []
+        for row in self._turn(key)["sealed"]:
+            raw = row.get("raw_text", "")
+            if not raw or not text.startswith(raw, cursor):
+                break
+            prefix.append(row["text"])
+            cursor += len(raw)
+        return "".join(prefix) + text[cursor:]
+
     async def finalized(self, text: str, key) -> dict:
         """finalized（最终稿投影）：复用已提交短句，避免再次改写。"""
         sealed = self._turn(key)["sealed"]

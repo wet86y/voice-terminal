@@ -2,6 +2,7 @@
 import { createApp, h, nextTick, ref } from 'vue'
 import AppUpdateCard from '../../apps/frontend/src/interface/AppUpdateCard.vue'
 import UiDialog from '../../apps/frontend/src/interface/UiDialog.vue'
+import FloatingDisplayWindow from '../../apps/frontend/src/interface/floating/FloatingDisplayWindow.vue'
 import CaptureImages from '../../apps/frontend/src/interface/CaptureImages.vue'
 import LanVersionDialog from '../../apps/frontend/src/interface/LanVersionDialog.vue'
 import ResourceInstallDialog from '../../apps/frontend/src/product/panels/ResourceInstallDialog.vue'
@@ -14,6 +15,7 @@ import { lanVersionSync } from '../../apps/frontend/src/product/lan-version-sync
 import '../../apps/frontend/src/interface/design.css'
 
 const scene = ref('history') // scene（当前验收场景）。
+const caption = ref(null)
 const blocked = [] // blocked（被阻止的真实网络请求或业务写入）。
 const deny = name => { blocked.push(name); throw new Error(`隔离验收禁止调用：${name}`) }
 window.fetch = async input => deny(String(input))
@@ -41,6 +43,15 @@ const picture = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://w
 window.__UI_LAYOUT__ = {
   ready: false, // ready（夹具挂载完成）。
   blocked, // blocked（被禁止的外部操作）。
+  caption(positionMs = 5000, advanceMs = 750) {
+    const text = '我们正在检查一整段长句内部的字幕是否能够自然跟随当前读到的位置向前滚动并且在暂停之后保持当前文字。'
+    const index = Math.floor(positionMs / 185)
+    caption.value = { key: 'layout-caption', role: 'assistant', text, active: true,
+      focusStart: index, focusEnd: index + 1,
+      playback: { revision: 1, receivedAt: performance.timeOrigin + performance.now(), positionMs, advanceMs,
+        ranges: Array.from(text).map((_, start) => ({ start, end: start + 1, startMs: start * 185,
+          endMs: (start + 1) * 185, precision: 'segment_estimated' })).slice(index, index + 32) } }
+  },
   async show(value) { // show（切换只读验收场景）。
     resource.pendingDownloadBundlePlan.value = null
     resource.pendingDownloadPlan.value = null
@@ -65,6 +76,9 @@ createApp({
   setup() {
     provideProductContext(useHotwordSettings(() => {}))
     return () => h('main', { class: 'layout-fixture' }, [
+      scene.value === 'caption' && h(FloatingDisplayWindow, { generation: 1, request: null, caption: caption.value,
+        frame: { x: 12, y: 12, scale: 1, width: 256, height: 64, origin_x: 256, origin_y: 64 },
+        dispatch: async () => null, resolveImage: String }),
       scene.value === 'history' && h(AppUpdateCard, { status: { state: 'idle', current_version: '1.0.0', fields: {} }, currentVersion: '1.0.0' }),
       scene.value === 'resource' && h(ResourceInstallDialog, { controller: resource }),
       scene.value === 'hotword' && h(HotwordSettings),

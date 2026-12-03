@@ -65,7 +65,7 @@ class ControlledTtsSession:
         if isinstance(value, list):
             return [ControlledTtsSession._offset_text(item, base) for item in value]
         if isinstance(value, dict):
-            return {key: item + base if key in {"text_start", "text_end", "char_start", "char_end"}
+            return {key: item + base if key in {"text_start", "text_begin", "text_end", "char_start", "char_end"}
                     and type(item) is int else ControlledTtsSession._offset_text(item, base)
                     for key, item in value.items()}
         return value

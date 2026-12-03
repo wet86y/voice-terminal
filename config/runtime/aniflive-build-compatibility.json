@@ -3,7 +3,7 @@
   "runtime_contract": {
     "revision": 1,
     "upstream_commit": "9bc349d3a71362b3bfdccbc630983809800954fd",
-    "source_patch_revisions": [3, 5],
+    "source_patch_revisions": [3, 5, 6],
     "model_family": "gsv-v2proplus",
     "backend": "TensorRT-11",
     "runtime_packages": {

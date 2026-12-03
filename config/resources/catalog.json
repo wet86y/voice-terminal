@@ -616,7 +616,7 @@
       "kind": "model",
       "title": "AnifLive（本地语音引擎）隔离运行依赖",
       "destination": "aniflive-tts/runtime-registration",
-      "version": "1.5.0b1-patch5",
+      "version": "1.5.0b1-patch6",
       "required": false,
       "preparation": "aniflive_runtime",
       "download_size_bytes": 5786064974,

@@ -48,11 +48,11 @@ MIT（宽松开源许可证）允许使用、复制、修改、分发及商业�
 
 本项目固定使用的上游源码版本为 v1.5.0-beta，提交号 `9bc349d3a71362b3bfdccbc630983809800954fd`，源码归档摘要记录在 `voice_terminal/tts/aniflive_native.py`（源码准备模块）及 `docs/development/aniflive-integration.md`（集成记录）中。正式程序包组装器不包含完整上游源码归档、已生成 AnifLive-TTS 源码树、模型包或 TensorRT（推理引擎）计划文件；用户安装可选组件时，程序按固定版本获取源码，在本机应用兼容补丁并准备模型。
 
-补丁准备器与适配器属于本项目的独立代码，适用 Apache-2.0。`voice_terminal/tts/aniflive_native.py`（源码准备与补丁应用）和 `voice_terminal/tts/aniflive_export.py`（分阶段导出适配）中也含少量复制自上游文件的源码锚点/校验代码片段；这些片段仍保留其原来源许可。补丁生成的修改文件继续适用对应上游文件许可，不会因补丁器或根目录许可证而整体改成 Apache-2.0。
+补丁准备器与适配器属于本项目的独立代码，适用 Apache-2.0。`voice_terminal/tts/aniflive_native.py`（源码准备与补丁应用）、`voice_terminal/tts/aniflive_export.py`（分阶段导出适配）和 `voice_terminal/tts/aniflive_units.py`（内部单元补丁锚点）中也含少量复制自上游文件的源码锚点/校验代码片段；这些片段仍保留其原来源许可。补丁生成的修改文件继续适用对应上游文件许可，不会因补丁器或根目录许可证而整体改成 Apache-2.0。
 
 | Upstream patch target（上游补丁目标） | Upstream origin（上游来源） | Applicable license（适用许可证） |
 | --- | --- | --- |
-| `src/aniflive_tts/service.py`（显卡显存兼容判断）、`src/aniflive_tts/backend/trt_builder.py`（引擎图解析路径）、`scripts/setup_shared_assets.py`（共享资源目录清单排序） | AnifLive-TTS 原创代码 | PolyForm Noncommercial 1.0.0（非商业用途许可证）；保留 [上游许可证](licenses/AnifLive-TTS-PolyForm-Noncommercial-1.0.0.txt)及 `Required Notice: Copyright 2026 Hiruynk.`（必须保留的版权声明）。 |
+| `src/aniflive_tts/service.py`（显卡显存兼容与内部单元传输）、`src/aniflive_tts/streaming.py`（最终音频归属记录）、`src/aniflive_tts/backend/trt_builder.py`（引擎图解析路径）、`scripts/setup_shared_assets.py`（共享资源目录清单排序） | AnifLive-TTS 原创代码 | PolyForm Noncommercial 1.0.0（非商业用途许可证）；保留 [上游许可证](licenses/AnifLive-TTS-PolyForm-Noncommercial-1.0.0.txt)及 `Required Notice: Copyright 2026 Hiruynk.`（必须保留的版权声明）。 |
 | `minimal_inference/export_onnx.py`（ONNX 模型导出脚本） | GPT-SoVITS Minimal Inference（最小推理实现） | Apache-2.0；根目录 [LICENSE](LICENSE) 提供许可证文本，上游修改记录见固定提交的 [来源记录](https://github.com/Hiruynk/AnifLive-TTS/blob/9bc349d3a71362b3bfdccbc630983809800954fd/minimal_inference/ANIFLIVE_TTS_PROVENANCE.json)。 |
 | `minimal_inference/GPT_SoVITS/text/korean.py`（韩语文本前端） | GPT-SoVITS（语音模型实现） | MIT；保留 RVC-Boss（上游版权方）的版权与许可，文本见 [上游 MIT 许可证](licenses/AnifLive-GPT-SoVITS-MIT.txt)。 |
 | AnifLive-TTS 的其他源文件及其运行依赖 | 固定上游归档、`config/runtime/aniflive-runtime.lock.json`（运行依赖锁） | 文件级来源及依赖各自的许可证；不能仅依据根目录 Apache-2.0 判断。 |

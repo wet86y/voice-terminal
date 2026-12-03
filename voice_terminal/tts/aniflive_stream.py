@@ -41,11 +41,11 @@ class StreamDecoder:
 def install_delivery_stream(app, upstream):
     """Wrap the existing session producer; never split or change inference."""
     import asyncio
-    from contextvars import ContextVar
+    from .aniflive_units import current_delivery
 
     manager = upstream.SESSION_MANAGER
     original_next, original_finish = manager.next_segment, manager.finish_segment
-    current = ContextVar('application_aniflive_delivery', default=None)
+    current = current_delivery
 
     async def next_segment(session):
         segment = await original_next(session)
@@ -73,7 +73,7 @@ def install_delivery_stream(app, upstream):
 
     manager.next_segment, manager.finish_segment = next_segment, finish_segment
 
-    async def audio(session_id: str, application_segments: bool = False):
+    async def audio(session_id: str, application_segments: bool = False, application_units: bool = False):
         response = await upstream.stream_speech_session_audio(session_id)
         if not application_segments or not hasattr(response, 'body_iterator'):
             return response
@@ -81,9 +81,12 @@ def install_delivery_stream(app, upstream):
         async def framed():
             queue = asyncio.Queue(maxsize=3)
             async def pump():
-                marker = current.set({'queue': queue, 'session_id': session_id, 'samples': 0})
+                marker = current.set({'queue': queue, 'session_id': session_id, 'samples': 0,
+                                      'units': application_units})
                 try:
                     async for block in response.body_iterator:
+                        for event in getattr(block, 'internal_events', ()):
+                            await queue.put(encode_frame(SEGMENT, json.dumps(event, ensure_ascii=False).encode('utf-8')))
                         for offset in range(0, len(block), MAX_FRAME):
                             pcm = block[offset:offset + MAX_FRAME]
                             current.get()['samples'] += len(pcm) // 2

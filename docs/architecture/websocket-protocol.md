@@ -87,7 +87,7 @@ HTTP API 和 WebSocket 事件都应尽量保留结构化错误码：
 - `runtime.snapshot`：重连或订阅后的全量运行快照；
 - `session.state`：`IDLE`、`LISTENING`、`FINALIZING`、`ERROR` 等会话状态；
 - `session.operation`（会话操作完成回执）：携带 `request_id`（请求标识）、`operation`（`reset` 重置整理或 `clear` 清除归档）和 `status=completed`（操作完成）；失败通过同一请求标识的 `error`（错误事件）返回；
-- `input.partial` / `input.finalized`：ASR partial 和最终用户输入；
+- `input.updated` / `input.finalized` 为累计识别显示正文与最终用户输入。累计正文复用已准入、已修订的连续前缀并保留当前尾部，事件与运行快照保持一致，正式业务分段仍使用既有句编号与修订号；
 - `metrics.snapshot`：后端诊断指标，不覆盖前端本地感知延迟计时；
 - `conversation.append`：服务端会话顺序流；
 - `conversation.snapshot`：当前 conversation 的权威全量列表；
@@ -106,7 +106,9 @@ HTTP API 和 WebSocket 事件都应尽量保留结构化错误码：
 - `speech.queued`：事务进入队列，文本可能为空；
 - `speech.delta`：追加正式输出文本；
 - `speech.started`：播放器第一次实际消费该事务 PCM；
-- `speech.progress`（播报进度）：缓冲、播放、替换和结算诊断；`trigger=playback_finished`（触发原因为物理播放结束）表示物理播放结束。可选 `playback_caption`（实时语音字幕片段）包含 `text`（纯语音原文）、`start`／`end`（当前片段的字符起止下标）和 `precision`（对齐精度，`word` 为词级、`sentence` 为句级）。下标按 Unicode（统一字符编码）字符计数，浏览器须转换为自身字符串下标。片段来自真实设备输出位置估算与已有音频对齐；音频尚未开始、原文不匹配或没有可信片段时为空，不按提交字符数推算。该字段不包含截图、聊天附件及工具消息；
+- `speech.progress`（播报进度）：缓冲、播放、替换和结算诊断；`trigger=playback_finished`（触发原因为物理播放结束）表示物理播放结束。可选 `playback_caption`（实时语音字幕片段）包含 `text`（纯语音原文）、`start`／`end`（当前片段的字符起止下标）和 `precision`（对齐精度，`word` 为词级、`sentence` 为句级，另支持 `unit`、`segment_estimated` 与显示预测 `predicted`）。下标按 Unicode（统一字符编码）字符计数，浏览器须转换为自身字符串下标。片段来自真实设备输出位置估算与已有音频对齐；音频尚未开始、原文不匹配或没有可信片段时为空，不按提交字符数推算。该字段不包含截图、聊天附件及工具消息；
+  `playback_caption` 可同时包含 `revision`、`position_ms`、`advance_ms` 和 `ranges`。范围使用相同原文字符下标与播放器毫秒时间，最多包含当前及随后两秒、32 项，`end_ms` 在未知时为空。`advance_ms` 表示受设备可播放范围约束的短期显示推进预算，上限 750 毫秒，停滞为零。客户端以首次接收时刻作为锚点，原生转发保留锚点和有界范围。旧消息沿单范围方式消费。显示预测仅服务界面，传达结算读取原设备快照和可信边界。
+
 - `speech.tail_rewritten`（尾巴修订事件）：改写本轮事务的完整未发送尾巴，全部锁定时也可接受新尾巴。`text`（本事务正文与待接播尾巴）直接替换展示，不包含前序事务文字；`text_revision`（单事务递增修订版本）及 `output_generation`（输出代数）用于拒绝过期事件。原发送管线仍在时使用同一 `speech_id`（播报标识）和播放键；发送已经关闭时由后继播放段通过自己的 `speech.queued`（语音入队）、`speech.delta`（正文增量）等事件接播，旧事务送达结算只含自身正文，前端不恢复已结束事务；
 - `speech.completed`：delivery 和最终事务状态结算完成。
 

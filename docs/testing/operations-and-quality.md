@@ -345,6 +345,21 @@ npm run typecheck
 
 成品生命周期验收完成一次启动、运行页使用、退出和再次启动。该检查证明应用生命周期边界；麦克风、真实供应商请求、语音播报及长会话质量按本次影响另选场景。测量、截图与日志留在本机诊断产物中，提交说明记录验证范围和结果。完整现场清单见[桌面现场验收](desktop-acceptance.md)，不能将开发机精简系统搜索路径验证表述为干净设备验收。
 
+## 悬浮字幕与打断对齐
+
+按本次影响从以下入口选择回归，业务契约见[语音运行说明](../guides/tts-runtime.md#悬浮字幕的句内跟随)与[本地内部单元](../development/aniflive-integration.md#内部单元与字幕)。
+
+```powershell
+.\.local\runtimes\python\python.exe -B -X utf8 scripts/test-backend.py -q tests/test_caption_alignment.py tests/test_tts_caption.py tests/test_interruption_delivery.py tests/test_client_tts_v2.py tests/test_hotwords.py
+npm run test --workspace @voice-terminal/frontend -- src/product/useFloatingWindowProjection.test.ts src/product/floating-window.test.ts
+npm run typecheck
+npm run frontend:check-layout -- --scene=caption --screenshots=all
+```
+
+ASR 检查已修订前缀、尾部保留、合法回退及准入边界。TTS 检查在线时间原点、累计事件游标、内部单元与变速映射，以及进度先到、长句推进、停滞、替换和 Unicode 下标。打断分别覆盖开口与停播位置、完整前文、混合采样及信息不足的保守分类，显示预测保持独立。
+
+内部源码补丁或组件兼容变化时补对应源码准备、升级恢复与原生组件用例。真实合成对照使用固定种子核对采样长度和内容摘要，并分别记录首音、后继单元与缓存消费代价。浏览器渲染、静音音频消费、真实设备听音及主语音并发分别记录验证范围，结果按文档保留规则存放在 Git 外。
+
 ## 流式识别与空输入验收
 
 自动化回归应覆盖：完整分块后发送空结束包仍输出缓存尾字、待处理音频只消费一次、带余量的结束包正常刷新、纯空轮次不调用模型、重复结束包不重复推理、轮次缓存在结束后释放。产品展示验证同时覆盖实时连接与离线快照：隐藏 `empty_input`（空输入状态）且 `text`（文本）为空或仅含空白字符的用户气泡，保留非空短回答、助手和系统消息、其他状态记录以及原始诊断记录和顺序号。

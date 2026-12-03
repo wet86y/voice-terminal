@@ -428,7 +428,13 @@ class AnifLiveTtsSession:
             return
         value = {'text': event.get('text', ''), 'start_ms': start * 1000 / rate,
                  'end_ms': end * 1000 / rate if end is not None and event.get('completed') else None}
-        self._alignment_events.append({'source': 'local_segment', 'segment_id': event.get('segment_id'),
+        if event.get('scope') == 'unit':
+            value['uncertain_ranges'] = [[left * 1000 / rate, right * 1000 / rate]
+                                         for left, right in event.get('uncertain_ranges', [])]
+            value['valid'] = bool(event.get('matched'))
+        self._alignment_events.append({'source': 'local_unit' if event.get('scope') == 'unit' else 'local_segment',
+                                       'segment_id': f"{self.session_id}:{event.get('segment_id')}",
+                                       'parent_segment_id': f"{self.session_id}:{event.get('parent_segment_id')}",
                                        'value': value, 'audio_base_ms': 0})
         if callable(self.alignment_listener):
             self.alignment_listener()
@@ -519,7 +525,7 @@ class AnifLiveTtsSession:
             raise AnifLiveTtsError("AnifLive-TTS 会话响应缺少 session_id（会话标识）。")
         self.session_id = session_id
         http = await self.client._client()
-        self._stream_context = http.stream("GET", f"{self.client.base_url}/v1/sessions/{session_id}/audio?application_segments=true")
+        self._stream_context = http.stream("GET", f"{self.client.base_url}/v1/sessions/{session_id}/audio?application_segments=true&application_units=true")
         audio_open_at = time.monotonic()
         try:
             self._response = await self._stream_context.__aenter__()

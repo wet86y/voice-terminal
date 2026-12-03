@@ -784,7 +784,7 @@ pub fn native_runtime_status(context: &LaunchContext) -> Result<Value, String> {
     Ok(
         json!({"resource_id":"tts-aniflive-runtime","parent_resource_id":"voice-server","label":"AnifLive（本地语音引擎）隔离运行依赖","required":false,
         "installation_state":if installed{"installed"}else{"missing"},"files_installed":installed,"runtime_ready":installed,"can_start":installed,
-        "update_available":false,"version":"1.5.0b1-patch5","error":Value::Null}),
+        "update_available":installed && source["patch_revision"] != 6,"version":"1.5.0b1-patch6","error":Value::Null}),
     )
 }
 

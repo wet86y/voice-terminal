@@ -6,7 +6,7 @@ import math
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 from uuid import uuid4
 
 from .media_protocol import (
@@ -76,6 +76,7 @@ class _RequestState:
     finished: asyncio.Event = field(default_factory=asyncio.Event)  # finished（真实设备输出或终态回执）。
     generation_finished_at: float | None = None  # generation_finished_at（客户端生成分段边界的主机接收时刻）。
     alignment_events: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=512))  # alignment_events（有界字词对齐事件）。
+    alignment_listener: Callable[[dict[str, Any]], None] | None = None
     generated_samples: int = 0  # generated_samples（已完成生成的本段 PCM 样本数）。
     reported_generated_samples: int = 0  # reported_generated_samples（进度回执中已确认生成的 PCM 上界）。
     end_sample: int | None = None  # end_sample（本段结束位置，使用播放事务累计样本时钟）。
@@ -209,6 +210,7 @@ class RemoteClientTtsOutbox:
         speed: float,
         volume: float,
         emotion: str | None,
+        alignment_listener: Callable[[dict[str, Any]], None] | None = None,
     ) -> _RequestState:
         """submit（派发单个文本分段）：不包含音频或服务端音频回传通道。"""
         _validate_id(authorization_id, "authorization_id")
@@ -261,7 +263,7 @@ class RemoteClientTtsOutbox:
         state = _RequestState(
             request_id=request_id, authorization_id=authorization_id, playback_key=playback_key,
             segment_index=segment_index, playback_start_sample=playback_start_sample,
-            text_chars=len(text), sample_rate=sample_rate,
+            text_chars=len(text), sample_rate=sample_rate, alignment_listener=alignment_listener,
         )
         control = self._control("media.tts.request", {
             "authorization_id": authorization_id,
@@ -397,13 +399,17 @@ class RemoteClientTtsOutbox:
             state.reported_generated_samples = generated
             if generated > 0 and state.first_audio_ready_at is None:
                 state.first_audio_ready_at = time.monotonic()
-            state.alignment_events.append({
+            alignment = {
                 "event": value["event"],
                 "audio_returned_ms": cursor * 1000 // state.sample_rate,
-                "sentence_index": value["sentence_index"],
+                "sentence_index": state.segment_index * 1_000_000 + value["sentence_index"],
+                "audio_base_ms": sentence_start * 1000 / state.sample_rate,
                 "sentence_start_sample": sentence_start,
                 "value": value["alignment"],
-            })
+            }
+            state.alignment_events.append(alignment)
+            if state.alignment_listener is not None:
+                state.alignment_listener(alignment)
             return
         if kind == "media.tts.segment_finished":
             if not state.started.is_set() or state.segment_finished.is_set():
@@ -688,6 +694,9 @@ class RemoteClientTtsSession:
         self._audio_eof = False  # _audio_eof（不再提交新文本）。
         self._generated_bytes = 0  # _generated_bytes（设备回执确认生成的 PCM 字节数，仅作诊断）。
         self._alignment_cursor = 0  # _alignment_cursor（已读取对齐事件数）。
+        self._alignments = deque(maxlen=512)
+        self.alignment_event_count = 0
+        self.alignment_listener = None
 
     @property
     def received_bytes(self) -> int:
@@ -714,7 +723,17 @@ class RemoteClientTtsSession:
     @property
     def alignment_events(self) -> tuple[dict[str, Any], ...]:
         """alignment_events（读取本地缓存的有界客户端字词对齐事件）。"""
-        return tuple(item for state in self._requests for item in state.alignment_events)
+        return tuple(self._alignments)
+
+    def _alignment_received(self, value, text_base):
+        if self._closed:
+            return
+        from ..tts.controlled_session import ControlledTtsSession
+        item = {**value, "value": ControlledTtsSession._offset_text(value["value"], text_base)}
+        self._alignments.append(item)
+        self.alignment_event_count += 1
+        if callable(self.alignment_listener):
+            self.alignment_listener()
 
     def playback_progress(self) -> dict[str, int | bool]:
         """playback_progress（读取服务端收到的客户端真实设备时钟快照）。"""
@@ -762,6 +781,7 @@ class RemoteClientTtsSession:
         if playback_start_sample is None:
             raise RemoteClientTtsError("上一客户端文本段尚未确认最终生成边界。")
         segment_index = len(self._requests)
+        text_base = sum(state.text_chars for state in self._requests)
         controls = self.speech_control_reader() if self.speech_control_reader else self.controls
         guidance = getattr(controls, "guidance", None)
         emotion = guidance if guidance in EMOTIONS else self.emotion
@@ -778,6 +798,7 @@ class RemoteClientTtsSession:
             speed=float(getattr(controls, "speed", self.speed)),
             volume=float(getattr(controls, "volume", self.volume)),
             emotion=emotion,
+            alignment_listener=lambda value: self._alignment_received(value, text_base),
         )
         self._requests.append(state)
         waits = {
@@ -919,6 +940,9 @@ class RemoteClientTtsSession:
         self._audio_eof = True
         if self.authorization_id is not None and not self.outbox.closed:
             await self.outbox.revoke(self.authorization_id, self.playback_key)
+        for state in self._requests:
+            state.alignment_listener = None
+        self.alignment_listener = None
         self._credential = ""
         unbind = getattr(self.runtime, "unbind_empty_remote_playback_target", None)
         if self._started and callable(unbind):

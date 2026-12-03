@@ -4,9 +4,26 @@ from dataclasses import dataclass, replace
 import math
 import re
 import json
+from bisect import bisect_right
+from statistics import median
 from typing import Any, Iterable, Mapping
 
 from ..audio.player import PlaybackSnapshot
+
+
+def _reading_weight(text: str) -> float:
+    """Cheap pronunciation load for display interpolation, never delivery evidence."""
+    weights = []
+    for token in re.findall(r'[A-Za-z]+|[0-9]+|[^\s]', text):
+        if token.isascii() and token.isalpha():
+            weights.append(max(1, math.ceil(len(token) / 3)))
+        elif token.isdigit():
+            weights.append(len(token))
+        elif re.fullmatch(r'[^\w]', token):
+            weights.append(.15)
+        else:
+            weights.append(1)
+    return sum(weights)
 
 
 @dataclass(frozen=True)
@@ -26,6 +43,9 @@ class SpeechAlignment:
     generation_id: int | None = None
     connection_id: int | None = None
     sentence_index: int | None = None
+    uncertain_ranges: tuple[tuple[int, int], ...] = ()
+    prediction_key: str = ''
+    prediction_ms_per_weight: float = 185
 
 
 def _number(value: Any) -> int | None:
@@ -212,10 +232,13 @@ def parse_alignment(
                 default_precision if timestamp_is_reliable else "uncertain",
                 source,
                 granularity,
-                valid=timestamp_is_reliable,
+                valid=timestamp_is_reliable and value.get('valid', True) is not False,
                 text_start=text_start,
                 text_end=text_end,
                 sentence_index=sentence_index,
+                uncertain_ranges=tuple((round(left), round(right)) for left, right in value.get('uncertain_ranges', [])),
+                prediction_key=str(value.get('prediction_key', '')),
+                prediction_ms_per_weight=float(value.get('prediction_ms_per_weight', 185)),
             )]
         for key in ("words", "items", "segments", "subtitle", "subtitles", "alignment", "timestamps", "timestamped_words", "data", "value"):
             if key in value:
@@ -240,6 +263,12 @@ class DeliveryResolver:
         self._provider_spans: list[SpeechAlignment] = []
         self._local_spans: list[SpeechAlignment] = []
         self._local_segments: dict[str, SpeechAlignment] = {}
+        self._local_units: dict[str, SpeechAlignment] = {}
+        self._unit_parents: dict[str, str] = {}
+        self._pieces: dict[SpeechAlignment, tuple[SpeechAlignment, ...]] = {}
+        self._caption_cache = {}
+        self._revision = 0
+        self._local_snapshot = None
         self._pending_text: list[dict[str, Any]] = []
         self._last_boundary_ms = 0
         # Some providers reset subtitle timestamps at each sentence.  Once a
@@ -253,7 +282,54 @@ class DeliveryResolver:
 
     @property
     def spans(self) -> tuple[SpeechAlignment, ...]:
-        return tuple(self._provider_spans or list(self._local_segments.values()) or self._local_spans)
+        return tuple(self._provider_spans or self._local_records() or self._local_spans)
+
+    def _local_records(self):
+        if self._local_snapshot is not None:
+            return self._local_snapshot
+        records = []
+        for key, segment in self._local_segments.items():
+            units = [unit for name, unit in self._local_units.items() if self._unit_parents[name] == key]
+            if not units:
+                records.append(segment)
+                continue
+            covered = _covered_prefix_length(segment.text, ''.join(unit.text for unit in units))
+            if _normalise_for_match(segment.text[:covered]) != _normalise_for_match(''.join(unit.text for unit in units)):
+                records.append(replace(segment, valid=False))
+                continue
+            records.extend(units)
+            if covered < len(segment.text):
+                records.append(replace(segment, text=segment.text[covered:], start_ms=units[-1].end_ms or units[-1].start_ms,
+                                       end_ms=None, valid=False))
+        if not self._local_segments:
+            records.extend(self._local_units.values())
+        self._local_snapshot = records
+        return records
+
+    def _changed(self):
+        self._revision += 1
+        self._local_snapshot = None
+        self._caption_cache.clear()
+
+    def _prepare_pieces(self, segment):
+        """Prepare interpolation once when a real interval changes."""
+        matches = list(re.finditer(r'[\u3400-\u9fff]|[A-Za-z0-9]+|[^\s]', segment.text))
+        if not matches or segment.end_ms is None or segment.end_ms <= segment.start_ms:
+            return (segment,)
+        duration = segment.end_ms - segment.start_ms
+        weights = [_reading_weight(match.group()) for match in matches]
+        total_weight = sum(weights)
+        consumed = 0
+        left, pieces = 0, []
+        for index, match in enumerate(matches):
+            right = match.end() if index + 1 < len(matches) else len(segment.text)
+            pieces.append(replace(segment, text=segment.text[left:right],
+                start_ms=segment.start_ms + round(duration * consumed / total_weight),
+                end_ms=segment.start_ms + round(duration * (consumed + weights[index]) / total_weight),
+                precision='segment_estimated', granularity='word'))
+            left = right
+            consumed += weights[index]
+        return tuple(pieces)
 
     @property
     def pending_count(self) -> int:
@@ -297,10 +373,20 @@ class DeliveryResolver:
         controllers never need to understand provider-specific field names.
         """
 
-        if isinstance(value, Mapping) and value.get('source') == 'local_segment':
+        if isinstance(value, Mapping) and value.get('source') in {'local_segment', 'local_unit'}:
             spans = parse_alignment(value.get('value'), default_precision='segment')
             if spans and isinstance(value.get('segment_id'), str):
-                self._local_segments[value['segment_id']] = replace(spans[0], source='local_segment')
+                source = value['source']
+                target = self._local_units if source == 'local_unit' else self._local_segments
+                span = replace(spans[0], source=source)
+                prior = target.get(value['segment_id'])
+                if prior != span:
+                    target[value['segment_id']] = span
+                    self._pieces.pop(prior, None)
+                    self._pieces[span] = self._prepare_pieces(span)
+                    self._unit_parents[value['segment_id']] = value.get('parent_segment_id', '')
+                    self._changed()
+                    self._local_records()
             return
         metadata: Mapping[str, Any] = {}
         raw_value = value
@@ -383,10 +469,12 @@ class DeliveryResolver:
                 item.text_start if item.text_start is not None else -1,
             )
         )
+        self._changed()
 
     def add_text(self, text: str, start_ms: int) -> None:
         if text.strip():
             self._pending_text.append({"text": text.strip(), "start_ms": max(0, int(start_ms)), "end_ms": None})
+            self._changed()
 
     def mark_boundary(self, end_ms: int) -> None:
         end = max(self._last_boundary_ms, int(end_ms))
@@ -397,93 +485,115 @@ class DeliveryResolver:
                 self._local_spans.append(SpeechAlignment(
                     item["text"], item["start_ms"], end, "sentence", "local", "sentence"
                 ))
+                self._changed()
                 break
 
     @staticmethod
-    def _render_spans(
-        spans: list[SpeechAlignment],
-        classifications: list[str],
-        generated: str,
-    ) -> dict[str, list[str]]:
-        """Render provider spans with the original generated spacing.
-
-        Word subtitle payloads often omit the whitespace surrounding a word.
-        Concatenating those payloads would silently change the assistant
-        history (for example ``"hello"`` + ``"world"`` would become
-        ``"helloworld"``).  Consume the matching prefix in the generated
-        source when possible and fall back to the provider text if its shape
-        cannot be validated.
-        """
-
-        rendered: dict[str, list[str]] = {"heard": [], "uncertain": [], "unheard": []}
-        cursor = 0
+    def _render_spans(spans, classifications):
+        """Spans are already bound to the original text before classification."""
+        rendered = {"heard": [], "uncertain": [], "unheard": []}
         for span, kind in zip(spans, classifications):
-            value = span.text
-            if generated and cursor < len(generated):
-                length = _covered_prefix_length(generated[cursor:], span.text)
-                if length:
-                    value = generated[cursor : cursor + length]
-                    cursor += length
-            rendered.setdefault(kind, []).append(value)
+            rendered[kind].append(span.text)
         return rendered
 
-    def caption_progress(
-        self,
-        snapshot: PlaybackSnapshot | Mapping[str, Any],
-        generated_text: str,
-    ) -> dict[str, Any] | None:
-        """caption_progress（实时字幕位置）：按真实输出位置选词或句，不按全文长度猜测。"""
-        if isinstance(snapshot, PlaybackSnapshot):
-            played_ms, started = snapshot.output_estimated_ms, snapshot.started
-        else:
-            played_ms = int(snapshot.get("output_estimated_ms", snapshot.get("played_ms", 0)) or 0)
-            started = bool(snapshot.get("started", False))
-        if not started or played_ms <= 0 or not generated_text.strip():
-            return None
-
-        def locate(spans: list[SpeechAlignment]) -> tuple[dict[str, Any] | None, bool]:
-            cursor = 0  # cursor（原始文本字符下标）：保留空白与标点。
-            previous = None
-            for span in spans:
-                # 只比较当前片段，不反复归一化剩余全文，避免长播报产生平方级扫描。
-                expected = _normalise_for_match(span.text)
-                end, matched = cursor, 0
-                while end < len(generated_text) and matched < len(expected):
-                    char = generated_text[end]
-                    end += 1
-                    if char.isspace():
-                        continue
-                    folded = char.casefold()
-                    if expected[matched:matched + len(folded)] != folded:
-                        return previous, False
-                    matched += len(folded)
-                if not expected or matched != len(expected):
-                    return previous, False
-                start, cursor = cursor, end
-                if not span.valid:
+    @staticmethod
+    def _map_caption_spans(spans, text):
+        cursor, mapped = 0, []
+        for span in spans:
+            expected = _normalise_for_match(span.text)
+            start, matched = cursor, 0
+            while cursor < len(text) and matched < len(expected):
+                char = text[cursor]
+                cursor += 1
+                if char.isspace():
                     continue
-                if span.start_ms > played_ms or (span.source == "local" and span.end_ms is None and span.start_ms == played_ms):
-                    break
-                previous = {
-                    "text": generated_text,  # text（纯语音原文）。
-                    "start": start,  # start（当前片段起点）：按 Unicode（统一字符编码）字符计数。
-                    "end": cursor,  # end（当前片段终点）：浏览器需转换编码单元下标。
-                    "precision": "word" if span.granularity == "word" else "sentence",  # precision（词或句精度）。
-                }
-                if span.end_ms is None or played_ms < span.end_ms:
-                    return previous, True
-            return previous, False
+                folded = char.casefold()
+                if expected[matched:matched + len(folded)] != folded:
+                    return mapped
+                matched += len(folded)
+            if not expected or matched != len(expected):
+                break
+            if span.valid:
+                mapped.append((start, cursor, span))
+        return mapped
 
-        provider, provider_active = locate(list(self._provider_spans))
-        if provider_active:
-            return provider
-        # 尚未返回完整音频的当前本地句段也可展示；不越过未知的句段终点。
-        local_spans = list(self._local_spans) + [
-            SpeechAlignment(item["text"], item["start_ms"], None, "sentence", "local", "sentence")
-            for item in self._pending_text if item["end_ms"] is None
-        ]
-        local, local_active = locate(local_spans)
-        return local if local_active else provider or local
+    def _caption_layers(self, text):
+        cached = self._caption_cache.get(text)
+        if cached is not None:
+            return cached
+        local = []
+        records = self._local_records()
+        for span in records:
+            pieces = self._pieces.get(span, (span,))
+            if span.source == 'local_unit' and span.end_ms is None and span.valid:
+                # Display prediction alone. These intervals never enter resolve().
+                peers = [item for item in self._local_units.values()
+                         if item.end_ms is not None and item.valid and item.end_ms > item.start_ms
+                         and item.prediction_key == span.prediction_key and not item.uncertain_ranges]
+                rates = [(item.end_ms - item.start_ms) / max(1, _reading_weight(item.text)) for item in peers[-8:]]
+                duration = round((median(rates) if rates else span.prediction_ms_per_weight) * max(1, _reading_weight(span.text)))
+                pieces = tuple(replace(piece, precision='predicted') for piece in
+                    self._prepare_pieces(replace(span, end_ms=span.start_ms + duration)))
+            local.extend(pieces)
+        fallback = list(self._local_spans)
+        pending = next((item for item in self._pending_text if item['end_ms'] is None), None)
+        if pending is not None:
+            fallback.append(SpeechAlignment(pending['text'], max(pending['start_ms'], self._last_boundary_ms),
+                                           None, 'sentence', 'local', 'sentence'))
+        layers = [self._map_caption_spans(spans, text) for spans in (self._provider_spans, local, fallback)]
+        for rows in layers:
+            rows.sort(key=lambda row: row[2].start_ms)
+        cached = [(rows, [row[2].start_ms for row in rows]) for rows in layers]
+        # Keep only the current source text revision, including rewritten tails.
+        self._caption_cache = {text: cached}
+        return cached
+
+    def prepare_caption(self, generated_text):
+        """Prepare text indexes at the existing source update boundary."""
+        if generated_text:
+            self._caption_layers(generated_text)
+
+    def caption_progress(self, snapshot, generated_text, *, timeline=False):
+        """Read prepared ranges on the real device clock; prediction is display-only."""
+        if isinstance(snapshot, PlaybackSnapshot):
+            snapshot = snapshot.to_dict()
+        played_ms = int(snapshot.get('output_estimated_ms', snapshot.get('played_ms', 0)) or 0)
+        if not snapshot.get('started') or played_ms <= 0 or not generated_text.strip():
+            return None
+        previous = None
+        selected_rows = []
+        selected_index = 0
+        for rows, starts in self._caption_layers(generated_text):
+            index = bisect_right(starts, played_ms) - 1
+            if index < 0:
+                continue
+            start, end, span = rows[index]
+            if span.source == 'local' and span.end_ms is None and span.start_ms == played_ms:
+                index -= 1
+                if index < 0:
+                    continue
+                start, end, span = rows[index]
+            candidate = {'text': generated_text, 'start': start, 'end': end,
+                         'precision': span.precision if span.precision in {'segment_estimated', 'predicted'}
+                         else 'word' if span.granularity == 'word' else 'sentence'}
+            if previous is None:
+                previous, selected_rows, selected_index = candidate, rows, index
+            if span.end_ms is None or played_ms < span.end_ms:
+                previous, selected_rows, selected_index = candidate, rows, index
+                break
+        if previous is None or not timeline:
+            return previous
+        ranges = []
+        for start, end, span in selected_rows[selected_index:selected_index + 32]:
+            if span.start_ms > played_ms + 2000:
+                break
+            ranges.append({'start': start, 'end': end, 'start_ms': span.start_ms,
+                           'end_ms': span.end_ms, 'precision': span.precision if span.precision in
+                           {'segment_estimated', 'predicted'} else 'word' if span.granularity == 'word' else 'sentence'})
+        limit = int(snapshot.get('playable_ms', played_ms) or played_ms)
+        return {**previous, 'revision': self._revision, 'position_ms': played_ms,
+                'advance_ms': min(750, max(0, limit - played_ms)) if snapshot.get('advancing', False) else 0,
+                'ranges': ranges}
 
     def resolve(
         self,
@@ -506,36 +616,49 @@ class DeliveryResolver:
             boundary = max(0, min(len(generated_text), submitted_chars))
             unsubmitted = generated_text[boundary:].strip()
             generated_text = generated_text[:boundary]
-        segments = list(self._local_segments.values())
+        segments = self._local_records()
         spans = list(self._provider_spans or segments or self._local_spans)
         estimated_ranges = {}
         if not self._provider_spans and segments:
             spans = []
             for segment in segments:
-                if segment.end_ms is None or segment.end_ms <= segment.start_ms:
-                    spans.append(segment)
-                    continue
-                # A segment has real sample boundaries, but no measured word
-                # timing. Interpolate only inside it and retain an explicit
-                # two-token neighbourhood around each internal cutoff.
-                matches = list(re.finditer(r'[\u3400-\u9fff]|[A-Za-z0-9]+|[^\s]', segment.text))
-                if not matches:
-                    spans.append(segment)
-                    continue
-                duration = segment.end_ms - segment.start_ms
-                guard = max(1, round(duration * min(2, len(matches)) / len(matches)))
-                cutoffs = [point for point in (played_ms, overlap_start_ms, overlap_stop_ms)
-                           if point is not None and segment.start_ms < point < segment.end_ms]
-                left = 0
-                for index, match in enumerate(matches):
-                    right = match.end() if index + 1 < len(matches) else len(segment.text)
-                    piece = replace(segment, text=segment.text[left:right],
-                                    start_ms=segment.start_ms + round(duration * index / len(matches)),
-                                    end_ms=segment.start_ms + round(duration * (index + 1) / len(matches)),
-                                    precision='segment_estimated', granularity='word')
-                    estimated_ranges[len(spans)] = (guard, cutoffs)
-                    spans.append(piece)
-                    left = right
+                pieces = self._pieces.get(segment, (segment,))
+                if len(pieces) > 1:
+                    duration = segment.end_ms - segment.start_ms
+                    guard = max(1, round(duration * min(2, len(pieces)) / len(pieces)))
+                    cutoffs = [point for point in (played_ms, overlap_start_ms, overlap_stop_ms)
+                               if point is not None and segment.start_ms < point < segment.end_ms]
+                    for index in range(len(spans), len(spans) + len(pieces)):
+                        estimated_ranges[index] = (guard, cutoffs)
+                spans.extend(pieces)
+        # Bind delivery to the same original text as captions. A mismatching
+        # provider interval cannot authorize a claim that its text was heard.
+        if generated_text and spans:
+            mapped, cursor = [], 0
+            for span in spans:
+                if cursor >= len(generated_text):
+                    break
+                expected = _normalise_for_match(span.text)
+                end, matched = cursor, 0
+                while end < len(generated_text) and matched < len(expected):
+                    char = generated_text[end]
+                    end += 1
+                    if char.isspace():
+                        continue
+                    folded = char.casefold()
+                    if expected[matched:matched + len(folded)] != folded:
+                        break
+                    matched += len(folded)
+                if not expected or matched != len(expected):
+                    mapped.append(SpeechAlignment(generated_text[cursor:], played_ms, None,
+                                                  'uncertain', valid=False))
+                    break
+                original = generated_text[cursor:end]
+                mapped.append(span if original == span.text else replace(span, text=original))
+                cursor = end
+            spans = mapped
+            estimated_ranges = {index: value for index, value in estimated_ranges.items()
+                                if index < len(spans) and spans[index].end_ms is not None}
         if not spans:
             if played_ms <= 0 or not generated_text.strip():
                 return {
@@ -557,7 +680,9 @@ class DeliveryResolver:
 
         classifications: list[str] = []
         for span in spans:
-            if not span.valid:
+            if not started or played_ms <= 0:
+                classifications.append("unheard")
+            elif not span.valid:
                 classifications.append("uncertain")
             elif span.end_ms is not None and span.end_ms <= played_ms:
                 classifications.append("heard")
@@ -591,7 +716,11 @@ class DeliveryResolver:
             span = spans[index]
             if any(span.start_ms < point + guard and span.end_ms > point - guard for point in cutoffs):
                 classifications[index] = 'uncertain'
-        rendered = self._render_spans(spans, classifications, generated_text)
+        for index, span in enumerate(spans):
+            if any(span.start_ms < right and (span.end_ms is None or span.end_ms > left)
+                   and left < played_ms for left, right in span.uncertain_ranges):
+                classifications[index] = 'uncertain'
+        rendered = self._render_spans(spans, classifications)
         heard = rendered["heard"]
         uncertain = rendered["uncertain"]
         unheard = rendered["unheard"]

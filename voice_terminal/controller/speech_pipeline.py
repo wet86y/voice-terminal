@@ -224,8 +224,9 @@ class SpeechPipeline:
             1, int(getattr(tts_client, "sentence_min_effective_chars", 10))
         )  # sentence_min_effective_chars（每个锁定文本块最少有效字符）。
         progress_lock = asyncio.Lock()
-        last_progress: tuple[int, int, int, int, int] | None = None
+        last_progress: tuple[int, int, int, int, int, bool] | None = None
         last_progress_at = 0.0
+        last_caption_position = None
         # Delivery is a speech-transaction fact, not a turn fact.  Multiple
         # LLM decisions may replace each other inside the same user turn; a
         # turn-keyed resolver both mixes their subtitle boundaries and leaves
@@ -246,11 +247,14 @@ class SpeechPipeline:
                 alignment_owner, alignment_cursor = active_session, 0
             events = getattr(active_session, 'alignment_events', ())
             count = getattr(active_session, 'alignment_event_count', len(events))
+            changed = count != alignment_cursor
             offset = max(0, alignment_cursor - (count - len(events)))
             for alignment in events[offset:]:
                 if alignment is not None:
                     resolver.add_provider_alignment(alignment)
             alignment_cursor = count
+            if changed:
+                resolver.prepare_caption(handle.text if handle is not None else "".join(parts))
 
         def bind_alignments(active_session):
             active_session.alignment_listener = lambda: consume_alignments(active_session)
@@ -370,6 +374,8 @@ class SpeechPipeline:
                     "remaining_ms": max(0, generated_samples - played_samples) * 1000 // sample_rate,
                     "queued_ms": buffered_samples * 1000 // sample_rate,
                     "started": bool(current.get("played_samples", 0)),
+                    "playable_ms": accepted_samples * 1000 // sample_rate,
+                    "advancing": buffered_samples > 0,
                 }
             # The provider may have received far more than the player has
             # consumed from audio_chunks(). Include its entire PCM spool.
@@ -398,6 +404,8 @@ class SpeechPipeline:
                 "remaining_ms": max(0, returned_ms - output_estimated_ms),
                 "queued_ms": queued_ms,
                 "started": started,
+                "playable_ms": int(current.get("enqueued_ms", output_estimated_ms)) if self.player else 0,
+                "advancing": bool(current.get("advancing", queued_ms > 0)) if self.player else False,
             }
 
         # 每轮降级信号（F3）与本轮自适应储备（F2）共用的事实收集。
@@ -575,7 +583,7 @@ class SpeechPipeline:
 
         async def emit_progress(*, status: str | None = None, waiting_text: str | None = None,
                                 trigger: str | None = None, force: bool = False) -> None:
-            nonlocal last_progress, last_progress_at
+            nonlocal last_progress, last_progress_at, last_caption_position
             if not self._valid(token) or not ws.committed:
                 return
             async with progress_lock:
@@ -585,6 +593,7 @@ class SpeechPipeline:
                     int(snapshot["returned_ms"]), int(snapshot["played_ms"]),
                     int(snapshot["output_estimated_ms"]),
                     int(snapshot["remaining_ms"]), int(snapshot["queued_ms"]),
+                    bool(snapshot.get("advancing", False)),
                 )
                 # Audio callbacks can arrive dozens of times per second.  A
                 # half-second diagnostic cadence is enough for the console
@@ -593,6 +602,9 @@ class SpeechPipeline:
                     return
                 last_progress = signature
                 last_progress_at = now
+                position = int(snapshot["output_estimated_ms"])
+                snapshot["advancing"] = snapshot.get("advancing", False) and position != last_caption_position
+                last_caption_position = position
                 current_status = status or self.state.current.get("tts_status") or "IDLE"
                 if waiting_text is not None:
                     self.state.current["tts_text"] = waiting_text
@@ -625,7 +637,7 @@ class SpeechPipeline:
                     audio_remaining_ms=int(snapshot["remaining_ms"]),
                     # playback_caption（实时语音字幕）：不包含聊天工具消息和截图附件。
                     playback_caption=resolver.caption_progress(
-                        snapshot, handle.text if handle is not None else "".join(parts)
+                        snapshot, handle.text if handle is not None else "".join(parts), timeline=True
                     ),
                     pacing_enabled=lead_window_enabled,
                     segment_waits_enabled=segment_waits_enabled,
@@ -1119,6 +1131,7 @@ class SpeechPipeline:
                         state.sending = True  # 回执在途；该块已锁定，其他尾部仍可修订。
                         ws.timings.setdefault("synthesis_submitted", time.monotonic())
                         resolver.add_text(segment, int(playback_progress()["returned_ms"]))
+                        resolver.prepare_caption(handle.text if handle is not None else "".join(parts))
                         submission_started = time.monotonic()
                         submission_status = "unconfirmed"
                         try:

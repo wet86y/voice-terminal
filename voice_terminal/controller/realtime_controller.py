@@ -570,12 +570,15 @@ class RealtimeController(AudioEnhancementsMixin, InputOwnershipMixin, SpeechPipe
             text = self.speaker_policy.admitted_text(ws.turn_id)
             if text.strip() and text != ws.published_partial_text:
                 ws.published_partial_text = text
-                self.state.current["partial_text"] = text
-                await self._detail("transcript.partial", text=text)
+                display = self.hotwords.live_text(text, ws.token) if self.hotwords else text
+                self.state.current["partial_text"] = display
+                await self._detail("transcript.partial", text=display)
                 await self._segment(text)
         else:
-            self.state.current["partial_text"] = ws.raw_partial
-            await self._detail("transcript.partial", text=ws.raw_partial)
+            hotwords = getattr(self, "hotwords", None)
+            display = hotwords.live_text(ws.raw_partial, ws.token) if hotwords else ws.raw_partial
+            self.state.current["partial_text"] = display
+            await self._detail("transcript.partial", text=display)
             await self._segment(ws.raw_partial)
 
     async def initialize(self) -> None:
@@ -1341,11 +1344,10 @@ class RealtimeController(AudioEnhancementsMixin, InputOwnershipMixin, SpeechPipe
                 return
             result["segments"] = [row["text"] for row in result["sentences"]]
             result["raw_text"] = result["text"]
-            result["text"] = "".join(result["segments"])
+            result["text"] = self.hotwords.live_text(result["raw_text"], token)
             result["new_segment"] = "".join(row["text"] for row in result["sentences"] if row.get("sentence_id") in result["changed_ids"])
         ws.segments = list(result.get("sentences") or [{"text": s} for s in result["segments"]])
-        if ws.speaker_mode == "filter":
-            self.state.current["partial_text"] = result["text"]
+        self.state.current["partial_text"] = result["text"]
         ws.timings.setdefault("first_segment", time.monotonic())
         await self._detail("transcript.segment", **result)
 

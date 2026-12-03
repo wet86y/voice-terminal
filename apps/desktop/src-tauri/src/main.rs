@@ -1008,12 +1008,38 @@ fn floating_caption_projection(value: Option<&serde_json::Value>) -> serde_json:
         if start > end || end > length {
             return None;
         }
-        Some(
-            serde_json::json!({"key":key,"role":role,"text":text,"focusStart":start,"focusEnd":end,
-            "active":item.get("active").and_then(serde_json::Value::as_bool).unwrap_or(false)}),
-        )
+        let mut caption = serde_json::json!({"key":key,"role":role,"text":text,"focusStart":start,"focusEnd":end,
+            "active":item.get("active").and_then(serde_json::Value::as_bool).unwrap_or(false)});
+        if let Some(playback) = item.get("playback").and_then(|value| floating_caption_playback(value, length)) {
+            caption["playback"] = playback;
+        }
+        Some(caption)
     })()
     .unwrap_or(serde_json::Value::Null)
+}
+
+fn floating_caption_playback(value: &serde_json::Value, length: u64) -> Option<serde_json::Value> {
+    let revision = value.get("revision")?.as_u64()?;
+    let received = value.get("receivedAt")?.as_f64()?;
+    let position = value.get("positionMs")?.as_f64()?;
+    let advance = value.get("advanceMs")?.as_f64()?;
+    let ranges = value.get("ranges")?.as_array()?;
+    if position < 0. || !(0. ..=750.).contains(&advance) || ranges.len() > 32 { return None; }
+    let mut projected = Vec::with_capacity(ranges.len());
+    let mut previous = 0.;
+    for range in ranges {
+        let start = range.get("start")?.as_u64()?;
+        let end = range.get("end")?.as_u64()?;
+        let start_ms = range.get("startMs")?.as_f64()?;
+        let end_ms = range.get("endMs")?;
+        let precision = range.get("precision")?.as_str()?;
+        if start >= end || end > length || start_ms < previous
+            || (!end_ms.is_null() && end_ms.as_f64()? < start_ms) { return None; }
+        previous = start_ms;
+        projected.push(serde_json::json!({"start":start,"end":end,"startMs":start_ms,"endMs":end_ms,"precision":precision}));
+    }
+    Some(serde_json::json!({"revision":revision,"receivedAt":received,"positionMs":position,
+        "advanceMs":advance,"ranges":projected}))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -10999,6 +11025,16 @@ mod tests {
         assert!(authority
             .resolve_access("exit_application", "floating", "floating", &origin)
             .is_none());
+    }
+
+    #[test]
+    fn floating_caption_timeline_preserves_ranges_and_bounds_advancement() {
+        let mut value = serde_json::json!({"key":"s","role":"assistant","text":"你😊好","focusStart":1,"focusEnd":3,
+            "active":true,"playback":{"revision":2,"receivedAt":1200.,"positionMs":100.,"advanceMs":750.,
+            "ranges":[{"start":1,"end":3,"startMs":100.,"endMs":200.,"precision":"word"}]}});
+        assert_eq!(super::floating_caption_projection(Some(&value)), value);
+        value["playback"]["advanceMs"] = serde_json::json!(751);
+        assert!(super::floating_caption_projection(Some(&value)).get("playback").is_none());
     }
 
     #[test]

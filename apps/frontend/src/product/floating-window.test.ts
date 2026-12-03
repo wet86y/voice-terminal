@@ -279,6 +279,27 @@ describe('悬浮窗动效扩展接口', () => {
     expect(wrapper.find('.floating-caption-assistant').exists()).toBe(true)
   })
 
+  it('展示窗口按有界时间范围推进，并在停滞快照后保持当前词', async () => {
+    const now = performance.timeOrigin + performance.now()
+    const caption = { key: 'speech:timeline', role: 'assistant' as const, text: '甲😊乙丙丁',
+      focusStart: 0, focusEnd: 1, active: true,
+      playback: { revision: 1, positionMs: 100, receivedAt: now, advanceMs: 750,
+        ranges: [{ start: 0, end: 1, startMs: 0, endMs: 200, precision: 'word' },
+          { start: 1, end: 3, startMs: 200, endMs: 400, precision: 'word' },
+          { start: 3, end: 4, startMs: 400, endMs: 600, precision: 'word' }] } }
+    const wrapper = mount(FloatingCaption, { props: { caption } })
+    mounted.push(wrapper)
+    await vi.advanceTimersByTimeAsync(350)
+    expect(wrapper.get('.floating-caption-focus').text()).toBe('乙')
+    await wrapper.setProps({ caption: { ...caption, focusStart: 1, focusEnd: 3,
+      playback: { ...caption.playback, receivedAt: performance.timeOrigin + performance.now(), positionMs: 220, advanceMs: 0 } } })
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(wrapper.get('.floating-caption-focus').text()).toBe('😊')
+    await wrapper.setProps({ caption: { ...caption, key: 'speech:replacement', text: '新', focusEnd: 1, playback: undefined } })
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(wrapper.get('.floating-caption-focus').text()).toBe('新')
+  })
+
   it('截图附件、工具消息、异常下标和空字幕在接收边界被丢弃', () => {
     const valid = { key: 'input:a', role: 'user', text: '你好', focusStart: 0, focusEnd: 2, active: true }
     expect(readFloatingCaption(valid)?.text).toBe('你好')

@@ -17,6 +17,15 @@ export interface FloatingCaption {
   focusStart: number // focusStart（当前片段起点）：浏览器字符串下标。
   focusEnd: number // focusEnd（当前片段终点）：浏览器字符串下标。
   active: boolean // active（识别或播放正在进行）：结束后延时收起。
+  playback?: CaptionPlayback
+}
+
+export interface CaptionPlayback {
+  revision: number
+  receivedAt: number
+  positionMs: number
+  advanceMs: number
+  ranges: { start: number; end: number; startMs: number; endMs: number | null; precision: string }[]
 }
 
 /** FloatingWindowProjection（悬浮窗展示快照）：主窗口持有真实语音会话。 */
@@ -56,7 +65,21 @@ export function readFloatingCaption(value: unknown): FloatingCaption | null {
   return {
     key: item.key, role: item.role, text: item.text,
     focusStart: item.focusStart, focusEnd: item.focusEnd, active: item.active === true,
+    playback: readCaptionPlayback(item.playback, item.text.length),
   }
+}
+
+export function readCaptionPlayback(value: unknown, length: number): CaptionPlayback | undefined {
+  if (!value || typeof value !== 'object') return undefined
+  const item = value as CaptionPlayback
+  if (!Number.isFinite(item.receivedAt) || !Number.isFinite(item.positionMs) || item.positionMs < 0
+    || !Number.isInteger(item.revision) || item.revision < 0 || !Number.isFinite(item.advanceMs)
+    || item.advanceMs < 0 || item.advanceMs > 750 || !Array.isArray(item.ranges) || item.ranges.length > 32) return undefined
+  if (!item.ranges.every((range, index) => Number.isInteger(range.start) && Number.isInteger(range.end)
+    && range.start >= 0 && range.end > range.start && range.end <= length && Number.isFinite(range.startMs)
+    && range.startMs >= 0 && (range.endMs === null || (Number.isFinite(range.endMs) && range.endMs >= range.startMs))
+    && typeof range.precision === 'string' && (index === 0 || range.startMs >= item.ranges[index - 1]!.startMs))) return undefined
+  return item
 }
 
 /** EMPTY_FLOATING_WINDOW_MODEL（初始悬浮窗模型）：尚无主工作台更新时显示待机。 */

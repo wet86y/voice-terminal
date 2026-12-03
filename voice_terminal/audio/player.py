@@ -804,6 +804,7 @@ class PcmPlayer:
             started = self._started_for_turn == active and active is not None
             output_estimated = self._output_estimated_bytes_unlocked(played)
             device_output_time = self._last_device_output_time
+            advancing = started and self._held_key != active and self._paused_key != active and not self._stream_waiting
         if not bytes_per_second:
             enqueued_ms = played_ms = buffered_ms = 0
         else:
@@ -818,6 +819,7 @@ class PcmPlayer:
             "started": started,
             "output_estimated_ms": int(output_estimated * 1000 / bytes_per_second) if bytes_per_second else 0,
             "device_output_time": device_output_time,
+            "advancing": advancing,
         }
 
     def _output_estimated_bytes_unlocked(self, played: int) -> int:

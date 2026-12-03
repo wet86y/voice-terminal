@@ -5,6 +5,28 @@ import type { WorkbenchModel } from '../interface/workbench'
 import { playbackCaption, useFloatingWindowProjection, userCaption } from './useFloatingWindowProjection'
 
 describe('悬浮字幕的语音数据投影', () => {
+  it('进度先到时保留接收锚点，并在 playing 到达时立即采用该范围', () => {
+    const scope = effectScope()
+    scope.run(() => {
+      const voice = useVoiceTerminal({ webSocketUrl: 'ws://test.invalid/ws' })
+      const projection = useFloatingWindowProjection(voice, ref({ state: 'speaking' } as WorkbenchModel))
+      voice.speechProgress.value = { conversation_id: 'c', speech_id: 's', output_generation: 2,
+        playback_caption: { text: '你😊好世界', start: 2, end: 3, precision: 'segment_estimated',
+          revision: 3, position_ms: 500, advance_ms: 750,
+          ranges: [{ start: 2, end: 3, start_ms: 400, end_ms: 600, precision: 'segment_estimated' },
+            { start: 3, end: 4, start_ms: 600, end_ms: 800, precision: 'segment_estimated' }] } }
+      voice.speechProgress.value = { conversation_id: 'c', speech_id: 's', output_generation: 2, status: 'STREAMING' }
+      voice.playbackQueue.value = [{ conversation_id: 'c', speech_id: 's', turn_id: 't', text: '你😊好世界',
+        state: 'playing', output_generation: 2 }]
+      expect(projection.value.caption).toMatchObject({ focusStart: 3, focusEnd: 4,
+        playback: { positionMs: 500, advanceMs: 750, ranges: [
+          { start: 3, end: 4, startMs: 400 }, { start: 4, end: 5, startMs: 600 }] } })
+      voice.playbackQueue.value = [{ ...voice.playbackQueue.value[0]!, output_generation: 3 }]
+      expect(projection.value.caption?.playback).toBeUndefined()
+      voice.dispose()
+    })
+    scope.stop()
+  })
   it('识别追加与改字时定位当前变化片段，不滚回整段中间', () => {
     const first = userCaption('input:1', '今天下午去图书馆', true, null)!
     const append = userCaption('input:1', '今天下午去图书馆读书', true, first)!
