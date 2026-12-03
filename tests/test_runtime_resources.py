@@ -16,6 +16,20 @@ from voice_terminal.analysis.worker import AnalysisLane
 from voice_terminal.audio.shared import SharedAudio, SharedAudioReader, capabilities
 
 
+def test_analysis_reuses_initialized_policy_without_reopening_it(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from voice_terminal.analysis.client import AnalysisClient
+    path = tmp_path / "policy.json"
+    path.write_text('{"shared_audio":false}')
+    monkeypatch.setenv("VOICE_RESOURCE_POLICY", str(path))
+    client = AnalysisClient("unused")
+    client._analyze = AsyncMock(return_value={})
+    with patch.object(ResourcePolicy, "load", side_effect=AssertionError("分析请求重读策略")):
+        asyncio.run(client.analyze("acoustic", b"\0\0", "turn", 1, 100))
+        assert capabilities() is None
+    client._analyze.assert_awaited_once()
+
+
 def test_policy_does_not_change_legacy_threads_and_overrides_only_selected_role():
     original = {"OPENBLAS_NUM_THREADS": "20", "KEEP": "value"}
     assert ResourcePolicy({}).environment("voice", parent=original)["OPENBLAS_NUM_THREADS"] == "20"

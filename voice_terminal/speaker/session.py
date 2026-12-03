@@ -9,7 +9,7 @@ from uuid import uuid4
 
 import numpy as np
 
-from .engine import cosine_similarity as cosine
+from .engine import ReferenceFailure, cosine_similarity as cosine
 from .contracts import SpeakerState
 from .settings import TUNING_DEFAULTS
 from .turn_admission import TurnAdmission
@@ -74,19 +74,36 @@ class SessionSpeakerPolicy:
         audit("settings_initialized（初始参数）", settings_revision=self.settings_revision,
               parameters=parameter_snapshot(config), effects=parameter_effects())
 
-    def tune(self, config) -> None:
+    def tune(self, config, *, reference_changed: bool = False) -> None:
         keys = ("mode", "confirm_threshold", "continuity_threshold", "continuity_relaxation", "intra_turn_relaxation",
                 "session_weight", "continuity_window_ms", "continuity_max_ms", "non_owner_ticks")
-        changed = any(getattr(self.config, key, None) != getattr(config, key, None) for key in keys)
+        changed = reference_changed or any(getattr(self.config, key, None) != getattr(config, key, None) for key in keys)
         self.config = config
         self.settings_revision += 1
         self._negative.clear()  # 不累加使用不同阈值的反证。
+        if reference_changed:
+            self.samples.clear()
+            self.session_centroid = ()
+            self.calibration_speech_ms = 0
+            if self.calibration_status == "ready":
+                self.calibration_status = "inactive"
+            self.evidence.clear()
+            self._states.clear()
+            self._granted_keys.clear()
+            self.last_scores.clear()
         if changed:
-            self.revoke_continuity("settings_changed")
+            self.revoke_continuity("speaker_profile_changed" if reference_changed else "settings_changed")
         for turn in (*self.turns.values(), *self.candidates.values()):
+            if reference_changed and turn.closed:
+                continue
             turn.positive_ticks = turn.negative_ticks = 0
             if changed:
                 turn.continuity_grant = {}
+            if reference_changed:
+                turn.owner_confirmed = False
+                turn.normal_owner_epoch = None
+                turn.observation_state = SpeakerState.UNKNOWN
+                turn.scores.clear()
         if changed:
             for candidate in self.candidates.values():
                 candidate.owner_confirmed = False
@@ -201,11 +218,12 @@ class SessionSpeakerPolicy:
                 permanent = self.scorer(vector)
                 if permanent is not None and not math.isfinite(permanent):
                     permanent = None
-                temporary = cosine(vector, self.session_centroid) if self.session_centroid else None
-                if temporary is not None and not math.isfinite(temporary):
-                    temporary = None
-                # 当前样本可以完成校准，但不能在同次判断中与自身混分。
-                self._collect(vector, start, end, speech_ms, now)
+                if permanent is not ReferenceFailure.NO_MATCH:
+                    temporary = cosine(vector, self.session_centroid) if self.session_centroid else None
+                    if temporary is not None and not math.isfinite(temporary):
+                        temporary = None
+                    # 当前样本可以完成校准，但不能在同次判断中与自身混分。
+                    self._collect(vector, start, end, speech_ms, now)
         except Exception as exc:
             # 模型/资料评分异常与无有效分数一致，继续等待；闭段或到期仍未知则拦截。
             permanent = temporary = None
@@ -343,9 +361,11 @@ class SessionSpeakerPolicy:
             return previous
         self._last_end[key] = end
         granted = self.grace(now)
-        self._collect(vector, start, end, speech_ms, now)
         permanent = self.scorer(vector)
-        temporary = cosine(vector, self.session_centroid) if self.session_centroid else None
+        temporary = None
+        if permanent is not ReferenceFailure.NO_MATCH:
+            self._collect(vector, start, end, speech_ms, now)
+            temporary = cosine(vector, self.session_centroid) if self.session_centroid else None
         score = permanent
         weight = 0.0
         if permanent is not None and temporary is not None:

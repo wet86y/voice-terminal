@@ -8,11 +8,11 @@ import os
 from multiprocessing.shared_memory import SharedMemory
 import uuid
 
-from ..resources import ResourcePolicy, registry
+from ..resources import process_resource_policy, registry
 
 
 def capabilities() -> dict | None:
-    if not ResourcePolicy.load().shared_audio or os.name != "nt":
+    if not process_resource_policy().shared_audio or os.name != "nt":
         return None
     if not os.environ.get("VOICE_APP_INSTANCE_ID") or not os.environ.get("VOICE_APP_INTERNAL_TOKEN"):
         return None

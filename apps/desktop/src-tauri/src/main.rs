@@ -1288,6 +1288,7 @@ fn desktop_status_ready(
 fn desktop_status(
     window: WebviewWindow,
     state: tauri::State<Arc<Desktop>>,
+    recovery_only: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     require_command(state.mode, DesktopCommand::Status)?;
     trusted(&window, &state)?;
@@ -1296,6 +1297,9 @@ fn desktop_status(
         if state.is_settled_frontend_url(&url) {
             state.launch_token.lock().unwrap().take();
         }
+    }
+    if recovery_only == Some(true) {
+        return Ok(serde_json::json!({"runtime_recovery": state.recovery.lock().unwrap().snapshot()}));
     }
     let remote_static_product_page = state.mode == FrontendMode::Product
         && current_url

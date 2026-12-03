@@ -1,4 +1,5 @@
 from .. import agent_debug
+from ..resources import process_resource_policy
 import asyncio
 import base64
 import json
@@ -14,6 +15,7 @@ class AudioReferenceRejected(RuntimeError):
 class AnalysisClient:
     def __init__(self, url: str) -> None:
         self.url = url
+        self._shared_audio = process_resource_policy().shared_audio
         self._shared_peer = None
 
     async def health(self) -> dict:
@@ -45,15 +47,14 @@ class AnalysisClient:
             raise RuntimeError("应用未确认分析工作进程所有权或就绪状态")
         request_id = uuid.uuid4().hex
         from ..audio.shared import SharedAudio, compatible
-        from ..resources import ResourcePolicy
-        if ResourcePolicy.load().shared_audio and self._shared_peer is None:
+        if self._shared_audio and self._shared_peer is None:
             try:
                 await self.health()
             except Exception:
                 self._shared_peer = False  # 旧客户端、外部进程及探测失败沿用正文传输。
         shared = None
         try:
-            if compatible(self._shared_peer):
+            if self._shared_audio and compatible(self._shared_peer):
                 try:
                     shared = SharedAudio(pcm, self._shared_peer, request_id)
                 except (OSError, ValueError):

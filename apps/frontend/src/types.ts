@@ -247,6 +247,7 @@ export interface ResponseLatencySnapshot {
 }
 
 export interface RuntimeSnapshotPayload {
+  speaker_profile_notice?: string
   response_latency?: ResponseLatencySnapshot | null
   product_settings?: { instance_id: string; revision: number; warnings?: string[] } // product_settings（设置依据及警告）：instance_id（存储实例编号）、revision（保存修订）。
   inference?: InferenceSnapshot // inference（当前实际模型及切换状态）。

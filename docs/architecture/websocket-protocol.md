@@ -97,6 +97,8 @@ HTTP API 和 WebSocket 事件都应尽量保留结构化错误码：
 
 `runtime.snapshot`（全量运行快照）中的 `session_operation`（当前手动会话操作）为 `reset`（上下文整理）、`clear`（清除归档）或 `null`（无操作）。操作期间 `can_start=false`（禁止开始监听）。前端本地发出请求后立即锁定，等待完成或失败回执，并同步后端快照；重连依赖后端快照恢复锁定状态。
 
+服务端通过 `runtime.snapshot` 的可选字段 `speaker_profile_notice`（声纹重新登记提示）同步资料状态。非空字符串是主页要显示的提示，空字符串清除该状态。局部快照省略该字段时，客户端保留本次连接最近一次收到的值。提示条件见[声纹模型、登记与资料](../guides/speaker-enhancement.md#模型登记与资料)。
+
 ## Speech 事件
 
 语音事务以 `speech_id` 标识，前端不得把多个事务合并为一条“当前回复”：

@@ -578,6 +578,8 @@ class EpisodeController(RealtimeController):
         if wake is not None and (wake.source_id != source_id or not self._wake_preparation_valid(wake)):
             return False
         self._ensure_speaker_policy()
+        if (review := getattr(self, "review_speaker_profile", None)) and not self.speaker_policy.activation_id:
+            review()
         self.speaker_policy.activate("kws")
         quiet = getattr(self, "quiet_policy", None)
         if quiet is not None:
@@ -796,6 +798,8 @@ class EpisodeController(RealtimeController):
 
     async def start_listening(self):
         was_listening = self.state.listening  # was_listening（重复开始保护）：不重置现有静默期限。
+        if not was_listening and (review := getattr(self, "review_speaker_profile", None)):
+            review()
         manual_generation = None
         if self.episode.closed:
             self.episode = self._make_episode()

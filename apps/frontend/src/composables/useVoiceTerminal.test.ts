@@ -30,6 +30,16 @@ function openTerminal(now?: () => number, latencyTimestamps?: () => boolean) {
 }
 
 describe('V0.6 session protocol', () => {
+  it('局部快照保留声纹登记提示，资料恢复后清除', () => {
+    const { terminal, socket } = openTerminal()
+    try {
+      socket.push('runtime.snapshot', 1, { speaker_profile_notice: '请重新登记声纹' })
+      socket.push('runtime.snapshot', 2, { listening: true })
+      expect(terminal.speakerProfileNotice.value).toBe('请重新登记声纹')
+      socket.push('runtime.snapshot', 3, { speaker_profile_notice: '' })
+      expect(terminal.speakerProfileNotice.value).toBe('')
+    } finally { terminal.dispose() }
+  })
   it('只从活动实时会话恢复首播统计，停听后的旧回执不能重新填入', () => {
     const { terminal, socket } = openTerminal()
     const stage = { count: 5, latest_ms: 340, average_ms: 362, max_ms: 406 }

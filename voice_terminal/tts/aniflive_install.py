@@ -29,35 +29,61 @@ def emit(phase: str, done=0, total=0):
         print(json.dumps({'phase': phase, 'completed_bytes': done, 'total_bytes': total}, ensure_ascii=False), flush=True)
 
 
+class ConversionProgress:
+    def __init__(self):
+        self.started = {}
+        self.finished = set()
+        self.builds = []
+        self.fp16 = False
+        self.partial = b''
+
+    def update(self, text):
+        self.started.update(dict.fromkeys(re.findall(r"启动独立阶段 \{'stage': '(ssl|bert|gpt|sovits|sv)'", text)))
+        self.finished.update(re.findall(r"阶段完成 \{'stage': '(ssl|bert|gpt|sovits|sv)'\}", text))
+        self.builds.extend(re.findall(r'Building TensorRT \d+ engine: ([a-z_]+)', text))
+        self.fp16 |= 'onnx_to_fp16.py' in text
+
+    def read(self, stream, *, final=False):
+        added = stream.read()
+        if not added and not final:
+            return
+        data = self.partial + added
+        end = len(data) if final else max(data.rfind(b'\n'), data.rfind(b'\r')) + 1
+        self.partial = data[end:]
+        if end:
+            self.update(data[:end].decode('utf-8', errors='replace'))
+
+    def snapshot(self, engines: set[str], *, complete=False) -> tuple[str, int, int]:
+        labels = {'ssl': '语音表征', 'bert': '文本表征', 'gpt': '语义生成',
+                  'sovits': '声学生成', 'sv': '声纹嵌入'}
+        order = ('ssl', 'bert', 'vq_encoder', 'gpt_encoder', 'gpt_step',
+                 'spectrogram', 'sv_embedding', 'sovits', 'sovits_stream')
+        if self.builds or engines:
+            # 最后一个开始构建的文件可能仍在写入；下一模块开始或包原子发布后才计入。
+            finished_engines = set(order) & engines & (set(order) if complete else set(self.builds[:-1]))
+            completed = len(finished_engines)
+            current = next((name for name in reversed(self.builds) if name not in finished_engines), None)
+            phase = f'构建推理引擎：已完成 {completed} / 9'
+            if current:
+                engine_labels = {'ssl': '语音表征', 'bert': '文本表征', 'vq_encoder': '音频语义编码',
+                                 'gpt_encoder': '语义上下文编码', 'gpt_step': '逐步语义生成',
+                                 'spectrogram': '参考频谱', 'sv_embedding': '声纹嵌入',
+                                 'sovits': '声学波形生成', 'sovits_stream': '流式声学波形生成'}
+                phase += f'，正在构建 {current}（{engine_labels.get(current, "引擎模块")}）'
+            return phase, 6 + completed, 15
+        if self.fp16:
+            return '构建模型：五项计算图已导出，正在转换计算精度', 5, 15
+        active = [labels[name] for name in self.started if name not in self.finished]
+        phase = f'构建模型：已导出 {len(self.finished)} / 5 项计算图'
+        if active:
+            phase += '，正在导出' + '、'.join(active)
+        return phase, len(self.finished), 15
+
+
 def conversion_progress(log: str, engines: set[str], *, complete=False) -> tuple[str, int, int]:
-    """根据子进程已完成阶段和实际引擎文件投影进度，不以耗时伪造百分比。"""
-    labels = {'ssl': '语音表征', 'bert': '文本表征', 'gpt': '语义生成',
-              'sovits': '声学生成', 'sv': '声纹嵌入'}
-    order = ('ssl', 'bert', 'vq_encoder', 'gpt_encoder', 'gpt_step',
-             'spectrogram', 'sv_embedding', 'sovits', 'sovits_stream')
-    finished = set(re.findall(r"阶段完成 \{'stage': '(ssl|bert|gpt|sovits|sv)'\}", log))
-    builds = re.findall(r'Building TensorRT \d+ engine: ([a-z_]+)', log)
-    if builds or engines:
-        # 最后一个开始构建的文件可能仍在写入；下一模块开始或包原子发布后才计入。
-        finished_engines = set(order) & engines & (set(order) if complete else set(builds[:-1]))
-        completed = len(finished_engines)
-        current = next((name for name in reversed(builds) if name not in finished_engines), None)
-        phase = f'构建推理引擎：已完成 {completed} / 9'
-        if current:
-            engine_labels = {'ssl': '语音表征', 'bert': '文本表征', 'vq_encoder': '音频语义编码',
-                             'gpt_encoder': '语义上下文编码', 'gpt_step': '逐步语义生成',
-                             'spectrogram': '参考频谱', 'sv_embedding': '声纹嵌入',
-                             'sovits': '声学波形生成', 'sovits_stream': '流式声学波形生成'}
-            phase += f'，正在构建 {current}（{engine_labels.get(current, "引擎模块")}）'
-        return phase, 6 + completed, 15
-    if 'onnx_to_fp16.py' in log:
-        return '构建模型：五项计算图已导出，正在转换计算精度', 5, 15
-    started = re.findall(r"启动独立阶段 \{'stage': '(ssl|bert|gpt|sovits|sv)'", log)
-    active = [labels[name] for name in started if name not in finished]
-    phase = f'构建模型：已导出 {len(finished)} / 5 项计算图'
-    if active:
-        phase += '，正在导出' + '、'.join(dict.fromkeys(active))
-    return phase, len(finished), 15
+    state = ConversionProgress()
+    state.update(log)
+    return state.snapshot(engines, complete=complete)
 
 
 def atomic_json(path: Path, value):
@@ -333,27 +359,40 @@ class AnifLiveInstallTask:
         from ..application.windows import Job, ManagedProcess
         from .aniflive_aliases import cleanup_aliases
         owner, process = Job(), None
+        reader = None
+        previous = None
+
+        def publish_progress(*, final=False):
+            nonlocal reader, previous
+            try:
+                if reader is None:
+                    reader = report.open('rb')
+                current = progress(reader, final=final)
+            except OSError:
+                return  # 原子换入期间进度读取失败不影响转换。
+            if current is not None and current != previous:
+                emit(*current)
+                previous = current
+
         report.unlink(missing_ok=True)
         try:
             process = ManagedProcess(command, cwd=scratch, env={**os.environ,
                 'TEMP': str(scratch), 'TMP': str(scratch), 'CUDA_CACHE_PATH': str(cuda_cache)}, output=report,
                 outer_job=owner, event_name='Local\\VoiceTerminal.AnifLive.' + uuid4().hex,
                 key='aniflive-configure')
-            previous, checked = None, 0.0
+            checked = 0.0
             while (code := process.poll()) is None:
                 if progress is not None and time.monotonic() - checked >= .5:
                     checked = time.monotonic()
-                    try:
-                        current = progress()
-                    except OSError:
-                        current = previous  # 包原子换入期间的短暂路径变化不能让转换因进度展示而失败。
-                    if current is not None and current != previous:
-                        emit(*current)
-                        previous = current
+                    publish_progress()
                 time.sleep(.1)
             if code:
                 raise RuntimeError(f'AnifLive 子任务失败，退出码 {code}；详见 {report.name}')
+            if progress is not None:
+                publish_progress(final=True)
         finally:
+            if reader is not None:
+                reader.close()
             if process is not None:
                 process.close()
             owner.close()
@@ -477,13 +516,12 @@ class AnifLiveInstallTask:
             raise ValueError('新建 AnifLive 引擎需要至少 4 GiB（吉比字节）空闲物理内存；请释放占用后重试，原可用模型保持不变。')
         build = self.presets['build']
         emit('导出计算图并构建九个推理引擎')
-        def progress():
-            # 只读取本次日志与小型引擎目录，不扫描模型／运行依赖或读取大文件内容。
-            report = job / 'conversion.log'
-            log = report.read_text(encoding='utf-8', errors='replace') if report.is_file() else ''
+        progress_state = ConversionProgress()
+        def progress(stream, *, final=False):
+            progress_state.read(stream, final=final)
             engines = {path.stem for folder in [candidate, *job.glob('.package.staging-*')]
                        for path in folder.glob('engines/*/*.engine') if path.stat().st_size > 0}
-            return conversion_progress(log, engines, complete=(candidate / 'manifest.json').is_file())
+            return progress_state.snapshot(engines, complete=(candidate / 'manifest.json').is_file())
         self.run(self.command('export', 'model', 'convert', '--gpt', values['gpt'], '--sovits', values['sovits'],
                     '--reference-audio', values['reference'], '--reference-text-file', values['reference_text'],
                     '--reference-language', values['reference_language'], '--model-id', model_id,

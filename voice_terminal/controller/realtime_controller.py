@@ -44,6 +44,7 @@ class RealtimeController(AudioEnhancementsMixin, InputOwnershipMixin, SpeechPipe
         self.hotwords = kwargs.pop("hotwords", None)  # hotwords（原文旁路的短句纠正服务）。
         self.speaker_client: SpeakerWorkerClient | None = kwargs.pop("speaker_client", None)
         self.speaker_router: SpeakerRouter | None = kwargs.pop("speaker_router", None)
+        self.review_speaker_profile = kwargs.pop("review_speaker_profile", None)
         self.speaker_mode = str(kwargs.pop("speaker_mode", "off"))
         self.speaker_config = kwargs.pop("speaker_config", SpeakerConfig())
         self.speaker_policy = SessionSpeakerPolicy(self.speaker_config, lambda vector: self.speaker_router.score_embedding(vector) if self.speaker_router else None)
@@ -126,6 +127,14 @@ class RealtimeController(AudioEnhancementsMixin, InputOwnershipMixin, SpeechPipe
         if not hasattr(self, "_speaker_published"):
             self._speaker_published = {}
         return self.speaker_policy
+
+    def invalidate_speaker_reference(self) -> None:
+        """已核验参考变更后，旧窗口、在途推理及临时质心不能继续证明新身份。"""
+        policy = self._ensure_speaker_policy()
+        policy.tune(self.speaker_config, reference_changed=True)
+        self.speaker_sensor = None
+        self._speaker_snapshot = self._speaker_late_result = None
+        self._speaker_snapshot_barge_id = None
 
     def configure_speaker_runtime(self) -> None:
         """Apply mode and worker changes without another periodic scheduler."""

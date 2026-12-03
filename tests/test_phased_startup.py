@@ -228,6 +228,9 @@ def test_exit_during_dsh_memory_wait_never_launches_process(runtime):
 
 
 def test_local_loader_does_not_connect_asr_or_create_session(runtime):
+    profile = runtime.speaker_profile
+    profile.root.mkdir(parents=True, exist_ok=True)
+    profile.path.write_bytes(b"invalid JSON")
     fake_vad = SimpleNamespace(backend="onnx", device="cpu", load_error=None)
     fake_audio = Mock(enabled=False, status="DISABLED", error="")
     fake_capture = Mock()
@@ -248,6 +251,65 @@ def test_local_loader_does_not_connect_asr_or_create_session(runtime):
             assert runtime.capture is fake_capture and runtime.audio_processor is fake_audio
             asr.assert_not_called()
             vad.assert_called_once()
+            await runtime._speaker_review_task
+            assert not runtime.speaker_status()["registered"]
+            assert "重新登记" in runtime.snapshot().payload["speaker_profile_notice"]
+            assert profile.path.read_bytes() == b"invalid JSON"
+    asyncio.run(run())
+
+
+def test_slow_speaker_review_does_not_block_input_or_republish_superseded_templates(runtime):
+    from voice_terminal.speaker.features import CAMPLUS_FRONTEND_VERSION
+    profile = runtime.speaker_profile
+    fingerprint = {"model_id": profile.model_id, "frontend_version": CAMPLUS_FRONTEND_VERSION}
+    profile.replace_templates([("旧", (1., 0.), {})], fingerprint=fingerprint)
+    ready, release = Event(), Event()
+    prepare = profile.prepare
+
+    def slow_review():
+        material = prepare()
+        ready.set()
+        assert release.wait(3)
+        return material
+
+    async def run():
+        with patch.object(profile, "prepare", side_effect=slow_review), patch.object(runtime.bus, "publish", new=AsyncMock()):
+            runtime._schedule_speaker_profile_review()
+            try:
+                assert await asyncio.to_thread(ready.wait, 2)
+                with patch("numpy.load", side_effect=AssertionError("盘点期间不应读取模板")), \
+                     patch.object(Path, "is_file", side_effect=AssertionError("状态查询不应探测文件")), \
+                     patch.object(Path, "read_text", side_effect=AssertionError("状态查询不应读取登记索引")):
+                    assert runtime.speaker_router.score_embedding((1., 0.)) == 1.
+                    assert runtime.speaker_status()["registered"]
+                profile.replace_templates([("新", (0., 1.), {})], fingerprint=fingerprint)
+                assert runtime.speaker_router.score_embedding((1., 0.)) == 0.
+                assert runtime.speaker_status()["registered"]
+            finally:
+                release.set()
+            await runtime._speaker_review_task
+            assert runtime.speaker_router.score_embedding((0., 1.)) == 1.
+    asyncio.run(run())
+
+
+def test_switching_speaker_model_releases_old_references_before_background_review(runtime):
+    from voice_terminal.speaker.features import CAMPLUS_FRONTEND_VERSION
+    old = runtime.speaker_profile
+    old.replace_templates([("原主人", (1., 0.), {})],
+                          fingerprint={"model_id": old.model_id, "frontend_version": CAMPLUS_FRONTEND_VERSION})
+    original = old.path.read_bytes()
+    async def run():
+        runtime.config = replace(runtime.config, speaker=replace(runtime.config.speaker, model_id="other-model"))
+        runtime._schedule_speaker_profile_review()
+        assert runtime.speaker_router.score_embedding((1., 0.)) is None
+        await runtime._speaker_review_task
+        assert not runtime.speaker_status()["registered"]
+        assert "重新登记" in runtime.snapshot().payload["speaker_profile_notice"]
+        assert old.path.read_bytes() == original
+        runtime.config = replace(runtime.config, speaker=replace(runtime.config.speaker, model_id=old.model_id))
+        runtime._schedule_speaker_profile_review()
+        await runtime._speaker_review_task
+        assert runtime.speaker_router.score_embedding((1., 0.)) == 1.
     asyncio.run(run())
 
 

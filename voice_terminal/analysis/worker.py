@@ -7,7 +7,7 @@ import time
 from typing import Callable
 
 from .protocol import decode_request, open_request_audio
-from ..resources import process_resource_status, registry, ResourcePolicy, model_load_footprint
+from ..resources import process_resource_status, registry, process_resource_policy, model_load_footprint
 from ..tensor_runtime import cuda_tensor_loaded
 
 
@@ -32,7 +32,7 @@ class AnalysisLane:
         self.resource_footprint = None  # resource_footprint（加载及预热的内存增量估算）。
         self.changing = False  # changing（模型正在装卸，暂停新任务准入）。
         self._closed = False
-        self._managed_audio = ResourcePolicy.load().shared_audio
+        self._managed_audio = process_resource_policy().shared_audio
 
     def prepare(self, factory: Callable) -> None:
         """prepare（准备）：在独立推理线程加载、预热，完成后才报告服务就绪。"""

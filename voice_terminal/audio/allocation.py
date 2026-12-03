@@ -2,7 +2,7 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 
-from ..resources import ResourcePolicy, registry
+from ..resources import process_resource_policy, registry
 
 _current = ContextVar("audio_allocation", default=None)
 
@@ -40,7 +40,7 @@ class AudioAllocation:
 @contextmanager
 def conversion_scope(pcm, sample_rate=16000, *, enabled=None):
     """作用域必须覆盖原生调用实际执行期；默认配置保持既有转换路径。"""
-    enabled = ResourcePolicy.load().shared_audio if enabled is None else enabled
+    enabled = process_resource_policy().shared_audio if enabled is None else enabled
     if not enabled:
         yield
         return

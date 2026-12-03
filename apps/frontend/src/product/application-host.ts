@@ -549,7 +549,7 @@ function applyRecovery(value: DesktopRecovery) {
 
 async function refreshRecovery(version = lifecycle) {
   try {
-    const value = await locateNativeInvoker()?.invoke<{ runtime_recovery?: DesktopRecovery }>('desktop_status')
+    const value = await locateNativeInvoker()?.invoke<{ runtime_recovery?: DesktopRecovery }>('desktop_status', { recoveryOnly: true })
     if (started && version === lifecycle && value?.runtime_recovery) applyRecovery(value.runtime_recovery)
   } catch { /* 原生事件继续工作；下一次补查会恢复状态。 */ }
 }

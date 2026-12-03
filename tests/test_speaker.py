@@ -275,6 +275,72 @@ class SpeakerWorkerTests(unittest.TestCase):
 
 
 class SpeakerStorageTests(unittest.TestCase):
+    def test_scoring_and_status_use_committed_vectors_until_the_next_review(self):
+        from voice_terminal.speaker.router import SpeakerRouter
+        with tempfile.TemporaryDirectory() as directory:
+            store = SpeakerProfileStore(Path(directory), model_id="test")
+            store.replace_templates([("一", (1., 0.), {}), ("二", (0., 1.), {})],
+                                    fingerprint={"model_id": "test", "frontend_version": "v1"})
+            router = SpeakerRouter(store)
+            first, second = store.templates
+            (store.templates_dir / f"{first}.npy").write_bytes(b"invalid")
+            with patch("numpy.load", side_effect=AssertionError("实时路径读取了文件")) as read:
+                self.assertAlmostEqual(router.score_embedding((1., 0.)), 2 ** -.5)
+                self.assertTrue(store.snapshot()["available"])
+                read.assert_not_called()
+            store.load()
+            self.assertTrue(store.available)
+            self.assertTrue(store.snapshot()["registration_notice"])
+            self.assertEqual(router.score_embedding((1., 0.)), 0.)
+            before_edit = store.prepare()
+            store.delete_template(first)
+            self.assertFalse(store.publish(before_edit))
+            self.assertFalse(store.snapshot()["registration_notice"])
+            self.assertEqual(set(store.templates), {second})
+            store.set_runtime_fingerprint({"model_id": "other", "frontend_version": "v1"})
+            self.assertIsNone(router.score_embedding((0., 1.)))
+
+    def test_scoring_error_uses_next_included_template_but_a_normal_low_score_is_final(self):
+        from voice_terminal.config import SpeakerConfig
+        from voice_terminal.speaker.router import SpeakerRouter
+        from voice_terminal.speaker.session import SessionSpeakerPolicy
+        with tempfile.TemporaryDirectory() as directory:
+            store = SpeakerProfileStore(Path(directory), model_id="test")
+            store.replace_templates([("一", (1., 0.), {}), ("二", (0., 1.), {}), ("三", (1., 0.), {})])
+            store.set_template_centroid(next(iter(store.templates)), False)
+            router = SpeakerRouter(store)
+            with patch("voice_terminal.speaker.router.cosine_score", side_effect=[ValueError(), None, .75]) as score:
+                self.assertEqual(router.score_embedding((1., 0.)), .75)
+                self.assertEqual([call.args[1] for call in score.call_args_list[1:]], [(0., 1.), (1., 0.)])
+            with patch("voice_terminal.speaker.router.cosine_score", return_value=-1.) as score:
+                self.assertEqual(router.score_embedding((1., 0.)), -1.)
+                score.assert_called_once()
+            with patch("voice_terminal.speaker.router.cosine_score", side_effect=RuntimeError()):
+                self.assertEqual(router.score_embedding((1., 0.)), -1.)
+                policy = SessionSpeakerPolicy(SpeakerConfig(session_weight=.8), router.score_embedding)
+                policy.session_centroid = (1., 0.)
+                policy.begin_turn("turn", start_sample=0)
+                policy.observe_turn("turn", (1., 0.), start=0, end=19200, speech_ms=1200, first=True)
+                self.assertEqual(policy.last_scores["identity_result"], "non_owner")
+                self.assertEqual(policy.last_scores["effective_session_weight"], 0.)
+
+    def test_failed_reenrollment_preserves_probe_index_and_committed_vectors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = SpeakerProfileStore(Path(directory), model_id="test")
+            fingerprint = {"model_id": "test", "frontend_version": "v1"}
+            store.replace_templates([("旧", (1., 0.), {})], fingerprint=fingerprint, probe=(1., 0.))
+            store.set_runtime_fingerprint(fingerprint, probe=(1., 0.))
+            original = store.path.read_bytes(), store.probe_path.read_bytes(), store.vectors(scoring=True)
+            prepared = store.prepare()
+            with patch("voice_terminal.speaker.registry._SpeakerProfile._write_json", side_effect=OSError("write failed")):
+                with self.assertRaises(OSError):
+                    store.replace_templates([("新", (0., 1.), {})], fingerprint=fingerprint, probe=(0., 1.))
+            self.assertFalse(store.publish(prepared))
+            self.assertEqual(store.vectors(scoring=True), original[2])
+            store.load()
+            self.assertEqual((store.path.read_bytes(), store.probe_path.read_bytes(), store.vectors(scoring=True)), original)
+            self.assertEqual({file.stem for file in store.templates_dir.glob("*.npy")}, set(store.templates))
+
     def test_profile_is_atomic_single_user_and_rebuilds_centroid(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             store = SpeakerProfileStore(Path(directory), model_id="test-model")
@@ -380,6 +446,16 @@ class SpeakerProfileFingerprintTests(unittest.TestCase):
         self.assertTrue(store.stale)
         self.assertEqual(store.stale_reason, "feature_numeric_mismatch")
         self.assertFalse(store.available)
+
+    def test_checkpoint_detects_missing_registered_probe_before_worker_connects(self) -> None:
+        store = self._store()
+        fingerprint = {"model_id": "test-model", "frontend_version": "v1", "embedding_dim": 2}
+        store.replace_templates([("主人", (1., 0.), {})], fingerprint=fingerprint, probe=(1., 0.))
+        store.probe_path.unlink()
+        self.assertTrue(store.available)
+        store.load()
+        self.assertFalse(store.available)
+        self.assertIn("重新登记", store.registration_notice)
 
     def test_changed_model_marks_the_profile_stale(self) -> None:
         store = self._store()

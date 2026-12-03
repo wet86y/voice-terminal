@@ -5002,9 +5002,14 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
     @app.delete("/api/v1/speaker/templates/{template_id}")
     async def delete_speaker_template(template_id: str) -> dict[str, Any]:
         try:
-            profile = await asyncio.to_thread(runtime.speaker_profile.delete_template, template_id)
-            if runtime.speaker_router is not None:
-                runtime.speaker_router.profile.load()
+            store = runtime.speaker_profile
+            previous_notice = store.registration_notice
+            previous = store.vectors(scoring=True)
+            profile = await asyncio.to_thread(store.delete_template, template_id)
+            if runtime.speaker_profile is not store:
+                return {**profile, "downgraded_to": None}
+            if previous != store.vectors(scoring=True):
+                runtime._apply_speaker_profile_availability()
             # A profile is required for both filtering and owner-only barge in.
             # Keep the selected owner-only toggle on profile loss so runtime and
             # UI can report the degraded state instead of silently restoring
@@ -5013,7 +5018,7 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
                 product_settings.settings_only().get("speaker", {})
                 if product_settings is not None else {}
             )
-            if not profile.get("available") and (
+            if not store.available and (
                 current_speaker_settings.get("mode", runtime.config.speaker.mode) == "filter"
                 or current_speaker_settings.get("owner_only_barge_in") is True
             ):
@@ -5044,6 +5049,8 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
                 return response
             response = dict(profile)
             response["downgraded_to"] = None
+            if previous_notice != store.registration_notice:
+                await runtime.bus.publish(runtime.snapshot())
             return response
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -5053,13 +5060,20 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
         try:
             if set(body) != {"include_in_centroid"} or type(body.get("include_in_centroid")) is not bool:
                 raise ValueError("模板设置字段必须是 include_in_centroid 布尔值")
+            store = runtime.speaker_profile
+            previous = store.vectors(scoring=True)
+            previous_notice = store.registration_notice
             profile = await asyncio.to_thread(
-                runtime.speaker_profile.set_template_centroid,
+                store.set_template_centroid,
                 template_id,
                 body["include_in_centroid"],
             )
-            if runtime.speaker_router is not None:
-                runtime.speaker_router.profile.load()
+            if runtime.speaker_profile is not store:
+                return profile
+            if previous != store.vectors(scoring=True):
+                runtime._apply_speaker_profile_availability()
+            if previous_notice != store.registration_notice:
+                await runtime.bus.publish(runtime.snapshot())
             return profile
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc

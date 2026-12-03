@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from voice_terminal.controller.episode_controller import EpisodeController
 from voice_terminal.controller.realtime_controller import RealtimeController
@@ -369,6 +369,7 @@ def test_manual_start_arms_silence_once_before_any_user_speech():
         controller.state = RuntimeState()
         controller.wake_always_on = True
         controller.quiet_policy = None
+        controller.review_speaker_profile = Mock()
         controller.llm = SimpleNamespace()
         controller.episode = SimpleNamespace(
             closed=False, prepare_manual_silence_window=lambda: None,
@@ -384,6 +385,7 @@ def test_manual_start_arms_silence_once_before_any_user_speech():
             await controller.start_listening()
             await controller.start_listening()
         controller.episode.arm_silence_window.assert_awaited_once()
+        controller.review_speaker_profile.assert_called_once_with()
         assert controller.episode.arm_silence_window.await_args.kwargs["anchor_source"] == "manual_start"
     asyncio.run(scenario())
 

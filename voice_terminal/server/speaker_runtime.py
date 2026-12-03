@@ -22,10 +22,11 @@ from ..speaker.contracts import SpeakerObservation
 from ..speaker.enrollment import ENROLLMENT_REQUIRED_SEGMENTS, EnrollmentRejectedError, centroid_of, check_segments, enrollment_prompts
 from ..speaker.enrollment_capture import MAX_SEGMENT_SECONDS, MIN_SEGMENT_SECONDS, CaptureControl, EnrollmentCaptureError, capture_segment, speech_ms_for_pcm, voiced_ranges_for_windows
 from ..speaker.quality import base_window_quality
-from ..speaker.registry import ENROLLMENT_MAX_CLIPPED_RATIO
+from ..speaker.registry import ENROLLMENT_MAX_CLIPPED_RATIO, SpeakerProfileStore
+from ..speaker.features import CAMPLUS_FRONTEND_VERSION
 from ..speaker.engine import cosine_similarity
 from ..speaker.native import SpeakerEngine
-from ..speaker.factory import create_speaker_engine
+from ..speaker.factory import CAMPPLUS_MODEL_ID, create_speaker_engine
 from ..speaker.recording import decode_audio_bytes
 from ..speaker.windows import speaker_window_ranges
 
@@ -33,6 +34,70 @@ logger = logging.getLogger(__name__)
 
 
 class SpeakerRuntimeMixin:
+    def _new_speaker_profile(self, root, *, previously_registered=False):
+        model = self.config.speaker.model_id
+        return SpeakerProfileStore(
+            root / model, model_id=model, defer_load=True, previously_registered=previously_registered,
+            expected_frontend=CAMPLUS_FRONTEND_VERSION if model == CAMPPLUS_MODEL_ID else None,
+        )
+
+    def _schedule_speaker_profile_review(self) -> None:
+        """启动及开始监听共用后台复核，收音和派发继续使用最近一次已提交版本。"""
+        if self.speaker_profile.model_id != self.config.speaker.model_id:
+            previous = self.speaker_profile
+            self.speaker_profile = self._new_speaker_profile(
+                previous.root.parent, previously_registered=bool(previous.templates or previous.registration_notice),
+            )
+            self.speaker_router.profile = self.speaker_profile
+            self._speaker_model_present = self._speaker_warmed = False
+            self._apply_speaker_profile_availability()
+        self._speaker_review_requested = True
+        if self._speaker_review_task is None or self._speaker_review_task.done():
+            self._speaker_review_task = asyncio.create_task(self._review_speaker_profile(), name="speaker-profile-review")
+
+    async def _review_speaker_profile(self) -> None:
+        while self._speaker_review_requested:
+            self._speaker_review_requested = False
+            profile = self.speaker_profile
+            model_path = self.config.speaker_model_path
+            def prepare():
+                return profile.prepare(), model_path.is_file()
+            try:
+                prepared, present = await asyncio.to_thread(prepare)
+                if getattr(self, "_closed", False):
+                    return
+                if self.speaker_profile is not profile:
+                    continue
+                old_notice = profile.registration_notice
+                old_references = profile.vectors(scoring=True)
+                pending = not profile.reviewed
+                if not profile.publish(prepared):
+                    self._speaker_review_requested = True
+                    continue
+                self._speaker_model_present = present
+                changed = old_references != profile.vectors(scoring=True)
+                selected = self.config.speaker
+                if changed or (pending and not profile.available and (selected.mode == "filter" or selected.owner_only_barge_in)):
+                    self._apply_speaker_profile_availability()
+                if old_notice != profile.registration_notice or changed:
+                    await self.bus.publish(self.snapshot())
+            except (OSError, ValueError) as exc:
+                logger.warning("speaker.profile_unavailable 资料不可用 error=%s", type(exc).__name__)
+
+    def _apply_speaker_profile_availability(self) -> None:
+        if self.controller is None:
+            return
+        speaker = self.config.speaker
+        self.controller.speaker_mode, self.controller.owner_only_barge_in = self._effective_speaker_controls(speaker)
+        self.controller.invalidate_speaker_reference()
+        self.controller.configure_speaker_runtime()
+
+    def _effective_speaker_controls(self, speaker) -> tuple[str, bool]:
+        # 首次盘点尚在运行时，已选择的筛选与主人打断仍需要真实声纹证据。
+        use_selected_mode = self.speaker_profile.available or not getattr(self.speaker_profile, "reviewed", True)
+        mode = speaker.mode if use_selected_mode or speaker.mode == "off" else "observe"
+        return mode, speaker.owner_only_barge_in and use_selected_mode
+
     async def _on_speaker_observation(self, observation) -> None:
         controller = self.controller
         if controller is not None:
@@ -56,22 +121,35 @@ class SpeakerRuntimeMixin:
         closes input admission while observe（仅标记模式）keeps input available.
         """
         self._speaker_warmed = False
+        if getattr(self.speaker_profile, "model_id", self.config.speaker.model_id) != self.config.speaker.model_id:
+            self._schedule_speaker_profile_review()
+        profile = self.speaker_profile
         try:
             response = await client.fingerprint(timeout_s=5.0)
         except Exception as exc:
             logger.info("speaker.fingerprint_unavailable error=%s", str(exc)[:200])
             return
+        if profile is not self.speaker_profile:
+            return
         probe = response.get("probe")
-        self.speaker_profile.set_runtime_fingerprint(
+        was_available = getattr(profile, "available", None)
+        old_notice = getattr(profile, "registration_notice", "")
+        await asyncio.to_thread(profile.set_runtime_fingerprint,
             {
                 "frontend_version": str(response.get("frontend_version") or ""),
                 "model_id": str(self.config.speaker.model_id),
             },
             probe if isinstance(probe, list) else None,
         )
+        if self.speaker_profile is not profile:
+            return
         self._speaker_warmed = isinstance(probe, list) and bool(probe)
-        if self.speaker_profile.stale:
-            logger.warning("speaker.profile_stale reason=%s", self.speaker_profile.stale_reason)
+        if profile.stale:
+            logger.warning("speaker.profile_stale 资料不可用 reason=%s", profile.stale_reason)
+        if was_available != getattr(profile, "available", None):
+            self._apply_speaker_profile_availability()
+        if old_notice != getattr(profile, "registration_notice", ""):
+            await self.bus.publish(self.snapshot())
 
     async def ensure_speaker_worker(self) -> bool:
         """Connect to or launch the local sidecar before enabling speaker modes."""
@@ -409,8 +487,6 @@ class SpeakerRuntimeMixin:
     def speaker_status(self) -> dict[str, Any]:
         from ..speaker.audit import parameter_snapshot, parameter_effects
         profile = self.speaker_profile.snapshot()
-        if not profile.get("available") and getattr(self.speaker_profile, "root", None) is not None and (self.speaker_profile.root.parent / "registry.json").is_file():
-            profile.update(needs_reenrollment=True, stale_reason="speaker_model_changed", warning="旧声纹资料与当前 CAM++（声纹模型）不兼容，已停止使用；请重新录制主人声纹")
         service = self.state.services.get("speaker", "DISABLED")
         # 通信或推理故障必须同步至状态接口；仅模型仍加载不能证明声纹功能可用。
         if ((self.config.speaker.mode != "off" or self.config.speaker.owner_only_barge_in)
@@ -463,7 +539,7 @@ class SpeakerRuntimeMixin:
             "device": getattr(self,"_speaker_worker_health",{}).get("device"),
             "needs_registration": not bool(profile.get("available")),
             "model_path": str(self.config.speaker_model_path),
-            "model_present": self.config.speaker_model_path.is_file(),
+            "model_present": self._speaker_model_present,
             "registered": bool(profile.get("available")),
             "filter_allowed": bool(profile.get("available")) and service == "READY"
             and bool(self.speaker is not None and self.speaker.connected),
@@ -820,6 +896,7 @@ class SpeakerRuntimeMixin:
             raise ValueError("请完成三段引导录音")
         session["committing"] = True
         try:
+            target = getattr(self, "speaker_profile", None)
             samples: list[tuple[str, Any, Mapping[str, Any]]] = []
             quality: list[dict[str, Any]] = []
             embeddings: list[tuple[float, ...]] = []
@@ -846,22 +923,33 @@ class SpeakerRuntimeMixin:
             fingerprint, probe = await self._speaker_fingerprint()
             if self._speaker_enrollment.get(enrollment_id) is not session:
                 raise ValueError("本次注册已取消")
-            # 嵌入提取已在工作进程完成；此处小文件事务与取消在同一循环串行化。
-            result = self.speaker_profile.replace_templates(samples, fingerprint=fingerprint, probe=probe)
+            if target is None or self.speaker_profile is not target or self.config.speaker.model_id != target.model_id:
+                raise ValueError("声纹模型已切换，请重新登记")
+            # 最后一次会话归属检查后受理写入；后台写文件时，撤销或断开不能留下半次发布。
+            save = asyncio.create_task(asyncio.to_thread(
+                target.replace_templates, samples, fingerprint=fingerprint, probe=probe,
+            ))
+            cancelled = None
+            try:
+                result = await asyncio.shield(save)
+            except asyncio.CancelledError as exc:
+                result = await save
+                cancelled = exc
             self._speaker_enrollment.pop(enrollment_id, None)
             segments.clear()
-            if self.speaker_router is not None:
-                self.speaker_router.profile.load()
             # 保存新模板后失效旧身份结论；已选择的声纹功能立即恢复采样。
-            if self.controller is not None:
+            if self.controller is not None and self.speaker_profile is target:
                 await self.controller._stop_speaker_sensor()
-                self.controller.configure_speaker_runtime()
-            if self.config.speaker.mode != "off" or self.config.speaker.owner_only_barge_in:
+                self._apply_speaker_profile_availability()
+            if self.speaker_profile is target and (self.config.speaker.mode != "off" or self.config.speaker.owner_only_barge_in):
                 await self.set_speaker_settings({
                     "mode": self.config.speaker.mode,
                     "owner_only_barge_in": self.config.speaker.owner_only_barge_in,
                 })
-            await self.bus.publish(self.snapshot())
+            else:
+                await self.bus.publish(self.snapshot())
+            if cancelled is not None:
+                raise cancelled
             merged = dict(result)
             merged["enrollment"] = {
                 "min_similarity": detail.get("min_similarity"),

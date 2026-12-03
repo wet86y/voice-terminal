@@ -122,6 +122,28 @@ afterEach(() => {
   vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks()
 })
 describe('正式界面的真实控件交互', () => {
+  it('声纹资料失效在进入主页后提示一次，重新登记后可以提示新的故障', async () => {
+    const { value } = liveAdapter()
+    const message = '声纹资料不可用，请重新登记录音。'
+    application.overlay.value = true
+    value.voice.speakerProfileNotice.value = message
+    await flushPromises()
+    expect(value.notice.value).toBe('')
+    application.overlay.value = false
+    await flushPromises()
+    expect(value.notice.value).toBe(message)
+    value.setNotice('')
+    value.page.value = 'settings'
+    await flushPromises()
+    value.page.value = 'home'
+    await flushPromises()
+    expect(value.notice.value).toBe('')
+    value.voice.speakerProfileNotice.value = ''
+    await flushPromises()
+    value.voice.speakerProfileNotice.value = message
+    await flushPromises()
+    expect(value.notice.value).toBe(message)
+  })
   it('组件设置不再展示旧观察设置或轮询观察状态', async () => {
     vi.spyOn(productApi, 'snapshot').mockResolvedValue({ settings: structuredClone(DEFAULT_SETTINGS), models: structuredClone(DEFAULT_REGISTRY) } as never)
     vi.spyOn(productApi, 'speakerStatus').mockResolvedValue({})

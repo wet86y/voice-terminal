@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 import json
+import logging
 import os
 import threading
 import time
@@ -109,8 +111,22 @@ async def wait_for_shutdown() -> None:
         event.close()
 
 
+class _HealthAccessFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        # Uvicorn access args are (client, method, path, HTTP version, status).
+        args = record.args
+        return not (isinstance(args, tuple) and len(args) == 5 and args[1] == "GET"
+                    and args[2] in ("/health", "/internal/application/status")
+                    and isinstance(args[4], int) and 200 <= args[4] < 300)
+
+
 def run_uvicorn(app, *, on_shutdown=None, sock=None, **options) -> None:
     import uvicorn
+    if "log_config" not in options:
+        config = deepcopy(uvicorn.config.LOGGING_CONFIG)
+        config.setdefault("filters", {})["health_access"] = {"()": _HealthAccessFilter}
+        config["handlers"]["access"].setdefault("filters", []).append("health_access")
+        options["log_config"] = config
     sockets = None if sock is None else list(sock) if isinstance(sock, (list, tuple)) else [sock]
     if sockets is None and not os.environ.get("VOICE_APP_SHUTDOWN_EVENT"):
         uvicorn.run(app, **options)

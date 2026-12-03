@@ -33,6 +33,18 @@ from voice_terminal.application.windows import Job, ManagedProcess, SingleInstan
 
 
 class ApplicationStateTests(unittest.TestCase):
+    def test_access_filter_omits_only_successful_health_gets(self):
+        import logging
+        from voice_terminal.application.managed import _HealthAccessFilter
+        access = _HealthAccessFilter()
+        for method, path, status, keep in [
+            ("GET", "/health", 200, False), ("GET", "/internal/application/status", 200, False),
+            ("GET", "/health", 503, True), ("GET", "/health-extra", 200, True),
+            ("POST", "/health", 200, True), ("GET", "/api/v1/speaker/status", 200, True),
+        ]:
+            record = logging.makeLogRecord({"args": ("peer", method, path, "1.1", status)})
+            self.assertEqual(access.filter(record), keep)
+
     def test_broadcast_requires_enabled_functions_but_not_disabled_optional_components(self):
         state = ApplicationState()
         for row in state.snapshot()["components"]:

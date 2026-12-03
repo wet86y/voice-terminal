@@ -1054,6 +1054,17 @@ export function useProductAdapter(options: { webSocketUrl?: string } = {}) {
   const current = computed<Partial<CurrentTurnSnapshot>>(() => remoteMode.value
     ? voiceConnected.value ? voice.current : snapshot.value?.conversation?.current || defaultCurrent()
     : connected.value ? voice.current : snapshot.value?.conversation?.current || defaultCurrent())
+  let shownProfileNotice = ''
+  watch([page, application.overlay, () => application.snapshot.value?.host_id,
+    voice.speakerProfileNotice, lastError], ([activePage, overlay, host, message, error]) => {
+    if (message === null) return
+    if (!message) { shownProfileNotice = ''; return }
+    const key = JSON.stringify([host, message])
+    if (activePage === 'home' && !overlay && !error && key !== shownProfileNotice) {
+      shownProfileNotice = key
+      setNotice(message)
+    }
+  })
   const conversation = computed(() => remoteMode.value
     ? voiceConnected.value ? voice.recentTurns.value : snapshot.value?.conversation?.recent || []
     : connected.value ? voice.recentTurns.value : snapshot.value?.conversation?.recent || [])

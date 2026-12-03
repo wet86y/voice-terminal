@@ -9,6 +9,7 @@ import time
 import uuid
 import weakref
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Callable
 from collections import Counter
 from contextlib import contextmanager
@@ -112,9 +113,20 @@ class ResourcePolicy:
         return env
 
 
+@lru_cache(maxsize=1)
+def _policy_at(path: str | None, data_dir: str | None) -> ResourcePolicy:
+    # 数据根参与缓存键；相对数据路径和便携布局由原有 AppPaths 解析。
+    return ResourcePolicy.load(Path(path) if path else None)
+
+
+def process_resource_policy() -> ResourcePolicy:
+    """同一工作进程复用启动策略；显式盘点、修复仍通过 ResourcePolicy.load 读取文件。"""
+    return _policy_at(os.environ.get("VOICE_RESOURCE_POLICY"), os.environ.get("VOICE_DATA_DIR"))
+
+
 def bootstrap_resources(role: str) -> None:
     """先于 NumPy（数值库）等导入；直接运行工作进程也应用同一策略。"""
-    os.environ.update(ResourcePolicy.load().environment(role))
+    os.environ.update(process_resource_policy().environment(role))
 
 
 def model_thread_budget(default: int = 4) -> int:

@@ -3,6 +3,31 @@ from voice_terminal.tts.aniflive_install import conversion_progress
 import json
 
 
+def test_incremental_progress_reads_each_byte_once_including_split_utf8_and_final_line():
+    from io import BytesIO
+    from voice_terminal.tts.aniflive_install import ConversionProgress
+    class CountedStream(BytesIO):
+        total_read = 0
+        def read(self, *args):
+            data = super().read(*args)
+            self.total_read += len(data)
+            return data
+    text = "阶段完成 {'stage': 'bert'}\rBuilding TensorRT 11 engine: ssl\r\nBuilding TensorRT 11 engine: bert"
+    stream = CountedStream()
+    state = ConversionProgress()
+    for byte in text.encode():
+        position = stream.tell()
+        stream.write(bytes([byte]))
+        stream.seek(position)
+        state.read(stream)
+        state.read(stream)
+        if byte == 13 and not state.builds:
+            assert state.snapshot(set())[1] == 1
+    state.read(stream, final=True)
+    assert stream.total_read == len(text.encode())
+    assert state.snapshot({'ssl', 'bert'}) == conversion_progress(text, {'ssl', 'bert'})
+
+
 def test_export_and_precision_steps_are_reported():
     log = "[AnifLive 分阶段导出] 启动独立阶段 {'stage': 'bert', 'memory': (1, 2)}\n"
     assert conversion_progress(log, set()) == ('构建模型：已导出 0 / 5 项计算图，正在导出文本表征', 0, 15)

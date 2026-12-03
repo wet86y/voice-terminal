@@ -70,7 +70,6 @@ from ..continuity import ContinuityManager
 from ..session.ledger import SessionLedger
 from ..session.runtime import ConversationRuntime
 from ..speaker.client import SpeakerWorkerClient
-from ..speaker.registry import SpeakerProfileStore
 from ..speaker.router import SpeakerRouter
 from ..speaker.native import SpeakerEngine
 from ..vad.detector import FsmnVadDetector
@@ -280,8 +279,8 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
             self.voice_library = None
             self._local_tts_voice_error = str(exc)
             self.startup_errors.append(f"tts_voice_library: {exc}")
-        from ..resources import ResourcePolicy
-        resource_policy = ResourcePolicy.load()
+        from ..resources import process_resource_policy
+        resource_policy = process_resource_policy()
         self._history_cache_bytes = resource_policy.history_cache_bytes
         self._init_handoff()
         default_worker_config = project_root / "config" / "default.yaml"
@@ -341,7 +340,10 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
         self.audio_processor: ProcessingPort | None = None
         self.controller: EpisodeController | None = None
         profile_root = self.paths.speaker if self.paths.separated else config.persona.directory.resolve().parent / "speaker"
-        self.speaker_profile = SpeakerProfileStore(profile_root / config.speaker.model_id, model_id=config.speaker.model_id)
+        self.speaker_profile = self._new_speaker_profile(profile_root)
+        self._speaker_model_present = False
+        self._speaker_review_requested = False
+        self._speaker_review_task: asyncio.Task | None = None
         self.speaker_router = SpeakerRouter(
             self.speaker_profile,
             confirm_threshold=config.speaker.confirm_threshold,
@@ -1524,6 +1526,7 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
 
     async def initialize_local(self) -> None:
         """initialize_local（本地模型初始化）：无需识别或分析进程已就绪。"""
+        self._schedule_speaker_profile_review()
         if self.history.screen_capture.config.enabled:
             self.history.screen_capture.prepare_codecs()
         from ..audio.levels import AudioLevelMeter
@@ -1959,6 +1962,7 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
         from ..session.reference_materials import ReferenceMaterials
         references = getattr(self.shadow_session, "reference_materials", None) or ReferenceMaterials()
         self.device_materials = DeviceMaterials(self, references) if self.device_router is not None else None
+        speaker_mode, owner_only_barge_in = self._effective_speaker_controls(self.config.speaker)
         self.controller = EpisodeController(
             audio_enhancements=self.config.audio_enhancements,
             hotwords=self.hotwords,
@@ -2009,9 +2013,10 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
             conversation=self.conversation,
             speaker_client=self.speaker,
             speaker_router=self.speaker_router,
-            speaker_mode=(self.config.speaker.mode if self.speaker_profile.available else "observe" if self.config.speaker.mode != "off" else "off"),
+            review_speaker_profile=self._schedule_speaker_profile_review,
+            speaker_mode=speaker_mode,
             speaker_config=self.config.speaker,
-            owner_only_barge_in=self.config.speaker.owner_only_barge_in and self.speaker_profile.available,
+            owner_only_barge_in=owner_only_barge_in,
         )
         self.controller.set_reasoning_mode(self.reasoning_mode)
         self.configure_dsh_approvals()
@@ -2029,6 +2034,8 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
 
     def snapshot(self) -> VoiceEvent:
         value = snapshot_event(self.state)
+        profile = getattr(self, "speaker_profile", None)
+        value.payload["speaker_profile_notice"] = getattr(profile, "registration_notice", "")
         sync_state = getattr(getattr(self, "product_settings", None), "sync_state", None)
         if callable(sync_state):
             value.payload["product_settings"] = sync_state()  # product_settings（服务端设置实例与保存修订）。
@@ -2990,6 +2997,10 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
         runtime_operations(self).intent(False)
         self._enhancement_resume_requested = False
         self._closed = True
+        review = getattr(self, "_speaker_review_task", None)
+        if review is not None and not review.done():
+            review.cancel()
+            await asyncio.gather(review, return_exceptions=True)
         compute_switches = tuple(getattr(self, "_compute_switch_tasks", {}).items())  # compute_switches（退出前需回收的设备切换任务）。
         for task, _ticket in compute_switches:
             if task is not asyncio.current_task() and not task.done():
@@ -3265,8 +3276,7 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
                 continuity_threshold=next_speaker.continuity_threshold,
             )
         if self.controller is not None:
-            self.controller.speaker_mode = mode if self.speaker_profile.available else "observe" if mode != "off" else "off"
-            self.controller.owner_only_barge_in = owner_only and self.speaker_profile.available
+            self.controller.speaker_mode, self.controller.owner_only_barge_in = self._effective_speaker_controls(next_speaker)
             if previous_mode != mode:
                 self.controller._speaker_snapshot = None
                 self.controller._speaker_snapshot_turn_id = None

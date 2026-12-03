@@ -33,8 +33,8 @@ class CurrentTurnAudioBuffer:
         self.start_sample: int | None = None
         self.pcm = bytearray()
         self._tail_snapshot: tuple[int, bytes] | None = None
-        from ..resources import registry, ResourcePolicy
-        self._reuse_snapshots = ResourcePolicy.load().shared_audio
+        from ..resources import registry, process_resource_policy
+        self._reuse_snapshots = process_resource_policy().shared_audio
         registry.observe(self, "turn_audio", lambda value: len(value.pcm) +
                          (len(value._tail_snapshot[1]) if value._tail_snapshot else 0))
 

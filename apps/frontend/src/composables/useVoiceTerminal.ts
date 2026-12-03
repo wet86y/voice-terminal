@@ -123,6 +123,7 @@ export function useVoiceTerminal(options: UseVoiceTerminalOptions = {}) {
   const services = reactive<ServiceStatuses>(createOfflineStatuses())
   const shadowProduct = ref<ShadowProductSnapshot>(createEmptyShadowProduct())
   const wakeTaskCreated = ref('')
+  const speakerProfileNotice = ref<string | null>(null)
   const recentTurns = ref<InputRecord[]>([])
   const audioLevels = shallowRef<readonly number[]>([0, 0, 0, 0, 0]) // audioLevels（实际五频段音量）。
   let audioGeneration = -1 // audioGeneration（已确认的音频轮代）。
@@ -579,6 +580,7 @@ export function useVoiceTerminal(options: UseVoiceTerminalOptions = {}) {
   }
 
   function resetConnectionData() {
+    speakerProfileNotice.value = null
     responseLatency.value = null
     devices.value = null
     deviceIntentError.value = ''
@@ -894,6 +896,7 @@ export function useVoiceTerminal(options: UseVoiceTerminalOptions = {}) {
   }
 
   function applyRuntimeSnapshot(payload: RuntimeSnapshotPayload, turnId: string | null) {
+    if (typeof payload.speaker_profile_notice === 'string') speakerProfileNotice.value = payload.speaker_profile_notice
     const sync = readSettingsSync(payload.product_settings)
     if (sync && (sync.instance_id !== settingsSync.value?.instance_id || sync.revision !== settingsSync.value?.revision)) settingsSync.value = sync
     if (Array.isArray(payload.runtime_operations)) runtimeOperations.value = payload.runtime_operations
@@ -1531,6 +1534,7 @@ export function useVoiceTerminal(options: UseVoiceTerminalOptions = {}) {
     listeningRequested,
     runtimeOperations,
     settingsSync,
+    speakerProfileNotice,
     canStart,
     devices,
     ownDevice,

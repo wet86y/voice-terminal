@@ -198,6 +198,8 @@ FunASR 收到显式结束标记时，若整段录音不足一个特征帧（当�
 
 单模型回放不替代整套应用并发、麦克风采集、实时打断及真实设备验收。
 
+在 Windows 上复测磁盘压力时，可用 WPR（Windows 性能记录器）同时采集 `File I/O activity` 和 `Disk I/O activity`。固定审计设置，在桌面空闲、持续监听或模型转换的同一场景中，对比优化前后各进程的读写次数、字节数及同期磁盘传输量。Windows 文件缓存可以直接满足读取请求并延后部分写入，因此应用读写量和实际磁盘传输量应分别报告。参见[微软文件缓存说明](https://learn.microsoft.com/en-us/windows/win32/fileio/file-caching)和 [WPR 内置录制配置](https://learn.microsoft.com/en-us/windows-hardware/test/wpt/built-in-recording-profiles)。
+
 ## 本机测试入口
 
 | 入口 | 中文说明 |

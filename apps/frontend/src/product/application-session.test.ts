@@ -243,7 +243,8 @@ describe('Host 会话失效处理', () => {
 
   it('整轮停机与恢复事件均丢失时，从已停止快照重新接入且不闪回启动画面', async () => {
     let nativeState: DesktopRecovery = { revision: 0, suspended: false, operation: null }
-    window.__TAURI_INTERNALS__ = { invoke: mockNativeInvoke(() => nativeState) as unknown as NonNullable<Window['__TAURI_INTERNALS__']>['invoke'] }
+    const invoke = mockNativeInvoke(() => nativeState)
+    window.__TAURI_INTERNALS__ = { invoke: invoke as unknown as NonNullable<Window['__TAURI_INTERNALS__']>['invoke'] }
     vi.spyOn(desktop, 'desktopPort').mockReturnValue({ available: true } as desktop.DesktopPort)
     const response = (value: unknown) => ({ status: 200, ok: true, json: async () => value }) as Response
     vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(response(readySnapshot))
@@ -255,6 +256,9 @@ describe('Host 会话失效处理', () => {
       label: '本地组件', state: 'succeeded', phase: 'ready', detail: '已恢复' } }
     await vi.advanceTimersByTimeAsync(2000)
     expect(host.snapshot.value?.instance_id).toBe('restored-after-gap')
+    expect(invoke.mock.calls.filter(([command]) => command === 'desktop_status')).toEqual([
+      ['desktop_status', { recoveryOnly: true }], ['desktop_status', { recoveryOnly: true }],
+    ])
     expect(FakeEventSource.instances).toHaveLength(2)
     expect(host.businessReady.value).toBe(true)
     expect(host.overlay.value).toBe(false)

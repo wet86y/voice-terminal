@@ -13,8 +13,8 @@ class PcmRingBuffer:
         self._size = 0
         self._lock = Lock()
         self._snapshot: tuple[int | None, bytes] | None = None
-        from ..resources import registry, ResourcePolicy
-        self._reuse_snapshots = ResourcePolicy.load().shared_audio
+        from ..resources import registry, process_resource_policy
+        self._reuse_snapshots = process_resource_policy().shared_audio
         registry.observe(self, "capture_ring", lambda value: value.managed_bytes)
 
     @property
