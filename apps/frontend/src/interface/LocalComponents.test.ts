@@ -20,6 +20,26 @@ async function expandCategory(wrapper: ReturnType<typeof mount>, category: strin
   if (toggle.attributes('aria-expanded') !== 'true') await toggle.trigger('click')
 }
 
+it('主流式快速模式独立于离线组件，展示可访问状态并锁定切换中的操作', async () => {
+  const value = model()
+  const toggle = vi.fn(async () => {})
+  value.rows[0] = { ...value.rows[0]!, id: 'paraformer', category: 'speech', name: 'Paraformer（流式识别）',
+    fastMode: { enabled: false, busy: false, toggle } }
+  const wrapper = mount(LocalComponents, { props: { model: value } })
+  await expandCategory(wrapper, 'speech')
+  await wrapper.get('[data-component="paraformer"] .local-component-action').trigger('click')
+  const input = wrapper.get('[aria-label="主流式识别快速模式开关"]')
+  expect(input.attributes('role')).toBe('switch')
+  expect((input.element as HTMLInputElement).checked).toBe(false)
+  expect(wrapper.text()).toContain('可能降低准确率')
+  await input.setValue(true)
+  expect(toggle).toHaveBeenCalledOnce()
+  await wrapper.setProps({ model: { ...value, rows: [{ ...value.rows[0]!, fastMode: { enabled: true, busy: true, toggle } }] } })
+  expect((input.element as HTMLInputElement).checked).toBe(true)
+  expect(input.attributes('disabled')).toBeDefined()
+  wrapper.unmount()
+})
+
 it('网络与占用仅给重试建议，内容恢复失败才进入既有全面校验', async () => {
   const base=model();base.managedResourceJobs=[{id:'bad',resourceId:'voice-server',label:'语音依赖',state:'failed',phase:'未完成',canCancel:false,recovery:{event:'transfer',state:'retry_available',next_action:'retry',message:'检查网络后重试'}}]
   const wrapper=mount(LocalComponents,{props:{model:base}})

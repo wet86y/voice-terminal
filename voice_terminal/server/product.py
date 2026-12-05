@@ -12,7 +12,7 @@ from __future__ import annotations
 from ..screen_capture import ScreenCaptureConfig
 from ..screen_observation.settings import ScreenObservationConfig
 from ..tts.settings import DEFAULT_LOCAL_MODEL, ANIFLIVE_OPTION_DEFAULTS, migrate_choice, valid_local_model, validate_options
-from ..audio_enhancements import AudioEnhancements
+from ..audio_enhancements import AudioEnhancements, asr_chunk_size
 
 import asyncio
 import json
@@ -621,10 +621,12 @@ def apply_settings_to_config(config: AppConfig, settings: Mapping[str, Any]) -> 
     quiet = QuietHoursConfig(**dict(settings.get("quiet_hours", config.quiet_hours.snapshot())))
     if quiet.enabled and not next_wake.enabled:
         raise ProductSettingsError("被动静默要求开启 KWS（关键词唤醒）。")
+    enhancements = AudioEnhancements.from_mapping(
+        settings.get("audio_enhancements", config.audio_enhancements.snapshot()))
     return replace(config, screen_observation=ScreenObservationConfig(), screen_capture=ScreenCaptureConfig(**settings.get("screen_capture", config.screen_capture.snapshot())), quiet_hours=quiet, wake=next_wake, agent=next_agent, shadow_agent=next_shadow,
                    speaker=next_speaker, tts=next_tts, compute=next_compute,
-                   audio_enhancements=AudioEnhancements.from_mapping(
-                       settings.get("audio_enhancements", config.audio_enhancements.snapshot())))
+                   asr=replace(config.asr, chunk_size=asr_chunk_size(enhancements.asr_fast_mode)),
+                   audio_enhancements=enhancements)
 
 
 def _settings_locked(method):
@@ -732,7 +734,7 @@ class ProductSettingsStore:
 
     @_settings_locked
     def save_audio_enhancements(self, payload: Mapping[str, Any]) -> dict:
-        """保存三个独立开关，写入失败恢复原值。"""
+        """保存独立音频开关，写入失败恢复原值。"""
         current = self._settings["audio_enhancements"]
         value = AudioEnhancements.from_mapping({**current, **payload}).snapshot()
         self._settings["audio_enhancements"] = value

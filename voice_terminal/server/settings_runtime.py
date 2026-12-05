@@ -224,8 +224,8 @@ class ProductSettingsRuntimeMixin:
                 self._compute_switching = False
 
     async def switch_audio_enhancements(self, payload: Mapping[str, Any]) -> dict:
-        """双路独立切换不暂停主路；其他增强沿用现有暂停事务。"""
-        from ..audio_enhancements import AudioEnhancements
+        """双路独立切换不暂停主路；分块及背景通道沿用用户设置暂停事务。"""
+        from ..audio_enhancements import AudioEnhancements, asr_chunk_size
         from ..analysis.client import AnalysisClient
         from ..application.resource_readiness import inspect_model_resources
         if not hasattr(self, "_enhancement_switch_lock"):
@@ -250,9 +250,16 @@ class ProductSettingsRuntimeMixin:
             changed = {key: value for key, value in changed.items()
                        if value != (old.emotion if key == "emotion" else old.acoustic_events)}
             dual_changed = new.dual_pass != old.dual_pass
+            fast_changed = new.asr_fast_mode != old.asr_fast_mode
+            pause_input = bool(changed) or fast_changed
             async def apply(settings):
-                if new.dual_pass != old.dual_pass:
-                    status = await self.asr.configure_enhancements(settings.dual_pass)
+                if dual_changed or fast_changed:
+                    options = {"asr_fast_mode": settings.asr_fast_mode} if fast_changed else {}
+                    status = await self.asr.configure_enhancements(
+                        settings.dual_pass if dual_changed else None, **options)
+                    if fast_changed and status.get("chunk_size") != list(asr_chunk_size(settings.asr_fast_mode)):
+                        raise RuntimeError("主流式识别快速模式未切换到目标参数")
+                if dual_changed:
                     offline = status.get("offline", {})
                     if (offline.get("status") != ("READY" if settings.dual_pass else "DISABLED")
                             or settings.dual_pass and offline.get("device") != status.get("device")):
@@ -271,11 +278,10 @@ class ProductSettingsRuntimeMixin:
                     await _finish_compute_write(task)
                     raise
             self._enhancement_resume_requested = True
-            labels = {"dual_pass": "双路精修", "emotion": "情绪背景", "acoustic_events": "声学事件"}
+            labels = {"dual_pass": "双路精修", "emotion": "情绪背景", "acoustic_events": "声学事件", "asr_fast_mode": "识别快速模式"}
             label = "、".join(labels[key] for key in labels if getattr(new, key) != getattr(old, key))
-            async with runtime_operation(self, "audio_enhancements", label, pause=bool(changed)) as operation:
-                # 只有需要暂停输入的背景通道切换才挂起新的监听请求。
-                self._enhancement_switching = bool(changed)
+            async with runtime_operation(self, "audio_enhancements", label, pause=pause_input) as operation:
+                self._enhancement_switching = pause_input
                 saving_started = False
                 try:
                     await operation.update("loading")
@@ -287,7 +293,8 @@ class ProductSettingsRuntimeMixin:
                     if self.product_settings is not None:
                         saving_started = True
                         await persist(new)
-                    self.config = replace(self.config, audio_enhancements=new)
+                    self.config = replace(self.config, audio_enhancements=new,
+                                          asr=replace(self.config.asr, chunk_size=asr_chunk_size(new.asr_fast_mode)))
                     if controller is not None:
                         controller.audio_enhancements = new
                         if not new.acoustic_events:
@@ -303,7 +310,7 @@ class ProductSettingsRuntimeMixin:
                             await persist(old)
                     except Exception as rollback_error:
                         logger.exception("音频增强恢复失败")
-                        if changed:
+                        if pause_input:
                             operation.prevent_resume()
                         if not isinstance(failure, asyncio.CancelledError):
                             raise RuntimeError(f"音频增强切换失败且恢复原模型失败：{rollback_error}") from failure

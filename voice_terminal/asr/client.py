@@ -244,15 +244,19 @@ class AsrWorkerClient:
             raise ValueError("未知连续 ASR 消息")
         await self._send(payload)
 
-    async def configure_enhancements(self, dual_pass: bool) -> dict:
-        """configure_enhancements（独立离线通道切换，不停止主路）。"""
+    async def configure_enhancements(self, dual_pass: bool | None = None, *, asr_fast_mode: bool | None = None) -> dict:
+        """复用音频配置入口；快速模式由调用方的设置事务暂停输入后切换。"""
         await self.connect()
         request_id = uuid.uuid4().hex
         waiter = asyncio.get_running_loop().create_future()
         self._health_waiters[request_id] = waiter
         try:
-            await self._send({"type": "enhancements.configure", "request_id": request_id,
-                              "dual_pass": dual_pass})
+            payload = {"type": "enhancements.configure", "request_id": request_id}
+            if dual_pass is not None:
+                payload["dual_pass"] = dual_pass
+            if asr_fast_mode is not None:
+                payload["asr_fast_mode"] = asr_fast_mode
+            await self._send(payload)
             result = await asyncio.wait_for(waiter, 240)
             if result.get("type") == "error":
                 raise AsrWorkerError(str(result.get("message")))

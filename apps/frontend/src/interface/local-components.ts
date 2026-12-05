@@ -43,6 +43,8 @@ export interface LocalComponentRow {
     resource?: ManagedResourceRow // resource（启用增强所需的独立可选资源）：就绪前在开关位置安装，不占用主组件下载区。
     toggle: () => Promise<void> // toggle（保存切换；失败时由调用方恢复原状态）。
   }
+  /** fastMode（主流式识别快速模式）：与可选离线精修独立。 */
+  fastMode?: { enabled: boolean; busy: boolean; busyLabel?: string; toggle: () => Promise<void> }
   /** id（稳定标识）与 name（组件名称）。 */
   id: string
   name: string

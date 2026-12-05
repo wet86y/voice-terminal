@@ -26,7 +26,7 @@ async function saveInference() {
 const section = ref('compute')
 const resources = useWorkspaceResources()
 const port = desktopPort() as DesktopPort & DesktopEnvironmentPort & DesktopCredentialsPort & DesktopWorkspacePort
-const enhancementSettings = ref({ dual_pass: true, emotion: true, acoustic_events: true })
+const enhancementSettings = ref({ dual_pass: true, emotion: true, acoustic_events: true, asr_fast_mode: false })
 const enhancementBusy = ref(false)
 const enhancementLoading = ref(true) // enhancementLoading（首次读取或刷新增强设置）。
 const enhancementFailure = ref('')
@@ -35,17 +35,17 @@ async function refreshEnhancements() {
   enhancementLoading.value = true; enhancementFailure.value = ''
   try {
     if (!port.audioEnhancements) throw new Error('当前宿主不支持读取音频增强设置。')
-    enhancementSettings.value = await port.audioEnhancements()
+    enhancementSettings.value = { asr_fast_mode: false, ...await port.audioEnhancements() }
   } catch (failure) { enhancementFailure.value = String(failure) }
   finally { enhancementLoading.value = false }
 }
 onMounted(() => { void refreshEnhancements() })
 function enhancement(resource: string): LocalComponentRow['enhancement'] {
-  const keys: Record<string, 'dual_pass' | 'emotion' | 'acoustic_events'> = { 'paraformer-streaming': 'dual_pass', 'emotion2vec-plus-base': 'emotion', yamnet: 'acoustic_events' }
+  const keys: Record<string, 'dual_pass' | 'emotion' | 'acoustic_events' | 'asr_fast_mode'> = { 'paraformer-streaming': 'dual_pass', 'emotion2vec-plus-base': 'emotion', yamnet: 'acoustic_events', 'asr-fast-mode': 'asr_fast_mode' }
   const key = keys[resource]
   if (!key) return undefined
   const offline = key === 'dual_pass' ? resources.resources.value.find(row => row.resource_id === 'paraformer-offline') : undefined
-  return { label: key === 'dual_pass' ? '双路精修' : key === 'emotion' ? '情绪背景' : '声学事件',
+  return { label: key === 'dual_pass' ? '双路精修' : key === 'emotion' ? '情绪背景' : key === 'asr_fast_mode' ? '快速模式' : '声学事件',
     resource: key === 'dual_pass' ? offline ? toManagedResource(offline) : {
         id: 'paraformer-offline', label: 'Paraformer 离线精修模型', state: 'missing' as const,
         status: '等待组件检查', required: false, ready: false,
@@ -60,7 +60,7 @@ function enhancement(resource: string): LocalComponentRow['enhancement'] {
       enhancementSettings.value = { ...enhancementSettings.value, [key]: requested }
       try {
         if (!port.audioEnhancements) throw new Error('当前宿主不支持保存音频增强设置。')
-        enhancementSettings.value = await port.audioEnhancements({ [key]: requested })
+        enhancementSettings.value = { asr_fast_mode: false, ...await port.audioEnhancements({ [key]: requested }) }
         void resources.refreshInventory()
       } catch (failure) {
         enhancementSettings.value = { ...enhancementSettings.value, [key]: previous }
@@ -128,6 +128,7 @@ function resourceRow(item: ResourceStatus, category: LocalComponentCategory): Lo
   const status = item.update_available ? '需更新' : item.installation_state === 'incomplete' ? '待修复' : item.files_installed ? item.runtime_ready ? '已就绪' : '运行环境待配置' : '资源未安装'
   return {
     id: componentIdByResource[item.resource_id] || item.resource_id,
+    fastMode: item.resource_id === 'paraformer-streaming' ? enhancement('asr-fast-mode') : undefined,
     enhancement: enhancement(item.resource_id),
     name: item.label,
     category,

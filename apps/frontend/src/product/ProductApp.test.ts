@@ -1191,7 +1191,8 @@ describe('正式界面的真实控件交互', () => {
     application.snapshot.value = { startup_complete: true, components: [{ id: 'asr', state: 'ready', pid: 12 }] } as unknown as ApplicationSnapshot
     await flushPromises()
     const card = await expandComponent(wrapper, 'paraformer', 'speech')
-    expect(card.find('[role="switch"]').exists()).toBe(false)
+    expect(card.find('[aria-label="双路精修开关"]').exists()).toBe(false)
+    expect((card.get('[aria-label="主流式识别快速模式开关"]').element as HTMLInputElement).checked).toBe(false)
     expect(card.get('.local-state').text()).toBe('运行中')
     const area = card.get('[data-enhancement-resource="paraformer-offline"]')
     expect(area.text()).toContain('运行依赖检查')
@@ -1208,7 +1209,7 @@ describe('正式界面的真实控件交互', () => {
     await flushPromises()
     expect(card.find('[data-enhancement-resource]').exists()).toBe(false)
     expect(saveEnhancement).not.toHaveBeenCalled()
-    await card.get('[role="switch"]').setValue(false)
+    await card.get('[aria-label="双路精修开关"]').setValue(false)
     expect(saveEnhancement).toHaveBeenCalledWith('dual_pass')
   })
 
@@ -1413,7 +1414,7 @@ describe('正式界面的真实控件交互', () => {
     expect(card.get('button[aria-label="Paraformer（流式识别）：导入"]').text()).toBe('导入')
     expect(card.get('button[aria-label="Paraformer（流式识别）：跳转"]').text()).toBe('跳转')
     expect(card.find('.local-component-action').exists()).toBe(true)
-    expect(card.find('[role="switch"]').exists()).toBe(false)
+    expect(card.find('[aria-label="双路精修开关"]').exists()).toBe(false)
     expect(card.find('[data-enhancement-resource="paraformer-offline"]').exists()).toBe(true)
     await card.get('button[aria-label="Paraformer（流式识别）：更新"]').trigger('click')
     await flushPromises()

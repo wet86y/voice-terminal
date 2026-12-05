@@ -14,7 +14,7 @@ function normalizeObservation(_value: unknown): NonNullable<ProductSettingsSnaps
 
 export const DEFAULT_SETTINGS: ProductSettingsSnapshot = {
   schema_version: 20,
-  audio_enhancements: { dual_pass: true, emotion: true, acoustic_events: true },
+  audio_enhancements: { dual_pass: true, emotion: true, acoustic_events: true, asr_fast_mode: false },
   screen_capture: { enabled: true, crop_width: 960, crop_height: 640, global_max_edge: 1920, app_overrides: [] },
   screen_observation: { enabled: true, memory_window_seconds: 600, memory_limit_mib: 50, archive_limit_mib: 1024 },
   inference: { backend: 'deepseek' },
@@ -97,8 +97,9 @@ export function normalizeSettings(value: unknown): ProductSettingsSnapshot {
   return {
     schema_version: typeof value.schema_version === 'number' ? value.schema_version : DEFAULT_SETTINGS.schema_version,
     sync: readSettingsSync(value.sync),
-    audio_enhancements: Object.fromEntries(['dual_pass', 'emotion', 'acoustic_events'].map(key =>
-      [key, !isRecord(value.audio_enhancements) || value.audio_enhancements[key] !== false])) as ProductSettingsSnapshot['audio_enhancements'],
+    audio_enhancements: { ...Object.fromEntries(['dual_pass', 'emotion', 'acoustic_events'].map(key =>
+      [key, !isRecord(value.audio_enhancements) || value.audio_enhancements[key] !== false])),
+      asr_fast_mode: isRecord(value.audio_enhancements) && value.audio_enhancements.asr_fast_mode === true } as ProductSettingsSnapshot['audio_enhancements'],
     quiet_hours: { enabled: quiet.enabled === true, start: text(quiet.start) || '23:00', end: text(quiet.end) || '07:00' },
     inference: { backend: isRecord(value.inference) && value.inference.backend === 'minimax' ? 'minimax' : 'deepseek' },
     tts: { backend: tts.backend === 'aniflive' || tts.backend === 'voxcpm1' ? 'aniflive' : 'minimax', speech_control_enabled: typeof tts.speech_control_enabled === 'boolean' ? tts.speech_control_enabled : true, local_model: typeof tts.local_model === 'string' && !['voxcpm1', 'voxcpm2'].includes(tts.local_model) ? tts.local_model : 'minimax-female-shaonv-zh', online_model: onlineModel, online_voice_id: onlineVoiceId, gpu_max_performance: tts.gpu_max_performance === true, aniflive_chunk_optimization: tts.aniflive_chunk_optimization !== false, aniflive_first_audio_wait_ms: Number.isInteger(tts.aniflive_first_audio_wait_ms) ? Math.max(0, Math.min(200, Number(tts.aniflive_first_audio_wait_ms))) : 0, local_model_revision: typeof tts.local_model_revision === "string" ? tts.local_model_revision : null },

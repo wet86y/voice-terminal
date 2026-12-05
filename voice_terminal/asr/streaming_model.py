@@ -139,6 +139,16 @@ class StreamingParaformer:
     def infer(self, turn_id: str, pcm: bytes, is_final: bool) -> str:
         return self._infer(turn_id, pcm, is_final)
 
+    def configure_streaming(self, fast_mode: bool) -> None:
+        """只在用户配置切换时清理旧分块缓存，复用已加载权重预热新窗口。"""
+        from ..audio_enhancements import asr_chunk_size
+
+        self._cache_by_turn.clear()
+        self._checkpoints.clear()
+        self.chunk_size = asr_chunk_size(fast_mode)
+        self.warmed = False
+        self._warmup()
+
     def infer_checkpoint(self, turn_id: str, pcm: bytes, end_sample: int) -> str:
         """Keep recent acoustic checkpoints local to the tensor process."""
         text = self._infer(turn_id, pcm, False)

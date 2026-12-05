@@ -415,7 +415,7 @@ pub fn prepare_upgrade(
     if settings.get("audio_enhancements").is_some_and(|value| {
         !value.is_object()
             || value.as_object().unwrap().iter().any(|(key, value)| {
-                !matches!(key.as_str(), "dual_pass" | "emotion" | "acoustic_events")
+                !matches!(key.as_str(), "dual_pass" | "emotion" | "acoustic_events" | "asr_fast_mode")
                     || !value.is_boolean()
             })
     }) {

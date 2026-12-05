@@ -67,6 +67,25 @@ class AsrWorkerProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.server.close()
         await self.server.wait_closed()
 
+    async def test_fast_mode_uses_existing_configure_response_without_offline_model(self) -> None:
+        from voice_terminal.audio_enhancements import asr_chunk_size
+
+        self.engine._configuration_lock = asyncio.Lock()
+        self.engine.offline = None
+        self.engine.chunk_size = (0, 8, 4)
+        async def configure(enabled):
+            self.engine.chunk_size = asr_chunk_size(enabled)
+        self.engine._configure_fast_mode = configure
+        client = AsrWorkerClient(self.url)
+        try:
+            fast = await client.configure_enhancements(asr_fast_mode=True)
+            self.assertEqual(fast["chunk_size"], [0, 6, 3])
+            self.assertEqual(fast["offline"]["status"], "DISABLED")
+            normal = await client.configure_enhancements(asr_fast_mode=False)
+            self.assertEqual(normal["chunk_size"], [0, 8, 4])
+        finally:
+            await client.close()
+
     async def test_health_waits_for_worker_response_and_never_reaches_callback(self) -> None:
         received: list[dict] = []
 

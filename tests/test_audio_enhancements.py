@@ -29,9 +29,86 @@ def test_migration_and_independent_flags():
     assert config.smart_turn.sensevoice is False
     assert AppConfig.from_mapping({}, base_dir=Path.cwd()).audio_enhancements == AudioEnhancements()
     assert AudioEnhancements.from_mapping({"emotion": False}).snapshot() == {
-        "dual_pass": True, "emotion": False, "acoustic_events": True}
+        "dual_pass": True, "emotion": False, "acoustic_events": True, "asr_fast_mode": False}
+    assert AudioEnhancements.from_mapping({"asr_fast_mode": True}).asr_fast_mode is True
     with pytest.raises(ValueError):
         AudioEnhancements.from_mapping({"emotion": 1})
+
+
+def test_fast_mode_persists_and_selects_streaming_window_without_changing_other_flags(tmp_path):
+    from voice_terminal.server.product import ProductSettingsStore
+
+    path = tmp_path / "product-settings.json"
+    store = ProductSettingsStore(path=path, config=AppConfig())
+    assert store.effective_config().asr.chunk_size == (0, 8, 4)
+    store.save_audio_enhancements({"asr_fast_mode": True, "emotion": False})
+    reloaded = ProductSettingsStore(path=path, config=AppConfig())
+    assert reloaded.effective_config().asr.chunk_size == (0, 6, 3)
+    saved = reloaded.save_audio_enhancements({"asr_fast_mode": False})
+    assert saved["emotion"] is False and saved["dual_pass"] is True
+    assert reloaded.effective_config().asr.chunk_size == (0, 8, 4)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [None, "load", "save", "rollback"])
+async def test_fast_mode_switch_restores_listening_and_rolls_back_failed_save(tmp_path, monkeypatch, failure):
+    from voice_terminal.server.settings_runtime import ProductSettingsRuntimeMixin
+    from voice_terminal.audio_enhancements import asr_chunk_size
+
+    monkeypatch.setattr("voice_terminal.application.resource_readiness.inspect_model_resources", lambda *_: {})
+    calls = []
+
+    class Runtime(ProductSettingsRuntimeMixin):
+        async def start_listening(self):
+            calls.append("resume")
+            self.state.listening = True
+        def snapshot(self):
+            return {}
+
+    runtime = Runtime()
+    runtime.config = AppConfig()
+    runtime._project_root = tmp_path
+    runtime._session_lock = asyncio.Lock()
+    runtime.state = SimpleNamespace(listening=True)
+    runtime.bus = SimpleNamespace(publish=AsyncMock())
+
+    async def stop():
+        calls.append("stop")
+        runtime.state.listening = False
+
+    async def configure(dual_pass, *, asr_fast_mode):
+        assert dual_pass is None  # 快速模式独立于离线资源及双路开关。
+        assert not runtime.state.listening
+        calls.append(asr_fast_mode)
+        if failure == "load" and asr_fast_mode:
+            raise RuntimeError("预热失败")
+        if failure == "rollback" and not asr_fast_mode:
+            raise RuntimeError("恢复失败")
+        return {"chunk_size": list(asr_chunk_size(asr_fast_mode))}
+
+    def save(settings):
+        calls.append("save")
+        if failure and settings["asr_fast_mode"]:
+            raise OSError("保存失败")
+
+    runtime.controller = SimpleNamespace(stop_listening=stop, perception={"acoustic": AcousticMailbox()})
+    runtime.asr = SimpleNamespace(configure_enhancements=configure)
+    runtime.product_settings = SimpleNamespace(save_audio_enhancements=save)
+    if failure:
+        with pytest.raises((OSError, RuntimeError)):
+            await runtime.switch_audio_enhancements({"asr_fast_mode": True})
+        assert runtime.config.audio_enhancements.asr_fast_mode is False
+        assert runtime.config.asr.chunk_size == (0, 8, 4)
+        assert False in calls
+        assert runtime.state.listening is (failure != "rollback")
+    else:
+        await runtime.switch_audio_enhancements({"asr_fast_mode": True})
+        assert runtime.config.asr.chunk_size == (0, 6, 3)
+        assert runtime.config.audio_enhancements.asr_fast_mode is True
+        assert calls == ["stop", True, "save", "resume"]
+        await runtime.switch_audio_enhancements({"asr_fast_mode": False})
+        assert runtime.config.asr.chunk_size == (0, 8, 4)
+        assert runtime.state.listening
 
 
 def test_mailbox_continuity_silence_and_snapshot_growth():

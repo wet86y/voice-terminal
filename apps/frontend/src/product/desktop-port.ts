@@ -194,7 +194,7 @@ export interface DesktopWorkspacePort {
   downloadRequiredResources?(): Promise<{ job_id: string }> // downloadRequiredResources（一键必要资源）。
   ttsSelectionStatus?(): Promise<TtsSelection> // ttsSelectionStatus（启动前语音目标）。
   saveTtsSelection?(request: TtsSelection): Promise<TtsSelection> // saveTtsSelection（仅保存，不启动）。
-  audioEnhancements?(request?: Record<string, boolean>): Promise<{ dual_pass: boolean; emotion: boolean; acoustic_events: boolean }> // audioEnhancements（启动前读取或保存音频增强）。
+  audioEnhancements?(request?: Record<string, boolean>): Promise<{ dual_pass: boolean; emotion: boolean; acoustic_events: boolean; asr_fast_mode?: boolean }> // audioEnhancements（启动前读取或保存音频选项）。
   /** resource_import（导入资源）：带 id 选择单资源；省略 id 时选择批量压缩包。 */
   resourceResetPlan(resourceId: string): Promise<{ resource_id: string; paths: string[]; voice_paths?: string[]; token: string; message: string; plan_request_id?: string }> // resourceResetPlan（读取重置确认范围及服务端一次性计划编号）。
   resetResource(resourceId: string, token: string, planRequestId?: string): Promise<{ job_id: string }> // resetResource（确认并删除受管组件）。

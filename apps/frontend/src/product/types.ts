@@ -194,8 +194,8 @@ export interface ScreenObservationSettings {
 export interface ProductSettingsSnapshot {
   sync?: SettingsSyncState // sync（服务端设置依据），兼容旧回执省略。
   inference?: { backend: InferenceBackend } // inference（已保存的推理选择）。
-  /** audio_enhancements（音频增强）：三个独立开关，兼容旧快照省略。 */
-  audio_enhancements?: { dual_pass: boolean; emotion: boolean; acoustic_events: boolean }
+  /** audio_enhancements（音频选项）：快速模式缺省关闭，兼容旧快照省略。 */
+  audio_enhancements?: { dual_pass: boolean; emotion: boolean; acoustic_events: boolean; asr_fast_mode?: boolean }
   screen_capture?: ScreenCaptureSettings // screen_capture（兼容旧版本可省略）。
   screen_observation?: ScreenObservationSettings // screen_observation（内置观察能力的固定参数快照）。
   /** quiet_hours（每日被动静默）：enabled（启用）、start（开始时间）、end（结束时间）。 */

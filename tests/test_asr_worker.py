@@ -148,6 +148,51 @@ class AsrWorkerTests(unittest.IsolatedAsyncioTestCase):
 
 
 @pytest.mark.asyncio
+async def test_fast_mode_clears_old_audio_and_changes_both_window_clocks_without_reloading_weights(tmp_path):
+    from voice_terminal.audio_enhancements import asr_chunk_size
+
+    calls = []
+    def configure(enabled):
+        calls.append(enabled)
+        return {"chunk_size": list(asr_chunk_size(enabled)), "model_warmed": True}
+    child = SimpleNamespace(alive=True, configure_streaming=configure, clear_turn=lambda *_: None, close=lambda: None)
+    engine = AsrWorkerEngine(model_dir=tmp_path, device="cpu")
+    engine._model = child
+    engine.load = lambda: None
+    engine.model_warmed = True
+    engine._pending_audio_by_turn["old"] = bytearray(b"\0" * 640)
+    try:
+        async with engine._configuration_lock:
+            await engine._configure_fast_mode(True)
+        assert engine._model is child
+        assert not engine._pending_audio_by_turn
+        assert engine.chunk_stride_samples == engine.continuous.stride == 5760
+        async with engine._configuration_lock:
+            await engine._configure_fast_mode(False)
+        assert engine.chunk_stride_samples == engine.continuous.stride == 7680
+        assert calls == [True, False]
+    finally:
+        engine.close()
+
+
+def test_streaming_model_fast_mode_rebuilds_acoustic_caches_and_warms_new_window():
+    from voice_terminal.asr.streaming_model import StreamingParaformer
+
+    model = object.__new__(StreamingParaformer)
+    model._cache_by_turn = {"old": {"encoder": {}}}
+    model._checkpoints = {"old": [object()]}
+    seen = []
+    def warmup():
+        assert not model._cache_by_turn and not model._checkpoints
+        seen.append(model.chunk_size)
+        model.warmed = True
+    model._warmup = warmup
+    model.configure_streaming(True)
+    model.configure_streaming(False)
+    assert seen == [(0, 6, 3), (0, 8, 4)] and model.warmed
+
+
+@pytest.mark.asyncio
 async def test_compute_device_rebuild_exits_old_model_child_before_spawning_target(tmp_path, monkeypatch):
     events = []
 

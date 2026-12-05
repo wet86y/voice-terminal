@@ -196,6 +196,36 @@ class AsrWorkerEngine:
         async with self._configuration_lock:
             return await self._configure_device(device, allow_cuda_fallback=allow_cuda_fallback)
 
+    async def _configure_fast_mode(self, enabled: bool) -> None:
+        """配置锁内调用；调用方已通过设置事务暂停输入，不重载模型权重。"""
+        from ..audio_enhancements import asr_chunk_size
+
+        target = asr_chunk_size(enabled)
+        if self.chunk_size == target and self.model_warmed:
+            return
+        async with self._inference_lock:
+            self.continuous.reset()
+            active_turns = set().union(
+                self._transcript_by_turn, self._pending_audio_by_turn, self._chunk_count_by_turn,
+                self._byte_count_by_turn, self._model_call_count_by_turn, self._last_log_at_by_turn,
+                self._span_positions, self._span_revisions,
+            )
+            for turn_id in active_turns:
+                await self._clear_turn(turn_id)
+            self.model_warmed = False
+
+            def configure():
+                self.load()
+                return self._model.configure_streaming(enabled)
+
+            future = asyncio.get_running_loop().run_in_executor(self._executor, configure)
+            status = await self._await_native(future)
+            if status.get("chunk_size") != list(target) or status.get("model_warmed") is not True:
+                raise RuntimeError("流式识别快速模式未完成参数切换及预热")
+            self.chunk_size = target
+            self.continuous.stride = self.chunk_stride_samples
+            self.model_warmed = True
+
     async def _configure_device(self, device: str, *, allow_cuda_fallback: bool = False) -> dict[str, Any]:
         """替换 Paraformer 模型子进程；调用方须先暂停输入并处理失败回滚。"""
         if device not in {"auto", "cpu", "cuda"}:
@@ -644,15 +674,22 @@ async def handle_asr_connection(websocket: Any, engine: AsrWorkerEngine) -> None
 
     async def configure_dual(message):
         async with engine._configuration_lock:
-            if type(message.get("dual_pass")) is not bool or engine.offline is None:
-                raise ValueError("双路设置无效或离线模型目录未配置")
-            if message["dual_pass"] and not engine.model_loaded:
+            fields = {key: message[key] for key in ("dual_pass", "asr_fast_mode") if key in message}
+            if not fields or any(type(value) is not bool for value in fields.values()):
+                raise ValueError("识别设置必须包含有效的布尔开关")
+            if "dual_pass" in fields and engine.offline is None:
+                raise ValueError("离线模型目录未配置")
+            if fields.get("dual_pass") and not engine.model_loaded:
                 raise ValueError("主识别模型尚未就绪，无法确定双路实际设备")
             cancel_observation()
-            await engine.offline.configure(message["dual_pass"], engine.device, strict=True)
-            engine.dual_pass_enabled = message["dual_pass"]
+            if "asr_fast_mode" in fields:
+                await engine._configure_fast_mode(fields["asr_fast_mode"])
+            if "dual_pass" in fields:
+                await engine.offline.configure(fields["dual_pass"], engine.device, strict=True)
+                engine.dual_pass_enabled = fields["dual_pass"]
             return {"status": "READY", "model_loaded": engine.model_loaded,
-                    "device": engine.device, "offline": engine.offline.status()}
+                    "device": engine.device, "chunk_size": list(engine.chunk_size),
+                    "offline": engine.offline.status() if engine.offline is not None else {"status": "DISABLED"}}
     peer = getattr(websocket, "remote_address", None)
     logger.debug("asr.worker.connection_open peer=%s", peer)
     try:

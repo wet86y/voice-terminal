@@ -77,8 +77,8 @@ pub fn audio_enhancements(data: &Path, request: Option<&Value>) -> Result<Value,
             }
         }
     }
-    let mut selected = json!({"dual_pass":legacy,"emotion":legacy,"acoustic_events":legacy});
-    for key in ["dual_pass", "emotion", "acoustic_events"] {
+    let mut selected = json!({"dual_pass":legacy,"emotion":legacy,"acoustic_events":legacy,"asr_fast_mode":false});
+    for key in ["dual_pass", "emotion", "acoustic_events", "asr_fast_mode"] {
         if let Some(value) = settings["audio_enhancements"][key].as_bool() {
             selected[key] = json!(value);
         }
@@ -92,7 +92,7 @@ pub fn audio_enhancements(data: &Path, request: Option<&Value>) -> Result<Value,
         }
         let object = update.as_object().ok_or("音频增强设置必须是对象。")?;
         for (key, value) in object {
-            if !matches!(key.as_str(), "dual_pass" | "emotion" | "acoustic_events")
+            if !matches!(key.as_str(), "dual_pass" | "emotion" | "acoustic_events" | "asr_fast_mode")
                 || !value.is_boolean()
             {
                 return Err("音频增强开关必须是有效的布尔字段。".into());
@@ -3506,16 +3506,20 @@ mod download_tests {
         .unwrap();
         assert_eq!(
             audio_enhancements(&root, None).unwrap(),
-            json!({"dual_pass":false,"emotion":false,"acoustic_events":false})
+            json!({"dual_pass":false,"emotion":false,"acoustic_events":false,"asr_fast_mode":false})
         );
         let value = audio_enhancements(&root, Some(&json!({"emotion":true}))).unwrap();
         assert_eq!(
             value,
-            json!({"dual_pass":false,"emotion":true,"acoustic_events":false})
+            json!({"dual_pass":false,"emotion":true,"acoustic_events":false,"asr_fast_mode":false})
         );
         assert_eq!(audio_enhancements(&root, None).unwrap(), value);
         assert!(audio_enhancements(&root, Some(&json!({"emotion":1}))).is_err());
         assert_eq!(audio_enhancements(&root, None).unwrap(), value);
+        let fast = audio_enhancements(&root, Some(&json!({"asr_fast_mode":true}))).unwrap();
+        assert_eq!(fast["asr_fast_mode"], true);
+        assert_eq!(fast["emotion"], true);
+        assert_eq!(audio_enhancements(&root, None).unwrap(), fast);
         assert!(root
             .canonicalize()
             .unwrap()

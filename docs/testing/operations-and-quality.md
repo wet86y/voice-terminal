@@ -40,6 +40,8 @@ npm run desktop:test:native -- -Package voice-desktop-common -Lib -Filter device
 
 局部布局可使用 `npm run frontend:check-layout -- --scene=history --viewport=390x600 --screenshots=failures`；`--list` 列出现有场景，场景与视口均可重复选择。默认保留全部布局及截图；定向结果明确记录范围，不能当作全部页面通过。原有动画等待与布局断言保留，报告分别记录检查、收尾及包含收尾的总耗时。
 
+主流式快速模式的组件页布局使用 `npm run frontend:check-layout -- --scene=components --viewport=1200x900 --viewport=390x600`，复用正式控件及内存中的样例设置，检查开关状态、说明和窄屏折行，不连接真实模型或修改产品设置。并行验收已有浏览器占用时，可通过 `VOICE_TERMINAL_LAYOUT_PROFILE`（本轮独立渲染缓存目录）指定另一任务目录；只回收本轮已结束的隔离缓存，保留截图及报告。
+
 仅修改观察核心的代表帧选择、拼图内容或冻结租约时，可先运行 `node --test modules/screen-observation/core.test.mjs`。它直接加载 JavaScript 源码，不启动浏览器或原生宿主；采集、宿主适配及真实像素变化再选择相应专项。
 
 窗口持续观察的无新帧、单帧封定和错误恢复，按 `observation_client::tests`、`screen_observation::core::tests` 与 `window_graphics_capture::tests` 筛选原生回归；状态接收侧使用 `tests/test_observation_coordinator.py`。覆盖静止期间保留会话、不重复材料、候选按原采集时间封定、恢复后清除错误及保留真实缺口。模拟采样时间跳跃不代表已执行同等时长的真实浏览器观察。

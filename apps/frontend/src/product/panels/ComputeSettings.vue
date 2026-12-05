@@ -30,9 +30,9 @@ const refreshing = ref(false)
 const retrying = ref(new Set<string>())
 const enhancementBusy = ref(false) // enhancementBusy（增强切换事务进行中）。
 const enhancementError = ref('') // enhancementError（切换或回滚失败原因）。
-type EnhancementKey = 'dual_pass' | 'emotion' | 'acoustic_events'
+type EnhancementKey = 'dual_pass' | 'emotion' | 'acoustic_events' | 'asr_fast_mode'
 function enhancement(key: EnhancementKey, label: string) {
-  return { label, enabled: settings.audio_enhancements?.[key] !== false,
+  return { label, enabled: key === 'asr_fast_mode' ? settings.audio_enhancements?.asr_fast_mode === true : settings.audio_enhancements?.[key] !== false,
     resource: key === 'dual_pass' ? managedResource('paraformer-offline') ?? {
       id: 'paraformer-offline', label: 'Paraformer 离线精修模型', state: 'missing' as const,
       status: '等待组件检查', required: false, ready: false,
@@ -185,6 +185,7 @@ const rows = computed<LocalComponentRow[]>(() => {
     const measuredVram = status?.device?.startsWith('cuda') && typeof modelVram === 'number' && modelVram > 0 ? modelVram : undefined
     return {
       id: item.id, name: item.title, category,
+      fastMode: item.id === 'paraformer' ? enhancement('asr_fast_mode', '快速模式') : undefined,
       enhancement: item.id === 'paraformer' ? enhancement('dual_pass', '双路精修') : item.id === 'emotion' ? enhancement('emotion', '情绪背景') : undefined,
       state: updateRequired ? 'failed' : switching ? 'loading' : available ? 'ready' : disabled ? 'disabled' : loading ? 'loading' : 'failed',
       status: updateRequired ? '需更新' : switching ? '切换中' : loading ? owner?.state === 'stopping' ? '退出中' : '启动中' : ownerUnavailable ? '不可用' : disabled ? '已停用' : !status && available ? '运行中' : serviceLabel(status?.service),

@@ -3,6 +3,8 @@ import { createApp, h, nextTick, ref } from 'vue'
 import AppUpdateCard from '../../apps/frontend/src/interface/AppUpdateCard.vue'
 import UiDialog from '../../apps/frontend/src/interface/UiDialog.vue'
 import FloatingDisplayWindow from '../../apps/frontend/src/interface/floating/FloatingDisplayWindow.vue'
+import LocalComponents from '../../apps/frontend/src/interface/LocalComponents.vue'
+import { useLocalComponentsDemo } from '../../apps/frontend/src/ui-demo/useLocalComponentsDemo'
 import CaptureImages from '../../apps/frontend/src/interface/CaptureImages.vue'
 import LanVersionDialog from '../../apps/frontend/src/interface/LanVersionDialog.vue'
 import ResourceInstallDialog from '../../apps/frontend/src/product/panels/ResourceInstallDialog.vue'
@@ -75,10 +77,12 @@ window.__UI_LAYOUT__ = {
 createApp({
   setup() {
     provideProductContext(useHotwordSettings(() => {}))
+    const components = useLocalComponentsDemo(ref('normal'), () => {})
     return () => h('main', { class: 'layout-fixture' }, [
       scene.value === 'caption' && h(FloatingDisplayWindow, { generation: 1, request: null, caption: caption.value,
         frame: { x: 12, y: 12, scale: 1, width: 256, height: 64, origin_x: 256, origin_y: 64 },
         dispatch: async () => null, resolveImage: String }),
+      scene.value === 'components' && h(LocalComponents, { model: components.model.value }),
       scene.value === 'history' && h(AppUpdateCard, { status: { state: 'idle', current_version: '1.0.0', fields: {} }, currentVersion: '1.0.0' }),
       scene.value === 'resource' && h(ResourceInstallDialog, { controller: resource }),
       scene.value === 'hotword' && h(HotwordSettings),

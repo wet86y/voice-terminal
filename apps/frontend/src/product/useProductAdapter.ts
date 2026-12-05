@@ -340,7 +340,7 @@ export function useProductAdapter(options: { webSocketUrl?: string } = {}) {
     const devices = mergeSettingsDraft(settings.compute.devices,
       snapshot.value === null ? initialComputeDevices : computeSavedDevices.value, next.compute.devices)
     const audio = { ...next.audio_enhancements! }
-    for (const key of pendingAudioEnhancements) audio[key] = settings.audio_enhancements![key]
+    for (const key of pendingAudioEnhancements) audio[key] = settings.audio_enhancements![key] ?? DEFAULT_SETTINGS.audio_enhancements![key] ?? false
     const shadow = settings.shadow.experimental_context_gate_enabled
     const approvals = { ...settings.approvals }
     updateSettingsFromResponse(settings, { settings: next })
@@ -506,7 +506,7 @@ export function useProductAdapter(options: { webSocketUrl?: string } = {}) {
   /** saveAudioEnhancement（音频增强开关事务）：即时预览目标值，失败时回滚，并保护它不被旧快照覆盖。 */
   async function saveAudioEnhancement(key: AudioEnhancementKey) {
     if (pendingAudioEnhancements.has(key)) return
-    const previous = settings.audio_enhancements?.[key] !== false
+    const previous = settings.audio_enhancements?.[key] ?? DEFAULT_SETTINGS.audio_enhancements![key] ?? false
     const requested = !previous
     audioEnhancementRevision += 1
     pendingAudioEnhancements.add(key)

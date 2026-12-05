@@ -10,6 +10,7 @@ export function useLocalComponentsDemo(scene: Ref<PreviewScene>, feedback: (mess
   const savedDevices = reactive<Record<string, string>>({})
   const recovered = reactive(new Set<string>())
   const retrying = reactive(new Set<string>())
+  const asrFastMode = ref(false)
   const timers = new Set<ReturnType<typeof setTimeout>>()
   const sampledAt = ref('2026-10-03 14:20:00')
   const providerConfigured = reactive({ deepseek: true, minimax: true }) // providerConfigured（演示账号是否已配置在线服务）。
@@ -75,6 +76,10 @@ export function useLocalComponentsDemo(scene: Ref<PreviewScene>, feedback: (mess
       error: failed && !loading ? baseId === 'dsh' ? '代理执行宿主未启动，请重试。' : '模型加载失败，请重试。' : undefined,
       note: countedHere ? '同一进程可承载多个模型，内存总量按进程去重。' : baseId === 'smart_turn' ? '与 emotion2vec+ base（情绪背景）共享进程，资源计入该条目。' : '与 Voice Server（语音服务）共享进程，资源计入语音服务条目。',
       location: '本机',
+      fastMode: baseId === 'paraformer' ? {
+        enabled: asrFastMode.value, busy: loading,
+        toggle: async () => { asrFastMode.value = !asrFastMode.value; feedback(asrFastMode.value ? '已开启快速模式' : '已关闭快速模式') },
+      } : undefined,
       facts: [
         { label: '进程标识', value: available ? item.pid : '未运行' },
         { label: '处理器占用', value: available ? item.cpu : '—' },

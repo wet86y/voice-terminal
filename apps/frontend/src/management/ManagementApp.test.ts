@@ -145,7 +145,8 @@ describe('ManagementApp（组件管理）启动校验与并行配置', () => {
     await flushPromises()
     const card = await expandComponent('paraformer', 'speech')
     const area = card.get('[data-enhancement-resource="paraformer-offline"]')
-    expect(card.find('[role="switch"]').exists()).toBe(false)
+    expect(card.find('[aria-label="双路精修开关"]').exists()).toBe(false)
+    expect((card.get('[aria-label="主流式识别快速模式开关"]').element as HTMLInputElement).checked).toBe(false)
     expect(card.get('.local-component-summary').text()).not.toContain('离线精修模型')
     expect(wrapper.get('.start-program').attributes('disabled')).toBeUndefined()
     expect(wrapper.find('[data-category="speech"] .category-download').exists()).toBe(false)
@@ -171,7 +172,25 @@ describe('ManagementApp（组件管理）启动校验与并行配置', () => {
       phase: '组件检查通过', created_at: Date.now(), revision: 1, installed_resources: ['paraformer-offline'] } })
     await flushPromises()
     expect(card.find('[data-enhancement-resource]').exists()).toBe(false)
-    expect(card.get('[role="switch"]').attributes('aria-label')).toBe('双路精修开关')
+    expect(card.get('[aria-label="双路精修开关"]').attributes('role')).toBe('switch')
+  })
+
+  it('启动前快速模式保存同一设置，关闭时保留其他音频选项', async () => {
+    inventory = inventory.map(item => ({ ...item, installation_state: 'installed', files_installed: true, runtime_ready: true, can_start: true }))
+    let settings = { dual_pass: true, emotion: false, acoustic_events: true, asr_fast_mode: false }
+    audioEnhancements.mockImplementation(async (update?: Record<string, boolean>) => {
+      settings = { ...settings, ...update }; return { ...settings }
+    })
+    wrapper = mount(ManagementApp)
+    await flushPromises()
+    const card = await expandComponent('paraformer', 'speech')
+    const input = card.get('[aria-label="主流式识别快速模式开关"]')
+    await input.setValue(true); await flushPromises()
+    expect(audioEnhancements).toHaveBeenLastCalledWith({ asr_fast_mode: true })
+    expect((input.element as HTMLInputElement).checked).toBe(true)
+    await input.setValue(false); await flushPromises()
+    expect(audioEnhancements).toHaveBeenLastCalledWith({ asr_fast_mode: false })
+    expect(settings).toEqual({ dual_pass: true, emotion: false, acoustic_events: true, asr_fast_mode: false })
   })
 
   it('一键下载直接交给原生后台，页面不提前发起模型任务', async () => {

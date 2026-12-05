@@ -13,7 +13,7 @@ import { projectRoot } from './project-root.mjs'
 import { LayoutBrowserClient, closeLayoutResources } from './layout-browser-client.mjs'
 
 const root = projectRoot(import.meta.url) // root（源码根目录）。
-const sceneNames = { caption: '悬浮字幕', history: '版本日志', resource: '资源清单', hotword: '热词编辑器', workspace: '工作区清理', sync: '版本同步', image: '图片查看器', long: '长说明' }
+const sceneNames = { components: '组件设置', caption: '悬浮字幕', history: '版本日志', resource: '资源清单', hotword: '热词编辑器', workspace: '工作区清理', sync: '版本同步', image: '图片查看器', long: '长说明' }
 const { values } = parseArgs({ options: {
   scene: { type: 'string', multiple: true }, viewport: { type: 'string', multiple: true },
   screenshots: { type: 'string', default: 'all' }, list: { type: 'boolean' }, help: { type: 'boolean' },
@@ -36,7 +36,7 @@ const started = performance.now(), timings = {}, screenshots = []
 const report = join(root, '.local/cache/reports/frontend-dialog-layout') // report（固定验收报告目录）。
 const frontend = join(root, 'apps/frontend')
 const fixture = join(root, 'tests/fixtures/ui-dialog-layout.mjs')
-const profile = join(root, '.local/cache/frontend-dialog-layout-browser') // profile（独立的浏览器渲染缓存）。
+const profile = process.env.VOICE_TERMINAL_LAYOUT_PROFILE || join(root, '.local/cache/frontend-dialog-layout-browser') // profile（独立的浏览器渲染缓存；并行验收可指定独立目录）。
 const candidates = [process.env.VOICE_TERMINAL_LAYOUT_BROWSER,
   join(process.env['PROGRAMFILES(X86)'] || 'C:/Program Files (x86)', 'Microsoft/Edge/Application/msedge.exe'),
   join(process.env.PROGRAMFILES || 'C:/Program Files', 'Microsoft/Edge/Application/msedge.exe'),
@@ -176,6 +176,26 @@ try {
       if (scene === 'resource' || scene === 'long') assert.ok(bounds.contentScroll > bounds.contentHeight)
       await screenshot(`${scene}-${width}x${height}.png`)
       checks.push(`${sceneNames[scene]} ${width}×${height}：内容、滚动及操作区完整`)
+    }
+  }
+  if (selectedScenes.includes('components')) {
+    await show('components')
+    await evaluate(`document.querySelector('[data-category="speech"] .local-category-toggle').click()`)
+    await delay(180)
+    await evaluate(`document.querySelector('[data-component="paraformer"] .local-component-action').click()`)
+    await delay(180)
+    for (const [width, height] of viewports([[1200, 900], [390, 600]])) {
+      await viewport(width, height)
+      await evaluate(`document.querySelector('[aria-label="主流式识别快速模式开关"]').scrollIntoView({block:'center'})`)
+      const geometry = await evaluate(`(()=>{const input=document.querySelector('[aria-label="主流式识别快速模式开关"]'),row=input.closest('label'),r=row.getBoundingClientRect();return {role:input.getAttribute('role'),checked:input.checked,left:r.left,right:r.right,width:innerWidth,overflow:row.scrollWidth>row.clientWidth+1,description:document.getElementById(input.getAttribute('aria-describedby')).textContent}})()`)
+      assert.equal(geometry.role, 'switch')
+      assert.ok(geometry.left >= 0 && geometry.right <= geometry.width + 1 && !geometry.overflow, JSON.stringify(geometry))
+      assert.ok(geometry.description.includes('可能降低准确率'))
+      await evaluate(`document.querySelector('[aria-label="主流式识别快速模式开关"]').click()`)
+      await delay(180)
+      assert.notEqual(await evaluate(`document.querySelector('[aria-label="主流式识别快速模式开关"]').checked`), geometry.checked)
+      await screenshot(`components-${width}x${height}.png`)
+      checks.push(`组件设置 ${width}×${height}：快速模式状态、切换及说明完整`)
     }
   }
   if (selectedScenes.includes('caption')) {

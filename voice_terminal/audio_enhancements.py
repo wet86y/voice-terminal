@@ -9,11 +9,16 @@ if TYPE_CHECKING:
     from .session.secondary_mailbox import SecondaryMailbox
 
 
+def asr_chunk_size(fast_mode: bool) -> tuple[int, int, int]:
+    return (0, 6, 3) if fast_mode else (0, 8, 4)
+
+
 @dataclass(frozen=True)
 class AudioEnhancements:
     dual_pass: bool = True  # dual_pass（双路精修开关）。
     emotion: bool = True  # emotion（情绪背景开关）。
     acoustic_events: bool = True  # acoustic_events（声学信箱开关）。
+    asr_fast_mode: bool = False  # asr_fast_mode（主流式识别快速模式，默认关闭）。
 
     @classmethod
     def from_mapping(cls, value: Mapping | None, *, legacy: bool = True):
@@ -24,7 +29,8 @@ class AudioEnhancements:
             raise ValueError("audio_enhancements（音频增强）字段无效")
         if any(type(item) is not bool for item in value.values()):
             raise ValueError("audio_enhancements（音频增强）的开关必须为布尔值")
-        return cls(**{key: value.get(key, legacy) for key in cls.__dataclass_fields__})
+        return cls(**{key: value.get(key, False if key == "asr_fast_mode" else legacy)
+                      for key in cls.__dataclass_fields__})
 
     def snapshot(self) -> dict:
         return asdict(self)

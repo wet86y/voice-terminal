@@ -171,6 +171,9 @@ class ModelProcess:
             return None
         return self._request({"operation": "clear_turn", "turn_id": turn_id}, timeout=10)
 
+    def configure_streaming(self, fast_mode: bool):
+        return self._request({"operation": "streaming.configure", "fast_mode": fast_mode})
+
     def warmup(self):
         return None
 
@@ -258,7 +261,12 @@ def main():
             try:
                 request = json.loads(line)
                 operation = request.get("operation")
-                if arguments.kind == "streaming" and operation == "clear_turn":
+                if arguments.kind == "streaming" and operation == "streaming.configure":
+                    if type(request.get("fast_mode")) is not bool:
+                        raise ValueError("快速模式必须为布尔值")
+                    model.configure_streaming(request["fast_mode"])
+                    emit({"chunk_size": list(model.chunk_size), "model_warmed": model.warmed})
+                elif arguments.kind == "streaming" and operation == "clear_turn":
                     model.clear_turn(request.get("turn_id"))
                     emit(True)
                 else:
