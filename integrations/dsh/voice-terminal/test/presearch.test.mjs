@@ -16,10 +16,47 @@ const { PresearchService } = await import(new URL('presearch/service.js', build)
 const { apply: applyPresearch } = await import(new URL('presearch/plugin.js', build))
 const { publishResearchAgent, researchAgentOptions } = await import(new URL('presearch/agent-view.js', build))
 const { cardCompactionRange } = await import(new URL('presearch/card-context.js', build))
+const { contextFrameHashes, freshContextFrames, voiceContextFramesOf } = await import(new URL('shared/voice-context-frames.js', build))
+const { voiceContextProjection } = await import(new URL('bridge/image-history.js', build))
 const hostRequire = createRequire(new URL('../../../../.local/build/dsh/source/apps/cli/package.json', import.meta.url))
 const { Session, SessionId } = hostRequire('@deepseek-ai/dsh-session')
 const { createMessage, createToolResultMessage } = hostRequire('@deepseek-ai/dsh-llm')
 const { voiceBoundaryProjection } = await import(new URL('bridge/session-lifecycle.js', build))
+
+test('监控复用根事实身份：拒绝不消费，压缩冷恢复不重灌，修订及新代次保留', () => {
+  const session = Session.create(SessionId('monitor-cache'))
+  const scope = { voiceSessionId: 'voice', epoch: 1 }
+  const frames = [{ revision: 0, kind: 'session_environment', content: { date: '2026-12-05' } },
+    { revision: 1, kind: 'user_input', content: { transcript: '唯一用户事实'.repeat(2000) } }]
+  const ctx = { voiceProjections: { context: { stateOf: () => session.snapshotEvents().reduce(
+    (state, event) => voiceContextProjection.apply(state, event), voiceContextProjection.init()) } } }
+  const select = (owner = scope, values = frames) => {
+    const seen = voiceContextFramesOf(ctx, session, owner)
+    return freshContextFrames(owner.epoch, values, key => seen[key])
+  }
+  const append = values => session.append('user/message', { id: `input-${session.seq}`, role: 'user',
+    source: { kind: 'plugin:voice-terminal-presearch', voice_context: { epoch: scope.epoch,
+      voice_session_id: scope.voiceSessionId, frames: contextFrameHashes(scope.epoch, values) } },
+    content: values.map(frame => ({ type: 'text', text: JSON.stringify(frame) })) }, { surfaceOp: 'append' })
+  const prepared = select()
+  assert.deepEqual(prepared, frames)
+  assert.deepEqual(select(), frames, '未提交选择不能提前推进投影')
+  const original = append(prepared).seq
+  for (let i = 0; i < 70; i++) assert.deepEqual(select(), [], '重复完整快照不能膨胀历史')
+  session.append('user/message', { id: 'summary', role: 'user', source: { kind: 'user' },
+    content: [{ type: 'text', text: '摘要保留唯一用户事实' }] },
+    { surfaceOp: { op: 'replace', startSeq: original, endSeq: original }, sourceEventSeqs: [original] })
+  assert.doesNotMatch(JSON.stringify(session.deriveMessages()), /唯一用户事实唯一用户事实/u)
+  assert.deepEqual(select(), [], '从完整日志冷恢复身份，不能因模型表面已压缩而重灌')
+  const changed = [{ ...frames[0], content: { date: '2026-12-06' } }, frames[1],
+    { revision: 2, kind: 'asr_refinement', content: { refined_text: '保留精修修订' } }]
+  assert.deepEqual(select(scope, changed), [changed[0], changed[2]])
+  append(select(scope, changed))
+  assert.deepEqual(select(scope, changed), [])
+  assert.deepEqual(select({ ...scope, epoch: 2 }, changed), changed)
+  assert.deepEqual(select({ ...scope, voiceSessionId: 'another' }, changed), changed)
+  assert.throws(() => select(scope, [frames[0], { ...frames[1], content: { transcript: '改写旧修订' } }]), /摘要冲突/u)
+})
 const discoveryProjections = { snapshot(session) { return { values: session.nativeViews } } }
 function discoveryAgent(id, parentSession, depth = 0) {
   const values = { subagent: null, subagentCatalog: [] }, events = []

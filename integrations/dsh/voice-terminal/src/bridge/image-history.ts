@@ -4,6 +4,7 @@ import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
 import type { Context } from '../shared/services.js'
 import { record } from '../shared/json-record.js'
 import type { Binding } from './contracts.js'
+import { voiceContextFramesOf } from '../shared/voice-context-frames.js'
 
 type VoiceContextState = Record<string, Record<string, string>>
 declare module '@deepseek-ai/dsh-session-projection/types' {
@@ -32,7 +33,5 @@ export const voiceContextProjection = {
 } satisfies ProjectionDefinition<'voiceContextFrames', VoiceContextState>
 
 export function restoreVoiceContextFrames(ctx: Context, binding: Binding): Map<string, string> {
-  const session = binding.handle!.agent.session
-  const state = ctx.voiceProjections.context.stateOf(session)
-  return new Map(Object.entries(state?.[`${binding.voiceSessionId}:${binding.epoch}`] ?? {}))
+  return new Map(Object.entries(voiceContextFramesOf(ctx, binding.handle!.agent.session, binding)))
 }

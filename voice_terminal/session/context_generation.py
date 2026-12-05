@@ -80,6 +80,7 @@ class ContextGeneration:
         self._projection_state = None
         self._projection_items: tuple[HistoryItem, ...] = ()
         self._projection_frames: tuple[dict, ...] = ()
+        self._projection_order: tuple[tuple[float, int], ...] = ()
         self._projection_partition: tuple[dict, ...] = ()
         self._observation_projection_key = None
         self._ordered_observation_frames = ()
@@ -98,6 +99,7 @@ class ContextGeneration:
         self._projection_state = prepared._projection_state
         self._projection_items = prepared._projection_items
         self._projection_frames = prepared._projection_frames
+        self._projection_order = prepared._projection_order
         self._projection_partition = prepared._projection_partition
         self._observation_projection_key = prepared._observation_projection_key
         self._ordered_observation_frames = prepared._ordered_observation_frames
@@ -140,6 +142,7 @@ class ContextGeneration:
         if not reuse:
             self._observation_projection_key = None
         frames = list(self._projection_frames) if reuse else []
+        order = list(self._projection_order) if reuse else []
         if not reuse:
             for kind, label, summary in (("interaction_summary", "交流摘要", self.interaction_summary),
                                          ("observation_summary", "观察摘要", self.observation_summary)):
@@ -167,6 +170,11 @@ class ContextGeneration:
                                                     else moment.timestamp() if item.at else float('-inf'))
                 frames[-1]['observation_sort_sequence'] = item.capture_sequence if item.capture_sequence is not None else item.sequence
                 frames[-1]['observation_sort_record'] = item.sequence
+            event_at = (item.capture_sort_at if item.observation and item.capture_sort_at is not None
+                        else moment.timestamp() if item.at else float('-inf'))
+            # 交流沿入账顺序追加；迟到事实的正文时间不改，排列锚点不能越过已发布历史回退。
+            last_moment = max(last_moment if last_moment is not None else float('-inf'), event_at)
+            order.append((event_at if item.observation else last_moment, item.sequence))
         if cacheable:
             # 写入新容器，copy(manager) 的后台准备不会修改旧代次缓存。
             self._projection_state = state
@@ -174,6 +182,10 @@ class ContextGeneration:
             self._projection_items = tuple(replace(row, parts=deepcopy(row.parts)) if row.parts else row
                                            for row in items) if multimodal else items
             self._projection_frames = tuple(frames)
+            self._projection_order = tuple(order)
+            if self.retained_frames:
+                last_moment = max(last_moment if last_moment is not None else float('-inf'),
+                                  max(frame['observation_sort_at'] for frame in self.retained_frames))
             self._projection_anchor, self._projection_moment = anchor, last_moment
             result = self._partition(frames, items)
             self._projection_partition = tuple(result)
@@ -182,10 +194,10 @@ class ContextGeneration:
         return self._partition(frames, items)
 
     def _partition(self, frames, items):
-        """只排列观察投影；交流正文、角色与原顺序不变。后台准备沿用此入口。"""
+        """按时间锚点合并交流与观察，普通交流增量不能把旧观察移到后面。"""
         summaries = [frame for frame in frames if frame['context_lane'] == ContextLane.SUMMARY]
         rows = list(zip((row for row in items if row.sequence > self.through_seq), frames[len(summaries):]))
-        exchange = [frame for row, frame in rows if not row.observation]
+        exchange = [(key, frame) for (row, frame), key in zip(rows, self._projection_order) if not row.observation]
         observation_key = (self.observation_version, self.retained_version, self.through_seq)
         if observation_key != self._observation_projection_key:
             observations = [frame for row, frame in rows if row.observation] + list(self.retained_frames)
@@ -195,7 +207,16 @@ class ContextGeneration:
             self._observation_projection_key = observation_key
         else:
             observations = self._ordered_observation_frames
-        return [dict(frame) for frame in [*summaries, *exchange, *observations]]
+        result = list(summaries)
+        cursor = 0
+        for key, frame in exchange:
+            while cursor < len(observations) and (observations[cursor]['observation_sort_at'],
+                    observations[cursor].get('observation_sort_record', 0)) <= key:
+                result.append(observations[cursor])
+                cursor += 1
+            result.append(frame)
+        result.extend(observations[cursor:])
+        return [dict(frame) for frame in result]
 
     def original_items(self, *, start_seq=1, start_offset=0, limit=32) -> list[dict]:
         """读取原文，包括已经压缩的材料；不由模型重新抄写。"""

@@ -447,11 +447,17 @@ Product UI 的会话排序只信任服务端 `conversation.append` / `conversati
 新增模型字段前先填写[缓存契约字段准入表](../architecture/llm-context-cache-contract.md#字段准入)。至少确认：
 
 - static instructions、schema、action catalog 在 episode 内 digest 不变；
-- HISTORY 只追加；
+- 普通交流追加保留此前完整混合 HISTORY 前缀；迟到观察、图片变化及摘要换代沿各自合同处理，不能因交流／观察分块拼接而移动整段旧观察；
 - 动态时间、revision、run ID 和播放状态留在 REQUEST_TAIL；
 - `voice_delivery` 只在结算后写入；
 - 相邻 Responses 请求的 `cached_tokens` 随稳定前缀增长；没有 usage 时标记不可观测；
 - thinking+tools 暂停/恢复不会产生孤立 `function_call_output`。
+
+修改监控上下文时，复用[研究合同用例](../../integrations/dsh/voice-terminal/test/presearch.test.mjs)、[根代理上下文合并用例](../../integrations/dsh/voice-terminal/test/bridge/context-merge.test.mjs)及受影响的 Loader（加载器）组合验收。核对每个监控会话和语音代次首次建立水位时提供完整事实，已有水位后的步骤只追加增量；压缩和冷恢复仍沿持久身份投影去重，拒绝的钩子不提前消费，新代次不借用旧水位。卡片目录与任务状态继续提供最新完整值，根代理和监控共用事实身份及修订规则。
+
+修改主语音历史排列时，复用 `tests/test_context_generation.py` 和 `tests/test_context_cache_contract.py`，按影响补充压缩、存储及图片用例。检查交流、播报、回执与观察交替新增时的完整前缀，以及正式装配后的供应商请求正文；保留迟到事实的真实时间、观察排序、图片副本隔离和最终输出约束。已有就绪观察不因普通交流追加重新排序，不为验证增加运行时检查或请求等待。
+
+用量合计、根会话与研究子会话的统计范围，以及本地重放、实际命中和费用估算的边界，统一按[缓存用量与验收口径](../architecture/llm-context-cache-contract.md#缓存用量与验收口径)记录；通过本地前缀验证不等于已经测得供应商命中率或费用降幅。
 
 真实 provider 的非法 JSON、恢复耗尽、terminal event 缺失和 capability 变化，统一按 [LLM Runbook](../guides/llm-json-schema-migration.md) 记录，不再创建日期化调查文档。
 

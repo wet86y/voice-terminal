@@ -38,6 +38,7 @@ let managedProbe
 const researchEnabled = process.env.TEST_PRESEARCH === '1'
 const researchCompaction = researchCompactionProbe()
 let hostedCalls = 0, monitorCalls = 0
+const monitorFactScopes = new Set()
 let fileUploads = 0, documentCalls = 0, combinedRejected = 0, blockHosted = false
 let missingHostedCitation = false
 let missingSummary = false
@@ -271,20 +272,28 @@ try {
       if (researchEnabled && options.purpose === 'compaction') { yield* researchCompaction.monitorSummary(options); return }
       if (researchEnabled && options.messages.some(message => message.content.some(block => block.type === 'text' && block.text.includes('你是插件私有的研究监控代理')))) {
         monitorCalls++
-        assert.ok(options.messages.some(message => message.content.some(block => block.type === 'text' && block.text.includes('研究测试的最新权威上下文'))))
         assert.deepEqual(options.tools.map(tool => tool.name).sort(), ['research_cards', 'research_tasks'])
-        const snapshotText = options.messages.flatMap(message => message.content).findLast(block => block.type === 'text' && block.text.startsWith('研究监控权威快照（本步最新'))?.text
+        const snapshotText = options.messages.flatMap(message => message.content).findLast(block => block.type === 'text' && block.text.startsWith('研究监控当前状态（本步最新'))?.text
         const allowNewTasks = snapshotText && JSON.parse(snapshotText.slice(snapshotText.indexOf('\n') + 1)).allow_new_tasks === true
         assert.equal(Object.hasOwn(JSON.parse(snapshotText.slice(snapshotText.indexOf('\n') + 1)), 'voice'), false, '回执信封和原始语音帧不重复进入监控模型')
         const fresh = options.messages.findLast(message => message.content.some(block => block.type === 'text' && block.text === snapshotText))
         const voiceText = fresh.content.slice(1).map(block => block.text).join('\n')
-        assert.match(voiceText, /VOICE AUTHORITATIVE CONTEXT r12 \(snapshot\)/u)
-        assert.equal(voiceText.split('研究测试的最新权威上下文').length - 1, 1, '与根代理相同的转写镜像只保留一份')
-        assert.match(voiceText, /识别精修\[research-turn\]："核查当前官方能力"/u)
-        assert.match(voiceText, /已播报："已收到查询"/u)
+        assert.match(voiceText, /VOICE AUTHORITATIVE CONTEXT r12 \(delta\)/u)
+        const keys = Object.keys(fresh.source.voice_context.frames)
+        const scope = JSON.stringify([options.sessionId, fresh.source.voice_context.voice_session_id, fresh.source.voice_context.epoch])
+        const firstFacts = !monitorFactScopes.has(scope)
+        assert.equal(keys.length, firstFacts ? researchFrames.length : 0,
+          '同一语音边界首次注入完整事实，后续工具步骤、压缩及恢复均不重灌')
+        monitorFactScopes.add(scope)
+        if (firstFacts) {
+          assert.equal(keys.length, researchFrames.length)
+          assert.equal(voiceText.split('研究测试的最新权威上下文').length - 1, 1, '与根代理相同的转写镜像只保留一份')
+          assert.match(voiceText, /识别精修\[research-turn\]："核查当前官方能力"/u)
+          assert.match(voiceText, /已播报："已收到查询"/u)
+          assert.match(voiceText, /空值表示清除/u)
+          assert.match(voiceText, /保留未知事实/u)
+        } else assert.equal(fresh.content.length, 2, '重复权威快照只携带当前状态与水位，不重灌历史')
         assert.doesNotMatch(voiceText, /hidden-transport-speech-id/u)
-        assert.match(voiceText, /空值表示清除/u)
-        assert.match(voiceText, /保留未知事实/u)
         if (monitorStartQuery && allowNewTasks) {
           const query = monitorStartQuery; monitorStartQuery = ''
           const id = llm.ToolCallId(randomUUID()), args = JSON.stringify({ input: JSON.stringify({ action: 'start', title: query, query }) })

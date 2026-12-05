@@ -49,6 +49,37 @@ def _current_input(messages):
     return json.loads(frame["content"])
 
 
+def test_wire_history_prefix_survives_alternating_voice_and_observation_updates(monkeypatch):
+    from datetime import datetime
+    from voice_terminal.session.ledger import SessionLedgerEntry
+    moment = ['2026-12-05T12:00:00+08:00']
+    monkeypatch.setattr('voice_terminal.session.ledger.utc_now_iso', lambda: moment[0])
+    ledger = SessionLedger()
+    episode = AgentEpisodeRuntime(None, SimpleNamespace(action_definitions=lambda: []),
+        SimpleNamespace(speak_snapshot={"queue_status": "empty", "text_only_queue": True}),
+        lambda *_: None, ledger=ledger, conversation=ConversationRuntime())
+    ledger.commit_input('voice-a', '陪我看看游戏')
+    prior = None
+    for index, kind in enumerate(['observation_note', 'input', 'speech', 'observation_note', 'input'], 1):
+        moment[0] = f'2026-12-05T12:00:0{index}+08:00'
+        if kind == 'input':
+            ledger.commit_input(f'voice-{index}', '嗯')
+        elif kind == 'speech':
+            ledger.commit_delivery('speech-a', '已经看到画面', DeliveryReport(status='full', termination='completed', heard_text='已经看到画面'))
+        else:
+            ledger._append_entry(SessionLedgerEntry(kind, f'观察发现{index}：' + '游戏战斗资料。' * 2000,
+                {'occurred_at': moment[0], 'capture_sort_at': datetime.fromisoformat(moment[0]).timestamp(), 'capture_sequence': index}))
+        messages = episode.messages({'USER_INPUT_FINALIZED'})
+        stable = [frame for frame in messages if ContextFrame.lane_of(frame) != ContextLane.REQUEST_TAIL]
+        wire = DeepSeekClient._responses_payload(stable, model='deepseek-flash', schema=decision_schema([]),
+            schema_name='decision', reasoning_effort='none', max_output_tokens=100)
+        if prior is not None:
+            assert wire['instructions'] == prior['instructions']
+            assert wire['input'][:len(prior['input'])] == prior['input']
+        assert all(not any(key.startswith(('observation_sort_', 'history_sort_')) for key in item) for item in wire['input'])
+        prior = wire
+
+
 def test_pending_material_reminder_is_transient_and_never_enters_history_or_wakes():
     ledger = SessionLedger()
     ledger.commit_input('old', '已经入账的原话')

@@ -128,7 +128,7 @@ def test_original_fragments_reconstruct_unicode_and_resume_inside_message():
     assert len({item['item_id'] for item in first + second}) == len(first + second)
 
 
-def test_observation_insertion_leaves_exchange_roles_and_prefix_unchanged():
+def test_observation_insertion_preserves_exchange_order_and_capture_order():
     manager = ContextGeneration()
     manager.append(HistoryItem(1, 'user', '用户原话', '2026-12-01T11:00:00+08:00'))
     manager.append(HistoryItem(2, 'user', '较新发现', '2026-12-01T11:00:20+08:00', observation=True))
@@ -137,9 +137,12 @@ def test_observation_insertion_leaves_exchange_roles_and_prefix_unchanged():
     manager.append(HistoryItem(4, 'user', '迟到发现', '2026-12-01T03:00:10+00:00', observation=True))
     after = manager.project()
     assert after[0] == before[0]
-    assert after[1]['role'] == 'assistant'
-    assert after[2]['content'].endswith('迟到发现')
-    assert after[3]['content'].endswith('较新发现')
+    exchange = [frame for frame in after if frame.get('context_kind') != 'observation']
+    assert exchange[0] == before[0]
+    assert exchange[1]['role'] == 'assistant' and exchange[1]['content'].endswith('实际播报')
+    assert after[1]['content'].endswith('迟到发现')
+    assert after[2]['content'].endswith('较新发现')
+    assert after[-1] == exchange[1]
 
 
 def test_legacy_observation_label_does_not_rewrite_raw_findings():
@@ -169,8 +172,32 @@ def test_interaction_image_append_keeps_ready_observation_order_without_resortin
     manager.append(HistoryItem(3,'user','新交流','2026-12-01T12:00:02+08:00'))
     after=manager.project()
     assert manager._ordered_observation_frames is ordered
-    assert after[0] == before[0]
-    assert after[-1]['content'].endswith('观察发现')
+    assert after[:len(before)] == before
+    assert after[-1]['content'].endswith('新交流')
+
+
+def test_mixed_history_keeps_full_prefix_for_new_and_late_exchange_with_retained_images():
+    from voice_terminal.session.context_frames import ContextFrame
+    manager = ContextGeneration()
+    manager.append(HistoryItem(1, 'user', '用户原话', '2026-12-05T12:00:00+08:00'))
+    image = ContextFrame.make(ContextLane.HISTORY, 'user', [
+        {'type': 'text', 'text': '观察历史保留图'}, {'type': 'image', 'data': 'ready'}], context_kind='observation')
+    image.update(observation_sort_at=datetime.fromisoformat('2026-12-05T12:00:01+08:00').timestamp(),
+                 observation_sort_sequence=1)
+    manager.retained_frames = (image,)
+    before = manager.project()
+    for row in [HistoryItem(2, 'system', '时间未知的真实回执'),
+                HistoryItem(3, 'assistant', '迟到交付', '2026-12-05T11:59:59+08:00'),
+                HistoryItem(4, 'user', '观察发现', '2026-12-05T12:00:02+08:00', observation=True),
+                HistoryItem(5, 'user', '新用户输入', '2026-12-05T12:00:03+08:00')]:
+        manager.append(row)
+        after = manager.project()
+        assert after[:len(before)] == before
+        assert after[-1]['content'].endswith(row.text)
+        before = after
+    assert '11:59:59.000' in before[3]['content'], '排列锚点不能改写迟到事实的发生时间'
+    before[1]['content'][1]['data'] = '外部修改'
+    assert manager.project()[1]['content'][1]['data'] == 'ready'
 
 
 def test_capture_order_preserves_submillisecond_time_and_source_sequence():

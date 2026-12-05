@@ -12,8 +12,8 @@ import { bindingCallback } from './callbacks.js'
 import { createBridgeUserMessage } from './messages.js'
 import type { Binding, PendingContext } from './contracts.js'
 import { frameKey, freshFrames, imageContent, rememberFrames, prepareContextImages } from './images.js'
-import { digest } from '../shared/protocol.js'
 import { contextHeading } from '../shared/voice-context-rendering.js'
+import { contextFrameHashes } from '../shared/voice-context-frames.js'
 
 /** 仅替换语音根代理本步新生成的时钟说明，沿用官方注入节奏和持久来源，不改写历史。 */
 export function installVoiceTimeContext(agent: Agent): void {
@@ -43,8 +43,7 @@ function contextMessage(binding: Binding, pending: PendingContext): UserMessage 
       + (binding.handle && binding.activationId && binding.execution ? '\n当前执行环境：'
         + JSON.stringify(binding.execution.view(binding.handle.agent, binding.activationId)) : ''),
   }, ...imageContent(binding, pending.frames)], pending.messageId)
-  const keys: Record<string, string> = {}  // 仅本批身份；完整追加日志投影负责恢复，避免逐条复制累计索引。
-  for (const frame of pending.frames) keys[frameKey(binding, frame)] = digest(frame)
+  const keys = contextFrameHashes(binding.epoch, pending.frames) // 仅本批身份；持久投影负责恢复。
   return { ...message, source: { kind: 'plugin:voice-terminal-shadow-bridge', voice_context: { epoch: binding.epoch, voice_session_id: binding.voiceSessionId, frames: keys } } }
 }
 

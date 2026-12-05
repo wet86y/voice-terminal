@@ -12,6 +12,7 @@ import type { Context } from '../shared/services.js'
 import { LlmError, IMAGE_OFFLOAD_REQUIRED_CODE } from '@deepseek-ai/dsh-llm'
 import { observationReference, parseObservationReference, OBSERVATION_PROVIDER } from './observation-reference.js'
 import { renderContextFrame } from '../shared/voice-context-rendering.js'
+import { contextFrameKey, freshContextFrames } from '../shared/voice-context-frames.js'
 
 const hasObservation = (part: ContentBlock) => part.type === 'text' && parseObservationReference(part.text) !== undefined
 
@@ -63,11 +64,7 @@ export function registerVoiceImageSummaryGuard(ctx: Context, bindings: Map<strin
 }
 
 /** frameKey（消息身份）：修订号标识观察事件，摘要只用于校验及字节去重。 */
-export const frameKey = (binding: Binding, frame: Json) => {
-  const value = record(frame), messageId = record(value.content).message_id
-  return value.kind === 'observation' && typeof messageId === 'string'
-    ? `${binding.epoch}:observation:${messageId}` : `${binding.epoch}:${value.revision}`
-}
+export const frameKey = (binding: Binding, frame: Json) => contextFrameKey(binding.epoch, frame)
 export function knownFrames(binding: Binding): Map<string, string> {
   if (binding.contextFrames) return binding.contextFrames
   const seen = binding.restoreContextFrames?.() ?? new Map<string, string>()
@@ -85,11 +82,7 @@ export function knownFrames(binding: Binding): Map<string, string> {
 export function freshFrames(binding: Binding, frames: Json[], allowPending = false): Json[] {
   const seen = knownFrames(binding)
   const queued = new Set(allowPending ? binding.pendingContext?.frames.map(f => frameKey(binding, f)) : [])
-  return frames.filter(frame => {
-    const key = frameKey(binding, frame), hash = digest(frame), prior = seen.get(key)
-    if (prior && prior !== hash && Number(record(frame).revision) !== 0) throw new Error('共享历史消息摘要冲突')
-    return !prior || prior !== hash || queued.has(key)
-  })
+  return freshContextFrames(binding.epoch, frames, key => seen.get(key), queued)
 }
 
 export async function prepareContextImages(binding: Binding, frames: Json[]): Promise<void> {
