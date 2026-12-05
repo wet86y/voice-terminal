@@ -60,6 +60,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     }
     if (agent && binding && binding.handle?.agent !== agent) {
       nativeTools.install(agent, binding)
+      const parent = ctx.agents.get(info.parentSessionId)
+      if (parent && binding.activationId) binding.execution?.inherit(parent, agent, binding.activationId)
       binding.approvalJobs?.installResultTool(agent.ctx)
     }
   })

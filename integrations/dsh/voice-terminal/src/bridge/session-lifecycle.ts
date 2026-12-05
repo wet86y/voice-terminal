@@ -105,6 +105,7 @@ function adoptBoundary(binding: Binding, boundary: VoiceBoundary): void {
   delete binding.resumeForInput
   binding.voiceSessionId = boundary.voice_session_id
   binding.epoch = boundary.epoch
+  binding.authorization?.revoke()
   binding.archiveStart = boundary.record_start
   binding.revision = 0
   binding.state = 'resetting'

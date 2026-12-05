@@ -27,6 +27,7 @@ import { registerVoiceScope } from '../shared/voice-scope.js'
 import VoiceCompaction, { compactBoundSessions } from '../shared/compaction.js'
 import { hasRunningOwnedWork } from './runtime-details.js'
 import { ApprovalJobs } from './approval-jobs.js'
+import { authorizationCategory } from '../shared/execution.js'
 import type { NativeApprovalTools } from './native-approval-tools.js'
 import type { VoiceObservationRuntime } from './observation-runtime.js'
 
@@ -155,6 +156,7 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
             ? requestedReminderMs : 0
           const binding: Binding = { voiceSessionId: body.voice_session_id, dshSessionId: body.dsh_session_id, epoch: body.epoch, controlGeneration: Number(body.control_generation), revision: 0, state: 'active', protocolRecoveryAttempted: false, protocolRecoveryPending: false, handle: undefined, requests: new Map(), records: [], traceRevision: 0, agentState: 'idle', committedSteps: 0, pendingTools: new Map(), pendingToolActivations: new Map(), actionSeq: 0, actionQueue: Promise.resolve(), assistantStreamRevision: 0, pendingThinkingDelta: '', queuedMessages: new Map(), reminderIntervalMs, nextReminderMs: reminderIntervalMs, queuedRevision: 0, claimedRevision: 0 }
           binding.voiceApprovalBatches = body.voice_approval_batches === true
+          // 连接阶段准备的快照随既有上下文交付，不进入语音关键路径做探测。
           const preset = await ctx.agentPresets.resolve('shadow-agent')
           const modelSelection = ctx.agentDefaultModel.currentSelection()
           const setup = async (agentCtx: Context) => {
@@ -213,6 +215,8 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
             }
           }
           binding.handle = handle
+          binding.execution?.update(body.execution_snapshot)
+          binding.authorization?.update(body.authorization_window, body.authorization_sequence, record(body.execution_snapshot).core_session_id)
           binding.reopenHandle = () => ctx.agents.resume({ resumeSessionId: SessionId(binding.dshSessionId),
             agentOptions: binding.handle!.agent.options, setup })
           binding.restoreContextFrames = () => restoreVoiceContextFrames(ctx, binding)
@@ -248,6 +252,7 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
                     return () => { if (binding.researchCards === tool) delete binding.researchCards }
                   },
                   voiceSessionId: binding.voiceSessionId, epoch: binding.epoch, workspaceId, cwd: workspace.path,
+                  captureResearchFiles: async (paths, exec) => binding.routedExecution?.captureResearchFiles(paths, exec),
                   ...(binding.compaction ? { compaction: binding.compaction } : {}) }, strict)
               },
               closing: reason => contexts.close(binding.dshSessionId, reason),
@@ -282,6 +287,8 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
           if (Number(body.control_generation) < (existing.controlGeneration ?? 0)) { json(res, 409, result('stale')); return }
           existing.controlGeneration = Number(body.control_generation)
         }
+        existing.execution?.update(body.execution_snapshot)
+        existing.authorization?.update(body.authorization_window, body.authorization_sequence, record(body.execution_snapshot).core_session_id)
         if (path.startsWith('context.') || path === 'wake') {
           const previous = existing.contextOperation ?? Promise.resolve()
           existing.contextOperation = new Promise<void>(resolve => { releaseContext = resolve })
@@ -298,16 +305,36 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
           const id = String(body.approval_id ?? '')
           const pending = existing.pendingApprovals?.get(id)
           const previous = existing.approvalReceipts?.get(id)
-          if (body.decision !== 'allowed-once' && body.decision !== 'rejected') response = result('conflict')
+          const continuous = body.decision === 'allowed-until-silence'
+          const decision = continuous ? 'allowed-once' : body.decision
+          if (decision !== 'allowed-once' && decision !== 'rejected') response = result('conflict')
           else if (body.activation_id !== existing.activationId || !existing.activationId) response = result('stale')
           else if (previous?.activationId === existing.activationId) {
-            response = result(previous.outcome === body.decision ? 'duplicate' : 'stale')
-          } else if (pending?.activationId === existing.activationId && pending.settle(body.decision)) response = result('accepted')
+            response = result(previous.outcome === decision ? 'duplicate' : 'stale')
+          } else if (pending?.activationId === existing.activationId) {
+            if (continuous && (!pending.category || !pending.deviceId)) response = result('conflict')
+            else {
+              const token = continuous ? existing.authorization!.grant(pending.deviceId!, pending.category!) : undefined
+              if (continuous && token === undefined) { json(res, 409, result('stale')); return }
+              const accepted = pending.settle(decision, token)
+              if (continuous && accepted) for (const row of existing.pendingApprovals?.values() ?? []) {
+                if (row.deviceId === pending.deviceId && row.category === pending.category) row.settle('allowed-once', token)
+              }
+              response = result(accepted ? 'accepted' : 'stale', { authorization_leases: existing.authorization!.snapshot() })
+            }
+          }
           else response = result('stale')
+        } else if (path === 'approval.revoke') {
+          const category = authorizationCategory(body.category)
+          if (body.category !== undefined && !category || body.device_id !== undefined && typeof body.device_id !== 'string') response = result('conflict')
+          else {
+            existing.authorization?.revoke(typeof body.device_id === 'string' ? body.device_id : undefined, category)
+            response = result('accepted', { authorization_leases: existing.authorization?.snapshot() ?? [] })
+          }
+        } else if (path === 'approval.window') {
+          response = result('accepted', { authorization_leases: existing.authorization?.snapshot() ?? [] })
         } else if (path === 'approval.policy') {
-          // approval.policy（审批策略纠正）：语音侧确认连续授权后，把 DSH 的
-          // 「从不再询问」恢复为询问。never 会在设备工具显式请求一次性审批时
-          // 直接拒绝，连续授权应当由语音链路逐条自动同意，而不是让 DSH 静默拒绝。
+          // 保留原审批策略修订入口；分类租约只在服务端准入处生效。
           const policy = String(body.policy ?? '')
           const approval = ctx.get('approval')
           if (policy !== 'ask' && policy !== 'never') response = result('conflict')
@@ -376,6 +403,7 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
           else {
             existing.runtimePrepared = false
             existing.activationId = String(body.activation_id ?? '')
+            existing.execution?.view(existing.handle!.agent, existing.activationId)
             existing.activationOrigin = 'voice'
             existing.actionSeq = 0
             existing.terminalActivationId = undefined
@@ -492,6 +520,7 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
             control_generation: existing.controlGeneration ?? 0,
             context_revision: existing.revision,
             activation_id: existing.activationId ?? '',
+            authorization_leases: existing.authorization?.snapshot() ?? [],
             activation_origin: existing.activationOrigin ?? 'voice',
             terminal: !existing.activationId,
             agent_state: existing.handle!.agent.status,

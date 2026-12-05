@@ -1518,7 +1518,7 @@ class ShadowProductProjection:
                 "phase": phase,
                 "timestamp": timestamp if isinstance(timestamp, str) and timestamp else utc_now_iso(),
             }
-            for key, limit in (("text", 12000), ("delta", 2000), ("tool_name", 160), ("tool_status", 120), ("approval_id", 160)):
+            for key, limit in (("text", 12000), ("delta", 2000), ("tool_name", 160), ("tool_status", 120), ("approval_id", 160), ("category", 80), ("device_id", 160)):
                 value = raw.get(key)
                 if isinstance(value, str):
                     item[key] = value.replace("\x00", "")[:limit] if key in {"text", "delta"} else _safe_display_text(value, limit=limit)
@@ -1641,6 +1641,7 @@ class ShadowProductProjection:
         return {
             "available": self.available,
             "continuous_approval": bool(runtime.get("continuous_approval")) if isinstance(runtime, Mapping) else False,
+            "authorization_leases": list(runtime.get("authorization_leases", [])) if isinstance(runtime, Mapping) else [],
             "active": self.active,
             "phase": self.phase,
             "user_input_required": self.user_input_required,

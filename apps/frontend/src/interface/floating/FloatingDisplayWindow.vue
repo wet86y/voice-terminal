@@ -286,7 +286,7 @@ onBeforeUnmount(() => { clearTimeout(captionTimer); clear() })
             <p>{{ approval.text }}</p>
             <p v-if="approvalError" class="floating-approval-error" role="alert">{{ approvalError }}</p>
           </div>
-          <ApprovalActions :busy="!!notifications?.busy" :continuous="!!notifications?.continuous" @decide="decide" />
+          <ApprovalActions :busy="!!notifications?.busy" :continuous="!!notifications?.continuous" :category="approval.category" :device-id="approval.deviceId" @decide="decide" />
         </section>
       </Transition>
       <Transition name="floating-content">

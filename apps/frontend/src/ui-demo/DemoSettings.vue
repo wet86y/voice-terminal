@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import PassiveCollectionSwitch from '../interface/PassiveCollectionSwitch.vue';
+import AuthorizationLeases from '../interface/AuthorizationLeases.vue';
 import TtsSettings from "./DemoTtsSettings.vue";
 import { provideTtsVoiceState } from "../interface/useTtsVoiceState";
 provideTtsVoiceState();
@@ -36,6 +37,11 @@ const emit = defineEmits<{
   /** confirm（展示确认弹窗）：apply（应用配置）或 exit（退出应用）。 */ confirm: [purpose: 'apply' | 'exit']
 }>()
 const form = reactive(structuredClone(demoSettings))
+const authorizationLeases = ref([{device_id:'local',category:'window_control',window_id:'demo-recording-window'}])
+function revokeAuthorization(deviceId: string, category: string) {
+  authorizationLeases.value=authorizationLeases.value.filter(row=>row.device_id!==deviceId || row.category!==category)
+  feedback('本设备的此类授权已撤销')
+}
 const latencyPreview = computed<ResponseLatencySnapshot | null>(() => {
   if (props.scene === 'empty' || props.scene === 'error') return null
   const collecting = props.scene === 'loading'
@@ -246,7 +252,8 @@ function cancelTask(item: DemoWakeTask) {
       <section class="preview-section approval-settings-section" aria-label="授权确认">
         <div class="section-row"><h3>授权确认</h3></div>
         <label class="switch-row"><div><strong>语音确认</strong><span>有操作等待审批时，我会分批说明。你可以一次同意或拒绝多项，也可以在工作台逐项处理。</span></div><input v-model="form.voiceConfirmationEnabled" type="checkbox" role="switch" :disabled="loading" @change="feedback('语音确认设置已保存')"><i></i></label>
-        <label class="switch-row"><div><strong>连续提权</strong><span>语音明确同意一笔单项审批后，本次录音窗口内自动同意后续请求。进入关键词待机或停止录音时结束。</span></div><input v-model="form.continuousApprovalEnabled" type="checkbox" role="switch" :disabled="loading || !form.voiceConfirmationEnabled" @change="feedback('连续提权设置已保存')"><i></i></label>
+        <label class="switch-row"><div><strong>连续提权</strong><span>语音明确同意一笔单项审批后，本次录音窗口内授权该设备的同类操作。进入关键词待机或停止录音时结束。</span></div><input v-model="form.continuousApprovalEnabled" type="checkbox" role="switch" :disabled="loading || !form.voiceConfirmationEnabled" @change="feedback('连续提权设置已保存')"><i></i></label>
+        <AuthorizationLeases :leases="authorizationLeases" :busy="loading" @revoke="revokeAuthorization" />
         <PassiveCollectionSwitch v-model="form.passiveCollectionEnabled" :disabled="loading" @change="feedback('被动采集设置已保存')" />
       </section>
       <label class="switch-row context-gate-row"><div><strong>实验性 Shadow 上下文门禁</strong><span>Shadow（影子代理）的侧载模型只判断运行中 DSH（代理执行宿主）的新引导应进入当前步骤还是下一回合；权威上下文仍完整同步。关闭后恢复直接注入。</span></div><input v-model="form.experimentalContextGateEnabled" type="checkbox" role="switch"><i></i></label>

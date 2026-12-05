@@ -43,6 +43,12 @@ export interface ObservationConfig {
 
 /** DeviceToolBinding（设备工具绑定）：只含桥接激活和根代理身份。 */
 export interface DeviceToolBinding extends ScreenImages {
+  transferFile?: (args: Record<string, Json>, exec: ToolRunContext) => Promise<Record<string, Json>>
+  rawFileTransfer?: () => boolean
+  executionAgent?: (id: string | undefined) => boolean
+  executionTarget?: (exec: ToolRunContext, device: string) => DeviceTarget
+  resolveExecutionDevice?: (exec: ToolRunContext, device?: string, reference?: string) => DeviceTarget
+  fileWriteNeedsApproval?: (exec: ToolRunContext, device: string, path: string) => boolean
   state: 'active' | 'resetting' | 'retired' // state（绑定准入状态：活跃、上下文重置中或退役）。
   activationId?: string | undefined // activationId（当前语音任务激活标识）。
   voiceSessionId: string // voiceSessionId（语音会话编号）。

@@ -135,7 +135,7 @@ export function readShadowActivity(value: unknown): ShadowActivity | null {
     phase: value.phase,
     timestamp: value.timestamp,
   }
-  for (const key of ['text', 'delta', 'tool_name', 'tool_status', 'approval_id'] as const) {
+  for (const key of ['text', 'delta', 'tool_name', 'tool_status', 'approval_id', 'category', 'device_id'] as const) {
     if (typeof value[key] === 'string') result[key] = value[key].slice(0, key === 'delta' ? 2000 : key === 'approval_id' ? 160 : 12000)
   }
   if (value.event_kind === 'progress' || value.event_kind === 'information'
@@ -190,6 +190,9 @@ export function readShadowProduct(value: unknown): ShadowProductSnapshot | null 
     phase: value.phase,
     user_input_required: value.user_input_required,
     continuous_approval: value.continuous_approval === true,
+    authorization_leases: Array.isArray(value.authorization_leases) ? value.authorization_leases.filter(
+      (row): row is {device_id: string; category: string; window_id: string} => isRecord(row)
+        && typeof row.device_id === 'string' && typeof row.category === 'string' && typeof row.window_id === 'string') : [],
     focus: value.focus.slice(0, 400),
     summary: value.summary.slice(0, 400),
     timeline,

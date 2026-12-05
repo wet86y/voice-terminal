@@ -11,7 +11,7 @@ from pathlib import Path
 import sys
 
 import uvicorn
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 
@@ -113,6 +113,46 @@ async def main() -> None:
     latency_close = None
     try:
         test_case.runtime.device_trust_store.approve(device_id, public_key, trusted_at_ms=1_000)
+        # 可选双机执行验收仍用正式鉴权、绑定解析和业务处理器；仅资料与模型隔离。
+        execution_token = os.environ.get("VOICE_DEVICE_E2E_BRIDGE_TOKEN")
+        if execution_token:
+            from voice_terminal.dsh.bridge import DshBridgeHub, DshMappingStore, DshShadowAgentSession
+            test_case.runtime.dsh.bridge_hub = DshBridgeHub(execution_token)
+
+            async def execution_binding(request: Request):
+                payload = await request.json()
+                from types import SimpleNamespace
+                class Client:
+                    async def call(self, _operation, _payload): return {"protocol_version": "2.0", "result": "accepted"}
+                session = DshShadowAgentSession(client=Client(), mapping_store=DshMappingStore(test_case.root / "execution-mapping.json"),
+                    context_source=SimpleNamespace(shadow_context_epoch=payload["epoch"]), voice_session_id=payload["voice_session_id"], workspace=test_case.root)
+                session.dsh_session_id, session.epoch = payload["dsh_session_id"], payload["epoch"]
+                session.activation_id, session.last_applied_revision = payload["activation_id"], payload.get("context_revision", 0)
+                session._opened, session._run_seq = True, 1
+                test_case.runtime.dsh.bridge_hub.register(session)
+                return {"result": "accepted"}
+
+            async def execution_snapshot(): return test_case.runtime.execution_snapshot()
+
+            async def execution_diagnostics():
+                hub = test_case.runtime.device_remote_sessions
+                return {"sessions": [{"device":s.device_id,"queued":[t.task_id for t in s.queue],
+                    "pending":[{"id":k,"operation":p.task.operation,"claimed":p.claimed,"done":p.future.done()} for k,p in s.pending.items()]}
+                    for s in hub._sessions.values()], "router_same":hub.router is test_case.runtime.device_router,
+                    "router_connections":list(test_case.runtime.device_router._connections)}
+
+            async def execution_task(request: Request):
+                payload = await request.json()
+                if payload["operation"] not in {"execution.run", "execution.cancel", "file.stat", "file.read"}:
+                    raise HTTPException(status_code=422, detail="验收只使用正式文件和执行操作。")
+                task = await test_case.runtime.execute_device_task(request_id=payload["request_id"], device_id=device_id,
+                    operation=payload["operation"], arguments=payload["arguments"], timeout_seconds=60)
+                return {"status":task.status,"result":task.result}
+
+            control_app.add_api_route("/__test__/execution-binding", execution_binding, methods=["POST"])
+            control_app.add_api_route("/__test__/execution-snapshot", execution_snapshot, methods=["GET"])
+            control_app.add_api_route("/__test__/execution-diagnostics", execution_diagnostics, methods=["GET"])
+            control_app.add_api_route("/__test__/execution-task", execution_task, methods=["POST"])
         decoded_opus_frames: list[bytes] = []
 
         async def pairing_open() -> JSONResponse:
@@ -376,6 +416,9 @@ async def main() -> None:
         control_app.add_api_route("/__test__/tts-enqueue", enqueue_tts, methods=["POST"])
         control_app.add_api_route("/__test__/tts-status", tts_status, methods=["GET"])
         control_app.add_api_route("/__test__/shutdown", shutdown, methods=["POST"])
+        if execution_token:
+            # 同一正式应用挂载在独立核心端口；设备网关仍保持受限白名单。
+            control_app.mount("/", test_case.app)
 
         gateway_app = ClockResolutionYield(SessionPollCounter(test_case.app, state))
         server = uvicorn.Server(uvicorn.Config(gateway_app, host="127.0.0.1", port=gateway_port, log_level="error"))

@@ -327,6 +327,8 @@ export interface ShadowActivity {
   tool_status?: string
   /** approval_id（本次权限请求标识）：仅待决卡片显示按钮。 */
   approval_id?: string
+  category?: string
+  device_id?: string
   /** 事件类型：Bridge 2.0 判别联合的产品界面投影。 */
   event_kind?: ShadowActivityEventKind
   /** 发生时间：活动事件的 ISO 8601 时间戳。 */
@@ -334,6 +336,7 @@ export interface ShadowActivity {
 }
 
 export interface ShadowProductSnapshot {
+  authorization_leases?: Array<{device_id: string; category: string; window_id: string}>
   continuous_approval?: boolean // continuous_approval（当前录音窗口的连续授权状态）。
   /** latest_event（最新进展）：保留后台向语音模型投递的完整事件正文，排除观察器摘要。 */
   latest_event?: { text: string; event_kind: ShadowActivity['event_kind']; timestamp: string } | null

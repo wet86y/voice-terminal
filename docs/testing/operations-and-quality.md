@@ -166,6 +166,16 @@ npm --prefix integrations/dsh/voice-terminal run test:package
 
 需要单独验证已安装 DSH 与项目插件的组合时，可为 `test:package`（完整包测试）设置 `VOICE_DSH_TEST_RUNTIME`，指向本仓库 `.local/runtimes/dsh`；同一测试仍创建独立数据目录、使用本地模型替身并检查锁定版本，不启动语音服务，也不需要完整桌面构建。启动就绪耗时、本机接口响应耗时和模型耗时应分开记录；该隔离结果不代表正式程序已经更新。运行记录与耗时留在 Git 外，按[写入与保留](../development/documentation.md#写入与保留)管理。
 
+## 统一设备执行验收
+
+按[统一设备执行合同](../architecture/device-execution.md)选择执行上下文、原生后端、分类授权和文档路由的定向测试。插件源码入口覆盖 `execution-context.test.mjs`、`category-authorization.test.mjs` 和受影响工具测试；后端覆盖 `test_device_remote_session.py`、`test_device_router.py`、`test_product_api.py`、`test_dsh_approvals.py`；原生使用 `scripts/test-native.ps1 -Package voice-desktop-common -Lib -Filter execution_`。共享布局变化同时编译受影响的桌面与安装器验收目标，复用原增量目录。
+
+真实双机使用 `device-execution-check` 无界面辅助程序及 `device-execution-probe.mjs`，复用正式认证、任务、文件通道、原生分发器和 DSH Loader。现场主机、临时凭据及路径留在 Git 外；可通过 `VOICE_EXECUTION_ACCEPTANCE` 指定隔离现场配置，`VOICE_EXECUTION_DOCUMENTS` 指定由 `execution-documents.py` 生成的测试材料。远程正在使用时，不启动桌面交互、通知、真实输入或音频，不替换正式程序。辅助程序采用普通交互账户令牌与有界专用线程栈，结束后回收自建任务、隧道、临时凭据和材料。
+
+覆盖可信初始设备、持续拦截、单次覆盖不改变默认、同作用域重连、实际目录替换、子代理独立继承、读写与搜索、参数自动传输、普通命令与取消真实终态、Office 缓存授权及临时产物交付。断线结果未知按原请求查询，不重放。分类授权分别核对跨工具、跨设备、窗口失效、撤销、排队作业及核心重启。界面验收包含共享按钮、类别和设备、租约投影与逐项撤销。
+
+现场测量单列文件传输及文档往返耗时、搜索的客户端进程 CPU／I/O、包体和增量编译。进程测量包含同进程后台业务，不能解释为工具独占开销；未测项标为未验证。报告、截图、性能数据及中间材料遵循 Git 外保留规则，不能把单元测试代替真实双机闭环或实体语音验收。
+
 ## 执行审批验收
 
 按[执行审批与异步挂起](../architecture/approvals.md)核对双渠道共用结算、跨轮与部分审批、相反决定竞争、重复提交、拒绝、取消、到期和容量上限。真实加载器组合覆盖多笔待批、独立步骤继续、获批后恢复原操作，以及沙箱与审计。

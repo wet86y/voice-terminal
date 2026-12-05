@@ -1736,7 +1736,8 @@ fn initialize_layout(root: &Path, guarded: bool) -> Result<(), String> {
         &root.join("portable.json"),
         &json!({"schema":2,"workspace_id":new_id(),"app":"app","python":"runtimes/python/python.exe","models":"models","dsh":"runtimes/dsh","webview2":null,"data_dir":"data",
         "fields":{"schema":"固定布局格式","workspace_id":"工作区编号","app":"程序","python":"后端解释器","models":"模型","dsh":"代理宿主","webview2":"网页引擎","data_dir":"用户数据"}}),
-    )
+    )?;
+    normalize_layout(root)
 }
 // normalize_layout（原位兼容转换）：保留编号、用户内容和旧私有引擎文件。
 pub fn normalize_layout(root: &Path) -> Result<(), String> {
@@ -1768,6 +1769,7 @@ pub fn normalize_layout(root: &Path) -> Result<(), String> {
     if value != original {
         atomic_json(&path, &value)?;
     }
+    crate::execution_workspace::ensure(root, value["workspace_id"].as_str().ok_or("工作区编号无效。")?)?;
     Ok(())
 }
 /// valid_workspace_id（安全工作区编号）：兼容现有生成、分发及旧版身份，限定为有界命令参数。

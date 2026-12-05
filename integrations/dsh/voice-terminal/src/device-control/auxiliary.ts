@@ -128,7 +128,7 @@ export function installAuxiliaryTools(register: (tool: ToolDefinition) => void, 
   }))
 
   register(defineTool({ name: 'device_audio',
-    description: '调整指定电脑的扬声器音量、静音，或打开 Windows 声音设置选择默认输出。设备和当前音量从 research_cards 的 audio_outputs 分项读取。写操作沿用 DSH 执行审批。',
+    description: '调整指定电脑的扬声器音量、静音，或打开 Windows 声音设置；这些操作无需单独审批。面板内点击仍按窗口控制授权。设备和当前音量从 research_cards 的 audio_outputs 分项读取。',
     parameters: { device_id: device,
       action: { type: 'string', required: true, enum: ['set_volume', 'adjust_volume', 'set_mute', 'open_sound_settings'],
         description: '设置音量、相对调节、设置静音，或打开系统播放面板。用窗口观察和控制选中扬声器并点击“设为默认值”，再读 audio_outputs 确认 console 默认端点。' },
@@ -159,18 +159,18 @@ export function installAuxiliaryTools(register: (tool: ToolDefinition) => void, 
         default: throw new Error('未知的设备音频操作。')
       }
       if (value.endpoint_id !== undefined) input.endpoint_id = text(value.endpoint_id, '播放端点编号', 1024)
-      return run({ deviceId: value.device_id, operation: 'audio', arguments: input, approval: true }, 'device_audio', exec)
+      return run({ deviceId: value.device_id, operation: 'audio', arguments: input, approval: false }, 'device_audio', exec)
     },
   }))
 
-  register(defineTool({ name: 'device_notify', description: '向指定设备提交系统通知；DSH danger-full-access（危险全权限）模式下直接执行，其他权限模式需本次审批。提交成功不代表用户已经看到或阅读。',
+  register(defineTool({ name: 'device_notify', description: '向指定设备提交普通系统通知，无需单独审批。提交成功不代表用户已经看到或阅读。',
     parameters: { device_id: device,
       title: { type: 'string', description: 'title（通知标题）：非空，最多 120 字符。', required: true },
       message: { type: 'string', description: 'message（通知正文）：非空，最多 2000 字符。', required: true },
     }, output,
     async execute(value, exec: ToolRunContext) {
       const row = args(value, ['title', 'message'], ['title', 'message'])
-      return run({ deviceId: row.device_id as string, operation: 'notify', approval: true,
+      return run({ deviceId: row.device_id as string, operation: 'notify', approval: false,
         arguments: { title: text(row.title, 'title（通知标题）', 120), message: text(row.message, 'message（通知正文）', 2000),
           appId: NOTIFICATION_APP_ID } }, 'device_notify', exec)
     },

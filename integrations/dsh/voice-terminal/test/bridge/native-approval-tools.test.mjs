@@ -16,7 +16,7 @@ function fixture(mode) {
     inject() {}, followup() {
       queueMicrotask(() => listeners.get('agent/pre-step')({ agent, signal }, async () => {}))
     },
-    ctx: { plugin() {}, tools: {
+    ctx: { plugin() {}, effect() {}, tools: {
       get: name => tools.get(name), register: tool => tools.set(tool.name, tool), guard: guard => guards.push(guard),
       async resolve() { return { dispose() {} } },
       async execute({ calls }) {
@@ -32,7 +32,7 @@ function fixture(mode) {
   const context = {
     on: (name, listener) => listeners.set(name, listener), agents: { list: () => [agent] },
     get: name => name === 'sandboxPolicy' ? { resolve: () => ({ mode }) }
-      : name === 'workingDirectory' ? { get: () => 'D:\\synthetic-workspace' } : undefined,
+      : name === 'workingDirectory' ? { get: () => process.cwd() } : undefined,
   }
   const binding = { state: 'active', activationId: 'activation', epoch: 1, dshSessionId: 'root',
     approvalJobs: { submit(_exec, spec) {
@@ -60,6 +60,9 @@ function fixture(mode) {
     },
   })
   native = new NativeApprovalTools(context)
+  agent.ctx.get = context.get
+  agent.ctx.on = context.on
+  agent.ctx.workspaceRegistry = {list: () => []}
   // The real agent/created hook runs before the bridge receives its handle.
   native.install(agent, binding)
   binding.handle = { agent }

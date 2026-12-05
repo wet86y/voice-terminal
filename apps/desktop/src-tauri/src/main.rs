@@ -620,6 +620,7 @@ struct Desktop {
     discovery_search_expires_at_ms: AtomicU64, // discovery_search_expires_at_ms（最近一次发现结果的有限有效期）。
     #[cfg(feature = "ssh-device")]
     device_terminal: voice_desktop_common::device_terminal::DeviceTerminalManager, // device_terminal（设备终端）：受限命令任务与增量输出。
+    device_execution: voice_desktop_common::device_execution::DeviceExecutionManager,
     #[cfg(feature = "ssh-device")]
     screen_observation: voice_desktop_common::observation_client::ObservationManager, // screen_observation（当前客户端持续观察周期）。
     #[cfg(feature = "ssh-device")]
@@ -833,6 +834,7 @@ impl Desktop {
         }
         #[cfg(feature = "ssh-device")]
         self.device_terminal.shutdown();
+        self.device_execution.shutdown();
         #[cfg(feature = "ssh-device")]
         self.screen_observation.shutdown();
         #[cfg(feature = "ssh-device")]
@@ -3157,6 +3159,7 @@ async fn stop_remote_device_runtime(state: &Arc<Desktop>) -> Result<(), String> 
     {
         let _discovery = state.discovery_transition.lock().await;
         state.device_terminal.shutdown();
+        state.device_execution.shutdown();
         state
             .discovery_search_expires_at_ms
             .store(0, Ordering::Release);
@@ -3706,6 +3709,7 @@ const REMOTE_BUSINESS_OPERATIONS: &[&str] = &[
         "product.compute_status.refresh",
         "product.dsh_status",
         "approval.decide",
+        "approval.revoke",
         "dsh.approval.decide",
         "product.wake_tasks",
         "wake_task.create",
@@ -4900,6 +4904,10 @@ async fn execute_remote_device_task(
                 "fields": {"error":"截图采集或双图文件上传失败原因"}
             }) }));
     }
+    if task.operation.starts_with("execution.") || task.operation.starts_with("file.") {
+        return voice_desktop_common::device_execution::execute_remote_task(
+            state.device_execution.clone(), state.ssh_device.clone(), task).await;
+    }
     if task.operation.starts_with("terminal.") {
         let outcome = tauri::async_runtime::spawn_blocking(move || state.device_terminal.execute(
             &task.operation,
@@ -4913,85 +4921,6 @@ async fn execute_remote_device_task(
                 Ok(value) => value,
                 Err(error) => {
                     serde_json::json!({"error":error,"fields":{"error":"受限终端任务拒绝或失败原因"}})
-                }
-            },
-        });
-    }
-    if task.operation.starts_with("file.") {
-        if task.operation == "file.sftp.upload" || task.operation == "file.sftp.download" {
-            let arguments = task
-                .arguments
-                .as_object()
-                .ok_or("固定文件通道任务参数必须是对象。")?;
-            let read_string = |key: &str| {
-                arguments
-                    .get(key)
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|value| {
-                        !value.is_empty()
-                            && value.len() <= 4096
-                            && !value.chars().any(char::is_control)
-                    })
-                    .ok_or_else(|| format!("固定文件通道任务的 {key} 字段无效。"))
-            };
-            let transfer_id = read_string("transfer_id")?;
-            let parent_request_id = read_string("parent_request_id")?;
-            let maximum_bytes = arguments
-                .get("maximum_bytes")
-                .and_then(serde_json::Value::as_u64)
-                .filter(|value| (1..=4 * 1024 * 1024 * 1024).contains(value))
-                .ok_or("固定文件通道任务大小上限无效。")?;
-            if task.operation == "file.sftp.upload" {
-                if arguments.len() != 4 || !arguments.contains_key("local_path") {
-                    return Err("固定文件通道上传任务字段无效。".into());
-                }
-                let local_path = std::path::PathBuf::from(read_string("local_path")?);
-                return state
-                    .ssh_device
-                    .execute_file_upload_task(
-                        &task,
-                        &local_path,
-                        transfer_id,
-                        parent_request_id,
-                        maximum_bytes,
-                        std::time::Duration::from_secs(480),
-                    )
-                    .await;
-            } else {
-                if arguments.len() != 5
-                    || !arguments.contains_key("local_path")
-                    || !arguments.contains_key("sha256")
-                {
-                    return Err("固定文件通道下载任务字段无效。".into());
-                }
-                let local_path = std::path::PathBuf::from(read_string("local_path")?);
-                let sha256 = read_string("sha256")?;
-                return state
-                    .ssh_device
-                    .execute_file_download_task(
-                        &task,
-                        &local_path,
-                        transfer_id,
-                        parent_request_id,
-                        sha256,
-                        maximum_bytes,
-                        std::time::Duration::from_secs(480),
-                    )
-                    .await;
-            }
-        }
-        let outcome = tauri::async_runtime::spawn_blocking(move || voice_desktop_common::device_files::DeviceFileManager.execute(
-            &task.operation,
-            &task.arguments,
-            task.connection_generation,
-            task.executor_generation,
-        )).await.map_err(|error| error.to_string())?;
-        return Ok(voice_desktop_common::ssh_device::RemoteDeviceTaskResult { material: None,
-            succeeded: outcome.is_ok(),
-            result: match outcome {
-                Ok(value) => value,
-                Err(error) => {
-                    serde_json::json!({"error":error,"fields":{"error":"受限文件任务拒绝或失败原因"}})
                 }
             },
         });
@@ -6404,7 +6333,7 @@ async fn remote_task_channel_action(
     let mut capabilities = vec![
         "audio_stream".to_owned(),
         "file_transfer".to_owned(),
-        "terminal_control".to_owned(),
+        "execution_v1".to_owned(),
     ];
     if desktop_control.is_ok() {
         capabilities.push("desktop_control".to_owned());
@@ -6418,15 +6347,21 @@ async fn remote_task_channel_action(
         capabilities.push("client_tts".to_owned());
     }
     capabilities.sort();
+    let workspaces = voice_desktop_common::execution_workspace::snapshot(&context.install, &context.workspace_id)?;
     let lease = desktop
         .ssh_device
-        .open_remote_device_session_with_capabilities(
+        .open_remote_device_session_with_workspaces(
             capabilities,
+            workspaces.clone(),
             std::time::Duration::from_secs(10),
         )
         .await?;
     let connection_generation = lease.connection_generation;
     let executor_generation = lease.executor_generation;
+    let retention_journal = receipt_journal.clone();
+    let retention_device = lease.device_id.clone();
+    desktop.device_execution.register_with_retention(workspaces, connection_generation, executor_generation,
+        move || retention_journal.pending_for_device(&retention_device).is_ok_and(|rows| rows.is_empty()))?;
     desktop.screen_observation.activate_generation((connection_generation, executor_generation));
     *desktop
         .remote_task_channel_error
@@ -6457,6 +6392,7 @@ async fn remote_task_channel_action(
         let error = outcome
             .err()
             .map(|error| error.chars().take(240).collect::<String>());
+        task_state.device_execution.shutdown();
         let state_name = if error.is_some() { "error" } else { "stopped" };
         // Preserve the original terminal cause before supervision can replace
         // this channel and clear its visible error; diagnostics never gate it.
@@ -9087,6 +9023,7 @@ fn run() -> Result<(), String> {
         discovery_search_expires_at_ms: AtomicU64::new(0),
         #[cfg(feature = "ssh-device")]
         device_terminal: voice_desktop_common::device_terminal::DeviceTerminalManager::default(),
+        device_execution: voice_desktop_common::device_execution::DeviceExecutionManager::default(),
         #[cfg(feature = "ssh-device")]
         screen_observation: voice_desktop_common::observation_client::ObservationManager::default(),
         #[cfg(feature = "ssh-device")]
@@ -9981,6 +9918,7 @@ mod tests {
             remote_import_transfers: std::sync::Mutex::new(std::collections::HashMap::new()),
             discovery_targets: std::sync::Mutex::new(std::collections::HashMap::new()),
             discovery_search_expires_at_ms: std::sync::atomic::AtomicU64::new(0),
+            device_execution: voice_desktop_common::device_execution::DeviceExecutionManager::default(),
             device_terminal: voice_desktop_common::device_terminal::DeviceTerminalManager::default(
             ),
             screen_observation: voice_desktop_common::observation_client::ObservationManager::default(),

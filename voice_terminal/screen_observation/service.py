@@ -67,13 +67,13 @@ class ScreenObservationService:
         """enabled（功能授权）：设置只允许模型使用，不代表已经开始采集。"""
         return bool(getattr(getattr(getattr(self.owner, 'config', None), 'screen_observation', None), 'enabled', False))
 
-    async def control(self, episode, operation, *, target=None, window=None, route=None, region=None, monitor_id=None):
+    async def control(self, episode, operation, *, target=None, window=None, route=None, region=None, monitor_id=None, device_id=None):
         """主语音工具控制；停止不修改设置授权，开启不能绕过设置关闭。"""
         current_id = getattr(getattr(self.owner, 'conversation', None), 'conversation_id', episode.episode_id)
         if current_id != episode.episode_id:
             raise RuntimeError('持续观察控制不属于当前正在运行的语音会话')
         if operation in ('status', 'stop'):
-            if any(item is not None for item in (target, window, route, region, monitor_id)):
+            if any(item is not None for item in (target, window, route, region, monitor_id, device_id)):
                 raise ValueError("状态与停止作用于当前周期，无需观察目标")
             cycle = self.active_cycle()
             requested_id = self._requested_episode_id
@@ -95,6 +95,8 @@ class ScreenObservationService:
             raise RuntimeError('仅能在当前已唤醒的语音运行周期中开启持续观察')
         _, lease = self.owner.device_registry.interaction_snapshot()
         connection = self.owner.device_registry.connection(lease.device_id) if lease else None
+        if device_id is not None and (not lease or device_id != lease.device_id):
+            raise RuntimeError('持续观察仅作用于当前交互设备，所选执行设备与交互设备不一致')
         if connection is None or not connection.connected:
             raise RuntimeError('当前交互客户端尚未连接，无法开启持续观察')
         if getattr(episode.provider, 'capabilities', {}).get('images') != 'files':

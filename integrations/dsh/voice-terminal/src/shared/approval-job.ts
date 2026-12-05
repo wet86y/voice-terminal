@@ -3,6 +3,9 @@ import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { digest, type Json } from './protocol.js'
 
 export interface ApprovalJob {
+  category?: import('./execution.js').AuthorizationCategory
+  deviceId?: string
+  requiresApproval?: boolean
   toolName: string
   operation: Json
   reason: string
@@ -15,7 +18,7 @@ export interface ApprovalJob {
   projectNoticeOutcome?(value: Record<string, Json>): Record<string, unknown> | undefined
 }
 
-export type SubmitApprovalJob = (exec: ToolRunContext, job: ApprovalJob) => Record<string, Json>
+export type SubmitApprovalJob = (exec: ToolRunContext, job: ApprovalJob) => Record<string, Json> | Promise<Record<string, Json>>
 
 function canonical(value: Json): Json {
   if (Array.isArray(value)) return value.map(canonical)

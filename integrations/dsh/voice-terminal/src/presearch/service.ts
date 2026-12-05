@@ -93,7 +93,7 @@ export class PresearchService implements VoiceContextListener {
   private closeTask: Promise<void> | undefined
   private readonly openings = new Set<Promise<void>>()
   constructor(private readonly ctx: Context, readonly store: ResearchStore, readonly adapter: ResearchAdapter,
-    baseUrl: string, key: () => Promise<string>) { this.files = new ResearchFiles(store, baseUrl, key, this.shutdown.signal) }
+    baseUrl: string, key: () => Promise<string>) { this.files = new ResearchFiles(store, baseUrl, key, this.shutdown.signal, ctx.get?.('attachments')) }
   opened(context: VoiceSessionContext): Promise<void> {
     const task = this.openRoot(context)
     this.openings.add(task)
@@ -266,7 +266,7 @@ export class PresearchService implements VoiceContextListener {
       })()
     }
   }
-  private publicJob(job: ResearchJob): Record<string, unknown> { const { session: _session, root: _root, files: _files, ...value } = job; return value }
+  private publicJob(job: ResearchJob): Record<string, unknown> { const { session: _session, root: _root, files: _files, materials: _materials, ...value } = job; return value }
   private publicJobs(rt: RootRuntime) { return this.store.jobs(rt.context.rootId).map(job => this.publicJob(job)) }
   async notify(root: string, epoch: number, requestId: string, reason: string, silent = false): Promise<unknown> {
     const rt = this.root(root, epoch)
@@ -331,6 +331,8 @@ export class PresearchService implements VoiceContextListener {
         description: group === 'research_cards' ? '研究卡片工具：list/read/create/update/merge/archive（列表、分页读取、创建、修改、合并、归档）。资料按工作区共用。'
           : `研究任务工具：start/continue/upgrade/status/cancel/retry${root ? '/wait' : ''}（首次、同卡继续、同卡升级、状态、取消、同卡重试${root ? '、等待真实完成' : ''}）。卡片持有固定编号与绑定会话，插件优先复用代理，回收后恢复会话。所有搜索代理固定low（低强度思考），各搜索阶段同时提供已有卡片查询、读取与合并。预调研每项只查一个简短明确事实并组织基本信息，证据足够立即返回。每次搜索阶段最多5分钟，超时断网收尾。最多5并发，同一卡片不得同时研究。${root ? '' : '自动任务仅允许temporary（临时卡片），query（问题和必要语境）最多600字符；禁止自行upgrade（升级）。'}`,
         parameters: {
+          ...(root && group === 'research_tasks' && rt.context.captureResearchFiles ? {device_id: {type: 'string' as const,
+            description: '仅本次指定文档的来源设备；省略使用已确认执行环境，插件自动传输，研究仍在服务端。'}} : {}),
           input: { type: 'string', required: true, description: 'input（JSON业务参数）：action（动作）；id（卡片或任务编号）；title（标题）；summary（自包含摘要，创建及修改正文时必填，禁止标题或进度占位）；body（可选额外正文）；query（研究要求或下一步方向）；files（已知工作区具体普通文件路径数组）；kind（temporary临时/detailed详细/wiki百科）；revision（预期修订）；merge_ids（合并来源）；offset/limit（分页起点/页长，最多2500）；archived（列出归档）。省略正文的自动合并同时合并已有摘要。思考固定为low（低强度），无需配置。upgrade/continue（升级/继续）需要id、revision、query；upgrade成功后原卡片变详细卡。retry（重试）只接受action和id（失败任务或卡片），复用原研究方向与文件；改变方向请continue/upgrade。' },
         }, output: { schema: { type: 'object', additionalProperties: true }, render: (_args, result: Record<string, unknown>) => [{ type: 'text', text: JSON.stringify(result) }] },
         execute: async (args, exec) => {
@@ -346,7 +348,8 @@ export class PresearchService implements VoiceContextListener {
             }
             if (!rt.predictionAllowed) throw new Error('当前仅整理已有研究结果；没有新的外部语音评估机会，不允许新建或重试预调研。')
           }
-          return JSON.parse(JSON.stringify(await this.execute(rt.context.rootId, rt.context.epoch, `${group}:${exec.callId}`, parsed, root, exec.signal))) as Record<string, Json>
+          return JSON.parse(JSON.stringify(await this.execute(rt.context.rootId, rt.context.epoch, `${group}:${exec.callId}`,
+            parsed, root, exec.signal, undefined, root && group === 'research_tasks' ? exec : undefined))) as Record<string, Json>
         },
       })
       const dispose = root && group === 'research_cards' && rt.context.registerResearchCards
@@ -361,7 +364,7 @@ export class PresearchService implements VoiceContextListener {
     return this.store.jobs().find(job => job.card === card && activeStatuses.includes(job.status))
   }
   async execute(root: string, epoch: number, requestId: string, raw: unknown, allowWait = false, signal?: AbortSignal,
-    workerCard?: string): Promise<Record<string, unknown>> {
+    workerCard?: string, sourceExec?: import('@deepseek-ai/dsh-tools').ToolRunContext): Promise<Record<string, unknown>> {
     const rt = this.root(root, epoch), args = operation.parse(raw), workspace = rt.context.workspaceId
     if (workerCard && !['list', 'read', 'update', 'merge', 'archive'].includes(args.action)) throw new Error('搜索子代理不得创建卡片、发起或控制研究任务。')
     if (workerCard && args.action === 'merge' && args.id !== workerCard) throw new Error('搜索子代理合并只能保留当前挂靠卡片。')
@@ -405,6 +408,8 @@ export class PresearchService implements VoiceContextListener {
       }
       return { task: this.publicJob(this.store.job(job.id)) }
     }
+    const sources = sourceExec && args.files !== undefined && ['start', 'continue', 'upgrade'].includes(args.action)
+      ? await rt.context.captureResearchFiles?.(args.files, sourceExec) : undefined
     const value = this.store.once(`${workspace}:${requestId}`, { epoch, ...args }, () => {
       if (['start', 'continue', 'upgrade', 'retry'].includes(args.action)) {
         if (rt.silent && !allowWait) throw new Error('最终静默期间不开始新的预测研究；根代理的显式任务仍可执行。')
@@ -425,6 +430,7 @@ export class PresearchService implements VoiceContextListener {
         if (!query || !title) throw new Error('研究任务需要标题和要求。')
         const job: ResearchJob = { id: randomUUID(), workspace, root, epoch, title, query,
           files: original?.files ?? args.files ?? previous?.files ?? [],
+          materials: original?.materials ?? (args.files !== undefined ? sources ?? [] : previous?.materials ?? []),
           kind: original?.kind ?? (args.action === 'upgrade' ? 'detailed' : card?.kind ?? args.kind ?? 'temporary'),
           deep: true, effort: RESEARCH_EFFORT,
           action: args.action as NonNullable<ResearchJob['action']>, base_revision: card?.revision ?? 0,
@@ -593,7 +599,7 @@ export class PresearchService implements VoiceContextListener {
       job = { ...job, deep: true, effort: RESEARCH_EFFORT }
       const lightweight = job.kind === 'temporary' // lightweight（临时事实卡采用短正文和输出额度）。
       this.store.saveJob({ ...job, status: 'preparing' })
-      const documents = await this.files.prepare(job.files, rt.context.cwd, signal)
+      const documents = await this.files.prepare(job.files, rt.context.cwd, signal, job.materials)
       signal.throwIfAborted(); this.root(job.root, job.epoch)
       if (!job.card) { job = { ...job, card: randomUUID(), base_revision: 0 }; this.store.saveJob(job) }
       const bound = await this.cardAgent(rt, job, signal)

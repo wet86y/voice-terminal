@@ -175,7 +175,8 @@ class DeviceRouter:
                       arguments: Any, timeout_seconds: float = 30.0,
                       expected_connection: DeviceConnection | None = None) -> TaskRecord:
         """execute（执行）：按指定连接快照受理并发送；重复请求只查询既有记录。"""
-        if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)) or not 0 < timeout_seconds <= 600:
+        indefinite_execution = timeout_seconds is None and operation == 'execution.run' and isinstance(arguments, dict) and arguments.get('tool') in {'pwsh', 'bash'}
+        if not indefinite_execution and (isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)) or not 0 < timeout_seconds <= 600):
             raise ValueError("设备操作超时必须大于零且不超过 600 秒。")
         arguments = _snapshot_json(arguments)
         # 已受理的请求在设备断线时仍可查询；begin 同时核对原目标和参数。
@@ -186,6 +187,8 @@ class DeviceRouter:
                 arguments=arguments, run_id=self.run_id,
             )
             return record
+        if operation in {"terminal.create", "terminal.input"}:
+            raise DeviceUnavailable("device_terminal 新任务已退役，请使用统一命令工具；原任务仍可查询。")
         async with self._lock:
             entry = self._connections.get(device_id)
             if expected_connection is not None and (
@@ -238,7 +241,7 @@ class DeviceRouter:
                 if (current is None or current[0] != connection
                         or self.registry.connection(device_id) != connection):
                     raise DeviceOutcomeUnknown("设备连接已变化，任务结果未知。")
-            response = await asyncio.wait_for(transport.execute(request), timeout=float(timeout_seconds))
+            response = await transport.execute(request) if indefinite_execution else await asyncio.wait_for(transport.execute(request), timeout=float(timeout_seconds))
             async with self._lock:
                 current = self._connections.get(device_id)
                 if (current is None or current[0] != connection

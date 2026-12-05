@@ -29,7 +29,13 @@ def setup_session(tmp_path, *, voice=False, continuous=False):
     async def sink(values):
         events.extend(values)
 
-    client = FakeClient()
+    class ApprovalClient(FakeClient):
+        async def call(self, operation, payload):
+            reply = await super().call(operation, payload)
+            if operation == "approval.decide" and payload["decision"] == "allowed-until-silence":
+                reply["authorization_leases"] = [{"device_id": "local", "category": "file_write", "window_id": "plugin-window"}]
+            return reply
+    client = ApprovalClient()
     session = DshShadowAgentSession(client=client, mapping_store=DshMappingStore(tmp_path / "map.json"),
                                     context_source=FakeContext(), voice_session_id="voice-a", workspace=tmp_path,
                                     production_sink=sink)
@@ -44,13 +50,13 @@ def setup_session(tmp_path, *, voice=False, continuous=False):
     return session, client, state, events
 
 
-async def pending(session, approval_id, seq, *, voice_eligible=True):
+async def pending(session, approval_id, seq, *, voice_eligible=True, category="file_write", device_id="local"):
     return await session.accept_activity({
         **session._envelope(), "protocol_version": "2.0", "context_revision": session.last_applied_revision,
         "activation_id": session.activation_id, "action_seq": seq,
         "activity": {"stream": "approval", "phase": "started", "item_id": f"approval-{approval_id}",
                      "approval_id": approval_id, "tool_name": "bash", "text": "创建用户指定的目录",
-                     "voice_eligible": voice_eligible},
+                     "voice_eligible": voice_eligible, "category": category, "device_id": device_id},
     })
 
 
@@ -65,7 +71,7 @@ class DecisionProvider:
             "text": json.dumps({"confirmed": self.decision})}]},), usage={})
 
 
-@pytest.mark.parametrize("decision", ["allowed-once", "allowed-until-silence", "rejected", "voice", "auto"])
+@pytest.mark.parametrize("decision", ["allowed-once", "allowed-until-silence", "rejected", "voice"])
 def test_accepted_approval_settles_frontend_without_plugin_completion_callback(tmp_path, decision):
     async def run():
         session, _, state, _ = setup_session(tmp_path, voice=True, continuous=True)
@@ -85,9 +91,6 @@ def test_accepted_approval_settles_frontend_without_plugin_completion_callback(t
             batch = session.approvals.voice_context("")
             state["evidence"]["new-turn"] = VoiceApprovalEvidence(3, "同意创建这个目录", 2)
             assert (await submit(session, batch, "new-turn", ("first", "allowed-once")))["decisions"][0]["result"] == "accepted"
-        elif decision == "auto":
-            session.approvals.grant_continuous()
-            await session._auto_approve()
         else:
             await session.decide_approval("first", decision, 1)
         final = snapshots[-1]
@@ -121,7 +124,8 @@ def test_scheduled_activation_requires_authenticated_current_binding_and_updates
                  "action_seq": 1, "state": "running"}
         # Plugin callbacks use the callback envelope, without the outbound
         # control request's cancellation generation.
-        start.pop("control_generation")
+        for field in ("control_generation", "authorization_window", "authorization_sequence"):
+            start.pop(field, None)
         if invalid == "foreign_session": start["dsh_session_id"] = "foreign"
         if invalid == "foreign_voice": start["voice_session_id"] = "foreign"
         if invalid == "old_activation": start["activation_id"] = "old-a"
@@ -164,7 +168,8 @@ def test_scheduled_formal_result_adopts_binding_before_observation_arrives(tmp_p
         result = {**session._envelope(), "protocol_version": "2.0", "context_revision": 2,
                   "activation_id": "scheduled-a", "run_origin": "schedule", "request_id": "request-result", "event_id": "result-a",
                   "event": {"type": "result", "text": "定时任务结果"}}
-        result.pop("control_generation")
+        for field in ("control_generation", "authorization_window", "authorization_sequence"):
+            result.pop(field, None)
         await session.prepare_callback_binding(result)
         result.pop("run_origin")  # 正式 HTTP 回调入口在准备绑定后剥离来源元数据。
         assert await session.accept_event(result) == "accepted"
@@ -204,26 +209,26 @@ def test_approval_delivery_has_own_identity_and_does_not_share_observation_water
     asyncio.run(run())
 
 
-def test_continuous_button_maps_each_original_request_and_expires_at_window_boundary(tmp_path):
+def test_category_projection_never_auto_approves_other_pending_requests_and_expires(tmp_path):
     async def run():
-        session, client, state, _ = setup_session(tmp_path)
+        session, client, state, _ = setup_session(tmp_path, voice=True)
         assert await pending(session, "first", 1) == "accepted"
         await session.decide_approval("first", "allowed-until-silence", 1)
         assert session.snapshot()["continuous_approval"] is True
-        decision, policy = client.calls[-2:]
-        assert decision[0] == "approval.decide" and decision[1]["decision"] == "allowed-once"
-        assert policy[0] == "approval.policy" and policy[1]["policy"] == "ask"
-        assert await pending(session, "second", 2) == "accepted"
-        await session._approval_auto_task
-        decisions = [body for name, body in client.calls if name == "approval.decide"]
-        assert [body["approval_id"] for body in decisions] == ["first", "second"]
-        assert all(body["activation_id"] == "activation-a" for body in decisions)
-        state["window"] = None  # 模拟真实静默或手动停止录音。
+        assert client.calls[-1][0] == "approval.decide"
+        assert client.calls[-1][1]["decision"] == "allowed-until-silence"
+        assert await pending(session, "second", 2, category="process_control") == "accepted"
+        session._schedule_auto_approvals()
+        assert session._approval_auto_task is None
+        assert "second" in session.approvals.pending
+        assert session.approvals.voice_context("")["items"][0]["approval_id"] == "second"
+        assert len([name for name, _ in client.calls if name == "approval.decide"]) == 1
+        state["window"] = None
         assert session.snapshot()["continuous_approval"] is False
         state["window"] = ("voice-a", 2)
         assert await pending(session, "third", 3) == "accepted"
         assert "third" in session.approvals.pending
-        assert len([name for name, _ in client.calls if name == "approval.decide"]) == 2
+        assert len([name for name, _ in client.calls if name == "approval.decide"]) == 1
         await session.close()
     asyncio.run(run())
 
@@ -268,7 +273,7 @@ def test_voice_requires_delivered_batch_and_explicit_semantic_verdict(tmp_path, 
         assert len(calls) == int(confirmed)
         if calls:
             assert calls[0]["approval_id"] == "first"
-            assert calls[0]["decision"] == decision
+            assert calls[0]["decision"] == ("allowed-until-silence" if decision == "allowed-once" else decision)
         assert provider.calls[0]["tools"] == []
         assert json.loads(provider.calls[0]["input_items"][0]["content"])["已实际传达的询问"] == batch["question"]
         if not confirmed:
@@ -373,11 +378,13 @@ def test_main_voice_context_and_action_use_delivered_question_and_original_reply
         controller._committed_workspaces = {}
         controller._publish = emit
         runtime = SessionRuntime.__new__(SessionRuntime)
+        runtime.core_session_id = "isolated-core"
         runtime.shadow_session = session
         runtime.controller = controller
         runtime.state = SimpleNamespace(listening=True, input_owner="asr")
         runtime.quiet_policy = SimpleNamespace(passive=lambda: False)
-        runtime.device_registry = SimpleNamespace(generation=1)
+        runtime.device_registry = SimpleNamespace(generation=1, state_snapshot=lambda: ([], 1, None))
+        runtime.device_remote_sessions = None
         runtime.product_settings = SimpleNamespace(settings_only=lambda: {"approvals": {"voice_confirmation_enabled": True}})
         runtime.history = SimpleNamespace(conversation=history)
         runtime.conversation = conversation

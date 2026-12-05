@@ -4,6 +4,7 @@ import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { SessionCompactionSettings } from './compaction.js'
 import { redactSensitive } from './protocol.js'
 export interface VoiceSessionContext {
+  readonly captureResearchFiles?: (paths: string[], exec: import('@deepseek-ai/dsh-tools').ToolRunContext) => Promise<import('./research-materials.js').ResearchMaterial[] | undefined>
   readonly compaction?: SessionCompactionSettings // 根会话实际挂载的预设配置，供私有会话复用。
   readonly registerResearchCards?: (tool: ToolDefinition) => () => void
   readonly root: Agent // root（当前根代理）。

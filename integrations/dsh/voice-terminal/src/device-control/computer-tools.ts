@@ -9,6 +9,7 @@ import { defineTool, type ToolDefinition, type ToolRunContext, type ParameterSch
 import type { Context } from '../shared/services.js'
 import type { Json } from '../shared/protocol.js'
 import type { DeviceToolCallback, DeviceAttachmentCallback } from './types.js'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { contentBlocks, installDeviceTools, visibleWindows } from './tools.js'
 import { ComputerViews, row, rows, taskData, type Row } from './computer-view.js'
 import { DeviceActionError } from './executor.js'
@@ -65,7 +66,10 @@ function imageResult(image: Row, original = false): Row {
 export function installComputerTools(ctx: Context, binding: DeviceToolBinding, callback: DeviceToolCallback,
   receiveAttachment: DeviceAttachmentCallback, submitApproval: SubmitApprovalJob): ReadDeviceMaterials {
   const operations = new Map<string, ToolDefinition>()
-  installDeviceTools(ctx, binding, callback, receiveAttachment, (exec, spec) => submitApproval(exec, {
+  const transferring = new AsyncLocalStorage<boolean>()
+  binding.rawFileTransfer = () => transferring.getStore() === true
+  installDeviceTools(ctx, binding, callback, receiveAttachment, (exec, spec) => transferring.getStore()
+    ? spec.execute(exec.signal, randomUUID()) : submitApproval(exec, {
     ...spec, execute: async (signal, id) => {
       try { return computerResult(spec.toolName, await spec.execute(signal, id)) }
       catch (error) {
@@ -80,9 +84,11 @@ export function installComputerTools(ctx: Context, binding: DeviceToolBinding, c
   }), tool => operations.set(tool.name, tool))
   const views = new ComputerViews(binding)
   const run = async (name: string, args: Row, exec: ToolRunContext) => row(await operations.get(name)!.execute(args, exec))
+  binding.transferFile = (args, exec) => transferring.run(true, () => run('device_file', args, exec))
 
   function publish(name: string, description: string, parameters: ParameterSchemaSpec,
     execute: (args: Row, exec: ToolRunContext) => Promise<Row>) {
+    parameters = {...parameters, device_id: device}
     // DSH 对每次调用冻结独立参数对象。原生图片只随该调用投影，持久回执和脚本可见值不含附件内部字段。
     const media = new WeakMap<object, Json>()
     const tool = defineTool({ name, description, parameters, output: { schema: resultSchema,
@@ -90,9 +96,16 @@ export function installComputerTools(ctx: Context, binding: DeviceToolBinding, c
       async execute(args, exec) {
         const activation = views.scope(exec)
         const input = row(args)
+        let callInput = input
         if (Object.keys(input).some(key => !Object.hasOwn(parameters, key))) throw new Error('工具包含未知参数。')
+        if (binding.resolveExecutionDevice && !(name === 'screen_companion' && input.operation !== 'start')) {
+          const reference = typeof input.target === 'string' && input.target !== 'desktop'
+            ? String(views.resolve(input.target).page.route.device_id) : undefined
+          const selected = binding.resolveExecutionDevice(exec, typeof input.device_id === 'string' ? input.device_id : undefined, reference)
+          callInput = {...input, device_id: selected.deviceId}
+        }
         try {
-          const result = await execute(input, exec)
+          const result = await execute(callInput, exec)
           if (views.scope(exec) !== activation) throw new Error('原操作所属激活已结束。')
           if (result.attachment) {
             const { attachment, ...summary } = result
@@ -167,7 +180,7 @@ export function installComputerTools(ctx: Context, binding: DeviceToolBinding, c
       return { companion: await companion(args.operation, activation, exec) }
     }
     if (args.operation !== 'start' || typeof args.target !== 'string') throw new Error('开启持续观察须选择整屏或窗口。')
-    const selection = { ...(args.region === undefined ? {} : { region: args.region }),
+    const selection = { ...(args.device_id === undefined ? {} : { device_id: args.device_id }), ...(args.region === undefined ? {} : { region: args.region }),
       ...(args.monitor_id === undefined ? {} : { monitor_id: args.monitor_id }) }
     if (args.target === 'desktop') return { companion: await companion('start', activation, exec, undefined, undefined, selection) }
     if (args.monitor_id !== undefined) throw new Error('显示器标识仅用于整屏观察')
@@ -259,6 +272,7 @@ export function installComputerTools(ctx: Context, binding: DeviceToolBinding, c
   })
 
   for (const tool of operations.values()) {
+    if (tool.name === 'device_terminal') continue // 保留历史回执；新模型入口退役。
     if (['device_list', 'device_displays', 'device_cursor', 'device_clipboard', 'device_process', 'device_windows', 'device_observe', 'device_observation_image', 'device_control', 'device_read_text', 'device_read_table', 'device_apps'].includes(tool.name)) continue
     // 文件图片及文件流使用宿主原生附件呈现，其规范引用也是后续写入所需输入。
     ctx.tools.register({ ...tool, async execute(args, exec) {

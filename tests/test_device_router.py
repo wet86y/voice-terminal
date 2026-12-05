@@ -6,7 +6,7 @@ from dataclasses import replace
 import pytest
 
 from voice_terminal.devices.registry import DeviceRegistry
-from voice_terminal.devices.router import DeviceOutcomeUnknown, DeviceResponse, DeviceRouter, DeviceTargetChanged
+from voice_terminal.devices.router import DeviceOutcomeUnknown, DeviceResponse, DeviceRouter, DeviceTargetChanged, DeviceUnavailable
 from voice_terminal.devices.task_journal import DeviceTaskJournal, TaskConflict
 
 
@@ -15,6 +15,23 @@ def _response(request, **changes):
                               request.task_id, request.connection_generation,
                               request.executor_generation, True, {"ok": True})
     return replace(response, **changes)
+
+
+def test_retired_terminal_rejects_new_dispatch_and_preserves_historical_receipt(tmp_path):
+    async def scenario():
+        journal=DeviceTaskJournal(tmp_path / "tasks.sqlite")
+        router=DeviceRouter(DeviceRegistry(),journal)
+        arguments={"terminal_id":"old-terminal"}
+        journal.begin(request_id="historical",device_id="client",operation="terminal.create",arguments=arguments,run_id=router.run_id)
+        journal.start("historical",router.run_id)
+        journal.finish("historical",router.run_id,succeeded=True,result={"terminal_id":"old-terminal","status":"completed"})
+        record=await router.execute(request_id="historical",device_id="client",operation="terminal.create",arguments=arguments)
+        assert record.status == "succeeded" and record.result["terminal_id"] == "old-terminal"
+        for operation in ("terminal.create","terminal.input"):
+            with pytest.raises(DeviceUnavailable,match="已退役"):
+                await router.execute(request_id="new-"+operation,device_id="client",operation=operation,arguments=arguments)
+            assert journal.get("new-"+operation) is None
+    asyncio.run(scenario())
 
 
 def test_repeated_requests_return_saved_result_without_second_action(tmp_path):

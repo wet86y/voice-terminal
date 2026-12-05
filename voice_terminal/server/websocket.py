@@ -490,7 +490,7 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
             raise RuntimeError("设备任务台账不可用。")
         return await self.device_router.query(request_id=request_id, device_id=device_id)
 
-    async def open_remote_device_session(self, device_id: str, capabilities: list[str]):
+    async def open_remote_device_session(self, device_id: str, capabilities: list[str], workspaces=None):
         """open_remote_device_session（登记已认证远端客户端）：不授予语音交互租约。"""
         if self.device_remote_sessions is None:
             raise RuntimeError("远端设备任务台账不可用。")
@@ -498,7 +498,7 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
             self.device_registry.active, self.device_registry.pending,
         ) if lease is not None and lease.device_id == device_id), None)
         try:
-            connection = await self.device_remote_sessions.open(device_id, capabilities)
+            connection = await self.device_remote_sessions.open(device_id, capabilities, workspaces)
         except Exception:
             current = self.device_registry.connection(device_id)
             if (previous_lease is not None and current is not None
@@ -3115,7 +3115,7 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
             return None
         return (self.conversation.conversation_id, id(getattr(controller, "episode", None)),
                 getattr(controller, "_activation_generation", 0),
-                getattr(self, "_approval_listen_generation", 0), self.device_registry.generation)
+                getattr(self, "_approval_listen_generation", 0))
 
     @staticmethod
     def _approval_heard_text(entry: dict) -> str:
@@ -3170,6 +3170,21 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
         episode._wake("APPROVAL_PENDING")
         return True
 
+    def execution_snapshot(self) -> dict:
+        """只投影已认证连接的就绪登记；不探测设备或读取远端文件。"""
+        rows, _, active = self.device_registry.state_snapshot()
+        hub = self.device_remote_sessions
+        value = {"core_session_id": self.core_session_id, "active_device_id": active.device_id if active else None, "devices": [
+            {"device_id": row.device_id, "connected": row.connected,
+             "connection_generation": row.connection_generation, "executor_generation": row.executor_generation,
+             "capabilities": list(row.capabilities),
+             "workspaces": hub.execution_workspaces(row.device_id) if hub else []}
+            for row in rows]}
+        if value != getattr(self, "_execution_snapshot_value", None):
+            self._execution_snapshot_value = value
+            self._execution_snapshot_sequence = getattr(self, "_execution_snapshot_sequence", 0) + 1
+        return {**value, "sequence": self._execution_snapshot_sequence}
+
     def configure_dsh_approvals(self) -> None:
         store = getattr(self, "product_settings", None)
         preferences = store.settings_only().get("approvals", {}) if store is not None else {}
@@ -3179,6 +3194,7 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
         session = self.shadow_session
         if not isinstance(session, DshShadowAgentSession):
             return
+        session.execution_snapshot_provider = self.execution_snapshot
         session.approvals.window_provider = self._approval_window
         session.approvals.history_watermark = lambda: int(self.history.conversation.entries[-1]["seq"]) if self.history.conversation.entries else 0
         session.approvals.delivered_provider = self._approval_batch_delivered
@@ -3203,6 +3219,7 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
         session._observed_approval_window = window
         session.approvals.prompt_scheduled = False
         session.approvals.continuous_active  # 读取权威边界并立即撤销过期窗口。
+        session.sync_authorization_window()
         await session.notify_voice_approval()
         await self.publish_shadow_product()
 

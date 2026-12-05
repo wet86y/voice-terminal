@@ -49,6 +49,7 @@ const MAX_TASK_RECEIPT_BYTES: usize = 256 * 1024; // MAX_TASK_RECEIPT_BYTES（�
 const MAX_HEADER_BYTES: usize = 16_384; // MAX_HEADER_BYTES（HTTP 响应头上限，字节）。
 const MAX_MEDIA_MESSAGE_BYTES: usize = 270_336; // MAX_MEDIA_MESSAGE_BYTES（WebSocket 单消息上限，字节）。
 const REMOTE_DEVICE_OPERATIONS: &[&str] = &[
+    "execution.run", "execution.cancel",
     "windows",
     "apps",
     "snapshot",
@@ -2087,6 +2088,7 @@ impl SshDeviceManager {
         let eligible: &[usize] = match path {
             "/v1/status" | "/v1/session/heartbeat" | "/v1/session/close" | "/v1/interaction/abort" => &[3],
             "/v1/session/complete" | "/v1/session/reconcile" => &[2],
+            "/v1/session/event" => &[4],
             _ => &general,
         };
         let (index, permit) = pool.acquire(eligible).await?;
@@ -2530,7 +2532,17 @@ impl SshDeviceManager {
         }
     }
 
-    /// post_json（设备控制）：并发调用在单一连接锁上顺序结算。
+    pub async fn report_execution_event(&self, task: &RemoteDeviceTask, event: serde_json::Value) -> Result<(), String> {
+        let result = self.post_json("/v1/session/event", &serde_json::json!({
+            "protocol_version": 1, "task_id": task.task_id, "core_session_id": task.core_session_id,
+            "connection_generation": task.connection_generation, "executor_generation": task.executor_generation,
+            "sequence": task.sequence, "event": event,
+        }), Duration::from_secs(10)).await?;
+        if result.status != 200 || result.body["result"] != "accepted" { return Err("原执行事件未被接纳。".into()); }
+        Ok(())
+    }
+
+    /// post_json（设备控制）：并发调用在各自既有控制槽位上结算。
     pub async fn post_json(
         &self,
         path: &str,
@@ -2545,6 +2557,7 @@ impl SshDeviceManager {
                 | "/v1/session/open"
                 | "/v1/session/poll"
                 | "/v1/session/complete"
+                | "/v1/session/event"
                 | "/v1/session/reconcile"
                 | "/v1/session/heartbeat"
                 | "/v1/session/close"
@@ -2947,8 +2960,17 @@ impl SshDeviceManager {
         capabilities: Vec<String>,
         timeout: Duration,
     ) -> Result<RemoteDeviceSessionLease, String> {
+        self.open_remote_device_session_with_workspaces(capabilities, Vec::new(), timeout).await
+    }
+
+    pub async fn open_remote_device_session_with_workspaces(
+        &self,
+        capabilities: Vec<String>,
+        workspaces: Vec<crate::execution_workspace::ExecutionWorkspace>,
+        timeout: Duration,
+    ) -> Result<RemoteDeviceSessionLease, String> {
         let valid_capabilities = !capabilities.is_empty()
-            && capabilities.len() <= 7
+            && capabilities.len() <= 8
             && capabilities.windows(2).all(|pair| pair[0] < pair[1])
             && capabilities.iter().all(|value| {
                 matches!(
@@ -2959,15 +2981,20 @@ impl SshDeviceManager {
                         | "file_transfer"
                         | "screen_capture"
                         | "terminal_control"
+                        | "execution_v1"
                 )
             });
         if !valid_capabilities {
             return Err("远端设备能力列表必须是固定清单中的排序子集。".into());
         }
+        let mut registration = serde_json::json!({"protocol_version":1,"capabilities":capabilities});
+        if capabilities.iter().any(|value| value == "execution_v1") {
+            registration["workspaces"] = serde_json::to_value(workspaces).map_err(|e| e.to_string())?;
+        }
         let mut response = self
             .post_json(
                 "/v1/session/open",
-                &serde_json::json!({"protocol_version":1,"capabilities":capabilities}),
+                &registration,
                 timeout,
             )
             .await?;
@@ -3330,7 +3357,7 @@ impl SshDeviceManager {
                 let session=self.current_session().await?;
                 let warm=self.warm_business_channels(&session,&lease);
                 tokio::pin!(warm,work);
-                tokio::select! { result=&mut work=>result, _=&mut warm=>work.await }
+            tokio::select! { result=&mut work=>result, _=&mut warm=>work.await }
             } else {
                 work.await
             }
@@ -3383,6 +3410,7 @@ impl SshDeviceManager {
                     let Some(task)=result? else{continue;};
                     let independent=matches!(task.operation.as_str(),"screen.capture_file"|"window.capture"|"desktop.material")
                         || task.operation.starts_with("file.")
+                        || task.operation.starts_with("execution.")
                         || task.operation.starts_with("terminal.");
                     let future=(execute.lock().await)(task.clone());
                     let desktop=&desktop;
@@ -3714,6 +3742,7 @@ fn device_request_proof_message_for_method(
                 | "/v1/session/open"
                 | "/v1/session/poll"
                 | "/v1/session/complete"
+                | "/v1/session/event"
                 | "/v1/session/reconcile"
                 | "/v1/session/heartbeat"
                 | "/v1/session/close"
@@ -3789,7 +3818,7 @@ fn validate_remote_session_lease(lease: &RemoteDeviceSessionLease) -> Result<(),
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
     let capabilities_valid = !lease.capabilities.is_empty()
-        && lease.capabilities.len() <= 7
+        && lease.capabilities.len() <= 8
         && lease.capabilities.windows(2).all(|pair| pair[0] < pair[1])
         && lease.capabilities.iter().all(|value| {
             matches!(
@@ -3800,6 +3829,7 @@ fn validate_remote_session_lease(lease: &RemoteDeviceSessionLease) -> Result<(),
                     | "file_transfer"
                     | "screen_capture"
                     | "terminal_control"
+                    | "execution_v1"
             )
         });
     if lease.protocol_version != 1

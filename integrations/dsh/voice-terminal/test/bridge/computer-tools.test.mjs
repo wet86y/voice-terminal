@@ -103,7 +103,8 @@ for (const device of ['local', 'remote']) {
   test('实际插件入口使用同一界面在固定设备上查看、点击及读取正文：' + device, async () => {
     const f = fixture()
     const view = await f.observe(device)
-    assert.equal([...f.tools.keys()].filter(n => n !== 'research_cards').length, 14)
+    assert.equal([...f.tools.keys()].filter(n => n !== 'research_cards').length, 13)
+    assert.equal(f.tools.has('device_terminal'), false)
     assert.ok(f.tools.has('device_audio'))
     for (const name of ['device_list','device_windows','device_apps','device_displays','device_cursor']) assert.ok(!f.tools.has(name))
     assert.equal(view.window.foreground, true)
@@ -180,7 +181,7 @@ test('根代理按页呈现进程表，保留程序可读的对象、同名进�
   ]) assert.deepEqual(render(page), page)
 })
 
-test('设备目录的直接呈现、批准后领取及作业完成通知共用列名，规范回执保留对象', async () => {
+test('普通权限设备目录的直接呈现、作业领取及完成通知共用列名，规范回执保留对象', async () => {
   const f = fixture({ finishApprovals: false })
   const entries = Array.from({ length: 8 }, (_, i) => ({
     name: '条目' + i, kind: ['file', 'directory', 'link', 'other'][i % 4], bytes: i % 4 === 0 ? 0 : null,
@@ -189,7 +190,7 @@ test('设备目录的直接呈现、批准后领取及作业完成通知共用�
   const args = { action: 'list', device_id: 'remote', path: 'C:\\fixture', limit: 8 }
   const tool = f.tools.get('device_file')
   const pending = await tool.execute(args, f.exec)
-  assert.equal(pending.status, 'waiting_approval')
+  assert.equal(pending.status, 'running')
   assert.deepEqual(JSON.parse(tool.output.render(args, pending)[0].text), pending)
   const completed = await f.approvalJobs.completion(pending.job_id)
   assert.equal(completed.status, 'completed')

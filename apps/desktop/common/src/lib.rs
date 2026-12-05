@@ -26,6 +26,8 @@ pub mod device_config; // device_config（设备配置）：独立格式及保�
 pub mod device_discovery; // device_discovery（局域网 mDNS 发现）：公告固定能力和服务身份，不公布密钥。
 pub mod device_file_channel; // device_file_channel（独立 SSH FILE 通道）：有界分块、摘要和强制命令前导校验。
 pub mod device_files; // device_files（设备文件任务）：安全目录清单和受限小文件读取。
+pub mod execution_workspace; // 安装器与客户端共用的执行工作区登记。
+pub mod device_execution;
 pub mod device_helper; // device_helper（设备桌面辅助进程）：受管管道与生命周期。
 #[cfg(all(windows, feature = "ssh-device"))]
 pub mod capture_indicator; // capture_indicator（客户端原生截图与持续观察动效）。

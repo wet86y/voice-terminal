@@ -6,6 +6,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any
+from pathlib import PurePosixPath, PureWindowsPath
 
 from .router import (
     DeviceOutcomeUnknown, DeviceRequest, DeviceResponse, DeviceRouter, DeviceUnavailable, _snapshot_json,
@@ -13,7 +14,7 @@ from .router import (
 from .registry import DeviceConnection
 
 REMOTE_DESKTOP_CAPABILITY = "desktop_control"  # 远端桌面控制能力编号。
-REMOTE_CAPABILITIES = frozenset({"audio_stream", "client_tts", "desktop_control", "desktop_materials", "file_transfer", "screen_capture", "terminal_control"})  # REMOTE_CAPABILITIES（远端受管能力清单）。
+REMOTE_CAPABILITIES = frozenset({"audio_stream", "client_tts", "desktop_control", "desktop_materials", "file_transfer", "screen_capture", "terminal_control", "execution_v1"})  # 版本化执行能力不与旧 terminal_control 混用。
 MAX_REMOTE_SESSION_TASKS = 32  # 单个设备会话有界排队任务数。
 MAX_REMOTE_SESSION_PENDING = 64  # 单个设备会话最大在途请求数。
 REMOTE_SESSION_IDLE_SECONDS = 90.0  # 最后一次客户端回执或轮询后的空闲失效时限。
@@ -91,6 +92,7 @@ class _RemoteSession:
     connection: DeviceConnection
     ready: asyncio.Condition
     last_seen: float
+    workspaces: list[dict[str, Any]] = field(default_factory=list)
     sequence: int = 0
     closed: bool = False
     queue: list[RemoteDeviceTask] = field(default_factory=list)
@@ -106,8 +108,43 @@ class RemoteDeviceSessionHub:
         self._sessions: dict[str, _RemoteSession] = {}
         self._completed: dict[str, OrderedDict[str, tuple[int, int, int, bool, Any]]] = {}
         self._lock = asyncio.Lock()
+        self._execution_observers: dict[tuple[str, str], asyncio.Queue] = {}
 
-    async def open(self, device_id: str, capabilities: list[str]) -> DeviceConnection:
+    def observe_execution(self, device_id: str, request_id: str) -> asyncio.Queue:
+        queue: asyncio.Queue = asyncio.Queue(maxsize=32)
+        self._execution_observers[(device_id, request_id)] = queue
+        return queue
+
+    def unobserve_execution(self, device_id: str, request_id: str, queue: asyncio.Queue) -> None:
+        if self._execution_observers.get((device_id, request_id)) is queue:
+            self._execution_observers.pop((device_id, request_id), None)
+
+    async def execution_event(self, device_id: str, payload: dict) -> str:
+        session = self._get_session(device_id, payload["connection_generation"], payload["executor_generation"])
+        pending = session.pending.get(payload["task_id"])
+        if (pending is None or not pending.claimed or pending.task.operation != "execution.run"
+                or pending.task.sequence != payload["sequence"] or pending.task.core_session_id != payload["core_session_id"]):
+            raise DeviceUnavailable("执行事件不属于原受理任务。")
+        queue = self._execution_observers.get((device_id, payload["task_id"]))
+        if queue is not None:
+            if queue.full(): queue.get_nowait()  # 仅截断实时预览；完整输出由原结果和溢出文件持有。
+            queue.put_nowait(payload["event"])
+        return "accepted"
+
+    def update_execution_workspace(self, device_id: str, workspace: dict) -> None:
+        if not isinstance(workspace, dict) or not isinstance(workspace.get("scope_id"), str):
+            return
+        session = self._sessions.get(device_id)
+        if session:
+            for current in session.workspaces:
+                if current["workspace_id"] == workspace.get("workspace_id") and current["path"] == workspace.get("path"):
+                    current["scope_id"] = workspace["scope_id"]
+
+    def execution_workspaces(self, device_id: str) -> list[dict[str, Any]]:
+        session = self._sessions.get(device_id)
+        return [dict(item) for item in session.workspaces] if session else []
+
+    async def open(self, device_id: str, capabilities: list[str], workspaces: list[dict[str, Any]] | None = None) -> DeviceConnection:
         """open（登记远端客户端）：只有通过上游身份认证的网关路由可调用。"""
         if not isinstance(device_id, str) or not device_id or device_id == "local" or device_id != device_id.strip():
             raise ValueError("远端设备编号无效。")
@@ -116,6 +153,21 @@ class RemoteDeviceSessionHub:
                 or len(set(capabilities)) != len(capabilities)
                 or any(value not in REMOTE_CAPABILITIES for value in capabilities)):
             raise ValueError("远端设备能力不在固定受管能力清单中。")
+        registered = workspaces or []
+        if (not isinstance(registered, list) or len(registered) > 16
+                or any(not isinstance(row, dict) or set(row) != {"workspace_id", "path", "default", "scope_id", "temporary_path"}
+                       or not valid_device_request_id(row["workspace_id"])
+                       or not isinstance(row["path"], str) or not row["path"] or len(row["path"]) > 2048
+                       or any(ord(c) < 32 for c in row["path"]) or type(row["default"]) is not bool
+                       or not isinstance(row["scope_id"], str) or not 1 <= len(row["scope_id"]) <= 256
+                       or not isinstance(row["temporary_path"], str) or not row["temporary_path"] for row in registered)
+                or len({row["workspace_id"] for row in registered}) != len(registered)
+                or ("execution_v1" in capabilities and sum(row["default"] for row in registered) != 1)):
+            raise ValueError("执行工作区登记无效。")
+        if any(not (PurePosixPath(row[key]).is_absolute() or PureWindowsPath(row[key]).is_absolute())
+               or len(row[key]) > 2048 or any(ord(char) < 32 for char in row[key])
+               for row in registered for key in ("path", "temporary_path")):
+            raise ValueError("执行工作区必须登记端点的绝对路径。")
         async with self._lock:
             previous = self._sessions.get(device_id)
             if previous is not None:
@@ -126,6 +178,7 @@ class RemoteDeviceSessionHub:
                 connection=connection,
                 ready=asyncio.Condition(self._lock),
                 last_seen=time.monotonic(),
+                workspaces=[dict(row) for row in registered],
             )
             transport = _RemoteDeviceTransport(self, device_id, connection)
             try:
@@ -223,6 +276,8 @@ class RemoteDeviceSessionHub:
                     or task.connection_generation != connection_generation
                     or task.executor_generation != executor_generation or task.device_id != device_id):
                 raise DeviceUnavailable("设备回执与原任务或设备代次不匹配。")
+            if isinstance(result, dict) and result.get("code") == "EXECUTION_CONTEXT_CHANGED":
+                self.update_execution_workspace(device_id, result.get("workspace"))
             response = DeviceResponse(
                 request_id=task.request_id,
                 device_id=task.device_id,

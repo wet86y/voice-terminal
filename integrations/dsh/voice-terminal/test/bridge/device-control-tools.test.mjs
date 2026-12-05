@@ -146,7 +146,7 @@ function fixture(approvalResult = 'allowed-once', loseReceiptFor = '', refreshed
     const operationExec = nextExec()
     lastApprovedCallId = operationExec.callId
     const receipt = await tools.get(name).execute(args, operationExec)
-    assert.equal(receipt.status, 'waiting_approval')
+    assert.equal(receipt.status, name === 'device_file' && args.action !== 'write' ? 'running' : 'waiting_approval')
     return waitForJob(receipt)
   }
   return { tools, calls, approvals, exec, nextExec, sourceFiles, remoteBytes, activities, binding, jobs, waitForJob, executeApproved,
@@ -274,11 +274,12 @@ test('两笔终端申请并存，独立操作继续，重试与重复回执不�
   assert.equal(f.calls.filter(item => item.payload.action === 'input').length, 1)
 })
 
-test('设备文件列举和读取均经一次性审批，二进制内容进入 DSH 原生文件附件', async () => {
+test('设备文件列举和原始附件读取保持普通权限，内容进入 DSH 原生附件', async () => {
   const f = fixture()
   const listed = await f.executeApproved('device_file', { action: 'list', device_id: 'remote', path: 'C:\\data' })
   assert.equal(listed.entries.length, 1)
-  assert.equal(f.approvals[0].toolName, 'device_file')
+  assert.equal(f.approvals[0].requiresApproval, false)
+  assert.equal(f.binding.pendingApprovals?.size ?? 0, 0)
   const pending = await f.tools.get('device_file').execute({ action: 'read', device_id: 'remote', path: 'C:\\data\\report.bin' }, f.nextExec())
   const read = await f.waitForJob(pending)
   assert.equal(read.presentation, 'file')
@@ -287,17 +288,20 @@ test('设备文件列举和读取均经一次性审批，二进制内容进入 D
   const content = resultTool.output.render({}, projection)
   assert.equal(content[1].type, 'file')
   assert.equal(content[1].attachment.bytes, 3)
-  assert.equal(f.approvals.length, 2)
+  assert.ok(f.approvals.every(row => row.requiresApproval === false))
+  assert.equal(f.binding.pendingApprovals?.size ?? 0, 0)
   const sent = f.calls.find(item => item.path.endsWith('/device.file') && item.payload.action === 'read')
   assert.equal(sent.payload.path, 'C:\\data\\report.bin')
   assert.equal(sent.payload.max_bytes, 128 * 1024)
 })
 
-test('拒绝设备文件授权时不向设备派发读取请求', async () => {
+test('文件读取不创建审批，即使写操作的审批策略为拒绝', async () => {
   const f = fixture('denied')
-  await assert.rejects(f.executeApproved('device_file', { action: 'read', device_id: 'remote', path: 'C:\\secret.txt' }), /用户已拒绝审批/)
-  assert.equal(f.approvals.length, 1)
-  assert.equal(f.calls.filter(item => item.path.endsWith('/device.file')).length, 0)
+  const result = await f.executeApproved('device_file', { action: 'read', device_id: 'remote', path: 'C:\\secret.txt' })
+  assert.equal(result.presentation, 'file')
+  assert.ok(f.approvals.every(row => row.requiresApproval === false))
+  assert.equal(f.binding.pendingApprovals?.size ?? 0, 0)
+  assert.equal(f.calls.filter(item => item.path.endsWith('/device.file')).length, 1)
 })
 
 test('设备文件只发一次内容请求，以二进制流入库并校验全文件摘要', async () => {

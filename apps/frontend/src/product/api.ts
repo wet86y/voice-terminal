@@ -153,6 +153,7 @@ const REMOTE_PRODUCT_OPERATIONS: Record<string, RemoteManagementOperation> = {
   'GET /api/v1/product/compute-status?refresh=true': 'product.compute_status.refresh',
   'GET /api/v1/dsh/status': 'product.dsh_status',
   'POST /api/v1/application/approval': 'approval.decide',
+  'POST /api/v1/application/approval/revoke': 'approval.revoke',
   'GET /api/v1/wake-tasks': 'product.wake_tasks',
   'POST /api/v1/application/wake-tasks': 'wake_task.create', // wake_task.create（服务端创建定时任务）。
   'GET /api/v1/product/settings/hotwords': 'settings.hotwords.read',
@@ -367,7 +368,13 @@ async function remoteProductResponse(path: string, init: RequestInit): Promise<R
     })
   }
   let argumentsValue = pathArguments
-  if (operation === 'approval.decide') {
+  if (operation === 'approval.revoke') {
+      let fields: unknown
+      try { fields = typeof init.body === 'string' ? JSON.parse(init.body) : null }
+      catch { throw new ProductApiError('分类授权撤销字段无效。', 400) }
+    if (typeof fields !== 'object' || !fields || Array.isArray(fields) || Object.keys(fields).some(key => !['category', 'device_id'].includes(key))) throw new ProductApiError('分类授权撤销字段无效。', 400)
+    argumentsValue = fields as Record<string, unknown>
+  } else if (operation === 'approval.decide') {
     if (typeof init.body !== 'string') {
       throw new ProductApiError('远程 DSH 权限答复缺少结构化 JSON 参数。', 400)
     }
@@ -520,6 +527,8 @@ export const productApi = {
     if (!response.ok) throw await readError(response)
     return await response.json() as { result: string }
   },
+  revokeDshAuthorization: async (value: {device_id: string; category: string}) =>
+    request<{result: string}>('/api/v1/application/approval/revoke', {method: 'POST', body: JSON.stringify(value)}),
   /** devicePairingStatus（读取本地主机配对状态）：通过已验证桌面会话转发，不缓存秘密。 */
   devicePairingStatus: async () => {
     const response = await fetch('/api/v1/application/device-pairing', {

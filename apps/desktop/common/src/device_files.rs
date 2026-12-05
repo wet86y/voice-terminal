@@ -143,8 +143,8 @@ impl DeviceFileManager {
 
     fn stat(&self, path: &Path) -> Result<Value, String> {
         reject_reparse_chain(path)?;
-        let metadata =
-            fs::symlink_metadata(path).map_err(|_| "无法读取已授权文件状态。".to_string())?;
+        let file = fs::File::open(path).map_err(|_| "无法读取已授权文件状态或没有读取权限。".to_string())?;
+        let metadata = file.metadata().map_err(|_| "无法读取已授权文件状态。".to_string())?;
         if crate::workspace::metadata_reparse(&metadata) || !metadata.is_file() {
             return Err("file.stat 目标必须是普通文件，不能是目录或链接。".into());
         }
@@ -160,7 +160,9 @@ impl DeviceFileManager {
             .ok_or("文件名无效。")?;
         Ok(
             json!({"path":path.to_string_lossy(),"name":name,"bytes":metadata.len(),
-            "fields":{"path":"已校验的绝对文件路径","name":"文件名，不是路径","bytes":"普通文件字节数"}}),
+            "version":format!("{}:{}:{}", crate::execution_workspace::file_identity(&file)?, metadata.len(),
+                metadata.modified().map_err(|e| e.to_string())?.duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos()),
+            "fields":{"path":"已校验的绝对文件路径","name":"文件名，不是路径","bytes":"普通文件字节数","version":"文件身份、长度及修改时间组成的来源版本"}}),
         )
     }
 }

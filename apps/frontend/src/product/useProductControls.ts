@@ -684,6 +684,14 @@ export function useProductControls() {
     );
   });
   const approvalBusy = ref(''); // approvalBusy（决定提交中的权限）：防止重复点击。
+  const authorizationLeases = computed(() => shadow.value.authorization_leases ?? []);
+  async function revokeDshAuthorization(deviceId: string, category: string) {
+    if (approvalBusy.value) return;
+    approvalBusy.value = `revoke:${deviceId}:${category}`;
+    try { await productApi.revokeDshAuthorization({device_id: deviceId, category}); }
+    catch (error) { lastError.value = error instanceof Error ? error.message : String(error); }
+    finally { approvalBusy.value = ''; }
+  }
   const approvalError = ref<{ approvalId: string; runSeq: number; text: string } | null>(null);
   async function decideDshApproval(approvalId: string, runSeq: number, decision: ApprovalDecision) {
     if (approvalBusy.value) return;
@@ -1615,6 +1623,7 @@ export function useProductControls() {
     status: shadowActivityPhaseLabel(item),
     time: formatTime(item.timestamp),
     approvalId: item.approval_id,
+    category: item.category, deviceId: item.device_id,
     runSeq: item.run_seq,
     approvalPending: item.stream === 'approval' && item.phase === 'started',
   })));
@@ -1722,6 +1731,7 @@ export function useProductControls() {
     floatingSessionAction,
     current,
     decideDshApproval,
+    authorizationLeases, revokeDshAuthorization, approvalBusy,
     approvalError,
     applicationSnapshot,
     showApplicationSystem,

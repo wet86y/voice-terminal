@@ -12,6 +12,7 @@ from typing import Any, Callable
 from ..shadow_agent.projection import _text_from_output
 
 logger = logging.getLogger(__name__)
+AUTHORIZATION_LABELS = {"window_control":"窗口控制", "process_control":"进程控制", "file_write":"文件写入", "elevated_run":"提权运行"}
 
 
 @dataclass(frozen=True)
@@ -23,6 +24,15 @@ class PendingApproval:
     item_id: str = ""  # item_id（原权限卡片标识）。
     tool_name: str = ""  # tool_name（待授权工具名称）。
     voice_eligible: bool = True
+    category: str = ""
+    device_id: str = ""
+
+    def spoken_operation(self) -> str:
+        text = " ".join(self.text.split()).rstrip("。")
+        if self.category in AUTHORIZATION_LABELS and self.device_id:
+            device = "核心主机" if self.device_id == "local" else f"设备 {self.device_id}"
+            return f"{AUTHORIZATION_LABELS[self.category]}，{device}，{text}"
+        return text
 
 
 MAX_VOICE_APPROVALS = 4
@@ -94,13 +104,14 @@ class DshApprovalPolicy:
         self.pending: dict[str, PendingApproval] = {}  # pending（当前执行的待决审批）。
         self._lease: Any | None = None  # _lease（当前窗口的临时连续授权）。
         self._lease_from_voice = False  # _lease_from_voice（授权是否由语音确认建立）。
+        self.leases: list[dict[str, str]] = []  # 仅消费插件租约投影，不据此自动批准任何请求。
 
     @property
     def continuous_active(self) -> bool:
         window = self.window_provider()
         if window is None or window != self._lease:
             self.revoke()
-        return self._lease is not None
+        return bool(self.leases)
 
     def configure(self, voice_confirmation: bool, continuous_voice: bool) -> None:
         self.voice_confirmation = voice_confirmation
@@ -115,14 +126,15 @@ class DshApprovalPolicy:
     def revoke(self) -> None:
         self._lease = None
         self._lease_from_voice = False
+        self.leases = []
 
-    def grant_continuous(self, *, from_voice: bool = False) -> bool:
-        window = self.window_provider()
-        if window is None:
-            return False
-        self._lease = window
-        self._lease_from_voice = from_voice
-        return True
+    def set_leases(self, value, *, expected_window=...) -> None:
+        if (expected_window is not ... and expected_window != self.window_provider()) or not isinstance(value, list):
+            return
+        self.leases = [dict(row) for row in value if isinstance(row, dict)
+                       and set(row) == {"device_id", "category", "window_id"}
+                       and all(isinstance(item, str) and item for item in row.values())]
+        self._lease = self.window_provider() if self.leases else None
 
     def clear_requests(self) -> None:
         self.pending.clear()
@@ -140,7 +152,7 @@ class DshApprovalPolicy:
     def current_batch(self) -> ApprovalBatch | None:
         window = self.window_provider()
         if self.batch is not None and (
-            not self.voice_confirmation or self.continuous_active or window != self.batch.window
+            not self.voice_confirmation or window != self.batch.window
             or time.monotonic() >= self.batch.expires_at
             or not any(self.pending.get(row.approval_id) == row for row in self.batch.requests)
         ):
@@ -158,7 +170,7 @@ class DshApprovalPolicy:
     def schedule_voice_prompt(self) -> bool:
         batch = self.current_batch()
         if (self.prompt_scheduled or not self.voice_confirmation
-                or not self.window_provider() or self.continuous_active):
+                or not self.window_provider()):
             return False
         candidates = self._voice_candidates()
         if (batch is not None or not candidates) and not self._workbench_notices(candidates):
@@ -168,7 +180,7 @@ class DshApprovalPolicy:
 
     def voice_context(self, turn_id: str) -> dict[str, Any] | None:
         window = self.window_provider()
-        if not self.voice_confirmation or window is None or self.continuous_active:
+        if not self.voice_confirmation or window is None:
             self.current_batch()
             self.prompt_scheduled = False
             return None
@@ -183,13 +195,13 @@ class DshApprovalPolicy:
             rows = []
             length = 0
             for row in candidates[:MAX_VOICE_APPROVALS]:
-                length += len(" ".join(row.text.split())) + 8
+                length += len(row.spoken_operation()) + 8
                 if length > MAX_VOICE_BATCH_TEXT:
                     break
                 rows.append(row)
             if not rows:
                 return notice or None
-            items = " ".join(f"第{index}项，{' '.join(row.text.split()).rstrip('。')}。"
+            items = " ".join(f"第{index}项，{row.spoken_operation()}。"
                              for index, row in enumerate(rows, 1))
             batch = self.batch = ApprovalBatch(
                 uuid4().hex, tuple(rows), f"有{len(rows)}项操作需要审批。{items}请告诉我同意或拒绝哪些操作。",
@@ -202,6 +214,7 @@ class DshApprovalPolicy:
             "needs_question": not self.delivered_provider(batch),
             "can_resolve": evidence is not None and evidence.input_seq not in self.attempts,
             "items": [{"number": index, "approval_id": row.approval_id,
+                       "category":row.category,"device_id":row.device_id,
                        "pending": self.pending.get(row.approval_id) == row}
                       for index, row in enumerate(batch.requests, 1)],
         }

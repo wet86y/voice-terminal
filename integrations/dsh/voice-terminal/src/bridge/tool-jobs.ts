@@ -1,6 +1,6 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { resolve } from 'node:path'
-import type { JobId, JobOutcome } from '@deepseek-ai/dsh-jobs'
+import type { JobId, JobOutcome, JobHandle } from '@deepseek-ai/dsh-jobs'
 import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
 import type { ResolvedToolSet, ToolBatchInput, ToolExecutionInput, ToolExecutionResult, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { executeToolBatch, ToolExecutionPipeline, type ScheduledToolDispatch } from '@deepseek-ai/dsh-tools/pipeline'
@@ -8,6 +8,8 @@ import type { Context } from '../shared/services.js'
 import { digest } from '../shared/protocol.js'
 import { record } from '../shared/json-record.js'
 import type { Binding } from './contracts.js'
+import type { ExecutionTarget } from '../shared/execution.js'
+import { executionPath } from './device-execution.js'
 
 declare module '@deepseek-ai/dsh-jobs' {
   interface JobKindMap { 'voice-tool': 'voice-tool' }
@@ -21,14 +23,15 @@ export function pendingWork(binding: Binding) {
     message: '仍有执行作业待结算。先处理独立工作或结束本轮，等作业通知后再报告整个任务终态。' }
 }
 
-export function nativeResource(ctx: Context, exec: ToolRunContext): string | undefined {
+export function nativeResource(ctx: Context, exec: ToolRunContext, target?: ExecutionTarget): string | undefined {
   if (!exec.agent) return
   if (exec.name === 'plugin_manager') return 'profile'
   const args = record(exec.arguments)
   if (['read', 'read_image', 'write', 'edit'].includes(exec.name) && typeof args.file_path === 'string') {
-    const path = resolve(ctx.get('workingDirectory')?.get(exec.agent.session) ?? '.', args.file_path)
-    return 'file:' + (process.platform === 'win32' ? path.toLowerCase() : path)
+    const path = target ? executionPath(target, args.file_path) : resolve(ctx.get('workingDirectory')?.get(exec.agent.session) ?? '.', args.file_path)
+    return 'file:' + (target?.device_id ?? 'local') + ':' + (process.platform === 'win32' ? path.toLowerCase() : path)
   }
+  if ((exec.name === 'pwsh' || exec.name === 'bash') && target?.device_id !== 'local') return
   if (exec.name === 'pwsh' || exec.name === 'bash') return 'shell:' + exec.agent.id
 }
 
@@ -37,6 +40,7 @@ function failure(message: string): ToolExecutionResult {
 }
 
 interface Invocation {
+  handle?: JobHandle
   owner: Agent
   exec: ToolRunContext
   controller: AbortController
@@ -54,6 +58,18 @@ export class VoiceToolJobs {
   private terminal: Invocation | undefined
 
   constructor(private readonly ctx: Context, private readonly binding: Binding) {}
+
+  target(exec: ToolRunContext): ExecutionTarget | undefined { return this.binding.routedExecution?.target(exec) }
+
+  progress(exec: ToolRunContext, event: Record<string, unknown>): boolean {
+    const row = this.calls.get(JSON.stringify([exec.agent?.id, exec.callId]))
+    if (!row?.handle || row.result) return false
+    if (typeof event.text === 'string') {
+      if (event.phase === 'output') row.handle.append(event.text, {channel: event.channel === 'stderr' ? 'stderr' : 'stdout'})
+      else row.handle.updateProgress(event.text)
+    }
+    return true
+  }
 
   active(except?: ToolRunContext): boolean {
     return this.running.size > (this.terminal?.exec === except && except !== undefined ? 1 : 0)
@@ -121,7 +137,7 @@ export class VoiceToolJobs {
     let published = false
     const id = jobs.start({
       kind: 'voice-tool', owner: owner.id, label: exec.name, toolCall: { callId: exec.callId, rootCallId: exec.rootCallId },
-      run: job => ({
+      run: job => { row.handle = job; return ({
         cancel: () => controller.abort(),
         done: Promise.resolve().then(invoke).then((result): JobOutcome => {
           if (exec.signal.aborted) {
@@ -145,7 +161,7 @@ export class VoiceToolJobs {
           this.settled(row, failure(message))
           return exec.signal.aborted ? { status: 'killed' } : { status: 'failed', detail: message }
         }),
-      }),
+      }) },
     })
     row.jobId = id
     const foreground = new AbortController()
@@ -161,7 +177,9 @@ export class VoiceToolJobs {
       if (controller.signal.aborted) return failure('原工具作业已取消。')
       published = true
       this.byId.set(id, row)
-      const value = { status: 'running', job_id: id, tool: exec.name }
+      const target = this.binding.routedExecution?.target(exec)
+      const value = { status: 'running', job_id: id, tool: exec.name,
+        ...(target ? {device_id: target.device_id, workspace_id: target.workspace_id} : {}) }
       return { isError: false, value, content: [{ type: 'text', text: JSON.stringify(value) }],
         ...(terminals.has(exec.name) ? { concludesTurn: true as const } : {}) }
     } finally { clearImmediate(yieldToIO) }
@@ -206,7 +224,7 @@ class SuspendedPipeline extends ToolExecutionPipeline {
     // A producer waiting for an earlier call on the same target still owns this batch's selection.
     this.producers++
     try {
-      const resource = nativeResource(this.host, exec)
+      const resource = nativeResource(this.host, exec, this.jobs.target(exec))
       const execute = (queued: boolean) => this.executePrepared(exec, queued)
       return await (this.approvals && resource ? this.approvals.executeInOrder(resource, execute) : execute(false))
     } finally {

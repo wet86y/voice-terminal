@@ -8,6 +8,10 @@ license.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 semver = "1"
+ignore = "0.4"
+globset = "0.4"
+grep-regex = "0.1"
+grep-searcher = "0.1"
 sha2 = "0.10"
 png = "=0.18.1" # png（原生便携式网络图片编解码；观察模块不再调用脚本运行时）。
 uuid = { version = "=1.27.0", features = ["v4"] } # uuid（操作系统随机生成的采集段和图片唯一标识）。
@@ -45,6 +49,11 @@ ssh-device = ["dep:russh", "dep:futures-util", "dep:tokio-tungstenite", "dep:rus
 ssh-device-test-support = ["ssh-device"] # ssh-device-test-support（仅测试使用的固定指纹 SSH 集成夹具接口）。
 
 # SSH（安全外壳协议）验收示例使用可选 SSH 依赖，只在启用对应能力时编译。
+[[example]]
+name = "device-execution-check"
+path = "examples/device-execution-check.rs"
+required-features = ["ssh-device-test-support"]
+
 [[example]]
 name = "computer-fixture"
 path = "examples/computer-fixture.rs"

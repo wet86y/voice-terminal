@@ -45,6 +45,30 @@ export async function callback(path: string, payload: Record<string, Json>, sign
   return value as Record<string, Json>
 }
 
+/** 同一逻辑作业的事件及真实终态；没有定时查询。 */
+export async function streamCallback(path: string, payload: Record<string, Json>, event: (value: Record<string, Json>) => void,
+  signal?: AbortSignal): Promise<Record<string, Json>> {
+  const response = await callbackResponse(path, payload, signal)
+  if (!response.ok || !response.body) throw callbackError(response, await response.json())
+  const reader = response.body.getReader(); const decoder = new TextDecoder(); let pending = ''; let result: Record<string, Json> | undefined
+  try {
+    while (true) {
+      const chunk = await reader.read(); pending += decoder.decode(chunk.value, {stream: !chunk.done})
+      let end: number
+      while ((end = pending.indexOf('\n')) >= 0) {
+        if(end>1024*1024) throw new Error('设备执行事件超出传输预算。')
+        const value = JSON.parse(pending.slice(0, end)) as Record<string, Json>; pending = pending.slice(end + 1)
+        if (value.event && typeof value.event === 'object' && !Array.isArray(value.event)) event(value.event)
+        else result = value
+      }
+      if (pending.length > 1024 * 1024) throw new Error('设备执行事件超出传输预算。')
+      if (chunk.done) break
+    }
+    if (!result || pending.trim()) throw new Error('执行传输未交付完整终态，不能报告成功。')
+    return result
+  } finally { await reader.cancel().catch(() => undefined); reader.releaseLock() }
+}
+
 export type AttachmentConsumer<T> = (body: AttachmentBody, signal?: AbortSignal) => Promise<T>
 
 export async function attachmentCallback<T>(path: string, payload: Record<string, Json>,
@@ -68,6 +92,10 @@ export class CallbackScope {
   private readonly controller = new AbortController()
   private readonly pending = new Set<Promise<unknown>>()
   readonly signal = this.controller.signal
+
+  stream(path: string, payload: Record<string, Json>, event: (value: Record<string, Json>) => void): Promise<Record<string, Json>> {
+    return this.track(streamCallback(path, payload, event, this.signal))
+  }
 
   send(path: string, payload: Record<string, Json>, caller?: AbortSignal, observation = false): Promise<Record<string, Json>> {
     const request = callback(path, payload, caller ? AbortSignal.any([this.signal, caller]) : this.signal)

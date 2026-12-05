@@ -59,8 +59,29 @@ const callback = createServer(async (req, res) => {
   const chunks = []
   for await (const chunk of req) chunks.push(chunk)
   const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  const entry = {path:req.url,body,started:performance.now(),bytes:0}
+  received.push(entry)
+  if (process.env.VOICE_EXECUTION_ACCEPTANCE && /\/device\.(execution|file)(?:\.|$)/u.test(req.url)) {
+    const state = JSON.parse(await readFile(process.env.VOICE_EXECUTION_ACCEPTANCE, 'utf8'))
+    const response = await fetch(state.control_origin + req.url, {method: 'POST', headers: {
+      authorization: `Bearer ${state.token}`, 'content-type': 'application/json'}, body: JSON.stringify(body)})
+    res.writeHead(response.status, Object.fromEntries(response.headers))
+    const trace = [],decoder=new TextDecoder();let pending='';entry.events=[]
+    for await (const chunk of response.body) {
+      res.write(chunk);entry.bytes+=chunk.byteLength
+      if(req.url.endsWith('/device.execution')) {
+        trace.push(Buffer.from(chunk));pending+=decoder.decode(chunk,{stream:true});let end
+        while((end=pending.indexOf('\n'))>=0) {const row=JSON.parse(pending.slice(0,end));pending=pending.slice(end+1);if(row.event)entry.events.push(row.event)}
+      }
+    }
+    if(trace.length) {
+      const records=Buffer.concat(trace).toString('utf8').trim().split('\n').map(line=>JSON.parse(line))
+      entry.response=records.at(-1);entry.events=records.flatMap(row=>row.event?[row.event]:[])
+    }
+    entry.ms=performance.now()-entry.started
+    res.end(); return
+  }
   if (body.dsh_session_id === managedProbe?.id) managedProbe.receipt(body)
-  received.push({ path: req.url, body })
   res.setHeader('content-type', 'application/json')
   res.end(JSON.stringify(req.url.endsWith('/research.context.read') ? {
     result: 'accepted', epoch: body.epoch, revision: 12, frames: researchFrames,
@@ -230,8 +251,14 @@ try {
   let requests = 0
   const defaultRequests = new Map()
   const adapter = new class extends llm.LlmAdapter {
-    async resolveModel(provider, model) { return { provider, id: model, name: model } }
+    async resolveModel(provider, model) { return { provider, id: model, name: model, inputModalities:['text','image'] } }
     async *stream(options) {
+      if (options.sessionId.startsWith('dsh-execution-probe')) {
+        await new Promise((_, reject) => {
+          if (options.signal.aborted) reject(options.signal.reason)
+          else options.signal.addEventListener('abort', () => reject(options.signal.reason), {once: true})
+        }); return
+      }
       if (options.purpose === 'compaction' && researchCompaction.manual.has(options.sessionId)) {
         yield* researchCompaction.manualSummary(options); return
       }
@@ -315,12 +342,19 @@ try {
   ctx.llm.registerAdapter(['mock'], adapter)
   const origin = `http://127.0.0.1:${ctx.webServer.port}`
   const api = async (path, body, method = body ? 'POST' : 'GET') => {
+    if (body?.protocol_version === '2.0' && !Object.hasOwn(body, 'execution_snapshot')) body = {...body, execution_snapshot: {
+      sequence: 1, active_device_id: 'local', devices: [{device_id: 'local', connected: true,
+        connection_generation: 1, executor_generation: 1, capabilities: [], workspaces: []}]}}
     const response = await fetch(`${origin}${path}`, { method, headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) })
     const value = await response.json()
     assert.ok(response.ok, `${path} ${response.status} ${JSON.stringify(value)}`)
     return value
   }
   const prefix = '/api/voice-terminal-shadow/v1/'
+  if (process.env.VOICE_EXECUTION_ACCEPTANCE) {
+    const { executionProbe } = await import('./device-execution-probe.mjs')
+    await executionProbe({ctx, api, prefix, llm, temporary, received})
+  } else {
   assert.equal((await api(prefix + 'health')).bundle_version, '0.2.4')
   const envelope = () => ({ protocol_version: '2.0', control_generation: 0, request_id: randomUUID(), voice_session_id: 'voice-test', dsh_session_id: 'dsh-loader-test', epoch: 1 })
   assert.equal((await api(prefix + 'session.open', envelope())).result, 'accepted')
@@ -911,6 +945,7 @@ try {
   const afterBridge = await fetch(origin + prefix + 'health', { headers: { authorization: `Bearer ${token}` } })
   assert.ok([401, 404].includes(afterBridge.status), '桥接卸载后入口回应 ' + afterBridge.status + ' ' + (await afterBridge.text()).slice(0, 180))
   console.log('LOADER_COMPOSITION_PASSED')
+  }
 } finally {
   await booted?.shutdown.shutdown(0)
   await new Promise(resolveClose => callback.close(resolveClose))

@@ -61,6 +61,14 @@ export type RuntimeActivity =
   | { stream: 'approval'; phase: 'started' | 'completed' | 'failed'; /** item_id（权限卡片标识）。 */ item_id: string; /** approval_id（待决权限标识）。 */ approval_id: string; /** tool_name（待授权工具）。 */ tool_name: string; /** text（请求内容）。 */ text: string; voice_eligible?: boolean }
 
 export interface Binding {
+  transferFile?: NonNullable<import('../device-control/types.js').DeviceToolBinding['transferFile']>
+  executionAgent?: NonNullable<import('../device-control/types.js').DeviceToolBinding['executionAgent']>
+  executionTarget?: NonNullable<import('../device-control/types.js').DeviceToolBinding['executionTarget']>
+  resolveExecutionDevice?: NonNullable<import('../device-control/types.js').DeviceToolBinding['resolveExecutionDevice']>
+  fileWriteNeedsApproval?: NonNullable<import('../device-control/types.js').DeviceToolBinding['fileWriteNeedsApproval']>
+  authorization?: import('./runtime-authorization.js').RuntimeAuthorization
+  execution?: import('./execution-context.js').ExecutionContexts
+  routedExecution?: import('./device-execution.js').DeviceExecution
   resumeForInput?: () => Promise<void>
   researchCards?: import('@deepseek-ai/dsh-tools').ToolDefinition
   /** contextPort（公开生命周期端口）：独立组件在根执行作用域释放前完成结算。 */
@@ -78,7 +86,8 @@ export interface Binding {
   /** toolArguments（参数缓存）：仅用于权限卡片显示，不改变工具行为。 */
   toolArguments?: Map<string, string>
   /** pendingApprovals（待决权限）：取消或切换运行时必须结算。 */
-  pendingApprovals?: Map<string, { activationId: string; settle: (outcome: ApprovalOutcome) => boolean }>
+  pendingApprovals?: Map<string, { activationId: string; deviceId?: string; category?: import('../shared/execution.js').AuthorizationCategory;
+    settle: (outcome: ApprovalOutcome, leaseToken?: number) => boolean }>
   approvalReceipts?: Map<string, { activationId: string; outcome: ApprovalOutcome }>
   approvalJobs?: ApprovalJobs
   toolJobs?: VoiceToolJobs

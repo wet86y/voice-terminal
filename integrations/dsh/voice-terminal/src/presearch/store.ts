@@ -26,6 +26,7 @@ export interface ResearchJob {
   title: string // title（研究标题）。
   query: string // query（研究要求）。
   files: string[] // files（插件预读的指定本地文件）。
+  materials?: import('../shared/research-materials.js').ResearchMaterial[] // 客户端来源已收纳为服务端附件，重试沿用原材料。
   kind: CardKind // kind（结果卡片类型）。
   deep: boolean // deep（兼容历史的思考开关记录；当前运行统一开启）。
   effort?: 'low' | 'high' | 'max' // effort（兼容历史强度记录；当前运行统一为低强度）。

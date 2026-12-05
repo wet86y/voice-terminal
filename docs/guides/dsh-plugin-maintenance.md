@@ -4,6 +4,8 @@
 
 源码唯一入口是 [`integrations/dsh/voice-terminal/`](../../integrations/dsh/voice-terminal/README.md)。运行源码、产物和数据分别位于项目 `.local/build/dsh/source`（官方源码）、`.local/build/dsh/bundles/voice-terminal`（统一插件产物）及 `.local/data/dsh`（项目数据目录）。本流程不安装或维护用户级 DSH，不变更语音端的后端选择，也不发布桌面程序。
 
+新增、包装或扩展工具时，必须按[工具接入与分布式适配规范](../development/tool-integration.md)明确职责归属，并接入当前[统一设备执行合同](../architecture/device-execution.md)。会话、调度、授权与业务资料仍由服务端持有，设备能力复用统一作用域、权限及真实回执，不能只接核心主机实现。
+
 ## 本地插件部署与迁移
 
 项目插件以本地 `link:./bundles/voice-terminal`（本地功能包依赖）登记到 Web profile，实体位于该 profile 的 `bundles/voice-terminal`。启动前的配置准备同步编译产物，并在工作线程中将 `node_modules/@voice-terminal/dsh-plugin` 接到该实体；不在普通语音派发中安装依赖。正式程序中的模板也使用 `bundles/voice-terminal`，只包含普通文件，不携带开发机绝对联接。迁移保留用户补丁、其他插件及功能包选择，只替换本项目受管包的旧加载位置。该受管插件实体属于可重建产物，不进入滚动用户数据备份。
@@ -21,7 +23,7 @@
 | 组件 | 源码入口，相对于插件目录 | 负责内容 | 生命周期所有者 |
 | --- | --- | --- | --- |
 | `bridge`（桥接） | `src/bridge/plugin.ts` | 会话绑定、上下文合并与门禁、根代理工具（含统一资料阅读、观察回顾、交互原文与悬浮图文）、回执、观察、工作区及模型设置 | 桥接插件上下文及绑定的根代理 |
-| `device-control`（设备控制） | `src/device-control/plugin.ts` | 向当前绑定根代理登记 14 项工具（以正式注册入口为准），支持本机及已配对设备的桌面观察、音频控制、受限终端、文件与回执查询 | 设备控制加载器与当前桥接绑定 |
+| `device-control`（设备控制） | `src/device-control/plugin.ts` | 向当前绑定根代理登记设备工具（以正式注册入口为准），支持本机及已配对设备的桌面观察、音频控制、原始附件传输及回执查询；文件、搜索、命令和文档走统一执行适配 | 设备控制加载器与当前桥接绑定 |
 | `wake-tasks`（项目唤醒任务） | `src/wake-tasks/plugin.ts` | 8 个任务及语音事件工具、任务接口、持久化、旧项目任务迁移、定时投递 | 任务插件上下文及任务服务 |
 | `presearch`（独立预搜索） | `src/presearch/plugin.ts` | 私有监控分支、卡片绑定研究、固定低强度官方联网与文档适配、已有卡片工具及资料库 | 独立研究插件上下文及根会话公开生命周期 |
 | `client`（浏览器界面） | `src/client/index.ts` | 设置页、消息渲染、语言资源和界面插槽 | 浏览器插件上下文及服务期间注册 |
@@ -63,7 +65,7 @@ graph LR
 
 桥接组件向当前绑定根代理登记观察点管理、观察回顾、交互原文读取、权威上下文、进度及信息发布、悬浮图文展示及清除、提前静默、用户澄清和两项终态工具。`approval_job_result` 由审批服务登记，根代理及所属普通子代理都可用原作业编号领取审批或异步工具结果。[已注册工具的契约测试](../../integrations/dsh/voice-terminal/test/contracts.test.mjs) · [受管会话的工具作业](../architecture/approvals.md#受管会话的工具作业)
 
-设备控制通过正式注册入口提供 14 项执行工具。根代理通过 `research_cards` 的设备来源阅读清单和快照。设备资料独立于预搜索模块，窗口短引用、坐标映射、审批与原任务查询沿用桌面执行合同。
+设备控制工具以正式注册入口为准，退役的 `device_terminal` 不再作为模型入口；文件、搜索、命令和文档使用 DSH 统一设备执行。根代理通过 `research_cards` 的设备来源阅读清单和快照。设备资料独立于预搜索模块，窗口短引用、坐标映射、审批与原任务查询沿用桌面执行合同。
 
 
 `capture_screen`（按需截屏工具）使用当前绑定的 `voice_session_id`（语音会话标识）、`dsh_session_id`（DSH 会话标识）、`epoch`（会话世代）和 `activation_id`（激活标识），由服务端校验激活并复用屏幕捕获服务。插件校验图片长度、媒体类型和 `sha256`（内容摘要）后写入 DSH 附件库。截图只进入当前 DSH 工具结果，受“屏幕图像”设置控制。捕获事实字段的中文说明见[屏幕双图输入](screen-input.md)。悬浮图文共用正式展示槽与时长、排版规则，回调身份、幂等结果和模式边界见[后台悬浮图文协议](../architecture/bridge-2.0-protocol.md#后台悬浮图文)。

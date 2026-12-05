@@ -191,6 +191,7 @@ onBeforeUnmount(() => {
         </div>
         <ApprovalActions v-if="pendingApproval" :busy="!!model.shadow.approvalBusy"
           :continuous="!!model.shadow.approvalWindowActive"
+          :category="pendingApproval.category" :device-id="pendingApproval.deviceId"
           @decide="emit('approval', pendingApproval.approvalId, pendingApproval.runSeq, $event)" />
       </section>
       <section class="shadow-event shadow-region">

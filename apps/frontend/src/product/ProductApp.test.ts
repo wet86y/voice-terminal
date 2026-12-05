@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createSSRApp, h, ref } from 'vue'
 import { renderToString } from 'vue/server-renderer'
+import AuthorizationLeases from '../interface/AuthorizationLeases.vue'
 import ProductApp from './ProductApp.vue'
 import UiDemoApp from '../ui-demo/UiDemoApp.vue'
 import Workbench from '../interface/Workbench.vue'
@@ -432,24 +433,45 @@ describe('正式界面的真实控件交互', () => {
     value.voice.connection.value = 'connected'
     value.voice.shadowProduct.value.backend = 'dsh'
     value.voice.shadowProduct.value.summary = '后台观察器摘要'
-    value.voice.shadowProduct.value.activities = [{ run_seq: 2, item_id: 'approval', stream: 'approval', phase: 'started', timestamp: '', approval_id: 'request', text: '创建目录' }]
+    value.voice.shadowProduct.value.activities = [{ run_seq: 2, item_id: 'approval', stream: 'approval', phase: 'started', timestamp: '', approval_id: 'request', category: 'file_write', device_id: 'local', text: '创建目录' }]
     const decide = vi.spyOn(productApi, 'decideDshApproval').mockResolvedValue({ result: 'accepted' })
     const wrapper = render(Workbench, { props: { model: value.workbenchModel.value }, attrs: {
       onApproval: (id: string, seq: number, decision: 'allowed-once' | 'allowed-until-silence' | 'rejected') => value.decideDshApproval(id, seq, decision),
     } })
-    expect(wrapper.findAll('.trace-permission-actions button').map(item => item.text())).toEqual(['同意', '连续同意', '拒绝'])
-    expect(button(wrapper, '连续同意').attributes('disabled')).toBeDefined()
+    expect(wrapper.findAll('.trace-permission-actions button').map(item => item.text())).toEqual(['同意', '连续同意此类', '拒绝'])
+    expect(button(wrapper, '连续同意此类').attributes('disabled')).toBeDefined()
     expect(wrapper.find('.shadow-summary-card').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('后台观察器摘要')
     expect(value.workbenchModel.value.shadow).not.toHaveProperty('title')
+    expect(wrapper.text()).toContain('文件写入')
+    expect(wrapper.text()).toContain('核心主机')
     value.voice.listening.value = true
     await wrapper.setProps({ model: value.workbenchModel.value })
-    await button(wrapper, '连续同意').trigger('click')
+    await button(wrapper, '连续同意此类').trigger('click')
     await flushPromises()
     expect(decide).toHaveBeenCalledWith({ approval_id: 'request', run_seq: 2, decision: 'allowed-until-silence' })
     value.voice.shadowProduct.value.continuous_approval = true
     await wrapper.setProps({ model: value.workbenchModel.value })
     expect(wrapper.get('.shadow-status').text()).toBe('连续授权中')
+  })
+
+  it('分类授权逐项撤销原设备和类别，并消费服务端租约投影',async()=>{
+    const {value}=liveControls()
+    value.voice.connection.value='connected'
+    value.voice.shadowProduct.value.backend='dsh'
+    value.voice.shadowProduct.value.authorization_leases=[{device_id:'local',category:'window_control',window_id:'w'},
+      {device_id:'client',category:'file_write',window_id:'w'}]
+    const revoke=vi.spyOn(productApi,'revokeDshAuthorization').mockResolvedValue({result:'accepted'})
+    const wrapper=render(AuthorizationLeases,{props:{leases:value.authorizationLeases.value},attrs:{onRevoke:value.revokeDshAuthorization}})
+    expect(wrapper.get('[role="group"]').attributes('aria-label')).toContain('分类授权')
+    expect(wrapper.findAll('button')).toHaveLength(2)
+    await wrapper.findAll('button')[0]!.trigger('click');await flushPromises()
+    expect(revoke).toHaveBeenCalledWith({device_id:'local',category:'window_control'})
+    value.voice.shadowProduct.value.authorization_leases=[{device_id:'client',category:'file_write',window_id:'w'}]
+    await wrapper.setProps({leases:value.authorizationLeases.value})
+    expect(wrapper.findAll('button')).toHaveLength(1)
+    expect(wrapper.text()).toContain('client');expect(wrapper.text()).toContain('文件写入')
+    expect(wrapper.text()).not.toContain('窗口控制')
   })
 
   it('最新进展保留 DSH（代理执行宿主）向模型投递的完整正文，审批设置保存失败回退', async () => {

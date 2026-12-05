@@ -651,6 +651,7 @@ export type RemoteManagementOperation =
   | 'tts.aniflive.import.scan' | 'tts.aniflive.import.start' | 'tts.aniflive.model.rename'
   | 'tts.voices.capabilities' | 'tts.status' | 'speaker.status' | 'speaker.profile'
   | 'approval.decide' // approval.decide（服务端权限答复）。
+  | 'approval.revoke'
   | 'speaker.enrollment.start' | 'speaker.enrollment.segment' | 'speaker.enrollment.capture'
   | 'speaker.enrollment.capture_stop' | 'speaker.enrollment.commit' | 'speaker.enrollment.delete'
   | 'speaker.test.capture' | 'speaker.test.capture_stop' | 'speaker.test.run'

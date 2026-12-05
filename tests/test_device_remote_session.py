@@ -18,6 +18,82 @@ def _runtime(tmp_path):
     return registry, journal, router, RemoteDeviceSessionHub(router)
 
 
+def _execution_workspace(scope="physical-1"):
+    return {"workspace_id":"installation-default","path":"D:\\isolated\\data\\workspace", "default":True,
+            "scope_id":scope,"temporary_path":"D:\\isolated\\tmp\\execution"}
+
+
+def test_execution_registration_is_device_scoped_and_rejects_ambiguous_workspaces(tmp_path):
+    async def scenario():
+        registry, _, _, hub = _runtime(tmp_path)
+        with pytest.raises(ValueError):
+            await hub.open("client", ["execution_v1"], [])
+        with pytest.raises(ValueError):
+            await hub.open("client", ["execution_v1"], [{**_execution_workspace(),"path":"relative"}])
+        connection = await hub.open("client", ["execution_v1"], [_execution_workspace()])
+        assert connection.capabilities == ("execution_v1",)
+        assert registry.active is None
+        copied = hub.execution_workspaces("client")
+        copied[0]["scope_id"] = "must-not-change-ready-snapshot"
+        assert hub.execution_workspaces("client")[0]["scope_id"] == "physical-1"
+        await hub.close_all()
+    asyncio.run(scenario())
+
+
+def test_execution_cancel_and_output_use_original_identity_and_wait_for_actual_terminal(tmp_path):
+    async def scenario():
+        _, _, router, hub = _runtime(tmp_path)
+        connection = await hub.open("client", ["execution_v1"], [_execution_workspace()])
+        identity = ("client", connection.connection_generation, connection.executor_generation)
+        running = asyncio.create_task(router.execute(request_id="command", device_id="client", operation="execution.run",
+            arguments={"tool":"pwsh","command":"wait"},timeout_seconds=None))
+        task = await hub.poll(*identity)
+        queue = hub.observe_execution("client", task.task_id)
+        payload = {"connection_generation":identity[1],"executor_generation":identity[2],"sequence":task.sequence,
+            "task_id":task.task_id,"core_session_id":task.core_session_id,"event":{"phase":"output","text":"real output","channel":"stdout"}}
+        with pytest.raises(DeviceUnavailable):
+            await hub.execution_event("client", {**payload,"sequence":task.sequence+1})
+        assert queue.empty()
+        assert await hub.execution_event("client", payload) == "accepted"
+        assert (await queue.get())["text"] == "real output"
+        cancellation = asyncio.create_task(router.execute(request_id="cancel-command",device_id="client",operation="execution.cancel",arguments={"job_id":"command"}))
+        cancel_task = await hub.poll(*identity)
+        async def complete(value, result):
+            return await hub.complete(device_id="client",connection_generation=identity[1],executor_generation=identity[2],
+                task_id=value.task_id,sequence=value.sequence,core_session_id=value.core_session_id,succeeded=True,result=result)
+        await complete(cancel_task,{"status":"cancellation_requested","stopped":False})
+        assert (await cancellation).status == "succeeded"
+        assert not running.done()
+        await complete(task,{"aborted":True,"stdout":{"text":"real output"},"exitCode":1})
+        terminal = await running
+        assert terminal.status == "succeeded" and terminal.result["aborted"] is True
+        assert (await router.execute(request_id="command",device_id="client",operation="execution.run",
+            arguments={"tool":"pwsh","command":"wait"},timeout_seconds=None)).result == terminal.result
+        assert await hub.poll(*identity,wait_ms=0) is None
+        hub.unobserve_execution("client",task.task_id,queue)
+        await hub.close_all()
+    asyncio.run(scenario())
+
+
+def test_scope_change_can_only_update_workspace_from_the_owned_original_receipt(tmp_path):
+    async def scenario():
+        _, _, router, hub = _runtime(tmp_path)
+        connection = await hub.open("client",["execution_v1"],[_execution_workspace()])
+        identity=("client",connection.connection_generation,connection.executor_generation)
+        running=asyncio.create_task(router.execute(request_id="scope-check",device_id="client",operation="execution.run",arguments={"tool":"write"}))
+        task=await hub.poll(*identity)
+        changed={"code":"EXECUTION_CONTEXT_CHANGED","executed":False,"workspace":_execution_workspace("physical-2")}
+        fields=dict(device_id="client",connection_generation=identity[1],executor_generation=identity[2],task_id=task.task_id,
+            sequence=task.sequence,core_session_id=task.core_session_id,succeeded=True,result=changed)
+        with pytest.raises(DeviceUnavailable): await hub.complete(**{**fields,"sequence":task.sequence+1})
+        assert hub.execution_workspaces("client")[0]["scope_id"] == "physical-1"
+        await hub.complete(**fields)
+        assert (await running).result["executed"] is False
+        assert hub.execution_workspaces("client")[0]["scope_id"] == "physical-2"
+        await hub.close_all()
+    asyncio.run(scenario())
+
+
 def test_remote_session_accepts_client_tts_capability_without_granting_voice_lease(tmp_path) -> None:
     async def scenario() -> None:
         registry, _, _, hub = _runtime(tmp_path)

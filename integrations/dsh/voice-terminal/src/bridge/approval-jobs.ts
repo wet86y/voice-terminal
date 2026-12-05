@@ -2,11 +2,12 @@ import { randomUUID } from 'node:crypto'
 import { defineTool, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-sandbox-policy'
 import { approvalFingerprint, type ApprovalJob, type SubmitApprovalJob } from '../shared/approval-job.js'
-import type { JobOutcome } from '@deepseek-ai/dsh-jobs'
+import type { JobOutcome, JobHandle } from '@deepseek-ai/dsh-jobs'
 import type { Context } from '../shared/services.js'
 import { redactSensitive, type Json } from '../shared/protocol.js'
 import { sendApprovalActivity } from './events.js'
 import type { Binding } from './contracts.js'
+import { RuntimeAuthorization } from './runtime-authorization.js'
 
 declare module '@deepseek-ai/dsh-jobs' {
   interface JobKindMap { 'voice-approval': 'voice-approval' }
@@ -18,19 +19,20 @@ const MAX_JOBS = 40
 const WAIT_MS = 120_000
 
 function askBridgeApproval(binding: Binding, activationId: string, toolName: string, reason: string,
-  signal: AbortSignal, approvalId: string, voiceEligible = true): Promise<ApprovalOutcome> {
+  signal: AbortSignal, approvalId: string, voiceEligible = true, deviceId = 'local', category?: ApprovalJob['category']): Promise<{outcome: ApprovalOutcome; leaseToken?: number}> {
   if (binding.state !== 'active' || binding.activationId !== activationId
       || signal.aborted || (binding.pendingApprovals?.size ?? 0) >= MAX_PENDING) {
-    return Promise.resolve('cancelled')
+    return Promise.resolve({outcome: 'cancelled'})
   }
   const pending = binding.pendingApprovals ??= new Map()
   const text = redactSensitive(reason).slice(0, 12000)
-  const activity = { stream: 'approval' as const, item_id: 'approval-' + approvalId, approval_id: approvalId, tool_name: toolName }
+  const activity = { stream: 'approval' as const, item_id: 'approval-' + approvalId, approval_id: approvalId, tool_name: toolName,
+    device_id: deviceId, ...(category ? { category } : {}) }
   return new Promise(resolve => {
     const abort = () => settle('cancelled')
     const timer = setTimeout(abort, WAIT_MS)
     timer.unref()
-    const settle = (outcome: ApprovalOutcome) => {
+    const settle = (outcome: ApprovalOutcome, leaseToken?: number) => {
       if (!pending.delete(approvalId)) return false
       clearTimeout(timer)
       signal.removeEventListener('abort', abort)
@@ -42,10 +44,10 @@ function askBridgeApproval(binding: Binding, activationId: string, toolName: str
         ...activity, phase: outcome === 'allowed-once' ? 'completed' : 'failed',
         text: (text + '\n\n' + detail).slice(-12000),
       }).catch(() => undefined)
-      resolve(outcome)
+      resolve({outcome, ...(leaseToken === undefined ? {} : {leaseToken})})
       return true
     }
-    pending.set(approvalId, { activationId, settle })
+    pending.set(approvalId, { activationId, settle, deviceId, ...(category ? { category } : {}) })
     signal.addEventListener('abort', abort, { once: true })
     void sendApprovalActivity(binding, activationId, { ...activity, phase: 'started', text,
       ...(binding.voiceApprovalBatches ? { voice_eligible: voiceEligible && text === reason } : {}) }, signal)
@@ -54,6 +56,9 @@ function askBridgeApproval(binding: Binding, activationId: string, toolName: str
 }
 
 interface ApprovalJobRecord {
+  deviceId?: string
+  category?: ApprovalJob['category']
+  handle?: JobHandle
   jobId: string
   approvalId: string
   requestId: string
@@ -72,7 +77,17 @@ export class ApprovalJobs {
   private readonly jobs = new Map<string, ApprovalJobRecord>()
   private readonly executionLanes = new Map<string, Promise<unknown>>()
 
-  constructor(private readonly ctx: Context, private readonly binding: Binding) {}
+  constructor(private readonly ctx: Context, private readonly binding: Binding) { binding.authorization ??= new RuntimeAuthorization() }
+
+  progress(exec: ToolRunContext, event: Record<string, unknown>): boolean {
+    const row = this.operations.get(approvalFingerprint([exec.agent?.id ?? null, exec.callId, exec.name]))
+    if (!row?.handle || row.status !== 'running') return false
+    if (typeof event.text === 'string') {
+      if (event.phase === 'output') row.handle.append(event.text, {channel: event.channel === 'stderr' ? 'stderr' : 'stdout'})
+      else row.handle.updateProgress(event.text)
+    }
+    return true
+  }
 
   get active(): boolean {
     return [...this.jobs.values()].some(row => row.status === 'waiting_approval' || row.status === 'running')
@@ -104,7 +119,9 @@ export class ApprovalJobs {
       if (previous.operationFingerprint !== operationFingerprint) throw new Error('同一工具调用编号不能用于不同操作。')
       return this.project(previous)
     }
-    const unrestricted = fullAccess()
+    const deviceId = spec.deviceId ?? 'local'
+    const leaseToken = this.binding.authorization?.token(deviceId, spec.category)
+    const unrestricted = fullAccess() || spec.requiresApproval === false || leaseToken !== undefined
     if (!unrestricted && !allowedToAsk()) throw new Error('当前 DSH 执行权限需要本次审批，但审批策略未允许发起申请。')
     if (this.jobs.size >= MAX_JOBS) throw new Error('本次后台运行登记的审批作业累计达到上限，已有作业仍可查询。')
     if (!unrestricted && ((this.binding.pendingApprovals?.size ?? 0) >= MAX_PENDING
@@ -117,25 +134,28 @@ export class ApprovalJobs {
     const row: ApprovalJobRecord = {
       jobId: '', approvalId: randomUUID(), requestId: spec.requestId ?? randomUUID(),
       operationFingerprint, owner: agent, status: unrestricted ? 'running' : 'waiting_approval', controller, render: spec.render,
+      deviceId, ...(spec.category ? {category: spec.category} : {}),
     }
     row.jobId = registry.start({
       kind: 'voice-approval', owner: agent.id, label: spec.toolName + (unrestricted ? ' 执行作业' : ' 审批作业'),
       toolCall: { callId: exec.callId, rootCallId: exec.rootCallId },
       run: job => {
-        job.updateProgress(unrestricted ? 'DSH 完全权限，正在执行' : '等待用户审批')
+        row.handle = job
+        job.updateProgress(unrestricted ? fullAccess() ? 'DSH 完全权限，正在执行' : spec.requiresApproval === false ? '普通权限，正在执行' : '本设备同类授权有效，正在执行' : '等待用户审批')
         const done = Promise.resolve().then(async (): Promise<JobOutcome> => {
-          if (this.jobs.get(job.id) !== row || signal.aborted || !(fullAccess() || !unrestricted && allowedToAsk())) {
+          if (this.jobs.get(job.id) !== row || signal.aborted || !(unrestricted || allowedToAsk())) {
             row.status = 'cancelled'
             return { status: 'killed', detail: '审批作业已取消' }
           }
-          const fullPermissionGranted = fullAccess()
-          const outcome = fullPermissionGranted ? 'allowed-once' : await askBridgeApproval(this.binding, activationId, spec.toolName, spec.reason,
-            controller.signal, row.approvalId, spec.voiceEligible)
+          const decision = unrestricted ? {outcome: 'allowed-once' as const, leaseToken} : await askBridgeApproval(this.binding, activationId, spec.toolName, spec.reason,
+            controller.signal, row.approvalId, spec.voiceEligible, deviceId, spec.category)
+          const {outcome} = decision
           if (outcome === 'rejected') {
             row.status = 'rejected'
             return { status: 'failed', detail: '用户已拒绝审批' }
           }
-          const valid = () => !controller.signal.aborted && (fullAccess() || !fullPermissionGranted && allowedToAsk())
+          const valid = () => !controller.signal.aborted && (fullAccess() || spec.requiresApproval === false || allowedToAsk() || decision.leaseToken !== undefined)
+            && (decision.leaseToken === undefined || !!spec.category && this.binding.authorization?.valid(deviceId, spec.category, decision.leaseToken) === true)
             && this.binding.activationId === activationId && this.binding.epoch === epoch
             && this.binding.state === 'active'
           if (outcome !== 'allowed-once' || !valid()) {
@@ -144,7 +164,7 @@ export class ApprovalJobs {
           }
           const execute = async () => {
             if (!valid()) return
-            job.updateProgress(fullPermissionGranted ? 'DSH 完全权限，正在执行' : '已审批，正在执行')
+            job.updateProgress('准入已确认，正在执行')
             return spec.execute(controller.signal, row.requestId)
           }
           row.status = 'running'
@@ -224,6 +244,7 @@ export class ApprovalJobs {
   private project(row: ApprovalJobRecord): Record<string, Json> {
     return {
       job_id: row.jobId, approval_id: row.approvalId, request_id: row.requestId, status: row.status,
+      ...(row.deviceId ? {device_id: row.deviceId} : {}), ...(row.category ? {category: row.category} : {}),
       ...(row.result ? { outcome: row.result } : {}),
       ...(row.error ? { error: row.error } : {}),
     }

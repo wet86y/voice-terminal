@@ -11,13 +11,13 @@ import struct
 from fastapi import HTTPException, WebSocket
 
 from .file_transfer import MAX_CHUNK_BYTES, device_file_transfer_id
-from .trust import _DEVICE_REQUEST_PATHS
+from .trust import DEVICE_REQUEST_PATHS
 from .business_send import SendBudget, SCREEN, SMALL, BULK, CREDIT_BATCH, DELIVERY_BYTES
 
 PROTOCOL_VERSION = 2
 WINDOW_BYTES = 1024 * 1024
 MAX_STREAMS = 32
-CONTROL_PATHS = _DEVICE_REQUEST_PATHS - {"/v1/file-transfer", "/v1/dsh-console"}
+CONTROL_PATHS = DEVICE_REQUEST_PATHS - {"/v1/file-transfer", "/v1/dsh-console"}
 SCOPE_BINDING = "voice_terminal.business_channel"
 
 

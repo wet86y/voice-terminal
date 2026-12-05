@@ -1,12 +1,17 @@
 /** Document preparation（文档预处理）：只预读指定工作区文件，缓存仅登记本模块上传的编号。 */
 import { readFile, realpath, stat } from 'node:fs/promises'
-import { basename, extname, isAbsolute, relative, resolve, sep } from 'node:path'
+import { basename, isAbsolute, relative, resolve, sep } from 'node:path'
 import { createHash } from 'node:crypto'
 import { attributionHeaders } from '@deepseek-ai/dsh-llm'
 import { digest } from '../shared/protocol.js'
 import { record } from '../shared/json-record.js'
 import type { ResearchStore } from './store.js'
+import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
+import { researchFileProfile, type ResearchMaterial } from '../shared/research-materials.js'
 export interface DocumentRef {
+  device_id?: string
+  workspace_id?: string
+  version?: string
   path: string // path（已解析真实路径）。
   sha256: string // sha256（文件内容摘要）。
   file_id: string // file_id（官方解析文件编号）。
@@ -16,25 +21,38 @@ export interface DocumentRef {
 export class ResearchFiles {
   private readonly pending = new Map<string, Promise<DocumentRef>>()
   constructor(private readonly store: ResearchStore, private readonly baseUrl: string,
-    private readonly key: () => Promise<string>, private readonly signal: AbortSignal) {}
-  async prepare(paths: string[], cwd: string, signal: AbortSignal): Promise<DocumentRef[]> {
+    private readonly key: () => Promise<string>, private readonly signal: AbortSignal, private readonly attachments?: AttachmentStore) {}
+  async prepare(paths: string[], cwd: string, signal: AbortSignal, materials?: ResearchMaterial[]): Promise<DocumentRef[]> {
     if (paths.length > 20) throw new Error('单次研究最多 20 份文档。')
-    const root = await realpath(cwd), refs: DocumentRef[] = []
-    for (const path of paths) {
+    const captured = materials && materials.length > 0
+    const root = captured ? '' : await realpath(cwd), refs: DocumentRef[] = []
+    for (const [index, path] of paths.entries()) {
       signal.throwIfAborted()
-      const full = await realpath(resolve(root, path)), rel = relative(root, full)
-      if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) throw new Error('指定文件必须位于当前工作区内。')
-      const parsed = /\.(pdf|docx?|pptx?|png|jpe?g|webp|gif|bmp|tiff?)$/iu.test(extname(full))
-      const maximum = /\.(png|jpe?g|webp|gif|bmp|tiff?)$/iu.test(extname(full)) ? 64 : parsed ? 100 : 32
-      const metadata = await stat(full)
-      if (!metadata.isFile() || metadata.size > maximum * 1024 * 1024) throw new Error('指定文件不是普通文件或超过大小上限。')
-      const bytes = await readFile(full)
-      if (bytes.length > maximum * 1024 * 1024) throw new Error('文件超出官方解析大小上限。')
-      const purpose = parsed ? 'rich_layout_recognition' : 'user_data'
+      const material = captured ? materials[index] : undefined
+      const origin = material ? {device_id:material.device_id,workspace_id:material.workspace_id,version:material.version} : {}
+      if (captured && (!material || material.argument !== path)) throw new Error('研究材料与原授权文件列表不一致。')
+      const full = material ? material.source_path : await realpath(resolve(root, path)), rel = relative(root, full)
+      if (!material && (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel))) throw new Error('指定文件必须位于当前工作区内。')
+      const {maximumBytes, purpose} = researchFileProfile(full)
+      let bytes: Buffer
+      if (material) {
+        if (!this.attachments || material.attachment.bytes > maximumBytes) throw new Error('服务端研究材料不可用或超过大小上限。')
+        const chunks: Buffer[] = []; let size = 0
+        for await (const chunk of this.attachments.readFileStream(material.attachment, signal)) {
+          size += chunk.byteLength; if (size > maximumBytes) throw new Error('文件超出官方解析大小上限。')
+          chunks.push(Buffer.from(chunk))
+        }
+        bytes = Buffer.concat(chunks)
+      } else {
+        const metadata = await stat(full)
+        if (!metadata.isFile() || metadata.size > maximumBytes) throw new Error('指定文件不是普通文件或超过大小上限。')
+        bytes = await readFile(full)
+      }
+      if (bytes.length > maximumBytes) throw new Error('文件超出官方解析大小上限。')
       const sha256 = createHash('sha256').update(bytes).digest('hex'), secret = await this.key()
       const cacheKey = `upload:${digest([sha256, purpose, this.baseUrl, digest(secret)])}`
       const cached = this.store.state<DocumentRef>(cacheKey)
-      if (cached && cached.expires > Date.now() + 60_000) { refs.push({ ...cached, path: full }); continue }
+      if (cached && cached.expires > Date.now() + 60_000) { refs.push({ ...cached, path: full, ...origin }); continue }
       let upload = this.pending.get(cacheKey)
       if (!upload) {
         upload = this.upload(full, sha256, purpose, bytes, secret).then(ref => { this.store.put(cacheKey, ref); return ref })
@@ -47,7 +65,7 @@ export class ResearchFiles {
         upload!.then(resolveUpload, rejectUpload).finally(() => signal.removeEventListener('abort', abort))
         if (signal.aborted) abort()
       })
-      refs.push({ ...ref, path: full })
+      refs.push({ ...ref, path: full, ...origin })
       signal.throwIfAborted()
     }
     return refs

@@ -200,7 +200,7 @@ class ProductApiTests(unittest.TestCase):
             assert device["connection_generation"] == device["executor_generation"] == 1
             assert set(device) == {
                 "device_id", "name", "connected", "connection_generation", "executor_generation",
-                "capabilities", "error", "interaction_active", "media_ready", "recording_phase",
+                "capabilities", "error", "interaction_active", "media_ready", "recording_phase", "workspaces",
             }
             assert not any("key" in key.lower() or "credential" in key.lower() for key in payload)
             assert response.headers["cache-control"] == "no-store"
@@ -1216,23 +1216,10 @@ class ProductApiTests(unittest.TestCase):
                 "voice_session_id": "current", "dsh_session_id": "dsh", "epoch": 2,
                 "context_revision": 1, "activation_id": "active", "device_id": device_id,
                 "action": "create", "terminal_id": "terminal-session-1"}
-            terminal_call = asyncio.create_task(self._request("POST", "/api/internal/dsh-bridge/device.terminal",
-                json=terminal_body, headers=headers))
-            polled, _headers = await self._signed_gateway_request(private_key, device_id, "/v1/session/poll", poll_body)
-            assert polled.status_code == 200, polled.text
-            terminal_task = polled.json()["task"]
-            assert terminal_task["request_id"] == "remote-terminal-create-1"
-            assert terminal_task["operation"] == "terminal.create"
-            assert terminal_task["arguments"] == {"terminal_id": "terminal-session-1"}
-            complete_terminal = {**complete_body, "task_id": terminal_task["task_id"],
-                "sequence": terminal_task["sequence"], "core_session_id": terminal_task["core_session_id"],
-                "result": {"terminal_id": "terminal-session-1", "state": "ready"}}
-            completed, _headers = await self._signed_gateway_request(private_key, device_id,
-                "/v1/session/complete", complete_terminal)
-            assert completed.status_code == 200
-            terminal_response = await terminal_call
-            assert terminal_response.status_code == 200, terminal_response.text
-            assert terminal_response.json()["task"]["status"] == "succeeded"
+            terminal_response = await self._request("POST", "/api/internal/dsh-bridge/device.terminal", json=terminal_body, headers=headers)
+            assert terminal_response.status_code == 410
+            empty, _headers = await self._signed_gateway_request(private_key, device_id, "/v1/session/poll", {**poll_body,"wait_ms":0})
+            assert empty.json()["task"] is None, "退役的新终端操作不能进入客户端队列"
 
             file_body = {"protocol_version": "2.0", "request_id": "remote-file-list-1",
                 "voice_session_id": "current", "dsh_session_id": "dsh", "epoch": 2,
@@ -1259,7 +1246,7 @@ class ProductApiTests(unittest.TestCase):
             invalid_terminal = {**terminal_body, "request_id": "remote-terminal-invalid-1", "script": "whoami"}
             invalid_response = await self._request("POST", "/api/internal/dsh-bridge/device.terminal",
                 json=invalid_terminal, headers=headers)
-            assert invalid_response.status_code == 422
+            assert invalid_response.status_code == 410
             invalid_file = {**file_body, "request_id": "remote-file-invalid-1", "action": []}
             invalid_file_response = await self._request("POST", "/api/internal/dsh-bridge/device.file",
                 json=invalid_file, headers=headers)
@@ -1278,7 +1265,7 @@ class ProductApiTests(unittest.TestCase):
             reopened, _headers = await self._signed_gateway_request(private_key, device_id, "/v1/session/open",
                 {"protocol_version": 1, "capabilities": ["file_transfer", "terminal_control"]})
             assert reopened.status_code == 200 and "desktop_control" not in reopened.json()["capabilities"]
-            for response in (terminal_response, file_response):
+            for response in (action_response, file_response):
                 original_task = response.json()["task"]
                 queried = await self._request("POST", "/api/internal/dsh-bridge/device.task.query",
                     json={**query_body, "task_id": original_task["request_id"]}, headers=headers)
@@ -1957,8 +1944,8 @@ class ProductApiTests(unittest.TestCase):
                 del terminal["task_id"]
                 unknown = await self._request("POST", "/api/internal/dsh-bridge/device.terminal",
                                               json=terminal, headers=headers)
-                self.assertEqual(unknown.status_code, 504)
-                self.assertIn(terminal["request_id"], unknown.json()["detail"])
+                self.assertEqual(unknown.status_code, 410)
+                self.assertEqual(execute.await_count, 2, "退役工具不能派发新任务或重放未知结果")
             hub.unregister(session)
         asyncio.run(scenario())
 

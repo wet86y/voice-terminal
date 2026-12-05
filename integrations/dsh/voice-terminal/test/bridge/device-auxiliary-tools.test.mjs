@@ -74,14 +74,12 @@ test('控件文本及表格读取复核原观察，拒绝跨设备、重连及�
   assert.equal(f.calls.filter(call => call.path.endsWith('/device.auxiliary')).length, 2)
 })
 
-test('剪贴板、进程、通知和音频写操作沿用一次性审批，拒绝后不派发', async () => {
+test('剪贴板及进程写操作沿用分类审批，拒绝后不派发', async () => {
   for (const decision of ['allowed-once', 'denied']) {
     const f = fixture({ approval: decision })
     for (const [name, args] of [
       ['device_clipboard', { action: 'set', text: '' }],
       ['device_process', { action: 'kill', pid: 123, force: true }],
-      ['device_notify', { title: '完成', message: '任务完成' }],
-      ['device_audio', { action: 'adjust_volume', endpoint_id: 'speaker-B', delta_percent: -10 }],
     ]) {
       const call = f.tools.get(name).execute({ device_id: 'remote', ...args }, f.exec)
       if (decision === 'denied') await assert.rejects(call, /未获一次性批准/)
@@ -96,7 +94,7 @@ test('剪贴板、进程、通知和音频写操作沿用一次性审批，拒�
       if (decision === 'allowed-once' && name === 'device_notify') assert.equal(f.calls.at(-1).payload.arguments.appId,
         '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe')
     }
-    assert.equal(f.calls.filter(call => call.path.endsWith('/device.auxiliary')).length, decision === 'denied' ? 0 : 4)
+    assert.equal(f.calls.filter(call => call.path.endsWith('/device.auxiliary')).length, decision === 'denied' ? 0 : 2)
   }
 })
 
@@ -174,7 +172,6 @@ test('应用及进程元数据脱敏，分页参数及截断信息保留', async
 
 for (const [name, args] of [
   ['device_clipboard', { device_id: 'remote', action: 'set', text: 'isolated value' }],
-  ['device_audio', { device_id: 'remote', action: 'adjust_volume', endpoint_id: 'speaker-B', delta_percent: 5 }],
 ]) test(name + ' 立即挂起，等待期间只读工具继续，重复决定不重放', async () => {
   const f = fixture({ approval: null })
   const tool = f.tools.get(name)
@@ -197,5 +194,13 @@ test('辅助工具说明遵循宿主完全权限和逐次审批策略', () => {
   const f = fixture()
   assert.match(f.tools.get('device_clipboard').description, /danger-full-access.*直接执行.*其他权限模式需本次审批/)
   assert.match(f.tools.get('device_process').description, /danger-full-access.*其他权限模式需本次审批/)
-  assert.match(f.tools.get('device_notify').description, /danger-full-access.*其他权限模式需本次审批/)
+  assert.match(f.tools.get('device_notify').description, /无需单独审批/)
+})
+
+test('音量静音和系统通知在普通权限下不创建审批请求', async () => {
+  const f = fixture({approval: null})
+  await f.tools.get('device_audio').rawExecute({device_id: 'remote', action: 'set_mute', muted: true}, f.exec)
+  await f.tools.get('device_notify').rawExecute({device_id: 'remote', title: '测试', message: '普通通知'}, f.exec)
+  assert.equal(f.binding.pendingApprovals?.size ?? 0, 0)
+  assert.equal(f.calls.filter(call => ['audio','notify'].includes(call.payload.operation)).length, 2)
 })

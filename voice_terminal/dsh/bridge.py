@@ -1176,6 +1176,7 @@ class DshShadowAgentSession:
             raise DshBridgeError("DSH context snapshot requires resynchronization")
 
     async def _session_state(self) -> dict[str, Any]:
+        window = self.approvals.window_provider()
         response = await self.client.call(
             "session.state", self._envelope(request_id=str(uuid.uuid4())),
         )
@@ -1185,6 +1186,7 @@ class DshShadowAgentSession:
                 operation="session.state",
             )
         remote_generation = response.get("control_generation")
+        self.approvals.set_leases(response.get("authorization_leases"), expected_window=window)
         if type(remote_generation) is int and remote_generation >= self._control_generation:
             self._control_generation = remote_generation
         return response
@@ -1423,7 +1425,8 @@ class DshShadowAgentSession:
             self._activity_observation.clear()
 
     async def cancel(self, *, strict: bool = False, release_runtime: bool = False) -> None:
-        self.approvals.revoke()
+        if release_runtime:
+            self.approvals.revoke()
         self.approvals.clear_requests()
         await self._stop_handoff()
         await self._stop_context_resync()
@@ -1686,7 +1689,7 @@ class DshShadowAgentSession:
                         row = PendingApproval(
                             approval_id, str(self.activation_id), self._run_seq, normalized["text"],
                             item_id=normalized["item_id"], tool_name=normalized["tool_name"],
-                            voice_eligible=normalized["voice_eligible"],
+                            voice_eligible=normalized["voice_eligible"], category=normalized.get("category", ""), device_id=normalized.get("device_id", ""),
                         )
                         if approval_id in self.approvals.receipts:
                             return "stale"
@@ -1706,10 +1709,7 @@ class DshShadowAgentSession:
                                 voice_eligible=normalized["voice_eligible"],
                             )
                             self.approvals.remember_receipt(original, "settled")
-                    if self.approvals.continuous_active:
-                        self._schedule_auto_approvals()
-                    else:
-                        await self.notify_voice_approval()
+                    await self.notify_voice_approval()
                 if self.activity_sink is not None:
                     await self.activity_sink([{
                         "backend": "dsh", "state": "running",
@@ -1809,7 +1809,7 @@ class DshShadowAgentSession:
             return None
         if stream == "approval" and phase in {"started", "completed", "failed"}:
             required = {"stream", "phase", "item_id", "approval_id", "tool_name", "text"}
-            if not required <= raw.keys() or raw.keys() - required - {"voice_eligible"}:
+            if not required <= raw.keys() or raw.keys() - required - {"voice_eligible", "category", "device_id"}:
                 return None
             if type(raw.get("voice_eligible", True)) is not bool:
                 return None
@@ -1819,7 +1819,8 @@ class DshShadowAgentSession:
             text = _safe_activity_text(raw["text"], limit=12000)
             return {"stream": stream, "phase": phase, "item_id": item_id, "approval_id": raw["approval_id"],
                     "tool_name": _safe_activity_text(raw["tool_name"], limit=160), "text": text,
-                    "voice_eligible": bool(raw.get("voice_eligible", True) and text == raw["text"])}
+                    "voice_eligible": bool(raw.get("voice_eligible", True) and text == raw["text"]),
+                    **{key: raw[key] for key in ("category", "device_id") if isinstance(raw.get(key), str)}}
         if stream in {"tool", "output"} and phase in {"started", "delta", "completed", "failed"}:
             if set(raw) - {"stream", "phase", "item_id", "tool_name", "tool_status", "text", "delta"}:
                 return None
@@ -1847,13 +1848,11 @@ class DshShadowAgentSession:
 
     async def decide_approval(self, approval_id: str, decision: str, run_seq: int,
                               *, voice_guard: tuple[ApprovalBatch, str, VoiceApprovalEvidence] | None = None,
-                              require_continuous: bool = False, voice_continuous: bool = False) -> dict[str, Any]:
+                              voice_continuous: bool = False) -> dict[str, Any]:
         """decide_approval（权限决定）：连续授权仍逐条映射到原运行的单次同意。"""
         async with self._event_lock:
             if self._retired or not self.activation_id or run_seq != self._run_seq:
                 raise DshBridgeError("权限请求所属运行已结束或更换")
-            if require_continuous and not self.approvals.continuous_active:
-                return {"result": "stale"}
             if voice_guard is not None:
                 batch, turn_id, evidence = voice_guard
                 if (self.approvals.current_batch() is not batch
@@ -1867,13 +1866,13 @@ class DshShadowAgentSession:
             pending = self.approvals.pending.get(approval_id)
             if pending is None or pending.activation_id != self.activation_id or pending.run_seq != run_seq:
                 return {"result": "stale"}
-            continuous = decision == "allowed-until-silence"
+            continuous = decision == "allowed-until-silence" or (voice_continuous and self.approvals.voice_confirmation and self.approvals.continuous_voice)
             window = self.approvals.window_provider()
             if continuous and window is None:
                 raise DshBridgeError("请先唤醒语音会话或开始录音，再开启连续同意")
             reply = await self.client.call("approval.decide", self._envelope(
                 activation_id=self.activation_id, approval_id=approval_id,
-                decision="allowed-once" if continuous else decision))
+                decision="allowed-until-silence" if continuous else decision))
             if reply.get("result") in {"accepted", "duplicate"}:
                 settled = self.approvals.pending.pop(approval_id, None)
                 self.approvals.remember_receipt(pending, decision)
@@ -1887,23 +1886,7 @@ class DshShadowAgentSession:
                         "tool_name": settled.tool_name,
                         "text": (settled.text + ("\n\n已拒绝本次操作" if decision == "rejected" else "\n\n已同意本次操作"))[-12000:],
                     }])
-                if decision == "rejected":
-                    self.approvals.revoke()
-                elif continuous and window == self.approvals.window_provider():
-                    self.approvals.grant_continuous()
-                elif (voice_continuous and self.approvals.voice_confirmation
-                      and self.approvals.continuous_voice and window == self.approvals.window_provider()):
-                    self.approvals.grant_continuous(from_voice=True)
-                if continuous:
-                    # DSH 的 danger-full-access（批量授权）预设会把审批策略设为 never，
-                    # 而 never 会直接拒绝设备工具的一次性审批。连续授权期间恢复询问，
-                    # 后续审批由本链路逐条自动同意，避免“授权后反而全被拒”。
-                    try:
-                        await self.client.call("approval.policy", self._envelope(
-                            activation_id=self.activation_id, policy="ask"))
-                    except Exception:
-                        pass  # 策略纠正失败不撤销已确认的连续授权。
-                self._schedule_auto_approvals()
+                self.approvals.set_leases(reply.get("authorization_leases"), expected_window=window)
                 await self.notify_voice_approval()
                 await self._activity("approval_policy")
             return reply
@@ -1914,24 +1897,31 @@ class DshShadowAgentSession:
             if not self.approval_sink():
                 self.approvals.prompt_scheduled = False
 
-    def _schedule_auto_approvals(self) -> None:
-        if not self.approvals.continuous_active or not self.approvals.pending:
-            return
-        if self._approval_auto_task is None or self._approval_auto_task.done():
-            self._approval_auto_task = asyncio.create_task(self._auto_approve(), name="dsh-continuous-approval")
+    async def revoke_authorization(self, device_id=None, category=None) -> dict[str, Any]:
+        window = self.approvals.window_provider()
+        reply = await self.client.call("approval.revoke", self._envelope(
+            **({"device_id": device_id} if device_id is not None else {}),
+            **({"category": category} if category is not None else {})))
+        self.approvals.set_leases(reply.get("authorization_leases"), expected_window=window)
+        await self._activity("approval_policy")
+        return reply
 
-    async def _auto_approve(self) -> None:
-        try:
-            while self.approvals.pending:
-                pending = next(iter(self.approvals.pending.values()))
-                if (not self.approvals.continuous_active or self._retired
-                        or pending.activation_id != self.activation_id or pending.run_seq != self._run_seq):
-                    return
-                reply = await self.decide_approval(pending.approval_id, "allowed-once", pending.run_seq, require_continuous=True)
-                if reply.get("result") not in {"accepted", "duplicate"}:
-                    return
-        except DshBridgeError:
-            log.warning("dsh.auto_approval_failed", exc_info=True)
+    def sync_authorization_window(self) -> None:
+        """窗口事实异步交接，不把网络同步放到录音或主模型派发路径。"""
+        if not self._opened or self._retired:
+            return
+        async def sync():
+            try:
+                window = self.approvals.window_provider()
+                reply = await self.client.call("approval.window", self._envelope())
+                self.approvals.set_leases(reply.get("authorization_leases"), expected_window=window)
+            except Exception:
+                log.warning("dsh.authorization_window_sync_failed", exc_info=True)
+        asyncio.create_task(sync(), name="dsh-authorization-window")
+
+    def _schedule_auto_approvals(self) -> None:
+        # 分类租约在插件准入处生效，禁止逐笔往返自动同意。
+        return
 
     async def submit_voice_approvals(self, arguments: dict[str, Any], turn_id: str) -> dict[str, Any]:
         batch = self.approvals.current_batch()
@@ -2101,6 +2091,7 @@ class DshShadowAgentSession:
             "available": self.available,
             "active": self.activation_id is not None and not self._waiting_user,
             "continuous_approval": self.approvals.continuous_active,
+            "authorization_leases": list(self.approvals.leases),
             "user_input_required": self._waiting_user or bool(self.approvals.pending),
             "pending_approval_ids": list(self.approvals.pending),  # pending_approval_ids（权威待决审批集合）。
             "voice_session_id": self.voice_session_id,
@@ -2231,11 +2222,19 @@ class DshShadowAgentSession:
         await asyncio.gather(task, return_exceptions=True)
 
     def _envelope(self, **extra: Any) -> dict[str, Any]:
+        execution = getattr(self, "execution_snapshot_provider", None)
+        window = self.approvals.window_provider()
+        if window != getattr(self, "_authorization_window", None):
+            self._authorization_window = window
+            self._authorization_sequence = getattr(self, "_authorization_sequence", 0) + 1
         return {
             "voice_session_id": self.voice_session_id,
             "dsh_session_id": self.dsh_session_id,
             "epoch": self.epoch,
             "control_generation": self._control_generation,
+            "authorization_window": list(window) if window is not None else None,
+            "authorization_sequence": getattr(self, "_authorization_sequence", 0),
+            **({"execution_snapshot": execution()} if execution else {}),
             **extra,
         }
 

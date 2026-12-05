@@ -70,6 +70,7 @@ export function installScreenCaptureTool(agentCtx: Context, binding: DeviceToolB
       if (args.target !== undefined && (typeof args.target !== 'string' || !args.target)) throw new Error('截图目标无效')
       const selected = args.target && args.target !== 'desktop' ? resolveWindow(args.target, exec) : undefined
       if (selected && args.device_id !== undefined && args.device_id !== selected.route.device_id) throw new Error('窗口不属于所选设备')
+      const deviceId = binding.resolveExecutionDevice?.(exec, args.device_id, selected ? String(selected.route.device_id) : undefined).deviceId ?? args.device_id
       const route = exec.agent?.options
       if (route?.provider && route.model) {
         const modelInfo = await agentCtx.llm.resolveModelInfo(route.provider, route.model, exec.signal)
@@ -83,7 +84,7 @@ export function installScreenCaptureTool(agentCtx: Context, binding: DeviceToolB
         dsh_session_id: binding.dshSessionId, epoch: binding.epoch,
         context_revision: binding.revision, activation_id: activationId,
         ...(selected ? { ...selected.route, window: { window_id: selected.win.window_id!, process_id: selected.win.process_id!,
-          class_name: selected.win.class_name! } } : args.device_id === undefined ? {} : { device_id: args.device_id }),
+          class_name: selected.win.class_name! } } : deviceId === undefined ? {} : { device_id: deviceId }),
       }, (body, signal) => prepareDirectScreenCapture(binding, body, signal, !!selected), exec.signal)
       if (ensure(exec) !== activationId) throw new Error('屏幕捕获结果所属 DSH 激活已失效')
       return { result: 'captured' as const, capture: prepared.facts, visual_frames: [prepared.frame] }

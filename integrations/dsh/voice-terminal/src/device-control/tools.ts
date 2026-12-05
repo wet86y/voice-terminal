@@ -14,7 +14,6 @@ import { DeviceActionError, DeviceActionExecutor, type DeviceActionBackend, type
 import { ObservationStore, type ObservationRecord } from './observe.js'
 import type { DeviceTarget, WindowSnapshot } from './types.js'
 import { sanitizePath, sanitizeVisible } from './sanitize.js'
-import { detectImageMediaType, looksLikeText } from './filesystem.js'
 import { installAuxiliaryTools } from './auxiliary.js'
 import { prepareWindowImage, type PreparedWindowImage } from './window-image.js'
 import { mapImageArguments } from './coordinates.js'
@@ -328,7 +327,7 @@ export function installDeviceTools(agentCtx: Context, binding: DeviceToolBinding
   const targets = new Map<string, DeviceTarget>()
   const ensure = (exec: ToolRunContext): string => {
     const rootId = binding.handle?.agent?.id
-    if (binding.state !== 'active' || !binding.activationId || !rootId || exec.agent?.id !== rootId) {
+    if (binding.state !== 'active' || !binding.activationId || !rootId || (exec.agent?.id !== rootId && !binding.executionAgent?.(exec.agent?.id))) {
       throw new Error('设备工具只允许当前绑定的根代理调用。')
     }
     return binding.activationId
@@ -458,6 +457,7 @@ export function installDeviceTools(agentCtx: Context, binding: DeviceToolBinding
         shown: '通知已提交给系统，不表示用户已阅读', error: '执行错误', code: '错误代码', message: '错误或通知正文' } }
     }
     if (request.approval) return submitApproval(exec, {
+      deviceId: target.deviceId, category: request.operation === 'process' ? 'process_control' : 'file_write',
       toolName, requestId, serialKey: 'desktop:' + target.deviceId,
       operation: { device_id: target.deviceId, connection_generation: target.connectionGeneration,
         executor_generation: target.executorGeneration, operation: request.operation, arguments: input },
@@ -678,6 +678,7 @@ export function installDeviceTools(agentCtx: Context, binding: DeviceToolBinding
         action: action.name, arguments: action.arguments as Json }
       return submitApproval(exec, {
         toolName: 'device_control', requestId: action.requestId, operation, serialKey: 'desktop:' + action.deviceId,
+        category: 'window_control', deviceId: action.deviceId,
         reason: `请求在设备 ${action.deviceId} 的窗口「${sanitizeVisible(prepared.record.title, 160)}」执行 ${action.name}。操作参数：${JSON.stringify(action.arguments)}`,
         async execute(signal) {
           const result = await executor.executeApproved(prepared, signal)
@@ -781,7 +782,7 @@ export function installDeviceTools(agentCtx: Context, binding: DeviceToolBinding
 
   register(defineTool({
     name: 'device_file',
-    description: '在明确设备上列出目录、读取文件或写入已存在的 DSH 文件附件；DSH danger-full-access（危险全权限）模式下直接后台执行，其他权限模式需本次审批；写入不覆盖目标。大文件经摘要校验后使用独立 SFTP 文件任务和有界附件流。',
+    description: '在明确设备上列出目录，或导入／导出原始文件附件。新建目标不覆盖已有文件。普通文本和图片请使用 read／read_image；目录与导出为普通权限，越出授权范围的导入按文件写入类处理。大文件沿用摘要校验及独立文件通道。',
     parameters: {
       action: { type: 'string', enum: ['list', 'read', 'write'], description: '文件操作：list（列出目录）、read（读取文件）、write（写入已登记的 DSH 文件附件）。', required: true },
       device_id: { type: 'string', description: '固定执行设备编号；必须明确指定。', required: true },
@@ -799,7 +800,8 @@ export function installDeviceTools(agentCtx: Context, binding: DeviceToolBinding
       render: (_args: unknown, value: Record<string, Json>) => contentBlocks(value) },
     async execute(args, exec: ToolRunContext) {
       const row = asObject(args)
-      if (!row || Object.keys(row).some(key => !['action', 'device_id', 'path', 'limit', 'max_bytes', 'attachment'].includes(key))
+      if (!row || Object.keys(row).some(key => !['action', 'device_id', 'path', 'limit', 'max_bytes', 'attachment',
+        ...(binding.rawFileTransfer?.() ? ['known_version', '_execution_context'] : [])].includes(key))
         || typeof row.action !== 'string' || !['list', 'read', 'write'].includes(row.action)
         || typeof row.device_id !== 'string' || !row.device_id
         || typeof row.path !== 'string' || !row.path || row.path.length > 2048 || /[\u0000-\u001f]/u.test(row.path)) {
@@ -831,13 +833,16 @@ export function installDeviceTools(agentCtx: Context, binding: DeviceToolBinding
       }
       const activationId = ensure(exec)
       const { device_id: deviceId, path } = row
-      const devices = await post('/api/internal/dsh-bridge/device.list', exec, activationId, {})
-      const selected = Array.isArray(devices.devices) && devices.devices.find(item =>
-        asObject(item)?.device_id === deviceId && asObject(item)?.connected === true)
-      const target = targetOf(selected)
+      const target = binding.executionTarget ? binding.executionTarget(exec, deviceId as string) : await (async () => {
+        const devices = await post('/api/internal/dsh-bridge/device.list', exec, activationId, {})
+        const selected = Array.isArray(devices.devices) && devices.devices.find(item =>
+          asObject(item)?.device_id === deviceId && asObject(item)?.connected === true)
+        return targetOf(selected)
+      })()
       const attachmentHash = fileRef?.attachmentId.slice('sha256:'.length)
       const values: Record<string, Json> = { device_id: deviceId, action, path,
         connection_generation: target.connectionGeneration, executor_generation: target.executorGeneration }
+      if (binding.rawFileTransfer?.()) for (const key of ['known_version', '_execution_context']) if (row[key] !== undefined) values[key] = row[key] as Json
       if (action === 'list') values.limit = (row.limit as number | undefined) ?? 100
       else if (action === 'read') values.max_bytes = (row.max_bytes as number | undefined) ?? 128 * 1024
       else values.attachment = { attachment_id: fileRef!.attachmentId, name: fileRef!.name, bytes: fileRef!.bytes }
@@ -846,6 +851,7 @@ export function installDeviceTools(agentCtx: Context, binding: DeviceToolBinding
         : `请求在设备 ${deviceId} 上${action === 'list' ? '列出目录' : '读取文件'}「${path}」${action === 'read' ? `，最多读取 ${values.max_bytes} 字节` : ''}。`
       return submitApproval(exec, {
         toolName: 'device_file', operation: values, reason, render: contentBlocks,
+        category: 'file_write', deviceId, requiresApproval: action === 'write' && (binding.fileWriteNeedsApproval?.(exec, deviceId as string, path as string) ?? true),
         ...(action === 'list' ? { projectNoticeOutcome: compactDirectory } : {}),
         serialKey: 'file:' + deviceId + ':' + path,
         async execute(signal, requestId) {
@@ -873,6 +879,7 @@ export function installDeviceTools(agentCtx: Context, binding: DeviceToolBinding
               device_id: deviceId as string, connection_generation: ticket.connection_generation as number,
               executor_generation: ticket.executor_generation as number, parent_request_id: requestId,
               transfer_id: ticket.transfer_id as string, action: transferAction, ...extras,
+              ...(values._execution_context ? {_execution_context: values._execution_context} : {}),
             }, `${requestId.slice(0, 80)}:${phase}:${createHash('sha256').update(requestId).digest('hex').slice(0, 8)}`, transferSignal)
             let keepTicket = false
             try {
@@ -930,6 +937,8 @@ export function installDeviceTools(agentCtx: Context, binding: DeviceToolBinding
           }
           if (task.status !== 'succeeded') throw new Error(`设备文件任务未完成：${requestId}。`)
           const data = asObject(task.result)
+          if (data?.code === 'EXECUTION_CONTEXT_CHANGED' || data?.not_modified === true) return data as Record<string, Json>
+          const sourceVersion = typeof data?.version === 'string' ? {source_version: data.version} : {}
           if (action === 'list') {
             if (!data || typeof data.path !== 'string' || data.path !== path
               || !Array.isArray(data.entries) || data.entries.length > 200) throw new Error('设备目录回执格式无效。')
@@ -975,7 +984,7 @@ export function installDeviceTools(agentCtx: Context, binding: DeviceToolBinding
             }
             return { result: 'accepted', action, device_id: deviceId, path: sanitizePath(data.path, 240),
               presentation: 'file', attachment: { attachmentId: file.attachmentId, name: file.name, bytes: file.bytes },
-              bytes, sha256,
+              bytes, sha256, ...sourceVersion,
               fields: { action: '设备文件操作名称', device_id: '固定执行设备编号', path: '已校验的目标文件',
                 presentation: '通过有界流式 DSH 原始文件附件服务返回', attachment: '按完整长度和摘要验证的文件附件引用',
                 bytes: '原始字节数', sha256: '原始字节 SHA-256 摘要' } }
@@ -987,30 +996,9 @@ export function installDeviceTools(agentCtx: Context, binding: DeviceToolBinding
           const encoded = Buffer.from(data.data_base64, 'base64')
           if (encoded.toString('base64') !== data.data_base64 || encoded.length !== data.bytes
             || createHash('sha256').update(encoded).digest('hex') !== data.sha256) throw new Error('设备文件内容摘要或长度不匹配。')
-          if (looksLikeText(encoded) && encoded.length <= 32 * 1024 && !encoded.includes(0)) {
-            return { result: 'accepted', action, device_id: deviceId, path: sanitizePath(String(data.path), 240),
-              presentation: 'text', bytes: encoded.length, sha256: data.sha256,
-              text: encoded.toString('utf8'), fields: { action: '设备文件操作名称', device_id: '固定执行设备编号',
-                path: '已校验的目标文件', presentation: '小型 UTF-8 文本以内联方式返回', bytes: '原始文件字节数', sha256: '原始字节 SHA-256 摘要', text: '已验证 UTF-8 的小文件正文' } }
-          }
           if (!binding.attachments) throw new Error('DSH 原生文件附件服务未挂载。')
-          const mediaType = detectImageMediaType(encoded)
-          if (mediaType && encoded.length <= binding.attachments.imageLimits.maxImageBytes) {
-            try {
-              const images = await binding.attachments.saveImages([{ data: encoded, mediaType, name: String(data.name) }])
-              const image = images[0]
-              if (!image) throw new Error('DSH 图片附件服务未返回引用。')
-              const attachment: Record<string, Json> = { attachmentId: image.attachmentId, mediaType: image.mediaType,
-                bytes: image.bytes, width: image.width, height: image.height }
-              if (image.name !== undefined) attachment.name = image.name
-              return { result: 'accepted', action, device_id: deviceId, path: sanitizePath(String(data.path), 240),
-                presentation: 'image', attachment, bytes: encoded.length, sha256: data.sha256,
-                fields: { action: '设备文件操作名称', device_id: '固定执行设备编号', path: '已校验的目标文件',
-                  presentation: '通过 DSH 图片附件服务返回', attachment: '已验证的原生图片附件引用', bytes: '原始文件字节数', sha256: '原始字节 SHA-256 摘要' } }
-            } catch { /* 无法作为图像入库时按原始文件附件返回。 */ }
-          }
           const file = await binding.attachments.saveFile({ data: encoded, name: String(data.name) })
-          return { result: 'accepted', action, device_id: deviceId, path: sanitizePath(String(data.path), 240),
+          return { result: 'accepted', action, device_id: deviceId, path: sanitizePath(String(data.path), 240), ...sourceVersion,
             presentation: 'file', attachment: { attachmentId: file.attachmentId, name: file.name, bytes: file.bytes }, bytes: encoded.length, sha256: data.sha256,
             fields: { action: '设备文件操作名称', device_id: '固定执行设备编号', path: '已校验的目标文件',
               presentation: '通过 DSH 原始文件附件服务返回', attachment: '已验证的原生文件附件引用', bytes: '原始文件字节数', sha256: '原始字节 SHA-256 摘要' } }

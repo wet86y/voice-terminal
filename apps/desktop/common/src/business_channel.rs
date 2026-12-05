@@ -18,7 +18,7 @@ pub const CHUNK_BYTES: usize = 64 * 1024;
 pub const WINDOW_BYTES: usize = 1024 * 1024;
 pub const SMALL_BYTES: u64 = 4 * CHUNK_BYTES as u64;
 pub const DELIVERY_BYTES: u64 = crate::business_send::DELIVERY_BYTES;
-pub const POOL_LANES: usize = 4;
+pub const POOL_LANES: usize = 5; // 第五槽只在执行输出到达时打开，避免占用心跳和终态回执槽。
 
 /// 一个 SSH 连接内的有界逻辑信道池。调用方列出的通道预算决定是否能借用保留槽。
 pub struct BusinessChannelPool {

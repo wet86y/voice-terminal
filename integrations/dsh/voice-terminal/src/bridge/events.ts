@@ -269,6 +269,7 @@ export function registerSessionEvents(ctx: Context, bindings: Map<string, Bindin
     if (!binding.activationId && message.source?.kind === 'schedule') {
       stopRuntimeActivity(binding)
       binding.activationId = randomUUID()
+      binding.execution?.view(binding.handle!.agent, binding.activationId)
       binding.activationOrigin = 'schedule'
       binding.terminalActivationId = undefined
       binding.actionSeq = 0

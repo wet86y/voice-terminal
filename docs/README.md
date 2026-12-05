@@ -11,6 +11,7 @@
 | 文档结构、代理指令及提示词维护 | [文档维护与代理指引](development/documentation.md) |
 | 桌面资料、操控和持续观察 | [设备资料与被动采集](guides/device-window-control.md#设备资料与被动采集)、[截图与窗口操作](guides/device-window-control.md#截图和动作)、[屏幕双图输入](guides/screen-input.md)、[持续观察合同](architecture/screen-observation-principles.md) |
 | 开发、界面资产及调试 | [代理调试入口](guides/agent-debug.md)、[UI（用户界面）规范](development/ui-standards.md)、[本机目录](guides/local-layout.md) |
+| 新增或调整 Agent 工具、执行后端 | [工具接入与分布式适配规范](development/tool-integration.md)、[统一设备执行合同](architecture/device-execution.md)、[执行审批](architecture/approvals.md) |
 | 主语音、后台及协议开发 | [实时链路开发手册](development/realtime-voice.md)串起各阶段的源码和生产者／消费者边界；按行为查[上下文缓存契约](architecture/llm-context-cache-contract.md)、[后台桥接](architecture/bridge-2.0-protocol.md)与[设备协议](architecture/distributed-device-runtime.md) |
 | 构建、本机更新和公开发行 | [同包交付流程](development/desktop-pipeline.md)、[更新日志规范](development/release-notes.md)、[GitHub（代码托管平台）发行](development/github-release.md) |
 | 故障、验证与未完成事项 | [测试入口](testing/operations-and-quality.md)、[现场验收清单](testing/desktop-acceptance.md)、[本机证据与问题维护](development/documentation.md#写入与保留) |
@@ -23,6 +24,7 @@
 - [主麦克风连续识别与业务轮次](architecture/continuous-asr.md)
 - [本地语音独立参考登记与默认选择](architecture/aniflive-reference-import.md)
 - [Bridge 2.0（第二版桥接协议）](architecture/bridge-2.0-protocol.md)
+- [DSH 统一设备执行与作用域确认](architecture/device-execution.md)
 - [执行审批与异步挂起](architecture/approvals.md)
 - [独立预搜索与调研卡片](architecture/presearch-cards.md)
 - [能力就绪与能力级恢复](architecture/capability-readiness-and-recovery.md)
@@ -76,6 +78,7 @@
 - [文档维护与代理指引](development/documentation.md)
 - [AnifLive（本地语音）接入与运行维护](development/aniflive-integration.md)
 - [开发资产治理与覆盖更新](development/asset-governance.md)
+- [工具接入与分布式适配规范](development/tool-integration.md)
 - [开发、构建与同包交付流程](development/desktop-pipeline.md)
 - [GitHub（代码托管平台）源码与发行发布](development/github-release.md)
 - [主语音双后端与共享凭据](development/inference-backends.md)

@@ -25,7 +25,9 @@ function contextMessage(binding: Binding, pending: PendingContext): UserMessage 
   ].join('\n') : ''
   const message = createBridgeUserMessage([{
     type: 'text',
-    text: prefix + contextHeading(pending.revision, pending.update),
+    text: prefix + contextHeading(pending.revision, pending.update)
+      + (binding.handle && binding.activationId && binding.execution ? '\n当前执行环境：'
+        + JSON.stringify(binding.execution.view(binding.handle.agent, binding.activationId)) : ''),
   }, ...imageContent(binding, pending.frames)], pending.messageId)
   const keys: Record<string, string> = {}  // 仅本批身份；完整追加日志投影负责恢复，避免逐条复制累计索引。
   for (const frame of pending.frames) keys[frameKey(binding, frame)] = digest(frame)
