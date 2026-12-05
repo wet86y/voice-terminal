@@ -17,7 +17,7 @@ import { createAttachedVoiceSession } from './settings.js'
 import { installRootTools } from './tools.js'
 import { installMaterialReader } from './material-reader.js'
 import { createUserMessage, createBridgeUserMessage } from './messages.js'
-import { enqueueAuthoritativeContext, armRuntimeReminder, stopRuntimeReminder, discardResumedAuthoritativeContext } from './context.js'
+import { enqueueAuthoritativeContext, armRuntimeReminder, stopRuntimeReminder, discardResumedAuthoritativeContext, installVoiceTimeContext } from './context.js'
 import { exportSessionPage, readSessionTelemetry } from './observer.js'
 import type { Binding, Config, RetiredBinding } from './contracts.js'
 import { stopRuntimeActivity } from './events.js'
@@ -173,8 +173,11 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
               approvalJobs.submit)
             installMaterialReader(agentCtx, binding, readMaterials)
             installImageCapabilityGuard(agentCtx, binding)
-            if (nativeTools) agentCtx.on('agent/created', ({ agent }) => {
-              if (agent.id === binding.dshSessionId) nativeTools.install(agent, binding)
+            agentCtx.on('agent/created', ({ agent }) => {
+              if (agent.id === binding.dshSessionId) {
+                installVoiceTimeContext(agent)
+                nativeTools?.install(agent, binding)
+              }
               return undefined
             })
           }
@@ -380,7 +383,7 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
           else {
             existing.runtimePrepared = false
             existing.activationId = String(body.activation_id ?? '')
-            existing.execution?.view(existing.handle!.agent, existing.activationId)
+            const execution = existing.execution?.view(existing.handle!.agent, existing.activationId)
             existing.activationOrigin = 'voice'
             existing.actionSeq = 0
             existing.terminalActivationId = undefined
@@ -392,7 +395,9 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
             existing.traceRevision += 1
             existing.records.push({ trace_revision: existing.traceRevision, type: 'voice/activation', data: { activation_id: existing.activationId } })
             if (existing.records.length > MAX_OBSERVER_RECORDS) existing.records.splice(0, existing.records.length - MAX_OBSERVER_RECORDS)
-            const wake = createBridgeUserMessage([{ type: 'text', text: `VOICE SHADOW ACTIVATION\nActivation: ${existing.activationId}\nRevision: ${existing.revision}\nJudge and execute the current task. End only with a Voice Bridge terminal tool.` }])
+            const wake = createBridgeUserMessage([{ type: 'text', text: `VOICE SHADOW ACTIVATION\nActivation: ${existing.activationId}\nRevision: ${existing.revision}`
+              + (execution ? `\n当前执行环境：${JSON.stringify(execution)}` : '')
+              + '\nJudge and execute the current task. End only with a Voice Bridge terminal tool.' }])
             if (existing.handle!.agent.status === 'idle') existing.handle!.agent.followup(wake)
             else existing.handle!.agent.steer(wake)
             armRuntimeReminder(existing)

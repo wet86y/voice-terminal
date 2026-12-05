@@ -183,6 +183,33 @@ node scripts/dsh-diagnose/compare-build-state-hashes.mjs
 `.local/data/dsh`（项目 DSH 数据目录）作为 `DSH_HOME`（DSH 数据目录）；用户目录中的
 `AGENTS.md`（代理指令文件）不能代替这个预设的人设系统提示，稳定控制该预设语言时应直接维护 `persona.prefix`。
 
+### 工作区指引与首请求
+
+影子预设的指引加载器识别 `.git` 与 `.voice-terminal-workspace`。程序自带工作区在原目录准备入口
+创建空的 `.voice-terminal-workspace/` 边界目录，保留工作区自身及嵌套指引，不向上继承承载程序的
+源码仓库。用户选择的普通代码仓库仍按 `.git` 发现项目根，切换到其子目录后保留原指引继承。
+用户全局指引保持宿主规则。边界目录不存业务数据，不作为工具权限或执行作用域的替代依据。
+系统人设维护身份、显示通道、异步作业和语言；公共后台规则维护共享行为；附加规则仅维护 DSH 场景
+差异，工具定义已完整覆盖的参数和示例不再全文重复。
+
+语音激活消息携带已准备的执行环境快照，覆盖首次权威快照先于激活、尚未带执行环境的情况；不重发
+历史，也不在激活阶段探测设备。绑定的语音根代理沿用官方时钟注入节奏和来源，仅在本步新消息中
+将浏览器时区策略改为权威语音会话时区，缺失时采用系统时区，当前时刻以 UTC 明示。旧历史保持原样，
+独立 DSH 控制台及其他代理仍使用官方时间上下文。
+
+工作区边界复用官方指引发现，边界目录沿原有启动目录准备创建。激活复用已有执行视图，只增加
+快照的消息编码；时钟适配只遍历本步待注入消息，不增加模型调用、设备往返或历史重放。实际语音
+和双机现场的端到端时延仍需测量。提示词字符数不等于供应商 token（词元）或费用；核对首请求时
+读取该次供应商用量，界面上的根会话累计缓存率不能替代单次请求或子代理的用量。
+
+源码回归由[上下文合并](../../integrations/dsh/voice-terminal/test/bridge/context-merge.test.mjs)、
+[请求生命周期](../../integrations/dsh/voice-terminal/test/bridge/request-lifecycle.test.mjs)和
+[工作区设置](../../integrations/dsh/voice-terminal/test/bridge/session-settings.test.mjs)覆盖；
+[真实加载器组合](../../integrations/dsh/voice-terminal/test/loader-composition.test.mjs)同时覆盖自带工作区
+边界、代码仓库子目录继承、首请求执行环境及独立控制台时钟行为。
+
+### 语言与提示词生效范围
+
 要让后台推理（reasoning，推理）及思考流（thinking stream，思考输出）使用简体中文，应将规则写入该预设的
 `persona.prefix`（人设系统提示前缀），要求直接用中文生成，不要先用英文展开再翻译，并保留代码、命令、路径、
 配置项、标识符和错误原文。`shadow_prompt_sha256`（后台桥接指令摘要）覆盖受管桥接指令；预设修改由预设源码

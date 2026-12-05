@@ -8,6 +8,7 @@ const { createBridgeRoute } = await import(`${build}/bridge/http.js`)
 const { TOKEN } = await import(`${build}/shared/protocol.js`)
 const { taskDeliveryProjection } = await import(`${build}/bridge/task-delivery.js`)
 const { ApprovalJobs } = await import(`${build}/bridge/approval-jobs.js`)
+const { ExecutionContexts } = await import(`${build}/bridge/execution-context.js`)
 
 function deferred() {
   let resolve, reject
@@ -16,10 +17,10 @@ function deferred() {
 }
 
 function fixture() {
-  const bindings = new Map(), retired = new Map(), followups = [], events = [], archived = []
+  const bindings = new Map(), retired = new Map(), followups = [], events = [], archived = [], injected = []
   let createGate, flushGate, creates = 0
   const handle = { agent: { session: { id: 'dsh', snapshotEvents: () => events }, status: 'idle',
-    inject() {}, followup(message) {
+    inject(message) { injected.push(message) }, followup(message) {
       followups.push(message)
       events.push({ type: 'agent/inbox/spliced', data: { inserted: [message] } })
     }, cancel() {}, whenIdle: async () => {},
@@ -72,9 +73,38 @@ function fixture() {
       }))).body.result,
     }
   }
-  return { bindings, retired, followups, events, archived, handle, envelope, call, approvalFixture,
+  return { bindings, retired, followups, events, archived, injected, handle, envelope, call, approvalFixture,
     createGate(value) { createGate = value }, flushGate(value) { flushGate = value }, creates: () => creates }
 }
+
+test('首次快照先于激活时，激活消息仍携带客户端执行环境且不重发历史', async () => {
+  const f = fixture()
+  assert.equal((await f.call('session.open')).body.result, 'accepted')
+  const binding = f.bindings.get('dsh')
+  binding.execution = new ExecutionContexts()
+  binding.contextFrames = new Map()
+  binding.execution.setLocal('core', 'D:\\core')
+  const snapshot = await f.call('context.snapshot', f.envelope({ context_revision: 1, frames: [
+    { revision: 1, origin: 'user', kind: 'user_input', content: { turn_id: 'turn-1', transcript: '查看客户端文件。' } },
+  ] }))
+  assert.equal(snapshot.body.result, 'accepted', JSON.stringify(snapshot.body))
+  const snapshots = f.injected.filter(message => message.content[0].text.startsWith('VOICE AUTHORITATIVE CONTEXT'))
+  assert.equal(snapshots.length, 1)
+  assert.doesNotMatch(snapshots[0].content[0].text, /当前执行环境/u)
+  assert.equal((await f.call('wake', f.envelope({ activation_id: 'client-task', context_revision: 1,
+    execution_snapshot: { active_device_id: 'client', devices: [{ device_id: 'client', connected: true,
+      connection_generation: 1, executor_generation: 1, capabilities: ['execution_v1'], workspaces: [{
+        workspace_id: 'client-workspace', path: 'D:\\client', default: true, scope_id: 'client-scope', temporary_path: 'D:\\tmp',
+      }] }] },
+  }))).body.result, 'accepted')
+  assert.equal(f.followups.length, 1)
+  const activation = f.followups[0].content[0].text
+  const environment = JSON.parse(activation.split('\n').find(line => line.startsWith('当前执行环境：')).slice('当前执行环境：'.length))
+  assert.equal(environment.device_id, 'client')
+  assert.equal(environment.cwd, 'D:\\client')
+  assert.equal(environment.workspace_id, 'client-workspace')
+  assert.equal(f.injected.filter(message => message.content[0].text.startsWith('VOICE AUTHORITATIVE CONTEXT')).length, 1)
+})
 
 test('并发相反审批只结算一次，超时后的同意不能执行', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })

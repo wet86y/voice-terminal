@@ -4,7 +4,7 @@ import test from 'node:test'
 
 import { clearActivationIfCurrent, stableBridgeToolId } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/bridge/messages.js'
 import { exportSessionPage, readSessionTelemetry } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/bridge/observer.js'
-import { armRuntimeReminder, deliverRuntimeReminder, enqueueAuthoritativeContext, stopRuntimeReminder } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/bridge/context.js'
+import { armRuntimeReminder, deliverRuntimeReminder, enqueueAuthoritativeContext, installVoiceTimeContext, stopRuntimeReminder } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/bridge/context.js'
 import { pathToFileURL } from 'node:url'
 import { resolve } from 'node:path'
 const { assertV4MessageSources } = await import(pathToFileURL(resolve(fileURLToPath(new URL('../../../../../.local/build/dsh/source/', import.meta.url)), 'packages/session/session-format-v3-to-v4/src/message-sources.ts')).href)
@@ -50,6 +50,37 @@ function envelope(revision, frames, fromRevision = undefined) {
 function textOf(message) {
   return message.content.filter(part => part.type === 'text').map(part => part.text).join('\n')
 }
+
+test('语音时钟只适配本步新增消息，保留官方来源、节奏和旧历史', async () => {
+  let prepare
+  const agent = { ctx: { on(event, listener) { assert.equal(event, 'agent/pre-step'); prepare = listener } } }
+  installVoiceTimeContext(agent)
+  const clock = { id: 'clock', role: 'user', content: [{ type: 'text', text: 'Browser time zone unavailable; ask the user.' }],
+    source: { kind: 'time-context', form: 'snapshot', sections: [{ name: 'time-context', text: 'original clock' }] } }
+  const context = { id: 'context', role: 'user', content: [{ type: 'text', text: '会话环境：{"timezone":"Asia/Tokyo"}' }],
+    source: { kind: 'plugin:voice-terminal-shadow-bridge' } }
+  const decision = { kind: 'continue', messages: [context, clock] }
+  const original = structuredClone(decision)
+  const before = Date.now()
+  const adapted = await prepare({ agent }, async () => decision)
+  const rendered = textOf(adapted.messages[1])
+  assert.match(rendered, /^当前时刻（UTC）：\d{4}-\d{2}-\d{2}T/u)
+  const sampled = Date.parse(rendered.split('\n')[0].split('：')[1])
+  assert.ok(sampled >= before && sampled <= Date.now())
+  assert.match(rendered, /最新权威语音会话中的时区/u)
+  assert.match(rendered, /未提供时使用系统时区/u)
+  assert.doesNotMatch(rendered, /ask the user|Browser time zone/u)
+  assert.equal(adapted.messages[0], context)
+  assert.equal(adapted.messages[1].id, clock.id)
+  assert.equal(adapted.messages[1].source.kind, 'time-context')
+  assert.equal(adapted.messages[1].source.sections[0].text, rendered)
+  assert.deepEqual(decision, original, '不修改已冻结输入或历史对象')
+  const noClock = { kind: 'continue', messages: [context] }
+  assert.equal(await prepare({ agent }, async () => noClock), noClock, '本步未到刷新时间时不新增时钟')
+  assert.equal(await prepare({ agent: {} }, async () => decision), decision, '独立控制台及子代理沿用官方策略')
+  const rejected = { kind: 'reject' }
+  assert.equal(await prepare({ agent }, async () => rejected), rejected)
+})
 
 test('遥测只映射 DSH 已缓存投影，不扫描历史或读取上下文，累计缓存口径明确', () => {
   const forbidden = () => assert.fail('展示遥测不得读取历史、正文或触发计算')

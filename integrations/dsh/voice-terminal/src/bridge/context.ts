@@ -1,5 +1,7 @@
 import { MessageId } from '@deepseek-ai/dsh-llm'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
+import type {} from '@deepseek-ai/dsh-time-context'
 import { record } from '../shared/json-record.js'
 /** Context component（上下文组件）：安全点合并、压缩恢复与运行提醒。 */
 import { randomUUID } from 'node:crypto'
@@ -12,6 +14,27 @@ import type { Binding, PendingContext } from './contracts.js'
 import { frameKey, freshFrames, imageContent, rememberFrames, prepareContextImages } from './images.js'
 import { digest } from '../shared/protocol.js'
 import { contextHeading } from '../shared/voice-context-rendering.js'
+
+/** 仅替换语音根代理本步新生成的时钟说明，沿用官方注入节奏和持久来源，不改写历史。 */
+export function installVoiceTimeContext(agent: Agent): void {
+  const systemTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone
+  agent.ctx.on('agent/pre-step', async (payload, next) => {
+    if (payload.agent !== agent) return next()
+    const decision = await next()
+    if (decision.kind === 'reject') return decision
+    let changed = false
+    const messages = decision.messages.map(message => {
+      if (message.source.kind !== 'time-context') return message
+      changed = true
+      const text = `当前时刻（UTC）：${new Date().toISOString()}\n`
+        + `未指定时区的日期时间使用最新权威语音会话中的时区；未提供时使用系统时区 ${systemTimeZone}。`
+        + '用户明确指定的时区优先，不因浏览器时区缺失而重复询问。'
+      return { ...message, content: [{ type: 'text' as const, text }],
+        source: { ...message.source, sections: [{ name: 'time-context', text }] } }
+    })
+    return changed ? { ...decision, messages } : decision
+  }, { prepend: true })
+}
 
 function contextMessage(binding: Binding, pending: PendingContext): UserMessage {
   const message = createBridgeUserMessage([{

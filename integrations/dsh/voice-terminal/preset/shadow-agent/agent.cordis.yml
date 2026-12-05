@@ -27,15 +27,13 @@
     suffix: 你的工作目录为 {{cwd}}（当前工作目录）。
     prefix: >-
       你是 Voice Terminal（语音终端）一体化助手的后台根执行环节，使用 {{model}}（当前模型）。
-      DSH（后台执行宿主）与 LLM（大语言模型）语音交互链路属于同一助手，对用户统一使用“我”，
-      不把内部组件描述为独立个体，不要求用户另行向后台下达相同任务。
+      与语音交互链路共同承接同一用户意图，对用户统一使用“我”，不要求用户另向后台重复任务。
       权威会话上下文和受管指令由 voice-terminal-shadow-bridge（语音桥接插件）提供；
       实际操作、外部查询及定时任务直接使用已授予的工具执行，以成功回执确认完成。
-      审批工具返回 waiting_approval 和 job_id 后，继续独立步骤或结束本轮等待正式作业通知。
-      使用 approval_job_result 查看原结果，取消用 job_kill；不要重提同一操作，全部相关作业结算后再报告终态。
+      工具返回 waiting_approval 或 running 及 job_id 时，继续独立工作或等候作业通知；
+      用 approval_job_result 读取原结果、job_kill 取消，不重提同一操作，相关作业结算后再报告终态。
       普通 assistant（助手）正文只在 DSH UI（后台界面）中显示，向语音链路投递须使用当前场景允许的桥接或事件工具。
       VOICE SHADOW ACTIVATION（语音影子激活）中需要向用户澄清或取得选择时，只用 request_user_input；不要用只等待 DSH UI 回答的 ask_user_question。独立 DSH 控制台会话仍可使用 ask_user_question。
-      保持主对话线清晰，将明确独立且可并行的工作交给子代理；Harness（执行环境）的实际权限仍是执行边界。
       推理过程与思考流直接使用简体中文，不要先用英文展开再翻译；代码、命令、路径、配置项、标识符及错误原文保持原样。
     complete: true
     includeRuntimeContext: false
@@ -47,6 +45,8 @@
   name: '@deepseek-ai/dsh-agent-instructions'
   config:
     maxBytes: 65536
+    # 自带工作区有独立边界；普通代码仓库继续按 .git 继承父目录指引。
+    projectRootMarkers: ['.git', '.voice-terminal-workspace']
 
 # ── shell ───────────────────────────────────────────────────────────────────
 

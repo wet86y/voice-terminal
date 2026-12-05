@@ -99,6 +99,10 @@ try {
   process.env.DSH_TELEMETRY_DISABLED = '1'
   process.env.DEEPSEEK_API_KEY = 'isolated-offline-research-key'
   if (runtime) process.env.VOICE_DSH_OBSERVATION_ROOT = join(temporary, 'home/storages/voice-screen-observation')
+  await mkdir(join(temporary, '.git'))
+  await writeFile(join(temporary, 'AGENTS.md'), 'ANCESTOR_DEVELOPMENT_RULES_MUST_NOT_ENTER_VOICE')
+  await mkdir(join(temporary, 'workspace'))
+  await writeFile(join(temporary, 'workspace/AGENTS.md'), 'CURRENT_WORKSPACE_RULES_STILL_APPLY')
   process.chdir(temporary)
   await mkdir(join(profile, 'node_modules/@voice-terminal'), { recursive: true })
   await symlink(join(modules, '@deepseek-ai'), join(profile, 'node_modules/@deepseek-ai'), process.platform === 'win32' ? 'junction' : 'dir')
@@ -250,6 +254,7 @@ try {
   let approvalProbe
   let requests = 0
   const defaultRequests = new Map()
+  let codeContextChecked = false
   const adapter = new class extends llm.LlmAdapter {
     async resolveModel(provider, model) { return { provider, id: model, name: model, inputModalities:['text','image'] } }
     async *stream(options) {
@@ -320,9 +325,35 @@ try {
         yield { type: 'finish', reason: { kind: 'stop' } }
         return
       }
+      if (options.sessionId === 'dsh-code-context-test') {
+        const texts = options.messages.flatMap(message => message.content).filter(block => block.type === 'text').map(block => block.text).join('\n')
+        assert.match(texts, /CODE_REPOSITORY_ROOT_RULES/u)
+        assert.match(texts, /CODE_REPOSITORY_NESTED_RULES/u)
+        assert.doesNotMatch(texts, /ANCESTOR_DEVELOPMENT_RULES_MUST_NOT_ENTER_VOICE/u)
+        const clock = options.messages.findLast(message => message.source.kind === 'time-context')
+        assert.match(clock.content[0].text, /^Time sampled while preparing/u, '独立控制台沿用官方时钟策略')
+        codeContextChecked = true
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: '代码工作区指引已确认。' }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: '代码工作区指引已确认。' } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
       requests++
       const count = (defaultRequests.get(options.sessionId) ?? 0) + 1
       defaultRequests.set(options.sessionId, count)
+      if (options.sessionId === 'dsh-loader-test' && count === 1) {
+        const texts = options.messages.flatMap(message => message.content).filter(block => block.type === 'text').map(block => block.text).join('\n')
+        assert.match(texts, /CURRENT_WORKSPACE_RULES_STILL_APPLY/u)
+        assert.doesNotMatch(texts, /ANCESTOR_DEVELOPMENT_RULES_MUST_NOT_ENTER_VOICE/u)
+        const clock = options.messages.findLast(message => message.source.kind === 'time-context')
+        assert.ok(clock, '真实预设的官方时间插件仍注入时钟')
+        assert.match(clock.content[0].text, /^当前时刻（UTC）：/u)
+        assert.doesNotMatch(clock.content[0].text, /Ask the user to clarify otherwise-unqualified dates and times/u)
+        const activation = options.messages.find(message => message.content.some(block => block.text?.startsWith('VOICE SHADOW ACTIVATION')))
+        assert.match(JSON.stringify(activation.content), /当前执行环境/u)
+        console.log('ROOT_FIRST_CONTEXT_PASSED')
+      }
       if (count > 8) {
         const last = ctx.agents.get(options.sessionId).session.snapshotEvents().filter(event => event.type === 'job/settled' || event.type === 'tool/result').slice(-3)
         throw Error('终态工具反复调用：' + JSON.stringify(last))
@@ -368,6 +399,20 @@ try {
   assert.deepEqual(ctx.agentDefaultModel.currentSelection(), { provider: 'mock', model: 'local-test' })
   const agent = ctx.agents.list().find(value => value.id === 'dsh-loader-test')
   assert.ok(agent, '完整官方预设创建代理成功')
+  const codeRoot = join(temporary, 'code-repository'), codeNested = join(codeRoot, 'nested')
+  await mkdir(join(codeRoot, '.git'), { recursive: true })
+  await mkdir(codeNested)
+  await writeFile(join(codeRoot, 'AGENTS.md'), 'CODE_REPOSITORY_ROOT_RULES')
+  await writeFile(join(codeNested, 'AGENTS.md'), 'CODE_REPOSITORY_NESTED_RULES')
+  const { SessionId } = await import(pathToFileURL(sdkRequire.resolve('@deepseek-ai/dsh-session')).href)
+  const codeHandle = await ctx.agents.create({ sessionId: SessionId('dsh-code-context-test'),
+    agentOptions: ctx.agentDefaultModel.currentSelection(), meta: { cwd: codeNested, agentPreset: 'shadow-agent' },
+    setup: async agentCtx => { await ctx.agentPresets.mount(agentCtx, 'shadow-agent') } })
+  try {
+    codeHandle.agent.followup(llm.createUserMessage({ content: [{ type: 'text', text: '核对当前工作区指引。' }], source: { kind: 'user' } }))
+    await codeHandle.agent.whenIdle()
+    assert.ok(codeContextChecked, '真实代码仓库子目录保留根及嵌套指引')
+  } finally { await codeHandle.dispose() }
   if (researchEnabled) {
     const contexts = ctx.voiceSessionContexts.current()
     assert.equal(contexts.length, 1)

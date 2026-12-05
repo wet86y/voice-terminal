@@ -3,7 +3,7 @@ import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import type { ModelSelection, AgentHandle } from '@deepseek-ai/dsh-agent'
 import type { Context } from '../shared/services.js'
 import { mkdir } from 'node:fs/promises'
-import { resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import type { Config } from './index.js'
 import type { VoiceTerminalSettings } from '../shared/settings-contract.js'
 import { VOICE_TERMINAL_SETTINGS_NAMESPACE } from '../shared/settings-contract.js'
@@ -11,7 +11,8 @@ import { VOICE_TERMINAL_SETTINGS_NAMESPACE } from '../shared/settings-contract.j
 /** Stable fallback workspace（稳定备用工作区）：便携程序使用用户数据目录，避免跟随版本目录。 */
 async function ensureProjectWorkspace(ctx: Context) {
   const path = resolve(process.env.VOICE_DATA_DIR || process.cwd(), 'workspace')
-  await mkdir(path, { recursive: true })
+  // 沿原启动准备创建边界目录，阻止自带工作区继承承载程序的源码指引。
+  await mkdir(join(path, '.voice-terminal-workspace'), { recursive: true })
   const existing = await ctx.workspaceRegistry.resolveByPath(path)
   return existing ?? await ctx.workspaceRegistry.create(path, 'Voice Terminal')
 }

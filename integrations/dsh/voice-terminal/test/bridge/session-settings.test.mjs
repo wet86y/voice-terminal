@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -180,6 +180,7 @@ test('便携程序跨版本启动只登记一个数据目录工作区，并保�
     }
     assert.equal(created, 1)
     assert.equal([...registered.values()][0].path, join(root, 'data', 'workspace'))
+    assert.ok((await stat(join(root, 'data', 'workspace', '.voice-terminal-workspace'))).isDirectory())
     assert.equal(selection.workspaceId, 'workspace-1')
     assert.equal(selection.defaultWorkspaceId, 'workspace-1')
   } finally {
