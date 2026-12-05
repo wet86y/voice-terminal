@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 const build = new URL('../../../../.local/build/dsh/bundles/voice-terminal-test/lib/', import.meta.url)
 const { ResearchStore } = await import(new URL('presearch/store.js', build))
-const { researchResult } = await import(new URL('presearch/result.js', build))
+const { researchResult, missingResearchSources } = await import(new URL('presearch/result.js', build))
 const { ResearchAdapter, INPUT_MARKER, SEARCH_LIMIT_MS } = await import(new URL('presearch/adapter.js', build))
 const { VoiceSessionContexts } = await import(new URL('shared/voice-session-context.js', build))
 const { bindResearchCompaction } = await import(new URL('shared/compaction.js', build))
@@ -130,6 +130,125 @@ function heldStream(items, cancelled, heartbeat = false) {
     cancel() { clearInterval(timer); cancelled?.() },
   }), { headers: { 'content-type': 'text/event-stream' } })
 }
+
+test('卡片正式入账钩子：首次和续研保留必需提醒，工具回传及已提交前缀不重排', async () => {
+  const hooks = [], original = globalThis.fetch, requests = []
+  const agentCtx = { tools: { restrict() {} }, systemPrompt: { suppressRuntimeContext() {} },
+    on(name, callback) { assert.equal(name, 'agent/pre-step'); hooks.push(callback) } }
+  const service = new PresearchService({}, undefined, undefined, '', async () => '')
+  service.bindCompaction = async () => {}
+  await service.configureResearchAgent(agentCtx, {}, { context: {} }, 'card')
+  await service.configureResearchAgent(agentCtx, {}, { context: {} })
+  assert.equal(hooks.length, 1, '只有卡片工作代理安装本轮排列钩子')
+  const enter = async messages => (await hooks[0]({}, async () => ({ kind: 'enter', messages }))).messages
+  const rejected = { kind: 'reject' }
+  assert.equal(await hooks[0]({}, async () => rejected), rejected)
+  const session = Session.create(SessionId('research-message-order'))
+  session.append('user/message', createMessage({ role: 'user', source: { kind: 'user' },
+    content: [{ type: 'text', text: '已提交的旧研究历史' }] }), { surfaceOp: 'append' })
+  const historical = structuredClone(session.snapshotEvents())
+  const input = (task, query) => createMessage({ role: 'user', source: { kind: 'plugin:voice-terminal-presearch' },
+    content: [{ type: 'text', text: INPUT_MARKER + JSON.stringify({ version: 1, task, query, phase: 'combined', deep: true, documents: [] }) }] })
+  const reminder = text => createMessage({ role: 'user', source: { kind: 'runtime-context', form: 'snapshot',
+    sections: [{ name: 'working-directory:current', text }] }, content: [{ type: 'text', text }] })
+  const commit = async messages => { for (const message of await enter(messages)) session.append('user/message', message, { surfaceOp: 'append' }) }
+  const adapter = new ResearchAdapter('https://api.deepseek.com', async () => 'test')
+  adapter.sessions.add('worker')
+  const tools = [{ name: 'research_cards', description: '已有卡片', parameters: { type: 'object', properties: {} } }]
+  globalThis.fetch = async (_url, init) => { requests.push(JSON.parse(init.body)); return stream(events) }
+  const request = async () => { for await (const _ of adapter.stream(options({ messages: session.deriveMessages(), tools }))) {} }
+  try {
+    const first = input('first', '首次研究问题'), context = reminder('Current working directory: D:\\workspace.')
+    const pending = [first, context]
+    await commit(pending)
+    assert.deepEqual(pending, [first, context], '不修改宿主持有的待提交容器')
+    await request()
+    assert.equal(requests[0].messages.at(-1).content.at(-1).text, '首次研究问题')
+    assert.equal(requests[0].messages.at(-2).content[0].text, context.content[0].text)
+    const callId = 'retained-card-call'
+    session.append('assistant/message', { turn: 1, step: 1, stream: [], message: createMessage({ role: 'assistant',
+      source: { kind: 'model', provider: 'voice-presearch-deepseek', model: 'deepseek-flash', replayState: { response: { content_blocks: [
+        { type: 'thinking', thinking: '保留思考', signature: 'unchanged-signature' },
+        { type: 'tool_use', id: callId, name: 'research_cards', input: { action: 'list' } },
+      ] } } }, content: [{ type: 'tool-call', id: callId, name: 'research_cards', arguments: '{"action":"list"}' }] }) }, { surfaceOp: 'append' })
+    session.append('tool/result', { turn: 1, step: 1, message: createToolResultMessage({ callId,
+      content: [{ type: 'text', text: '{"cards":[]}' }], isError: false }) }, { surfaceOp: 'append' })
+    const empty = []
+    assert.equal(await enter(empty), empty, '本地工具后没有新研究输入时保持原回传顺序')
+    await request()
+    assert.deepEqual(requests[1].messages.slice(0, requests[0].messages.length), requests[0].messages)
+    assert.equal(requests[1].messages.at(-2).content[0].signature, 'unchanged-signature')
+    assert.equal(requests[1].messages.at(-2).content[1].id, callId)
+    assert.equal(requests[1].messages.at(-1).content[0].tool_use_id, callId)
+    session.append('assistant/message', { turn: 1, step: 2, stream: [], message: createMessage({ role: 'assistant',
+      source: { kind: 'model', provider: 'voice-presearch-deepseek', model: 'deepseek-flash' },
+      content: [{ type: 'text', text: '上轮已完成' }] }) }, { surfaceOp: 'append' })
+    await commit([input('continue', '同卡继续研究问题'), reminder('Current working directory: D:\\new-workspace.')])
+    await request()
+    assert.deepEqual(requests[2].messages.slice(0, requests[1].messages.length), requests[1].messages)
+    assert.equal(requests[2].messages.at(-1).content.at(-1).text, '同卡继续研究问题')
+    assert.match(requests[2].messages.at(-2).content[0].text, /new-workspace/u)
+    assert.deepEqual(session.snapshotEvents().slice(0, historical.length), historical)
+  } finally { globalThis.fetch = original; adapter.release('worker') }
+})
+
+test('来源失败分类使用已有操作及供应商计数，不将检索失败说成工具未执行', () => {
+  assert.equal(missingResearchSources({}).code, 'search_not_used')
+  assert.equal(missingResearchSources({ operations: [{ type: 'server_tool_use', name: 'deepseek_web_search' }] }).code, 'search_no_sources')
+  assert.equal(missingResearchSources({ providerUsage: { server_tool_use: { web_fetch_requests: 1 } } }).code, 'search_no_sources')
+})
+
+for (const scenario of [
+  { code: 'search_not_used', response: {}, body: '摘要：本轮没有取得来源。', newCard: true },
+  { code: 'search_no_sources', response: { operations: [{ type: 'server_tool_use', name: 'deepseek_web_search' }] }, body: '摘要：没有取得有效检索结果。' },
+  { code: 'request_failed', response: {}, body: '', reason: { kind: 'error', error: { code: 'RESEARCH_HTTP_503', message: '官方研究接口失败（HTTP 503）。' } } },
+  { code: 'invalid_result', response: { citations: [{ url: 'https://example.com' }] }, body: '没有按摘要协议返回。' },
+]) test(`研究失败交接 ${scenario.code}：保留具体原因与原卡片，不发布失败占位`, async () => {
+  const store = new ResearchStore(':memory:'), adapter = new ResearchAdapter('https://api.deepseek.com', async () => 'test')
+  const card = store.createCard('w', '已发布卡片', '原摘要', '原正文', 'temporary')
+  const task = job({ card: scenario.newCard ? 'unpublished' : card.id, base_revision: scenario.newCard ? 0 : card.revision,
+    action: scenario.newCard ? 'start' : 'continue' })
+  store.saveJob(task)
+  const session = Session.create(SessionId('failure-' + scenario.code))
+  session.append('user/message', createMessage({ role: 'user', source: { kind: 'user' },
+    content: [{ type: 'text', text: '已提交研究历史' }] }), { surfaceOp: 'append' })
+  let followups = 0
+  const handle = { agent: { id: session.id, session, ctx: { systemPrompt: { section: () => () => {} } },
+    cancel() {}, async whenIdle() {}, async runMaintenance(run) { return run() }, followup(message) {
+      followups++
+      session.append('user/message', message, { surfaceOp: 'append' })
+      session.append('assistant/message', { turn: 1, step: 1, stream: [], message: createMessage({ role: 'assistant',
+        source: { kind: 'model', provider: 'voice-presearch-deepseek', model: 'deepseek-flash', replayState: { response: scenario.response } },
+        content: scenario.body ? [{ type: 'text', text: scenario.body }] : [] }) }, { surfaceOp: 'append' })
+      session.append('turn/end', { turn: 1, reason: scenario.reason ?? { kind: 'completed' } })
+    } } }
+  const bound = { handle, used: 0 }, runtime = { context: { rootId: 'r', voiceSessionId: 'v', epoch: 1, workspaceId: 'w', cwd: 'D:\\workspace' },
+    workers: new Map(), cardAgents: new Map([[task.card, bound]]), closing: false, detached: false }
+  const service = new PresearchService({ sessions: { flush: async () => true }, sessionTitle: { rename() {} } }, store, adapter, '', async () => '')
+  service.files = { prepare: async () => [] }
+  service.cardAgent = async () => bound
+  service.roots.set('r', runtime)
+  let evaluated = 0
+  service.evaluate = async () => { evaluated++ }
+  try {
+    await service.run(runtime, task, new AbortController().signal)
+    const failed = store.job(task.id)
+    assert.equal(failed.status, 'failed')
+    assert.equal(failed.error_code, scenario.code)
+    assert.ok(failed.error)
+    if (scenario.reason) assert.match(failed.error, /RESEARCH_HTTP_503/u)
+    const visible = JSON.stringify(session.deriveMessages())
+    assert.match(visible, /已提交研究历史/u)
+    assert.ok(visible.includes(scenario.code) && visible.includes(failed.error), '撤下失败草稿后仍传达确切失败分类和说明')
+    assert.doesNotMatch(visible, /VOICE_RESEARCH_INPUT/u)
+    assert.deepEqual(store.card(card.id, 'w'), card)
+    if (scenario.newCard) assert.equal(store.findCard(task.card, 'w'), undefined)
+    assert.equal(service.publicJob(failed).error_code, scenario.code)
+    assert.equal(evaluated, 0, '失败交接不新增监控付费调用')
+    assert.equal(followups, 1, '发布失败不隐式追加工作代理请求')
+  } finally { store.close() }
+})
+
 test('资料发布：摘要必填、正文可选，额外正文和来源完整保留', () => {
   assert.deepEqual(researchResult('摘要：已确认的事实。'), { summary: '已确认的事实。', body: '' })
   const body = '完整资料与来源[1](https://example.com)\n'.repeat(300)

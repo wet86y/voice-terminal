@@ -1,8 +1,17 @@
 import { isCompactCheckpointSource, toolPairingBalancedAfter, toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction'
 import type { Session, SessionSeq } from '@deepseek-ai/dsh-session'
+import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { NodeRange } from '../shared/compaction.js'
 import { record } from '../shared/json-record.js'
 import { INPUT_MARKER } from './adapter.js'
+
+/** 仅排列本轮待提交批次；必需运行提醒保留，版本化研究问题位于用户材料末尾。 */
+export function orderResearchMessages(messages: UserMessage[]): UserMessage[] {
+  const input = messages.findLast(message => message.source.kind === 'plugin:voice-terminal-presearch'
+    && message.content.some(block => block.type === 'text' && block.text.startsWith(INPUT_MARKER)))
+  if (!input || messages.at(-1) === input) return messages
+  return [...messages.filter(message => message !== input), input]
+}
 
 function checkpoint(session: Session, seq: SessionSeq): boolean {
   const event = session.eventAt(seq)

@@ -5,6 +5,7 @@ import { dirname } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { digest } from '../shared/protocol.js'
 import { legacySummary, requireSummary } from './result.js'
+import type { ResearchErrorCode } from './result.js'
 
 export type CardKind = 'temporary' | 'detailed' | 'wiki'
 export interface Card {
@@ -36,6 +37,7 @@ export interface ResearchJob {
   base_revision?: number // base_revision（本次运行开始时的卡片修订号，首次发布为零）。
   action?: 'start' | 'continue' | 'upgrade' | 'retry' // action（首次、继续、升级或重试）。
   error: string // error（失败或中断说明）。
+  error_code?: ResearchErrorCode // error_code（可选失败分类；旧任务保留原 error，不推断原因）。
   search_timed_out?: boolean // search_timed_out（已到联网总时限，结果只按已接收资料收尾）。
 }
 export interface CardBinding {

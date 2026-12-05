@@ -427,6 +427,7 @@ npm run test --workspace @voice-terminal/frontend -- src/product/useProductAdapt
 - 挂起一个慢工具，同批独立调用可以先完成。同一调用编号重试只执行一次。分别从模型和会话请求取消，核对原作业的最终状态和激活归属。
 - 用量低于阈值时保留原上下文，达到阈值并有闭合历史时启动后台摘要。摘要生成期间送入新消息，确认换入摘要后仍保留原文尾段和新消息，原始历史可导出。模拟摘要失败后继续处理下一轮。[真实 DSH 宿主夹具](../../integrations/dsh/voice-terminal/test/fixtures/managed-root.mjs)
 - 监控和冷恢复后的卡片分别达到研究预算的 80% 时，各自发布检查点。核对卡片摘要请求关闭工具，当前研究输入和托管签名可继续回放，失败回滚能区分本轮和既有历史。[研究会话夹具](../../integrations/dsh/voice-terminal/test/fixtures/research-compaction.mjs) · [研究合同用例](../../integrations/dsh/voice-terminal/test/presearch.test.mjs)
+- 卡片首次研究和同卡续研时，本轮研究问题位于必需运行提醒之后，已提交前缀及工具调用／回执配对保持不变。来源检查失败时区分未报告检索与有调用记录但无有效来源；请求失败保留供应商错误，格式不合法单独说明。核对正式任务和工作代理撤下草稿后的通知携带同一失败回执，旧卡片保留、失败新卡不发布占位，失败交接不追加模型调用。[研究合同用例](../../integrations/dsh/voice-terminal/test/presearch.test.mjs) · [发布与失败合同](../architecture/presearch-cards.md#固定低强度研究)
 
 真实 provider（模型供应商）验收应从 `SessionRuntime.start_listening()` 进入，可以替换 ASR/TTS 的边界输入，但不得直接调用私有方法冒充端到端结果。按改动选择查询中改口、补充筛选、clarification（澄清）、长期多步工具循环、stop（停止）后事件缓存和 reset（重置）隔离。
 

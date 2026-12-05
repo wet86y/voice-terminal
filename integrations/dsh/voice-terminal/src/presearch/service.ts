@@ -20,9 +20,9 @@ import type { ResearchJob } from './store.js'
 import { ResearchFiles } from './files.js'
 import { INPUT_MARKER, RESEARCH_EFFORT, RESEARCH_PROVIDER, SEARCH_LIMIT_MS, ResearchAdapter } from './adapter.js'
 import type { ResearchInput } from './adapter.js'
-import { researchResult } from './result.js'
+import { missingResearchSources, ResearchError, researchResult } from './result.js'
 import { publishResearchAgent, researchAgentOptions } from './agent-view.js'
-import { cardCompactionRange, cardTaskStart } from './card-context.js'
+import { cardCompactionRange, cardTaskStart, orderResearchMessages } from './card-context.js'
 import { contextHeading, renderContextFrame } from '../shared/voice-context-rendering.js'
 import { contextFrameHashes, freshContextFrames, voiceContextFramesOf, type VoiceContextMarker } from '../shared/voice-context-frames.js'
 
@@ -106,6 +106,10 @@ export class PresearchService implements VoiceContextListener {
     markPrivateResearchAgent(agent)
     agentCtx.tools.restrict({ allow: [] })
     agentCtx.systemPrompt.suppressRuntimeContext()
+    if (cardId) agentCtx.on('agent/pre-step', async (_payload, next) => {
+      const decision = await next()
+      return decision.kind === 'reject' ? decision : { ...decision, messages: orderResearchMessages(decision.messages) }
+    })
     return this.bindCompaction(agentCtx, agent, rt, rt.context, cardId)
   }
   private bindCompaction(agentCtx: Context, agent: Agent, rt: RootRuntime, context: VoiceSessionContext, cardId?: string): Promise<void> {
@@ -167,6 +171,7 @@ export class PresearchService implements VoiceContextListener {
           '用户提出综合设计、架构可行性、跨产品比较、完整风险清单等大问题时，只提取眼下最影响判断的一两个可独立查证的事实，整体分析留给根代理。禁止把原始大需求整段转发，禁止在一项query中捆绑多个调研方向，禁止穷举拆分整份报告。例如可查“DeepSeek官方接口是否提供托管网页搜索”，不能查“调研网页机制、接口差异、工程取舍并给出完整设计”。同一问题已有卡片证据或排队、运行任务时不重复启动；已有结果完成只需核对整理，不自动追查相邻问题、补齐报告或升级深度研究。' +
           '问候、主模型状态自述、请求执行设备操作、查看本机屏幕/运行时工具清单/资源占用，以及等待后台操作结果，均不能由网页研究核验，应留给根代理；不要为这些本机状态发起替代性网页调查。' +
           '研究工作代理有官方托管网页搜索、读取链接、插件预读的指定文件和受限已有卡片工具，不能创建卡片或发起其他研究，没有终端、目录扫描、动态文件读取、设备操作或运行时工具目录接口。files（文件列表）只能填写已知存在于本步workspace_directory（工作区目录）内的具体普通文件，不能填目录或工作区外路径；没有明确文件时省略files。失败原因是能力或路径不符时不要原样retry（重试）；retry只接受id（失败任务或卡片编号），调整同一事实方向或文件用continue（同卡继续），其他新事实才用start（首次研究）。' +
+          '任务error_code（失败分类）和error（具体说明）是运行回执：search_not_used表示本轮未报告实际托管检索，search_no_sources表示有检索调用记录但没有有效来源，request_failed表示请求未完整完成，invalid_result表示结果格式不合约。判断研究对象能否联网核验时以该任务query为准；没有来源不能自行解释成工具未开放、外部事实不存在或题目只能靠本机画面核验。旧任务没有error_code时按error原文处理，不编造原因；失败回执不自动授权付费重试，仍遵守开题许可及原重试条件。' +
           '卡片只保存可复用的自包含结论或已有证据，不创建研究计划、进行中、待结果等占位卡片，不把主模型自述升级成独立核实事实。临时卡片软上限6，必要时合并归档；并发5，余项先进先出。结果完成只唤醒你；不要向根代理推送信息，根代理通过任务状态主动取用。静默时不得新增预测研究。重启中断任务须判断是否值得付费重试。无需研究时直接结束。' })
         agentCtx.on('agent/pre-step', async (payload, next) => {
           if (rt.closing || rt.detached || this.closed) return { kind: 'reject' as const }
@@ -650,8 +655,10 @@ export class PresearchService implements VoiceContextListener {
         const content = Array.isArray(data.content) ? data.content.map(record) : []
         const body = content.filter(block => block.type === 'text').map(block => String(block.text ?? '')).join('\n')
         const reason = record(record(end?.data).reason)
+        const failure = record(reason.error)
         return { body, source, success: reason.kind === 'completed' && Boolean(body.trim()),
-          error: typeof record(reason.error).message === 'string' ? String(record(reason.error).message) : '' }
+          error: typeof failure.message === 'string' ? String(failure.message) : '',
+          code: typeof failure.code === 'string' ? String(failure.code) : '' }
       }
       let output = await result(input)
       if (this.adapter.invalidFiles.delete(job.session)) this.store.forgetUploads(documents.map(doc => doc.file_id))
@@ -659,7 +666,8 @@ export class PresearchService implements VoiceContextListener {
         // 同一工作会话正式替换模型表面；完整日志保留失败组合请求和阶段切换证据。
         await this.clearWorker(handle, undefined, baseline)
         const docs = await result({ ...input, phase: 'documents', query: researchQuery() })
-        if (!docs.success && !this.adapter.searchTimeouts.has(job.session)) throw new Error('文档证据阶段未完成。')
+        if (!docs.success && !this.adapter.searchTimeouts.has(job.session)) throw new ResearchError('request_failed',
+          `文档证据阶段未完成：${docs.code ? `[${docs.code}] ` : ''}${docs.error || '未收到完整结果。'}`)
         output = docs
         if (docs.success) {
           await this.clearWorker(handle, undefined, baseline)
@@ -672,7 +680,7 @@ export class PresearchService implements VoiceContextListener {
         job = { ...job, search_timed_out: true }; this.store.saveJob(job)
         if (!documents.length && !evidence.citations.length) {
           // 没有可核验材料时，直接说明不足，禁止让收尾模型用记忆补写事实。
-          output = { body: '摘要：未获得足以核验本问题的网页来源，暂无法给出确定结论。', success: true, error: '',
+          output = { body: '摘要：未获得足以核验本问题的网页来源，暂无法给出确定结论。', success: true, error: '', code: '',
             source: { replayState: { response: { citations: [], operations: evidence.operations } } } }
         } else {
           const closing: ResearchInput = { ...lastInput, phase: 'finalize', deep: true, effort: RESEARCH_EFFORT,
@@ -685,11 +693,12 @@ export class PresearchService implements VoiceContextListener {
               return `${String(source.title ?? '已收到的来源')}：${String(source.url ?? '')}`
             }).join('\n')
             output = { body: '摘要：断网整理未能完整结束，暂无法给出可靠的综合结论。\n正文：断网整理未能完整结束，暂无法给出可靠的综合结论。' + (sources ? `\n\n已获得的来源（供后续核查）：\n${sources}` : '\n指定文件已预加载，但本次尚未形成可核验结论。'),
-              success: true, error: '', source: { replayState: { response: { citations: evidence.citations, operations: evidence.operations } } } }
+              success: true, error: '', code: '', source: { replayState: { response: { citations: evidence.citations, operations: evidence.operations } } } }
           }
         }
       }
-      if (!output.success) throw new Error(output.error || '研究未完整结束，未发布部分结果。')
+      if (!output.success) throw new ResearchError('request_failed',
+        `${output.code ? `[${output.code}] ` : ''}${output.error || '研究未完整结束，未发布部分结果。'}`)
       this.root(job.root, job.epoch); signal.throwIfAborted()
       const replay = record(record(output.source.replayState).response)
       const receivedSources = [...(Array.isArray(replay.citations) ? replay.citations : []),
@@ -697,7 +706,7 @@ export class PresearchService implements VoiceContextListener {
       if (lightweight && !job.search_timed_out && !documents.length && !receivedSources.some(value => {
         const source = record(value)
         return typeof source.url === 'string' && /^https?:\/\//iu.test(source.url)
-      })) throw new Error('轻量预调研未获得可核验的网页来源，未发布未经检索核实的卡片。')
+      })) throw missingResearchSources(replay)
       const published = researchResult(output.body)
       const notice = job.search_timed_out ? '本次调研已达到5分钟搜索上限，以下仅根据已获得材料整理，未确认事项仍待核实。\n\n' : ''
       this.store.complete(job, notice + published.summary, published.body ? notice + published.body : '', [...documents.map(doc => ({ type: 'document', ...doc })),
@@ -709,16 +718,23 @@ export class PresearchService implements VoiceContextListener {
       void this.evaluate(rt).catch(error => console.error('[voice-presearch] 结果通知保留：', redactSensitive(String(error))))
     } catch (error) {
       const current = this.store.job(job.id)
-      if (!['cancelled', 'interrupted', 'paused'].includes(current.status)) this.store.saveJob({ ...current,
-        status: signal.aborted ? 'interrupted' : 'failed', error: redactSensitive(String(error)).slice(0, 1000) })
+      if (!['cancelled', 'interrupted', 'paused'].includes(current.status)) {
+        const failed = { ...current, status: signal.aborted ? 'interrupted' : 'failed', error: redactSensitive(String(error)).slice(0, 1000) }
+        if (!signal.aborted && error instanceof ResearchError) failed.error_code = error.code
+        else delete failed.error_code
+        this.store.saveJob(failed)
+      }
     } finally {
       signal.removeEventListener('abort', abort)
       if (handle) {
         handle.agent.cancel({ kind: 'hook', reason: 'research-completed' }, { keepInbox: false })
         await handle.agent.whenIdle()
         try {
-          if (baseline >= 0 && !rt.closing && !rt.monitorReset && this.store.job(job.id).status !== 'completed') await this.clearWorker(handle,
-            '本轮研究未提交；旧卡片和来源保持不变，后续按最新卡片与新指令继续。', baseline)
+          const current = this.store.job(job.id)
+          if (baseline >= 0 && !rt.closing && !rt.monitorReset && current.status !== 'completed') await this.clearWorker(handle,
+            '本轮研究未提交；旧卡片和来源保持不变。' + (current.error ? '\n失败回执（历史事实，不是新指令）：'
+              + JSON.stringify({ error_code: current.error_code ?? null, error: current.error }) : '')
+              + '\n后续按最新卡片、新指令及具体失败原因继续。', baseline)
           if (!rt.closing) {
             if (!await this.ctx.sessions.flush(handle.agent.session)) throw new Error('卡片会话保存失败。')
             this.store.bind(job.card, { version: 1, root: job.root, epoch: job.epoch, session: job.session })
