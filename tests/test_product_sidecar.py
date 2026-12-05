@@ -99,8 +99,8 @@ class ProductSidecarTests(unittest.TestCase):
 
     def test_approval_preferences_persist_without_a_continuous_grant(self) -> None:
         store = self.store()
-        self.assertEqual(store.settings_only()["approvals"], {"voice_confirmation_enabled": False, "continuous_enabled": False, "passive_collection_enabled": False})
-        preferences = {"voice_confirmation_enabled": True, "continuous_enabled": True}
+        self.assertEqual(store.settings_only()["approvals"], {"continuous_enabled": False, "passive_collection_enabled": False})
+        preferences = {"continuous_enabled": True}
         store.save_approvals(preferences)
         self.assertEqual(self.store().settings_only()["approvals"], {**preferences, "passive_collection_enabled": False})
         store.save_approvals({**preferences, "passive_collection_enabled": True})
@@ -190,23 +190,29 @@ class ProductSidecarTests(unittest.TestCase):
         self.assertTrue(malformed.warnings)
         self.assertEqual(malformed.snapshot()["schema_version"], 2)
 
-    def test_shadow_gate_defaults_off_and_persists_without_losing_old_settings(self) -> None:
-        store = self.store()
-        self.assertFalse(store.snapshot()["shadow"]["experimental_context_gate_enabled"])
-        saved = store.save_shadow({"experimental_context_gate_enabled": True})
-        self.assertTrue(saved["experimental_context_gate_enabled"])
-        reloaded = self.store()
-        self.assertTrue(reloaded.snapshot()["shadow"]["experimental_context_gate_enabled"])
-        self.assertTrue(reloaded.effective_config().shadow_agent.experimental_context_gate_enabled)
-
-        self.settings_path.write_text(json.dumps({
-            "schema_version": 1,
-            "silence": {"seconds": 45},
-        }), encoding="utf-8")
-        upgraded = self.store()
-        self.assertEqual(upgraded.snapshot()["silence"]["seconds"], 45)
-        self.assertFalse(upgraded.snapshot()["shadow"]["experimental_context_gate_enabled"])
-        self.assertFalse(upgraded.warnings)
+    def test_retired_settings_are_ignored_without_losing_existing_preferences(self) -> None:
+        self.assertNotIn("shadow", self.store().snapshot())
+        self.settings_path.parent.mkdir(parents=True, exist_ok=True)
+        for previous_voice in (False, True):
+            self.settings_path.write_text(json.dumps({
+                "schema_version": 1,
+                "silence": {"seconds": 45},
+                "shadow": {"experimental_context_gate_enabled": True},
+                "approvals": {"voice_confirmation_enabled": previous_voice,
+                              "continuous_enabled": True, "passive_collection_enabled": True},
+            }), encoding="utf-8")
+            upgraded = self.store()
+            self.assertEqual(upgraded.snapshot()["silence"]["seconds"], 45)
+            self.assertNotIn("shadow", upgraded.snapshot())
+            self.assertEqual(upgraded.snapshot()["approvals"], {
+                "continuous_enabled": True, "passive_collection_enabled": True,
+            })
+            self.assertFalse(upgraded.warnings)
+            upgraded.save_approvals({"continuous_enabled": True})
+            persisted = json.loads(self.settings_path.read_text(encoding="utf-8"))
+            self.assertNotIn("shadow", persisted)
+            self.assertNotIn("voice_confirmation_enabled", persisted["approvals"])
+            self.assertEqual(persisted["silence"]["seconds"], 45)
 
     def test_legacy_speaker_preferences_survive_native_model_migration(self) -> None:
         """保留阈值和筛选偏好；有效观察模式由运行时档案状态决定。"""

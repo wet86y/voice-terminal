@@ -70,7 +70,7 @@ export async function releaseVoiceBinding(binding: Binding): Promise<void> {
   binding.pendingToolActivations.clear()
   binding.contextFrames = undefined
   binding.imageAttachments = undefined
-  binding.pendingContext = binding.heldContext = undefined
+  binding.pendingContext = undefined
   binding.queuedMessages?.clear()
 }
 
@@ -114,11 +114,7 @@ function adoptBoundary(binding: Binding, boundary: VoiceBoundary): void {
   binding.terminalActivationId = undefined
   binding.activationOrigin = undefined
   binding.pendingContext = undefined
-  binding.heldContext = undefined
   binding.pendingReminder = undefined
-  binding.deferredRevision = undefined
-  binding.gateObserved = false
-  binding.queuedRevision = 0
   binding.claimedRevision = 0
   binding.contextFrames = undefined
   binding.imageAttachments = undefined

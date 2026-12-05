@@ -90,8 +90,7 @@ class DshApprovalPolicy:
     """保存短期授权；持久设置仅表示确认方式，不能恢复已经结束的连续授权。"""
 
     def __init__(self) -> None:
-        self.voice_confirmation = False  # voice_confirmation（语音确认开关）。
-        self.continuous_voice = False  # continuous_voice（首次语音确认后连续提权偏好）。
+        self.continuous_voice = False  # continuous_voice（录音窗口内分类连续审批偏好）。
         self.window_provider: Callable[[], Any | None] = lambda: None  # window_provider（权威录音窗口身份）。
         self.history_watermark: Callable[[], int] = lambda: 0
         self.delivered_provider: Callable[[ApprovalBatch], bool] = lambda _batch: False
@@ -103,7 +102,6 @@ class DshApprovalPolicy:
         self.receipts: dict[str, tuple[int, str, str]] = {}
         self.pending: dict[str, PendingApproval] = {}  # pending（当前执行的待决审批）。
         self._lease: Any | None = None  # _lease（当前窗口的临时连续授权）。
-        self._lease_from_voice = False  # _lease_from_voice（授权是否由语音确认建立）。
         self.leases: list[dict[str, str]] = []  # 仅消费插件租约投影，不据此自动批准任何请求。
 
     @property
@@ -113,19 +111,11 @@ class DshApprovalPolicy:
             self.revoke()
         return bool(self.leases)
 
-    def configure(self, voice_confirmation: bool, continuous_voice: bool) -> None:
-        self.voice_confirmation = voice_confirmation
+    def configure(self, continuous_voice: bool) -> None:
         self.continuous_voice = continuous_voice
-        if not voice_confirmation:
-            self.batch = None
-            self.prompt_scheduled = False
-            self._workbench_announced.clear()
-        if self._lease_from_voice and (not voice_confirmation or not continuous_voice):
-            self.revoke()
 
     def revoke(self) -> None:
         self._lease = None
-        self._lease_from_voice = False
         self.leases = []
 
     def set_leases(self, value, *, expected_window=...) -> None:
@@ -152,7 +142,7 @@ class DshApprovalPolicy:
     def current_batch(self) -> ApprovalBatch | None:
         window = self.window_provider()
         if self.batch is not None and (
-            not self.voice_confirmation or window != self.batch.window
+            window != self.batch.window
             or time.monotonic() >= self.batch.expires_at
             or not any(self.pending.get(row.approval_id) == row for row in self.batch.requests)
         ):
@@ -169,8 +159,7 @@ class DshApprovalPolicy:
 
     def schedule_voice_prompt(self) -> bool:
         batch = self.current_batch()
-        if (self.prompt_scheduled or not self.voice_confirmation
-                or not self.window_provider()):
+        if self.prompt_scheduled or not self.window_provider():
             return False
         candidates = self._voice_candidates()
         if (batch is not None or not candidates) and not self._workbench_notices(candidates):
@@ -180,7 +169,7 @@ class DshApprovalPolicy:
 
     def voice_context(self, turn_id: str) -> dict[str, Any] | None:
         window = self.window_provider()
-        if not self.voice_confirmation or window is None:
+        if window is None:
             self.current_batch()
             self.prompt_scheduled = False
             return None

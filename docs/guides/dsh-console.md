@@ -143,17 +143,6 @@ activation、打断模型或取消工具。下一个 `next-step` 安全点之前
 后才会进入下一个窗口，完全重复的 revision/digest 不会再次注入。上下文更新的传输超时会通过
 `session.state` 核对并以同一 request ID 幂等重试，不能仅凭丢失的 HTTP 响应判定 DSH 失败。
 
-实验性 `experimental_context_gate_enabled`（上下文门禁开关）关闭时完全沿用上述直通行为。开启后，
-运行中后续 `request_shadow` 的新正文仍先同步到 DSH 插件，侧载模型只判断何时将其排入模型消息。
-有意义的正文合并到当前步骤；暂缓的正文在当前激活的唯一终态后，以新 `activation_id`（激活标识）
-作为下一回合消息交付，并标记延迟来源。同一区间可在每次新请求时重新判断，不限制暂缓次数。
-插件的 `context.snapshot/update`（上下文快照／更新）仅在显式携带
-`guidance_delivery: "hold"`（仅同步暂存）时停止立即注入；字段缺省仍使用原路径。
-`context.guidance`（引导决策操作）按激活与版本幂等放行或暂缓；`session.state`（会话状态）
-报告 `queued_revision`（已排队版本）、`claimed_revision`（已领取版本）与
-`deferred_revision`（暂缓版本），用于传输重试核对。结构化 `dsh.context_gate` 日志记录
-判断、版本区间、队列目标、终态交接和失败放行，不包含权威正文或访问凭据。
-
 ## 模型、工具与可见性
 
 旧配置里的 `shadow_agent.backend: native` 在加载时按 DSH 处理。原有语音会话归档仍可读取。语音根会话及预搜索插件管理的监控和卡片代理共用项目压缩器，输入软预算分别为 512K、272K 和 272K。DSH 网页中独立创建的会话沿用宿主的压缩行为。[各角色的压缩预算](../architecture/context-and-tools.md#dsh-受管会话的节点压缩)
@@ -163,11 +152,11 @@ workflow 和子代理；Bridge 不调用 `tools.restrict()`。受管进程默认
 `DSH_PERMISSION_MODE=read-only`，实际允许/拒绝由官方 Harness 权限面板人工控制。
 
 DSH 全局模型、provider、reasoning 和凭据仍由 Harness UI 管理；Voice Terminal 插件设置只为
-语音触发的新 DSH 会话提供工作区。Voice 设置还管理主语音、TTS（语音合成）及语音审批和上下文引导所用的辅助模型。DSH 不再使用独立状态总结模型，直接将已校验的思考、工具、输出及计划／进度作
+语音触发的新 DSH 会话提供工作区。Voice 设置还管理主语音、TTS（语音合成）及语音审批核验所用的辅助模型。DSH 不再使用独立状态总结模型，直接将已校验的思考、工具、输出及计划／进度作
 [最多五槽的本地裁剪](../architecture/bridge-2.0-protocol.md#dsh-活动直接观察)，每次主语音请求从内存读取
 `shadow.activity_observation`（当前后台观察），二等信箱只通知新变化，消费后仍可读取当前快照。
 该区明确注明不进入主语音对话历史、历史摘要或会话交接，出现不代表已经播报，思考与计划不证明执行成功；
-运行结束后清理，正式信息、审批和终态继续走原入口。旧状态观察供应商配置仍供既有审批证据判断及可选上下文门禁复用。
+运行结束后清理，正式信息、审批和终态继续走原入口。旧状态观察供应商配置仅供语音审批证据判断使用。
 
 正式 Session 在官方 DSH UI 中显示本轮 Voice 权威上下文的精简语义文本，消息头采用
 `VOICE AUTHORITATIVE CONTEXT r<revision> (snapshot|delta)`；角色、校正和事实边界见[Shadow 上下文投影](../architecture/context-and-tools.md#shadow)。

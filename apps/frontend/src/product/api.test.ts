@@ -19,11 +19,11 @@ describe('Product API（产品接口）地址', () => {
     let resolve!: (response: Response) => void
     const fetcher = vi.fn().mockReturnValue(new Promise<Response>(done => { resolve = done }))
     vi.stubGlobal('fetch', fetcher)
-    const pending = productApi.saveShadow({ experimental_context_gate_enabled: true })
+    const pending = productApi.saveApprovals({ continuous_enabled: true })
     const rejected = expect(pending).rejects.toMatchObject({ status: 409, code: 'STALE_SERVICE_TARGET' })
     await vi.waitFor(() => expect(fetcher).toHaveBeenCalledOnce())
     application.endpoint_revision = 2
-    resolve(new Response(JSON.stringify({ settings: { shadow: { experimental_context_gate_enabled: true } } }), { status: 200 }))
+    resolve(new Response(JSON.stringify({ settings: { approvals: { continuous_enabled: true } } }), { status: 200 }))
     await rejected
   })
   it('拒绝缺失的 Host 地址，不回退到本机默认端口', () => {

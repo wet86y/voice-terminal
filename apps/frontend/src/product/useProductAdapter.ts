@@ -105,7 +105,6 @@ export function useProductAdapter(options: { webSocketUrl?: string } = {}) {
   const pendingAudioEnhancements = new Set<AudioEnhancementKey>() // pendingAudioEnhancements（切换中而由本地事务暂时持有的开关）。
   let audioEnhancementRevision = 0 // audioEnhancementRevision（设置事务代次，拒绝切换前后到达的旧快照）。
   let savedApprovalSettings = { ...DEFAULT_SETTINGS.approvals } // savedApprovalSettings（最后一次确认已保存的授权设置）。
-  let savedShadowGate = DEFAULT_SETTINGS.shadow.experimental_context_gate_enabled // savedShadowGate（服务端确认的门禁状态）。
   let settingsResponseRevision = 0 // settingsResponseRevision（已接纳回执代次）：拦截保存前发出的旧读取。
   let settingsConnectionGeneration = 0 // settingsConnectionGeneration（目标连接代次）：断开换端后丢弃旧响应。
   let activeMutationGeneration: number | null = null // activeMutationGeneration（当前提交所属的目标连接）。
@@ -314,7 +313,6 @@ export function useProductAdapter(options: { webSocketUrl?: string } = {}) {
     if (!isRecord(candidate)) return
     const next = JSON.parse(JSON.stringify(settings)) as ProductSettingsSnapshot
     next.compute.devices = { ...computeSavedDevices.value }
-    next.shadow.experimental_context_gate_enabled = savedShadowGate
     next.approvals = { ...savedApprovalSettings }
     updateSettingsFromResponse(next, result)
     if (applySettings(next, true)) settingsResponseRevision++
@@ -341,17 +339,14 @@ export function useProductAdapter(options: { webSocketUrl?: string } = {}) {
       snapshot.value === null ? initialComputeDevices : computeSavedDevices.value, next.compute.devices)
     const audio = { ...next.audio_enhancements! }
     for (const key of pendingAudioEnhancements) audio[key] = settings.audio_enhancements![key] ?? DEFAULT_SETTINGS.audio_enhancements![key] ?? false
-    const shadow = settings.shadow.experimental_context_gate_enabled
     const approvals = { ...settings.approvals }
     updateSettingsFromResponse(settings, { settings: next })
     settings.audio_enhancements = audio
     computeSavedDevices.value = { ...next.compute.devices }
     Object.assign(settings.compute.devices, devices)
-    savedShadowGate = next.shadow.experimental_context_gate_enabled
     savedApprovalSettings = { ...next.approvals }
     // 外部快照不覆盖正在提交的开关意图，最终值仍取服务端回执。
     if (saving.value && !receipt) {
-      settings.shadow.experimental_context_gate_enabled = shadow
       Object.assign(settings.approvals, approvals)
     }
     Object.assign(wakeForm, wake)
@@ -1373,24 +1368,6 @@ export function useProductAdapter(options: { webSocketUrl?: string } = {}) {
     })
   }
 
-  async function saveShadowGate() {
-    const desired = settings.shadow.experimental_context_gate_enabled
-    await enqueue(async () => {
-      saving.value = true
-      try {
-        const result = await productApi.saveShadow({ experimental_context_gate_enabled: desired })
-        applySettingsResult(result)
-        setNotice(result.message || 'Shadow 上下文门禁设置已立即生效。')
-      } catch (error) {
-        settings.shadow.experimental_context_gate_enabled = savedShadowGate
-        requestSettingsRefresh()
-        setError(error)
-      } finally {
-        saving.value = false
-      }
-    })
-  }
-
   async function savePersona() {
     await enqueue(async () => {
       saving.value = true
@@ -1957,7 +1934,6 @@ export function useProductAdapter(options: { webSocketUrl?: string } = {}) {
     quietHoursForm,
     quietStatus,
     saveQuietHours,
-    saveShadowGate,
     saveApprovalSettings,
     savePersona,
     saveCustomInstructions,

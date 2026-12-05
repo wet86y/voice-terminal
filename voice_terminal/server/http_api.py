@@ -78,7 +78,6 @@ DEVICE_MANAGEMENT_OPERATIONS: dict[str, tuple[str, str, bool]] = {
     "settings.wake.save": ("PUT", "/api/v1/product/settings/wake", True),
     "settings.silence.save": ("PUT", "/api/v1/product/settings/silence", True),
     "settings.quiet_hours.save": ("PUT", "/api/v1/product/settings/quiet-hours", True),
-    "settings.shadow.save": ("PUT", "/api/v1/product/settings/shadow", True),
     "settings.approvals.save": ("PUT", "/api/v1/product/settings/approvals", True),
     "settings.persona.save": ("PUT", "/api/v1/product/settings/persona", True),
     "settings.custom_instructions.save": ("PUT", "/api/v1/product/settings/custom-instructions", True),
@@ -2475,9 +2474,6 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
                 "smart_turn_hard_silence_ms": runtime.config.smart_turn.hard_silence_ms,
             },
             "shadow": {
-                "experimental_context_gate_enabled": (
-                    runtime.config.shadow_agent.experimental_context_gate_enabled
-                ),
             },
             "tts": {
                 "backend": runtime.config.tts.backend,
@@ -3800,7 +3796,7 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
             try:
                 async with session._wake_lock:
                     await session._ensure_open()
-                    await session._sync_context(hold=session._gate_enabled and session.activation_id is not None)
+                    await session._sync_context()
                 response = await runtime.dsh.bridge.call("task.deliver", {
                     "request_id": str(payload["occurrence_id"]),
                     "voice_session_id": session.voice_session_id,
@@ -4893,9 +4889,7 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
                 async with runtime._session_lock:
                     runtime.configure_dsh_approvals()
                     session = runtime.shadow_session
-                    if isinstance(session, DshShadowAgentSession) and any(
-                        value[k] != previous[k] for k in ("voice_confirmation_enabled", "continuous_enabled")
-                    ):
+                    if isinstance(session, DshShadowAgentSession) and value["continuous_enabled"] != previous["continuous_enabled"]:
                         await session.notify_voice_approval()
                     await runtime.bus.publish(runtime.snapshot())
             except Exception:
@@ -4905,39 +4899,6 @@ def create_app(runtime: SessionRuntime, *, lifespan: Any = None,
             return {"settings": {"approvals": value}, "effective_from": "immediate", "pending": False,
                     "message": "授权确认设置已保存并即时生效。"}
         except Exception as exc:
-            registry_error(exc)
-            raise AssertionError("unreachable")
-
-    @app.put("/api/v1/product/settings/shadow")
-    async def update_product_shadow(body: dict[str, Any]) -> dict[str, Any]:
-        try:
-            store = product_store_or_404()
-            previous = store.snapshot()["shadow"]["experimental_context_gate_enabled"]
-            value = await asyncio.to_thread(store.save_shadow, body)
-            try:
-                enabled = await runtime.set_shadow_context_gate_enabled(
-                    value["experimental_context_gate_enabled"],
-                )
-            except Exception:
-                await asyncio.to_thread(store.save_shadow, {
-                    "experimental_context_gate_enabled": previous,
-                })
-                raise
-            # Keep the persisted overlay synchronized for future resets and
-            # process restarts without staging a voice-session restart.
-            store.config = runtime.config
-            return {
-                "settings": {"shadow": value},
-                "effective_from": "immediate",
-                "pending": False,
-                "message": (
-                    "实验性 Shadow 上下文门禁已开启。"
-                    if enabled else "实验性 Shadow 上下文门禁已关闭，正文恢复直通。"
-                ),
-            }
-        except Exception as exc:
-            if isinstance(exc, HTTPException):
-                raise
             registry_error(exc)
             raise AssertionError("unreachable")
 

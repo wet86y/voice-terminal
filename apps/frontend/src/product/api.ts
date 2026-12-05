@@ -163,7 +163,6 @@ const REMOTE_PRODUCT_OPERATIONS: Record<string, RemoteManagementOperation> = {
   'PUT /api/v1/product/settings/wake': 'settings.wake.save',
   'PUT /api/v1/product/settings/silence': 'settings.silence.save',
   'PUT /api/v1/product/settings/quiet-hours': 'settings.quiet_hours.save',
-  'PUT /api/v1/product/settings/shadow': 'settings.shadow.save',
   'PUT /api/v1/product/settings/approvals': 'settings.approvals.save',
   'PUT /api/v1/product/settings/persona': 'settings.persona.save',
   'PUT /api/v1/product/settings/custom-instructions': 'settings.custom_instructions.save',
@@ -610,7 +609,6 @@ export const productApi = {
   saveSilence: (value: unknown) => request<ProductMutationResult>('/api/v1/product/settings/silence', jsonBody(value)),
   saveQuietHours: (value: unknown) => request<ProductMutationResult>('/api/v1/product/settings/quiet-hours', jsonBody(value)),
   controlScreenObservation: (operation: 'pause' | 'resume' | 'status') => request<{ screen_observation: ProductSnapshot['screen_observation'] }>('/api/v1/product/screen-observation/control', { method: 'POST', body: JSON.stringify({ operation }) }),
-  saveShadow: (value: unknown) => request<ProductMutationResult>('/api/v1/product/settings/shadow', jsonBody(value)),
   saveApprovals: (value: unknown) => request<ProductMutationResult>('/api/v1/product/settings/approvals', jsonBody(value)), // saveApprovals（保存授权确认偏好）。
   savePersona: (value: unknown) => request<ProductMutationResult>('/api/v1/product/settings/persona', jsonBody(value)),
   saveCustomInstructions: (value: unknown) => request<ProductMutationResult>('/api/v1/product/settings/custom-instructions', jsonBody(value)),

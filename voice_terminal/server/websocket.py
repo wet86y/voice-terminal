@@ -1721,17 +1721,17 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
         shadow_cfg = self.config.shadow_agent
         if shadow_cfg.enabled:
             try:
-                # DSH observations are local activity projections. This provider
-                # remains solely for existing approval/context-gate decisions.
-                gate_cfg = shadow_cfg.status_observer.provider or shadow_cfg.provider
-                gate_key = self._api_key(gate_cfg.api_key_env)
-                gate_provider = None
-                if gate_key:
-                    gate_provider = AuxiliaryResponsesProvider(
-                        base_url=gate_cfg.base_url,
-                        model=gate_cfg.model,
-                        api_key=gate_key,
-                        timeout_ms=gate_cfg.timeout_ms,
+                # DSH observations are local projections; this provider only
+                # verifies explicit user answers to voice approval batches.
+                approval_cfg = shadow_cfg.status_observer.provider or shadow_cfg.provider
+                approval_key = self._api_key(approval_cfg.api_key_env)
+                approval_provider = None
+                if approval_key:
+                    approval_provider = AuxiliaryResponsesProvider(
+                        base_url=approval_cfg.base_url,
+                        model=approval_cfg.model,
+                        api_key=approval_key,
+                        timeout_ms=approval_cfg.timeout_ms,
                         session_id=(self.conversation.conversation_id
                                     if self.config.llm.provider == "opencode_go" else None),
                     )
@@ -1743,17 +1743,12 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
                     workspace=self.dsh.repo_root,
                     production_sink=self._on_shadow_events,
                     activity_sink=self._on_shadow_activity,
-                    gate_provider=gate_provider,
+                    approval_provider=approval_provider,
                     availability_waiter=self.dsh.wait_ready,
                     runtime_reminder_interval_ms=shadow_cfg.runtime_reminder_interval_ms,
                 )
-                self.shadow_session.set_context_gate_enabled(
-                    shadow_cfg.experimental_context_gate_enabled,
-                )
                 self.configure_dsh_approvals()
                 self.dsh.bridge_hub.register(self.shadow_session)
-                if not self._handoff_marker.exists() and not os.environ.get("VOICE_APP_ORIGIN"):
-                    await self.shadow_session.resume_pending_gate()
                 self.history.set_shadow_runtime_state(available=True, active=False)
                 self.shadow_product.reset(available=True)
                 self.state.set_service("shadow_agent", "READY")
@@ -3200,8 +3195,7 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
         session.approvals.delivered_provider = self._approval_batch_delivered
         session.approvals.evidence_provider = self._approval_evidence
         session.approval_sink = self._queue_voice_approval
-        session.approvals.configure(preferences.get("voice_confirmation_enabled") is True,
-                                    preferences.get("continuous_enabled") is True)
+        session.approvals.configure(preferences.get("continuous_enabled") is True)
         if self.controller is not None:
             self.controller.approval_scope_changed = self._approval_scope_changed
             registry = getattr(self.controller, "registry", None)
@@ -3222,30 +3216,6 @@ class SessionRuntime(InferenceRuntimeMixin, ProductSettingsRuntimeMixin, Handoff
         session.sync_authorization_window()
         await session.notify_voice_approval()
         await self.publish_shadow_product()
-
-    async def set_shadow_context_gate_enabled(self, enabled: bool) -> bool:
-        """Apply the experimental timing gate without restarting the session."""
-        value = bool(enabled)
-        previous = self.config.shadow_agent.experimental_context_gate_enabled
-        self.config = replace(
-            self.config,
-            shadow_agent=replace(
-                self.config.shadow_agent,
-                experimental_context_gate_enabled=value,
-            ),
-        )
-        try:
-            if self.shadow_session is not None:
-                self.shadow_session.set_context_gate_enabled(value)
-                if not value and isinstance(self.shadow_session, DshShadowAgentSession):
-                    await self.shadow_session.flush_context_gate()
-        except Exception:
-            self.config = replace(self.config, shadow_agent=replace(
-                self.config.shadow_agent, experimental_context_gate_enabled=previous))
-            if self.shadow_session is not None:
-                self.shadow_session.set_context_gate_enabled(previous)
-            raise
-        return value
 
     async def set_speaker_settings(self, settings: Mapping[str, Any], *, restoring: bool = False) -> dict[str, Any]:
         """即时应用声纹设置；restoring（恢复可信旧快照）仅用于运行失败回滚。"""

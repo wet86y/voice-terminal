@@ -216,9 +216,6 @@ export interface ProductSettingsSnapshot {
     seconds: number
     smart_turn_hard_silence_ms: number
   }
-  shadow: {
-    experimental_context_gate_enabled: boolean
-  }
   speaker: SpeakerTuning & {
     mode: 'off' | 'observe' | 'filter' | string
     confirm_threshold: number // confirm_threshold（主人判断阈值）。
@@ -234,9 +231,8 @@ export interface ProductSettingsSnapshot {
   custom_instructions: CustomInstruction[]
   /** approvals（授权确认偏好）：只保存开关，不保存连续授权窗口。 */
   approvals: {
-    voice_confirmation_enabled: boolean // voice_confirmation_enabled（语音确认开关）。
     passive_collection_enabled?: boolean
-    continuous_enabled: boolean // continuous_enabled（首次语音确认后连续提权开关）。
+    continuous_enabled: boolean // continuous_enabled（录音窗口内分类连续审批开关）。
   }
   persona: Record<'personality' | 'user', string>
   warnings: string[]

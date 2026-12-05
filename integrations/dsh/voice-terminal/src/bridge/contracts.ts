@@ -43,10 +43,6 @@ export interface PendingContext {
   fromRevision: number
   revision: number
   frames: Json[]
-  /** 下一回合激活标识；存在时须在合并后保留激活正文。 */
-  activationId?: string | undefined
-  /** 门禁暂缓的最晚版本；用于在下一回合标明来源。 */
-  deferredThrough?: number | undefined
 }
 export interface PendingReminder { messageId: string }
 
@@ -151,16 +147,8 @@ export interface Binding {
   pendingContext?: PendingContext | undefined
   /** 排队消息标识到上下文版本的映射，用于记录实际领取水位。 */
   queuedMessages?: Map<string, number> | undefined
-  /** 已同步但尚未排入模型消息的完整区间。 */
-  heldContext?: PendingContext | undefined
-  /** 此绑定是否实际运行过侧载门禁。 */
-  gateObserved?: boolean | undefined
-  /** 已排队引导的最新版本。 */
-  queuedRevision?: number | undefined
   /** DSH 已领取的最新版本。 */
   claimedRevision?: number | undefined
-  /** 本激活已暂缓的最新版本。 */
-  deferredRevision?: number | undefined
   /** Runtime reminder interval（运行提醒间隔），ms: 0 or less = disabled (no periodic advisory; the managed one-time system prompt carries the only time-budget guidance), > 0 = advisory every N ms. */
   reminderIntervalMs: number
   activationStartedAt?: number | undefined

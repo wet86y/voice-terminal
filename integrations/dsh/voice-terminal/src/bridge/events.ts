@@ -287,15 +287,6 @@ export function registerSessionEvents(ctx: Context, bindings: Map<string, Bindin
     binding.queuedMessages?.delete(String(message.id))
     if (binding.pendingContext?.messageId === String(message.id)) delete binding.pendingContext
     binding.claimedRevision = Math.max(binding.claimedRevision ?? 0, revision)
-    if (binding.gateObserved) console.info('[voice-shadow-bridge] context gate', {
-      action: 'claimed', activation_id: binding.activationId ?? '',
-      context_revision: binding.claimedRevision, message_id: message.id,
-    })
-    if (binding.gateObserved && binding.activationId) {
-      void queueActivityCallback(binding, binding.activationId, {
-        claimed_revision: binding.claimedRevision, state: binding.agentState,
-      }).catch(() => undefined)
-    }
   })
 
   ctx.on('agent/status', ({ agent, status }) => {
@@ -317,7 +308,7 @@ export function registerSessionEvents(ctx: Context, bindings: Map<string, Bindin
     }
     const callbackActivationId = binding.activationId ?? binding.terminalActivationId ?? ''
     void queueActivityCallback(binding, callbackActivationId, {
-      trace_revision: binding.traceRevision, claimed_revision: binding.claimedRevision ?? 0,
+      trace_revision: binding.traceRevision,
       telemetry: readSessionTelemetry(binding, ctx.get('sessionProjections')),
       state: protocolRecovery || hasPendingWork(binding) ? 'running' : String(status ?? ''),
     }).catch(() => undefined)

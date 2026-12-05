@@ -276,15 +276,15 @@ def test_event_buffer_restore_keeps_newer_visible_state_and_semantic_order():
     ]
 
 
-def test_disabling_context_gate_releases_deferred_authority_prefix():
+def test_new_inputs_are_immediately_visible_in_authoritative_context():
     ledger = SessionLedger()
     ledger.commit_input("u1", "一")
     projector = ShadowContextProjector(ledger)
-    projector.set_gate_enabled(True)
     ledger.commit_input("u2", "二")
-    assert projector.visible_revision == 1
-    projector.set_gate_enabled(False)
-    assert projector.visible_revision == 2
+    assert projector.shadow_input_revision == 2
+    update = projector.shadow_context_update(1, epoch=ledger.shadow_context_epoch)
+    assert update.to_revision == 2
+    assert [frame.content["transcript"] for frame in update.frames] == ["二"]
     assert [frame.content["transcript"] for frame in projector.shadow_context_snapshot().frames[1:]] == ["一", "二"]
 
 

@@ -23,7 +23,7 @@ from voice_terminal.session.runtime import ConversationRuntime
 from voice_terminal.providers.auxiliary_responses import AuxiliaryResponse
 
 
-def setup_session(tmp_path, *, voice=False, continuous=False):
+def setup_session(tmp_path, *, continuous=False):
     events = []
 
     async def sink(values):
@@ -46,7 +46,7 @@ def setup_session(tmp_path, *, voice=False, continuous=False):
     session.approvals.window_provider = lambda: state["window"]
     session.approvals.evidence_provider = lambda _batch, turn_id: state["evidence"].get(turn_id)
     session.approval_sink = lambda: not events.append("scheduled")
-    session.approvals.configure(voice, continuous)
+    session.approvals.configure(continuous)
     return session, client, state, events
 
 
@@ -74,7 +74,7 @@ class DecisionProvider:
 @pytest.mark.parametrize("decision", ["allowed-once", "allowed-until-silence", "rejected", "voice"])
 def test_accepted_approval_settles_frontend_without_plugin_completion_callback(tmp_path, decision):
     async def run():
-        session, _, state, _ = setup_session(tmp_path, voice=True, continuous=True)
+        session, _, state, _ = setup_session(tmp_path, continuous=True)
         projection = ShadowProductProjection()
         snapshots = []
 
@@ -87,7 +87,7 @@ def test_accepted_approval_settles_frontend_without_plugin_completion_callback(t
         assert snapshots[-1]["activities"][0]["phase"] == "started"
         assert snapshots[-1]["user_input_required"]
         if decision == "voice":
-            session.gate_provider = DecisionProvider(True)
+            session.approval_provider = DecisionProvider(True)
             batch = session.approvals.voice_context("")
             state["evidence"]["new-turn"] = VoiceApprovalEvidence(3, "同意创建这个目录", 2)
             assert (await submit(session, batch, "new-turn", ("first", "allowed-once")))["decisions"][0]["result"] == "accepted"
@@ -211,15 +211,15 @@ def test_approval_delivery_has_own_identity_and_does_not_share_observation_water
 
 def test_category_projection_never_auto_approves_other_pending_requests_and_expires(tmp_path):
     async def run():
-        session, client, state, _ = setup_session(tmp_path, voice=True)
+        session, client, state, _ = setup_session(tmp_path)
         assert await pending(session, "first", 1) == "accepted"
         await session.decide_approval("first", "allowed-until-silence", 1)
         assert session.snapshot()["continuous_approval"] is True
         assert client.calls[-1][0] == "approval.decide"
         assert client.calls[-1][1]["decision"] == "allowed-until-silence"
         assert await pending(session, "second", 2, category="process_control") == "accepted"
-        session._schedule_auto_approvals()
-        assert session._approval_auto_task is None
+        assert len(session.approvals.leases) == 1
+        assert session.approvals.leases[0]["category"] == "file_write"
         assert "second" in session.approvals.pending
         assert session.approvals.voice_context("")["items"][0]["approval_id"] == "second"
         assert len([name for name, _ in client.calls if name == "approval.decide"]) == 1
@@ -256,9 +256,9 @@ async def submit(session, batch, turn_id, *choices):
 @pytest.mark.parametrize("decision, confirmed", [("allowed-once", True), ("rejected", True), ("allowed-once", False)])
 def test_voice_requires_delivered_batch_and_explicit_semantic_verdict(tmp_path, decision, confirmed):
     async def run():
-        session, client, state, events = setup_session(tmp_path, voice=True, continuous=True)
+        session, client, state, events = setup_session(tmp_path, continuous=True)
         provider = DecisionProvider(confirmed)
-        session.gate_provider = provider
+        session.approval_provider = provider
         await pending(session, "first", 1)
         assert events == ["scheduled"]
         batch = session.approvals.voice_context("turn-a")
@@ -285,7 +285,7 @@ def test_voice_requires_delivered_batch_and_explicit_semantic_verdict(tmp_path, 
 
 def test_mixed_batch_freezes_announced_requests_and_settles_each_once(tmp_path):
     async def run():
-        session, client, state, events = setup_session(tmp_path, voice=True, continuous=True)
+        session, client, state, events = setup_session(tmp_path, continuous=True)
         await pending(session, "first", 1)
         await pending(session, "second", 2)
         assert events == ["scheduled"]
@@ -295,7 +295,7 @@ def test_mixed_batch_freezes_announced_requests_and_settles_each_once(tmp_path):
         assert session.approvals.voice_context("") == batch
         state["evidence"]["turn-b"] = VoiceApprovalEvidence(3, "同意第一项，拒绝第二项", 2)
         state["evidence"]["turn-c"] = VoiceApprovalEvidence(4, "一个无关的后续用户轮次", 2)
-        session.gate_provider = DecisionProvider(True)
+        session.approval_provider = DecisionProvider(True)
         assert (await submit(session, batch, "turn-b", ("late", "allowed-once")))["result"] == "conflict"
         await session.decide_approval("first", "allowed-once", 1)
         answer = await submit(session, batch, "turn-b", ("first", "allowed-once"), ("second", "rejected"))
@@ -311,8 +311,8 @@ def test_mixed_batch_freezes_announced_requests_and_settles_each_once(tmp_path):
 @pytest.mark.parametrize("first", ["workbench", "voice"])
 def test_workbench_and_voice_concurrently_submit_opposite_decisions(tmp_path, first):
     async def run():
-        session, client, state, _ = setup_session(tmp_path, voice=True)
-        session.gate_provider = DecisionProvider(True)
+        session, client, state, _ = setup_session(tmp_path)
+        session.approval_provider = DecisionProvider(True)
         await pending(session, "target", 1)
         await pending(session, "untouched", 2)
         batch = session.approvals.voice_context("")
@@ -360,7 +360,7 @@ def test_workbench_and_voice_concurrently_submit_opposite_decisions(tmp_path, fi
 def test_main_voice_context_and_action_use_delivered_question_and_original_reply(tmp_path):
     async def run():
         session, client, _, _ = setup_session(tmp_path)
-        session.gate_provider = DecisionProvider(True)
+        session.approval_provider = DecisionProvider(True)
         registry = VoiceShadowRegistry(available=True)
         conversation = ConversationRuntime()
         ledger = SessionLedger()
@@ -385,7 +385,7 @@ def test_main_voice_context_and_action_use_delivered_question_and_original_reply
         runtime.quiet_policy = SimpleNamespace(passive=lambda: False)
         runtime.device_registry = SimpleNamespace(generation=1, state_snapshot=lambda: ([], 1, None))
         runtime.device_remote_sessions = None
-        runtime.product_settings = SimpleNamespace(settings_only=lambda: {"approvals": {"voice_confirmation_enabled": True}})
+        runtime.product_settings = SimpleNamespace(settings_only=lambda: {"approvals": {"continuous_enabled": False}})
         runtime.history = SimpleNamespace(conversation=history)
         runtime.conversation = conversation
         runtime.configure_dsh_approvals()
@@ -452,7 +452,7 @@ def test_main_voice_context_and_action_use_delivered_question_and_original_reply
         assert not session.approvals.pending
         assert ledger.entries[-1].content["tool"] == "resolve_approvals"
         assert "APPROVAL_RESULT" in episode.pending
-        adjudication = json.loads(session.gate_provider.calls[0]["input_items"][0]["content"])
+        adjudication = json.loads(session.approval_provider.calls[0]["input_items"][0]["content"])
         assert adjudication["用户原话"] == "同意第一项，拒绝第二项"
         assert adjudication["已实际传达的询问"] == question
         episode.pending.clear()
@@ -465,10 +465,10 @@ def test_main_voice_context_and_action_use_delivered_question_and_original_reply
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("change", ["stop", "answer_changed", "request_settled", "setting_off", "new_input"])
+@pytest.mark.parametrize("change", ["stop", "answer_changed", "request_settled", "window_changed", "new_input"])
 def test_voice_guard_uses_recorded_answer_during_inference(tmp_path, change):
     async def run():
-        session, client, state, _ = setup_session(tmp_path, voice=True, continuous=True)
+        session, client, state, _ = setup_session(tmp_path, continuous=True)
         entered, release = asyncio.Event(), asyncio.Event()
 
         class BlockingProvider(DecisionProvider):
@@ -477,7 +477,7 @@ def test_voice_guard_uses_recorded_answer_during_inference(tmp_path, change):
                 await release.wait()
                 return await super().complete(**kwargs)
 
-        session.gate_provider = BlockingProvider(True)
+        session.approval_provider = BlockingProvider(True)
         await pending(session, "first", 1)
         batch = session.approvals.voice_context("")
         state["evidence"]["turn-b"] = VoiceApprovalEvidence(3, "同意", 2)
@@ -486,7 +486,7 @@ def test_voice_guard_uses_recorded_answer_during_inference(tmp_path, change):
         if change == "stop": state["window"] = None
         if change == "answer_changed": state["evidence"]["turn-b"] = VoiceApprovalEvidence(3, "别执行了", 2)
         if change == "request_settled": session.approvals.pending.clear()
-        if change == "setting_off": session.approvals.configure(False, True)
+        if change == "window_changed": state["window"] = ("voice-a", 2)
         if change == "new_input": state["evidence"]["turn-c"] = VoiceApprovalEvidence(4, "另一件事", 2)
         release.set()
         assert (await task)["result"] == ("accepted" if change == "new_input" else "stale")

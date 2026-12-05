@@ -636,7 +636,7 @@ export type RemoteManagementOperation =
   | 'product.dsh_status' | 'product.wake_tasks' | 'wake_task.create' // wake_task.create（在服务端创建定时任务）。
   | 'wake_task.update' | 'wake_task.delete' | 'wake_task.cancel'
   | 'settings.hotwords.read' | 'settings.hotwords.save' | 'settings.wake.save' | 'settings.silence.save'
-  | 'settings.quiet_hours.save' | 'settings.shadow.save' | 'settings.approvals.save' | 'settings.persona.save'
+  | 'settings.quiet_hours.save' | 'settings.approvals.save' | 'settings.persona.save'
   | 'settings.custom_instructions.save' | 'settings.speaker.save' | 'settings.compute.save'
   | 'settings.audio_enhancements.save' | 'settings.screen_capture.save' | 'screen_observation.control' | 'settings.tts.save' | 'settings.inference.save'
   | 'models.registry.read' | 'models.scan' | 'models.validate' | 'models.providers.add'

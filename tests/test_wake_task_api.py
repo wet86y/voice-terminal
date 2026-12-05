@@ -46,7 +46,6 @@ def test_redelivery_only_restores_idle_if_no_new_dsh_activity_arrived(tmp_path):
         runtime = SessionRuntime(AppConfig(), runtime_data_dir=tmp_path)
         session = Mock(spec=DshShadowAgentSession)
         session._wake_lock = asyncio.Lock()
-        session._gate_enabled = False
         session.voice_session_id, session.dsh_session_id, session.epoch = "voice", "dsh", 1
         session._ensure_open = AsyncMock()
         session._sync_context = AsyncMock()

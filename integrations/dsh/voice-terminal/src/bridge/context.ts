@@ -1,7 +1,7 @@
 import { MessageId } from '@deepseek-ai/dsh-llm'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { record } from '../shared/json-record.js'
-/** Context component（上下文组件）：安全点合并、门禁暂缓、压缩恢复与运行提醒。 */
+/** Context component（上下文组件）：安全点合并、压缩恢复与运行提醒。 */
 import { randomUUID } from 'node:crypto'
 import { BRIDGE_PROTOCOL_VERSION } from '../shared/protocol.js'
 import type { Json, Envelope } from '../shared/protocol.js'
@@ -14,18 +14,9 @@ import { digest } from '../shared/protocol.js'
 import { contextHeading } from '../shared/voice-context-rendering.js'
 
 function contextMessage(binding: Binding, pending: PendingContext): UserMessage {
-  const prefix = pending.activationId ? [
-    'VOICE SHADOW ACTIVATION',
-    `Activation: ${pending.activationId}`,
-    `Revision: ${pending.revision}`,
-    'Judge and execute the current task. End only with a Voice Bridge terminal tool.',
-    '',
-    `VOICE GATE DEFERRED CONTEXT: revisions through ${pending.deferredThrough ?? pending.revision} were delayed to this next turn.`,
-    '',
-  ].join('\n') : ''
   const message = createBridgeUserMessage([{
     type: 'text',
-    text: prefix + contextHeading(pending.revision, pending.update)
+    text: contextHeading(pending.revision, pending.update)
       + (binding.handle && binding.activationId && binding.execution ? '\n当前执行环境：'
         + JSON.stringify(binding.execution.view(binding.handle.agent, binding.activationId)) : ''),
   }, ...imageContent(binding, pending.frames)], pending.messageId)
@@ -38,7 +29,6 @@ export function enqueueAuthoritativeContext(
   binding: Binding,
   body: Envelope,
   update: 'snapshot' | 'delta',
-  preferredMessageId?: string,
 ): 'inserted' | 'replaced' | 'already_claimed' {
   const revision = Number(body.context_revision)
   const fromRevision = update === 'snapshot' ? 0 : Number(body.from_revision)
@@ -47,26 +37,22 @@ export function enqueueAuthoritativeContext(
   const prior = binding.pendingContext
   if (prior) {
     const merged: PendingContext = update === 'snapshot'
-      ? { messageId: prior.messageId, update, fromRevision: 0, revision, frames,
-          activationId: prior.activationId, deferredThrough: prior.deferredThrough }
+      ? { messageId: prior.messageId, update, fromRevision: 0, revision, frames }
       : {
           messageId: prior.messageId,
           update: prior.update,
           fromRevision: prior.fromRevision,
           revision,
           frames: [...new Map([...prior.frames, ...frames].map(frame => [frameKey(binding, frame), frame])).values()],
-          activationId: prior.activationId,
-          deferredThrough: prior.deferredThrough,
         }
     if (binding.handle!.agent.inbox.replace(MessageId(prior.messageId), contextMessage(binding, merged))) {
       rememberFrames(binding, merged.frames)
       binding.pendingContext = merged
-      binding.queuedRevision = revision
       binding.queuedMessages?.set(merged.messageId, revision)
       console.info('[voice-shadow-bridge] context merge', {
         action: 'replaced', from_revision: merged.fromRevision,
         context_revision: revision, frame_count: merged.frames.length,
-        target: merged.activationId ? 'next_turn' : 'next_step',
+        target: 'next_step',
         message_id: merged.messageId,
       })
       return 'replaced'
@@ -75,10 +61,9 @@ export function enqueueAuthoritativeContext(
   const remaining = freshFrames(binding, rawFrames)
   if (!remaining.length) return 'already_claimed'
   const pending: PendingContext = {
-    messageId: preferredMessageId ?? randomUUID(), update, fromRevision, revision, frames: remaining,
+    messageId: randomUUID(), update, fromRevision, revision, frames: remaining,
   }
   binding.pendingContext = pending
-  binding.queuedRevision = revision
   binding.queuedMessages?.set(pending.messageId, revision)
   binding.handle!.agent.inject(contextMessage(binding, pending))
   rememberFrames(binding, pending.frames)
@@ -88,82 +73,6 @@ export function enqueueAuthoritativeContext(
     frame_count: frames.length, target: 'next_step', message_id: pending.messageId,
   })
   return action
-}
-
-export function holdAuthoritativeContext(binding: Binding, body: Envelope, update: 'snapshot' | 'delta'): void {
-  binding.gateObserved = true
-  const revision = Number(body.context_revision)
-  const frames = freshFrames(binding, (Array.isArray(body.frames) ? body.frames : []) as Json[])
-  const prior = binding.heldContext
-  binding.heldContext = update === 'snapshot' || !prior
-    ? { messageId: prior?.messageId ?? randomUUID(), update, fromRevision: update === 'snapshot' ? 0 : Number(body.from_revision), revision, frames }
-    : { ...prior, revision, frames: [...new Map([...prior.frames, ...frames].map(frame => [frameKey(binding, frame), frame])).values()] }
-  console.info('[voice-shadow-bridge] context gate', {
-    action: 'held', activation_id: binding.activationId ?? '',
-    from_revision: binding.heldContext.fromRevision, context_revision: revision,
-    frame_count: binding.heldContext.frames.length,
-  })
-}
-
-export function releaseHeldContext(binding: Binding, revision: number): 'inserted' | 'replaced' | 'already_claimed' | 'empty' {
-  const held = binding.heldContext
-  if (!held || revision > held.revision || revision <= held.fromRevision) return 'empty'
-  const released = held.frames.filter(frame => Number(record(frame).revision ?? 0) <= revision)
-  const remaining = held.frames.filter(frame => Number(record(frame).revision ?? 0) > revision)
-  const remainder: PendingContext | undefined = held.revision > revision
-    ? { messageId: held.messageId, update: 'delta', fromRevision: revision,
-        revision: held.revision, frames: remaining }
-    : undefined
-  const action = enqueueAuthoritativeContext(binding, {
-    protocol_version: BRIDGE_PROTOCOL_VERSION, request_id: held.messageId,
-    voice_session_id: binding.voiceSessionId, dsh_session_id: binding.dshSessionId,
-    epoch: binding.epoch, context_revision: revision,
-    from_revision: held.fromRevision, frames: released,
-  }, held.update, held.messageId)
-  binding.heldContext = remainder
-  if ((binding.deferredRevision ?? 0) <= revision) binding.deferredRevision = undefined
-  return action
-}
-
-export function enqueueDeferredActivation(binding: Binding, activationId: string): boolean {
-  const held = binding.heldContext
-  if (!held) return false
-  const delivered = binding.pendingContext?.messageId === held.messageId
-    && binding.pendingContext.activationId === activationId
-    && ((binding.handle!.agent.inbox.nextTurn ?? []).some(item => item.id === held.messageId)
-      || (binding.claimedRevision ?? 0) >= held.revision)
-  if (delivered) {
-    binding.heldContext = undefined
-    binding.deferredRevision = undefined
-    return true
-  }
-  const pending: PendingContext = {
-    ...held, messageId: held.messageId, activationId,
-    deferredThrough: held.revision,
-  }
-  const previousPending = binding.pendingContext
-  const previousQueued = binding.queuedRevision
-  binding.pendingContext = pending
-  binding.queuedRevision = pending.revision
-  binding.queuedMessages?.set(pending.messageId, pending.revision)
-  try {
-    binding.handle!.agent.followup(contextMessage(binding, pending))
-  } catch (error) {
-    if (!(binding.handle!.agent.inbox.nextTurn ?? []).some(item => item.id === pending.messageId)) {
-      binding.pendingContext = previousPending
-      binding.queuedRevision = previousQueued
-      binding.queuedMessages?.delete(pending.messageId)
-      throw error
-    }
-  }
-  binding.heldContext = undefined
-  binding.deferredRevision = undefined
-  console.info('[voice-shadow-bridge] context gate', {
-    action: 'next_turn', activation_id: activationId,
-    from_revision: pending.fromRevision, context_revision: pending.revision,
-    message_id: pending.messageId,
-  })
-  return true
 }
 
 function runtimeReminderMessage(binding: Binding, messageId: string, elapsedMs: number): UserMessage {
@@ -288,11 +197,11 @@ export function discardResumedAuthoritativeContext(binding: Binding): void {
 
 export function reassertContextAfterCompaction(binding: Binding): void {
   const since = binding.claimedRevision ?? 0
-  // Persisted frame identity survives surface replacement. Queued/held deltas already have a producer.
-  if (since >= binding.revision || binding.gateObserved || binding.pendingContext) return
+  // Persisted frame identity survives surface replacement. Queued deltas already have a producer.
+  if (since >= binding.revision || binding.pendingContext) return
   const epoch = binding.epoch, voiceId = binding.voiceSessionId, through = binding.revision
   const current = () => binding.state === 'active' && !binding.callbacks?.signal.aborted
-    && binding.epoch === epoch && binding.voiceSessionId === voiceId && !binding.gateObserved
+    && binding.epoch === epoch && binding.voiceSessionId === voiceId
   void bindingCallback(binding, '/api/internal/dsh-bridge/shadow.context.read', {
     request_id: randomUUID(), voice_session_id: voiceId, dsh_session_id: binding.dshSessionId, epoch, since_revision: since,
   }).then(async value => {

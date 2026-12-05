@@ -18,6 +18,7 @@ import ComputeSettings from './panels/ComputeSettings.vue'
 import WorkspaceSettings from './panels/WorkspaceSettings.vue'
 import WakeTasksSettings from './panels/WakeTasksSettings.vue'
 import SpeakerSettings from './panels/SpeakerSettings.vue'
+import PersonaSettings from './panels/PersonaSettings.vue'
 import { SPEAKER_CONTROL_DEFAULTS, SPEAKER_FIELDS } from './speaker-policy'
 import { provideProductContext } from './product-context'
 import { useWorkspaceResources } from './useWorkspaceResources'
@@ -165,11 +166,11 @@ describe('正式界面的真实控件交互', () => {
   it('进入设置和恢复远程连接时重新读取服务端设置', async () => {
     application.snapshot.value = { remote_mode: true, management_connected: true } as never
     const { value } = liveAdapter(); allowBusinessReady(value); await flushPromises()
-    const latest = structuredClone(DEFAULT_SETTINGS); latest.shadow.experimental_context_gate_enabled = true
+    const latest = structuredClone(DEFAULT_SETTINGS); latest.approvals.continuous_enabled = true
     const read = vi.mocked(productApi.snapshot).mockClear().mockResolvedValue({ settings: latest, models: DEFAULT_REGISTRY } as never)
     value.page.value = 'settings'; value.settingsTab.value = 'persona'; await flushPromises()
     expect(read).toHaveBeenCalledOnce()
-    expect(value.settings.shadow.experimental_context_gate_enabled).toBe(true)
+    expect(value.settings.approvals.continuous_enabled).toBe(true)
     read.mockClear()
     value.voice.connection.value = 'offline'; await flushPromises()
     value.voice.connection.value = 'connected'; await flushPromises()
@@ -179,7 +180,7 @@ describe('正式界面的真实控件交互', () => {
     const { value } = liveAdapter(); allowBusinessReady(value); await flushPromises()
     const old = deferred<Awaited<ReturnType<typeof productApi.snapshot>>>()
     const latest = structuredClone(DEFAULT_SETTINGS)
-    latest.sync = { instance_id: 'server', revision: 2 }; latest.shadow.experimental_context_gate_enabled = true
+    latest.sync = { instance_id: 'server', revision: 2 }; latest.approvals.continuous_enabled = true
     const read = vi.mocked(productApi.snapshot).mockClear().mockReturnValueOnce(old.promise)
       .mockResolvedValue({ settings: latest, models: DEFAULT_REGISTRY } as never)
     const reading = value.loadSnapshot()
@@ -188,7 +189,7 @@ describe('正式界面的真实控件交互', () => {
     await reading; await flushPromises()
     expect(read).toHaveBeenCalledTimes(2)
     expect(value.settings.sync).toEqual(latest.sync)
-    expect(value.settings.shadow.experimental_context_gate_enabled).toBe(true)
+    expect(value.settings.approvals.continuous_enabled).toBe(true)
   })
   it('保存最终回执优先于旧读取及旧回执字段，旧实例快照也不能回写', async () => {
     const value = await adapter(); application.businessReady.value = true
@@ -198,18 +199,18 @@ describe('正式界面的真实控件交互', () => {
     vi.spyOn(productApi, 'computeStatus').mockResolvedValue({} as never); vi.spyOn(productApi, 'wakeTasks').mockResolvedValue({ tasks: [] } as never)
     const reading = value.loadSnapshot()
     const latest = structuredClone(DEFAULT_SETTINGS)
-    latest.sync = { instance_id: 'old-server', revision: 3 }; latest.shadow.experimental_context_gate_enabled = true
-    vi.spyOn(productApi, 'saveShadow').mockResolvedValue({ settings: { shadow: { experimental_context_gate_enabled: false } }, settings_snapshot: latest })
-    value.settings.shadow.experimental_context_gate_enabled = true; await value.saveShadowGate()
+    latest.sync = { instance_id: 'old-server', revision: 3 }; latest.approvals.continuous_enabled = true
+    vi.spyOn(productApi, 'saveApprovals').mockResolvedValue({ settings: { approvals: { continuous_enabled: false } }, settings_snapshot: latest })
+    value.settings.approvals.continuous_enabled = true; await value.saveApprovalSettings()
     old.resolve({ settings: { ...structuredClone(DEFAULT_SETTINGS), sync: { instance_id: 'old-server', revision: 2 } }, models: DEFAULT_REGISTRY } as never)
     await reading
-    expect(value.settings.shadow.experimental_context_gate_enabled).toBe(true)
+    expect(value.settings.approvals.continuous_enabled).toBe(true)
     const restarted = structuredClone(latest); restarted.sync = { instance_id: 'new-server', revision: 0 }
     read.mockResolvedValueOnce({ settings: restarted, models: DEFAULT_REGISTRY } as never); await value.loadSnapshot()
     read.mockResolvedValueOnce({ settings: { ...structuredClone(DEFAULT_SETTINGS), sync: { instance_id: 'old-server', revision: 10 } }, models: DEFAULT_REGISTRY } as never)
     await value.loadSnapshot()
     expect(value.settings.sync).toEqual(restarted.sync)
-    expect(value.settings.shadow.experimental_context_gate_enabled).toBe(true)
+    expect(value.settings.approvals.continuous_enabled).toBe(true)
   })
   it('完整保存回执更新未编辑表单，保留另一条指令的正文草稿并同步开关', async () => {
     const { value } = liveAdapter(); allowBusinessReady(value); await flushPromises()
@@ -474,25 +475,30 @@ describe('正式界面的真实控件交互', () => {
     expect(wrapper.text()).not.toContain('窗口控制')
   })
 
-  it('最新进展保留 DSH（代理执行宿主）向模型投递的完整正文，审批设置保存失败回退', async () => {
-    const { value } = liveControls()
+  it('人格页保留完整后台进展，连续审批可独立切换且保存失败回退', async () => {
+    let value!: ReturnType<typeof useProductControls>
+    const wrapper = render({ setup() { value = useProductControls(); provideProductContext(value); return () => h(PersonaSettings) } })
+    expect(wrapper.text()).not.toContain('语音确认')
+    expect(wrapper.text()).not.toContain('上下文门禁')
+    const continuous = wrapper.findAll('label').find(item => item.text().includes('连续审批'))!.get('input[role="switch"]')
+    expect(continuous.attributes('disabled')).toBeUndefined()
     value.voice.connection.value = 'connected'
     const text = '已确认的任务结果。'.repeat(100)
     value.voice.shadowProduct.value.latest_event = { text, event_kind: 'result', timestamp: '' }
     expect(value.workbenchModel.value.shadow.event).toBe(text)
-    const save = vi.spyOn(productApi, 'saveApprovals').mockResolvedValue({ settings: { approvals: { voice_confirmation_enabled: true, continuous_enabled: true } } } as never)
-    value.settings.approvals = { voice_confirmation_enabled: true, continuous_enabled: true }
-    await value.saveApprovalSettings()
-    expect(save).toHaveBeenCalledWith({ voice_confirmation_enabled: true, continuous_enabled: true })
+    const saved = { continuous_enabled: true, passive_collection_enabled: false }
+    const save = vi.spyOn(productApi, 'saveApprovals').mockResolvedValue({ settings: { approvals: saved } } as never)
+    await continuous.setValue(true); await flushPromises()
+    expect(save).toHaveBeenCalledWith(saved)
     save.mockRejectedValueOnce(new Error('保存失败'))
-    value.settings.approvals.voice_confirmation_enabled = false
-    await value.saveApprovalSettings()
-    expect(value.settings.approvals.voice_confirmation_enabled).toBe(true)
+    await continuous.setValue(false); await flushPromises()
+    expect(value.settings.approvals.continuous_enabled).toBe(true)
+    expect((continuous.element as HTMLInputElement).checked).toBe(true)
   })
 
-  it('被动采集可以独立于语音确认和连续提权保存并撤销', async () => {
+  it('被动采集可以独立于连续审批保存并撤销', async () => {
     const { value } = liveControls()
-    const prefs = { voice_confirmation_enabled: false, continuous_enabled: false, passive_collection_enabled: true }
+    const prefs = { continuous_enabled: false, passive_collection_enabled: true }
     const save = vi.spyOn(productApi, 'saveApprovals').mockResolvedValue({ settings: { approvals: prefs } } as never)
     Object.assign(value.settings.approvals, prefs)
     await value.saveApprovalSettings()

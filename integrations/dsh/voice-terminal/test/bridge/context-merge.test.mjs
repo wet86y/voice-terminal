@@ -4,7 +4,7 @@ import test from 'node:test'
 
 import { clearActivationIfCurrent, stableBridgeToolId } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/bridge/messages.js'
 import { exportSessionPage, readSessionTelemetry } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/bridge/observer.js'
-import { armRuntimeReminder, deliverRuntimeReminder, enqueueAuthoritativeContext, enqueueDeferredActivation, holdAuthoritativeContext, releaseHeldContext, stopRuntimeReminder } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/bridge/context.js'
+import { armRuntimeReminder, deliverRuntimeReminder, enqueueAuthoritativeContext, stopRuntimeReminder } from '../../../../../.local/build/dsh/bundles/voice-terminal-test/lib/bridge/context.js'
 import { pathToFileURL } from 'node:url'
 import { resolve } from 'node:path'
 const { assertV4MessageSources } = await import(pathToFileURL(resolve(fileURLToPath(new URL('../../../../../.local/build/dsh/source/', import.meta.url)), 'packages/session/session-format-v3-to-v4/src/message-sources.ts')).href)
@@ -159,54 +159,48 @@ test('an update after claim opens a new safe-window input', () => {
   assert.match(textOf(nextStep[0]), /"revision":3/)
 })
 
-test('held authority is synchronized without model injection and releases in revision order', () => {
-  const { binding, nextStep } = fixture()
-  holdAuthoritativeContext(binding, envelope(3, [{ revision: 3 }], 2), 'delta')
-  holdAuthoritativeContext(binding, envelope(4, [{ revision: 4 }], 3), 'delta')
-  assert.equal(nextStep.length, 0)
-  assert.equal(releaseHeldContext(binding, 4), 'inserted')
+test('authority updates enter the next step immediately and preserve revision order', () => {
+  const { binding, nextStep, nextTurn } = fixture()
+  assert.equal(enqueueAuthoritativeContext(binding, envelope(3, [{ revision: 3 }], 2), 'delta'), 'inserted')
   assert.equal(nextStep.length, 1)
+  assert.equal(enqueueAuthoritativeContext(binding, envelope(4, [{ revision: 4 }], 3), 'delta'), 'replaced')
+  assert.equal(nextStep.length, 1)
+  assert.equal(nextTurn.length, 0)
   assert.deepEqual(nextStep[0].content.slice(1).map(part => JSON.parse(part.text)), [{ revision: 3 }, { revision: 4 }])
 })
 
-test('a guidance decision releases only its version when a newer update is already held', () => {
+test('an update arriving after claim queues only its new frames', () => {
   const { binding, nextStep } = fixture()
-  holdAuthoritativeContext(binding, envelope(3, [{ revision: 3 }], 2), 'delta')
-  holdAuthoritativeContext(binding, envelope(4, [{ revision: 4 }], 3), 'delta')
-  assert.equal(releaseHeldContext(binding, 3), 'inserted')
-  assert.match(textOf(nextStep[0]), /"revision":3/)
-  assert.doesNotMatch(textOf(nextStep[0]), /"revision":4/)
-  assert.equal(binding.heldContext.revision, 4)
-  assert.equal(binding.heldContext.fromRevision, 3)
-  assert.equal(releaseHeldContext(binding, 4), 'replaced')
+  enqueueAuthoritativeContext(binding, envelope(3, [{ revision: 3 }], 2), 'delta')
+  const claimed = nextStep.shift()
+  assert.equal(enqueueAuthoritativeContext(binding, envelope(4, [{ revision: 4 }], 3), 'delta'), 'already_claimed')
+  assert.equal(nextStep.length, 1)
+  assert.notEqual(nextStep[0].id, claimed.id)
+  assert.doesNotMatch(textOf(nextStep[0]), /"revision":3/)
+  assert.deepEqual(nextStep[0].content.slice(1).map(part => JSON.parse(part.text)), [{ revision: 4 }])
+})
+
+test('a user answer merges into the active next-step input without scheduling another turn', () => {
+  const { binding, nextStep, nextTurn } = fixture()
+  binding.activationId = 'activation-b'
+  enqueueAuthoritativeContext(binding, envelope(3, [{ revision: 3 }], 2), 'delta')
+  const id = nextStep[0].id
+  assert.equal(enqueueAuthoritativeContext(binding, envelope(4, [{ revision: 4 }], 3), 'delta'), 'replaced')
+  assert.equal(nextStep.length, 1)
+  assert.equal(nextTurn.length, 0)
+  assert.equal(nextStep[0].id, id)
+  assert.match(textOf(nextStep[0]), /VOICE AUTHORITATIVE CONTEXT r4/)
   assert.deepEqual(nextStep[0].content.slice(1).map(part => JSON.parse(part.text)), [{ revision: 3 }, { revision: 4 }])
 })
 
-test('user answer merges into unclaimed deferred activation before its next turn', () => {
+test('a user answer after active context claim enters the next step without repeating the claimed input', () => {
   const { binding, nextStep, nextTurn } = fixture()
-  holdAuthoritativeContext(binding, envelope(3, [{ revision: 3 }], 2), 'delta')
-  binding.deferredRevision = 3
-  assert.equal(enqueueDeferredActivation(binding, 'activation-b'), true)
-  const id = nextTurn[0].id
-  holdAuthoritativeContext(binding, envelope(4, [{ revision: 4 }], 3), 'delta')
-  assert.equal(releaseHeldContext(binding, 4), 'replaced')
-  assert.equal(nextStep.length, 0)
-  assert.equal(nextTurn.length, 1)
-  assert.equal(nextTurn[0].id, id)
-  assert.match(textOf(nextTurn[0]), /VOICE SHADOW ACTIVATION/)
-  assert.match(textOf(nextTurn[0]), /VOICE GATE DEFERRED CONTEXT/)
-  assert.deepEqual(nextTurn[0].content.slice(1).map(part => JSON.parse(part.text)), [{ revision: 3 }, { revision: 4 }])
-})
-
-test('user answer after deferred activation claim enters the next step', () => {
-  const { binding, nextStep, nextTurn } = fixture()
-  holdAuthoritativeContext(binding, envelope(3, [{ revision: 3 }], 2), 'delta')
-  binding.deferredRevision = 3
-  enqueueDeferredActivation(binding, 'activation-b')
-  nextTurn.shift()
-  holdAuthoritativeContext(binding, envelope(4, [{ revision: 4 }], 3), 'delta')
-  assert.equal(releaseHeldContext(binding, 4), 'already_claimed')
+  binding.activationId = 'activation-b'
+  enqueueAuthoritativeContext(binding, envelope(3, [{ revision: 3 }], 2), 'delta')
+  nextStep.shift()
+  assert.equal(enqueueAuthoritativeContext(binding, envelope(4, [{ revision: 4 }], 3), 'delta'), 'already_claimed')
   assert.equal(nextStep.length, 1)
+  assert.equal(nextTurn.length, 0)
   assert.doesNotMatch(textOf(nextStep[0]), /"revision":3/)
   assert.match(textOf(nextStep[0]), /"revision":4/)
 })

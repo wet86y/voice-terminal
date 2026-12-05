@@ -25,20 +25,20 @@ def runtime(tmp_path):
     return SessionRuntime(config, product_settings=store, runtime_data_dir=tmp_path / "runtime")
 
 
-@pytest.mark.parametrize("section", ["shadow", "custom_instructions"])
+@pytest.mark.parametrize("section", ["approvals", "custom_instructions"])
 def test_failed_write_restores_memory_and_cannot_leak_into_later_save(tmp_path, section):
     store = ProductSettingsStore(path=tmp_path / "settings.json", config=AppConfig())
     store.save_custom_instructions([instruction("old")])
     before, stamp = store.settings_only(), store.sync_state()
     with patch("voice_terminal.server.product._atomic_write_json", side_effect=OSError("模拟写盘失败")):
         with pytest.raises(OSError, match="模拟写盘失败"):
-            if section == "shadow":
-                store.save_shadow({"experimental_context_gate_enabled": True})
+            if section == "approvals":
+                store.save_approvals({"continuous_enabled": True})
             else:
                 store.save_custom_instructions([instruction("new")])
     assert store.settings_only() == before
     assert store.sync_state() == stamp
-    store.save_approvals({"voice_confirmation_enabled": False, "continuous_enabled": False})
+    store.save_approvals({"continuous_enabled": False})
     disk = json.loads(store.path.read_text(encoding="utf-8"))
     assert disk[section] == before[section]
     assert "sync" not in disk
@@ -72,26 +72,32 @@ def test_single_instruction_requests_use_current_server_list(runtime):
 def test_same_setting_waits_for_server_rollback_before_accepting_next_request(runtime):
     async def run():
         store = runtime.product_settings
-        store.save_shadow({"experimental_context_gate_enabled": False})
+        from tests.test_dsh_bridge import FakeClient, FakeContext
+        from voice_terminal.dsh.bridge import DshMappingStore, DshShadowAgentSession
+        store.save_approvals({"continuous_enabled": False})
+        session = DshShadowAgentSession(client=FakeClient(), mapping_store=DshMappingStore(store.path.parent / "mapping.json"),
+                                        context_source=FakeContext(), voice_session_id=runtime.conversation.conversation_id,
+                                        workspace=store.path.parent)
+        runtime.shadow_session = session
         entered, release = asyncio.Event(), asyncio.Event()
-        apply = runtime.set_shadow_context_gate_enabled
+        apply = session.notify_voice_approval
         calls = 0
 
-        async def delayed_apply(enabled):
+        async def delayed_apply():
             nonlocal calls
             calls += 1
             if calls == 1:
                 entered.set()
                 await release.wait()
                 raise RuntimeError("第一条请求应用失败")
-            return await apply(enabled)
+            return await apply()
 
         app = create_app(runtime, product_settings=store)
-        with patch.object(runtime, "set_shadow_context_gate_enabled", side_effect=delayed_apply):
+        with patch.object(session, "notify_voice_approval", side_effect=delayed_apply):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test") as client:
-                first = asyncio.create_task(client.put("/api/v1/product/settings/shadow", json={"experimental_context_gate_enabled": True}))
+                first = asyncio.create_task(client.put("/api/v1/product/settings/approvals", json={"continuous_enabled": True}))
                 await asyncio.wait_for(entered.wait(), 5)
-                second = asyncio.create_task(client.put("/api/v1/product/settings/shadow", json={"experimental_context_gate_enabled": True}))
+                second = asyncio.create_task(client.put("/api/v1/product/settings/approvals", json={"continuous_enabled": True}))
                 try:
                     await asyncio.sleep(.05)
                     assert not second.done()
@@ -101,8 +107,8 @@ def test_same_setting_waits_for_server_rollback_before_accepting_next_request(ru
                 failed, saved = await asyncio.wait_for(asyncio.gather(first, second), 5)
         assert failed.status_code == 500 and saved.status_code == 200
         assert saved.json()["settings_snapshot"] == store.snapshot()
-        assert runtime.config.shadow_agent.experimental_context_gate_enabled is True
-        assert store.settings_only()["shadow"]["experimental_context_gate_enabled"] is True
+        assert runtime.shadow_session.approvals.continuous_voice is True
+        assert store.settings_only()["approvals"]["continuous_enabled"] is True
     asyncio.run(run())
 
 
@@ -110,18 +116,18 @@ def test_notice_failure_does_not_turn_successful_server_commit_into_save_failure
     async def run():
         store = runtime.product_settings
         app = create_app(runtime, product_settings=store)
+        persona = {"personality": "新人格", "user": "新资料"}
         with patch.object(runtime.bus, "publish", side_effect=RuntimeError("模拟通知失败")):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-                response = await client.put("/api/v1/product/settings/shadow", json={"experimental_context_gate_enabled": True})
+                response = await client.put("/api/v1/product/settings/persona", json=persona)
         assert response.status_code == 200
-        assert response.json()["settings_snapshot"]["shadow"]["experimental_context_gate_enabled"] is True
-        assert store.settings_only()["shadow"]["experimental_context_gate_enabled"] is True
-        assert runtime.config.shadow_agent.experimental_context_gate_enabled is True
+        assert response.json()["settings_snapshot"]["persona"] == persona
+        assert store.read_persona() == persona
     asyncio.run(run())
 
 
 @pytest.mark.parametrize("loading_fails", [False, True])
-def test_wake_loading_or_rollback_preserves_concurrent_server_gate_value(runtime, loading_fails):
+def test_wake_loading_or_rollback_preserves_concurrent_server_quiet_hours(runtime, loading_fails):
     async def run():
         store = runtime.product_settings
         entered, release = asyncio.Event(), asyncio.Event()
@@ -141,19 +147,18 @@ def test_wake_loading_or_rollback_preserves_concurrent_server_gate_value(runtime
                 await asyncio.wait_for(entered.wait(), 5)
                 try:
                     # 不同设置不等待模型加载，仍由服务端接受并确定最终值。
-                    gate = await asyncio.wait_for(client.put("/api/v1/product/settings/shadow", json={"experimental_context_gate_enabled": True}), 5)
-                    assert gate.status_code == 200
-                    assert runtime.config.shadow_agent.experimental_context_gate_enabled is True
                     quiet = await asyncio.wait_for(client.put("/api/v1/product/settings/quiet-hours", json={
                         "enabled": False, "start": "22:00", "end": "07:00"}), 5)
                     assert quiet.status_code == 200
+                    assert runtime.config.quiet_hours.start == "22:00"
+                    assert store.settings_only()["quiet_hours"]["start"] == "22:00"
                 finally:
                     release.set()
                 finished = await asyncio.wait_for(wake, 5)
         assert finished.json()["pending"] is loading_fails
-        assert runtime.config.shadow_agent.experimental_context_gate_enabled is True
+        assert store.settings_only()["quiet_hours"]["start"] == "22:00"
         assert runtime.config.quiet_hours.start == "22:00"
-        assert finished.json()["settings_snapshot"]["shadow"]["experimental_context_gate_enabled"] is True
+        assert finished.json()["settings_snapshot"]["quiet_hours"] == store.settings_only()["quiet_hours"]
     asyncio.run(run())
 
 

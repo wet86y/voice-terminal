@@ -152,7 +152,6 @@ export function useProductControls() {
     quietHoursForm,
     quietStatus,
     saveQuietHours,
-    saveShadowGate,
     saveApprovalSettings,
     savePersona,
     saveCustomInstructions,
@@ -326,7 +325,7 @@ export function useProductControls() {
     },
     status: {
       title: "状态汇报模型",
-      hint: "语音审批核验与上下文引导",
+      hint: "语音审批核验",
       kind: "语言模型 02",
     },
   };
@@ -1797,7 +1796,6 @@ export function useProductControls() {
     quietHoursForm,
     quietStatus,
     saveQuietHours,
-    saveShadowGate,
     saveApprovalSettings,
     savePersona,
     scanModels,

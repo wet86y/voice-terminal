@@ -36,7 +36,7 @@ DeepSeek 与 MiniMax 分别保存凭据。MiniMax 主语音和在线 TTS（语�
 
 ## DSH 一次初始化
 
-初始化写入 `llm-pi-ai.providers.minimax-cn`（指定模型适配器的 MiniMax 中国路由），采用 `anthropic-messages`（Anthropic 消息协议）、`https://api.minimaxi.com/anthropic` 和 `MINIMAX_API_KEY`（共享凭据引用）。DSH 全局模型和既有会话的模型选择由宿主管理，语音审批与上下文引导读取各自的辅助模型配置。会话压缩使用各参与端当前的模型。
+初始化写入 `llm-pi-ai.providers.minimax-cn`（指定模型适配器的 MiniMax 中国路由），采用 `anthropic-messages`（Anthropic 消息协议）、`https://api.minimaxi.com/anthropic` 和 `MINIMAX_API_KEY`（共享凭据引用）。DSH 全局模型和既有会话的模型选择由宿主管理，语音审批核验读取辅助模型配置。会话压缩使用各参与端当前的模型。
 
 `host.minimax.sync`（宿主 MiniMax 同步入口）沿用本机桥接令牌认证。密钥写入 DSH 自带凭据存储；每次后续后台请求重新解析引用。接口不返回密钥或原始配置异常，不记录密钥正文，不取消任务、不下载组件。
 

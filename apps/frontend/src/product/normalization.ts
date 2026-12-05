@@ -22,7 +22,6 @@ export const DEFAULT_SETTINGS: ProductSettingsSnapshot = {
   wake: { enabled: false, keyword: 'hei claw', keyword_label: '', keywords: ['hei claw'], sensitivity: 75 },
   silence: { seconds: 30, smart_turn_hard_silence_ms: 1000 },
   quiet_hours: { enabled: false, start: '23:00', end: '07:00' },
-  shadow: { experimental_context_gate_enabled: false },
   speaker: { ...SPEAKER_DEFAULTS, mode: 'off', confirm_threshold: 0.6, continuity_threshold: 0.5, continuity_relaxation: 0.1, owner_only_barge_in: false },
   compute: {
     devices: {
@@ -35,7 +34,7 @@ export const DEFAULT_SETTINGS: ProductSettingsSnapshot = {
     },
   },
   custom_instructions: [],
-  approvals: { voice_confirmation_enabled: false, continuous_enabled: false, passive_collection_enabled: false },
+  approvals: { continuous_enabled: false, passive_collection_enabled: false },
   persona: { personality: '', user: '' },
   warnings: [],
 }
@@ -71,7 +70,6 @@ export function normalizeSettings(value: unknown): ProductSettingsSnapshot {
   const wake = isRecord(value.wake) ? value.wake : {}
   const silence = isRecord(value.silence) ? value.silence : {}
   const quiet = isRecord(value.quiet_hours) ? value.quiet_hours : {}
-  const shadow = isRecord(value.shadow) ? value.shadow : {}
   const approvals = isRecord(value.approvals) ? value.approvals : {}
   const tts = isRecord(value.tts) ? value.tts : {}
   const speaker = isRecord(value.speaker) ? value.speaker : {}
@@ -118,14 +116,11 @@ export function normalizeSettings(value: unknown): ProductSettingsSnapshot {
       smart_turn_hard_silence_ms: typeof silence.smart_turn_hard_silence_ms === 'number'
         ? silence.smart_turn_hard_silence_ms : 1000,
     },
-    shadow: {
-      experimental_context_gate_enabled: shadow.experimental_context_gate_enabled === true,
-    },
     custom_instructions: customInstructions.map(item => ({ ...item,
       name: typeof item.name === 'string' ? item.name : '',
       keywords: Array.isArray(item.keywords) ? [...item.keywords] : [],
     })),
-    approvals: { voice_confirmation_enabled: approvals.voice_confirmation_enabled === true, continuous_enabled: approvals.continuous_enabled === true, passive_collection_enabled: approvals.passive_collection_enabled === true },
+    approvals: { continuous_enabled: approvals.continuous_enabled === true, passive_collection_enabled: approvals.passive_collection_enabled === true },
     speaker: {
       ...Object.fromEntries(Object.entries(SPEAKER_DEFAULTS).map(([key, fallback]) => [key, typeof speaker[key] === "number" && Number.isFinite(speaker[key]) ? speaker[key] : fallback])),
       mode: typeof speaker.mode === 'string' && ['off', 'observe', 'filter'].includes(speaker.mode)
@@ -199,7 +194,6 @@ export function updateSettingsFromResponse(settings: ProductSettingsSnapshot, re
   if (isRecord(candidate.wake)) Object.assign(settings.wake, candidate.wake)
   if (isRecord(candidate.silence)) Object.assign(settings.silence, candidate.silence)
   if (isRecord(candidate.quiet_hours)) settings.quiet_hours = { ...settings.quiet_hours, ...candidate.quiet_hours } as ProductSettingsSnapshot['quiet_hours']
-  if (isRecord(candidate.shadow)) Object.assign(settings.shadow, candidate.shadow)
   if (isRecord(candidate.approvals)) Object.assign(settings.approvals, candidate.approvals)
   if (isRecord(candidate.speaker)) Object.assign(settings.speaker, candidate.speaker)
   if (isRecord(candidate.compute)) {

@@ -115,14 +115,9 @@ def _default_settings(config: AppConfig) -> dict[str, Any]:
             "seconds": max(MIN_SILENCE_SECONDS, min(MAX_SILENCE_SECONDS, round(final_silence_ms / 1000))),
             "smart_turn_hard_silence_ms": int(getattr(config.smart_turn, "hard_silence_ms", 1000)),
         },
-        "shadow": {
-            "experimental_context_gate_enabled": bool(
-                config.shadow_agent.experimental_context_gate_enabled,
-            ),
-        },
         "custom_instructions": [],
         "hotwords": deepcopy(DEFAULT_HOTWORDS),  # hotwords（识别后热词设置）。
-        "approvals": {"voice_confirmation_enabled": False, "continuous_enabled": False, "passive_collection_enabled": False},  # approvals（审批确认偏好）。
+        "approvals": {"continuous_enabled": False, "passive_collection_enabled": False},  # approvals（审批确认偏好）；语音确认始终启用。
         # TTS（语音合成）播放选择与模型版本由产品设置唯一持有。
         "tts": {"backend": config.tts.backend, "local_model": config.tts.local_model,
                 "local_model_revision": config.tts.local_model_revision,
@@ -183,7 +178,7 @@ def _merge_settings(defaults: dict[str, Any], value: Any, *,
             result["hotwords"] = validate_hotwords(value["hotwords"])
         except ValueError:
             result["hotwords"] = deepcopy(DEFAULT_HOTWORDS)
-    for section in ("wake", "silence", "shadow", "speaker", "tts", "quiet_hours", "approvals", "inference"):
+    for section in ("wake", "silence", "speaker", "tts", "quiet_hours", "approvals", "inference"):
         raw = value.get(section)
         if isinstance(raw, Mapping):
             result[section].update({key: raw[key] for key in result[section] if key in raw})
@@ -297,12 +292,9 @@ def _merge_settings(defaults: dict[str, Any], value: Any, *,
         seconds = int(defaults["silence"]["seconds"])
     silence["seconds"] = max(MIN_SILENCE_SECONDS, min(MAX_SILENCE_SECONDS, seconds))
     silence["smart_turn_hard_silence_ms"] = int(defaults["silence"]["smart_turn_hard_silence_ms"])
-    shadow = result["shadow"]
-    for field in ("voice_confirmation_enabled", "continuous_enabled", "passive_collection_enabled"):
+    for field in ("continuous_enabled", "passive_collection_enabled"):
         if type(result["approvals"].get(field)) is not bool:
             result["approvals"][field] = False
-    if type(shadow.get("experimental_context_gate_enabled")) is not bool:
-        shadow["experimental_context_gate_enabled"] = defaults["shadow"]["experimental_context_gate_enabled"]
     # 旧设置可能记录了 cosyvoice；合并后统一锁定 MiniMax API（在线语音接口）。
     if result["tts"].get("backend") not in {"minimax", "aniflive"}:
         result["tts"]["backend"] = defaults["tts"]["backend"]
@@ -366,8 +358,7 @@ def _settings_validation_warning(value: Mapping[str, Any]) -> str | None:
         ("inference", ("backend",)),
         ("wake", ("enabled", "keyword", "keyword_label", "keywords", "sensitivity")),
         ("silence", ("seconds",)),
-        ("shadow", ("experimental_context_gate_enabled",)),
-        ("approvals", ("voice_confirmation_enabled", "continuous_enabled", "passive_collection_enabled")),
+        ("approvals", ("continuous_enabled", "passive_collection_enabled")),
         ("tts", ("backend", "local_model", "online_model", "online_voice_id", "local_optimization", "acoustic_continuation", "speech_control_enabled", "active_voice_by_model")),
         ("speaker", ("mode", "confirm_threshold", "continuity_threshold", "continuity_relaxation", "intra_turn_relaxation", "owner_only_barge_in")),
     ):
@@ -407,8 +398,6 @@ def _settings_validation_warning(value: Mapping[str, Any]) -> str | None:
                 invalid = invalid or not isinstance(candidate, str) or not candidate.strip()
             elif section_name == "silence" and field == "seconds":
                 invalid = invalid or type(candidate) is not int or not MIN_SILENCE_SECONDS <= candidate <= MAX_SILENCE_SECONDS
-            elif section_name == "shadow" and field == "experimental_context_gate_enabled":
-                invalid = invalid or type(candidate) is not bool
             elif section_name == "tts" and field == "backend":
                 invalid = invalid or not isinstance(candidate, str) or candidate not in {"minimax", "aniflive", "voxcpm1", "cosyvoice"}
             elif section_name == "tts" and field == "active_voice_by_model":
@@ -512,7 +501,6 @@ def apply_settings_to_config(config: AppConfig, settings: Mapping[str, Any]) -> 
 
     wake = settings.get("wake") if isinstance(settings.get("wake"), Mapping) else {}
     silence = settings.get("silence") if isinstance(settings.get("silence"), Mapping) else {}
-    shadow = settings.get("shadow") if isinstance(settings.get("shadow"), Mapping) else {}
     speaker = settings.get("speaker") if isinstance(settings.get("speaker"), Mapping) else {}
     compute = settings.get("compute") if isinstance(settings.get("compute"), Mapping) else {}
     try:
@@ -552,15 +540,6 @@ def apply_settings_to_config(config: AppConfig, settings: Mapping[str, Any]) -> 
     next_agent = replace(
         config.agent,
         final_silence_ms=seconds * 1000,
-    )
-    next_shadow = replace(
-        config.shadow_agent,
-        experimental_context_gate_enabled=bool(
-            shadow.get(
-                "experimental_context_gate_enabled",
-                config.shadow_agent.experimental_context_gate_enabled,
-            )
-        ),
     )
     mode = str(speaker.get("mode", getattr(config.speaker, "mode", "off")))
     try:
@@ -623,7 +602,7 @@ def apply_settings_to_config(config: AppConfig, settings: Mapping[str, Any]) -> 
         raise ProductSettingsError("被动静默要求开启 KWS（关键词唤醒）。")
     enhancements = AudioEnhancements.from_mapping(
         settings.get("audio_enhancements", config.audio_enhancements.snapshot()))
-    return replace(config, screen_observation=ScreenObservationConfig(), screen_capture=ScreenCaptureConfig(**settings.get("screen_capture", config.screen_capture.snapshot())), quiet_hours=quiet, wake=next_wake, agent=next_agent, shadow_agent=next_shadow,
+    return replace(config, screen_observation=ScreenObservationConfig(), screen_capture=ScreenCaptureConfig(**settings.get("screen_capture", config.screen_capture.snapshot())), quiet_hours=quiet, wake=next_wake, agent=next_agent,
                    speaker=next_speaker, tts=next_tts, compute=next_compute,
                    asr=replace(config.asr, chunk_size=asr_chunk_size(enhancements.asr_fast_mode)),
                    audio_enhancements=enhancements)
@@ -1183,7 +1162,7 @@ class ProductSettingsStore:
     @_settings_locked
     def save_approvals(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """save_approvals（保存审批确认偏好）：不保存已授予的连续授权。"""
-        fields = {"voice_confirmation_enabled", "continuous_enabled"}
+        fields = {"continuous_enabled"}
         if not fields <= set(payload) <= fields | {"passive_collection_enabled"} or any(type(v) is not bool for v in payload.values()):
             raise ProductSettingsError("授权确认设置中的开关必须是布尔值。")
         previous = self._settings["approvals"]
@@ -1194,26 +1173,6 @@ class ProductSettingsStore:
             self._settings["approvals"] = previous
             raise
         return deepcopy(self._settings["approvals"])
-
-    @_settings_locked
-    def save_shadow(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        if set(payload) != {"experimental_context_gate_enabled"}:
-            raise ProductSettingsError(
-                "Shadow 设置字段必须仅包含 experimental_context_gate_enabled。"
-            )
-        enabled = payload.get("experimental_context_gate_enabled")
-        if type(enabled) is not bool:
-            raise ProductSettingsError("experimental_context_gate_enabled 必须是布尔值。")
-        previous = self._settings["shadow"]
-        self._settings["shadow"] = {
-            "experimental_context_gate_enabled": enabled,
-        }
-        try:
-            self._save_settings()
-        except BaseException:
-            self._settings["shadow"] = previous
-            raise
-        return deepcopy(self._settings["shadow"])
 
     @_settings_locked
     def save_speaker(self, payload: Mapping[str, Any]) -> dict[str, Any]:

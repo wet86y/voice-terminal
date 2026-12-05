@@ -20,7 +20,7 @@
     },
     {
       "id": "bridge",
-      "description": "桥接：会话绑定、上下文门禁、工具回执、观察与设置。",
+      "description": "桥接：会话绑定、权威上下文同步、语音审批、工具回执、观察与设置。",
       "entry": "src/bridge/plugin.ts",
       "loader_id": "voice-terminal-shadow-bridge",
       "depends_on": [

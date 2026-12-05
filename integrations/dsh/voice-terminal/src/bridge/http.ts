@@ -17,7 +17,7 @@ import { createAttachedVoiceSession } from './settings.js'
 import { installRootTools } from './tools.js'
 import { installMaterialReader } from './material-reader.js'
 import { createUserMessage, createBridgeUserMessage } from './messages.js'
-import { enqueueAuthoritativeContext, holdAuthoritativeContext, releaseHeldContext, enqueueDeferredActivation, armRuntimeReminder, stopRuntimeReminder, discardResumedAuthoritativeContext } from './context.js'
+import { enqueueAuthoritativeContext, armRuntimeReminder, stopRuntimeReminder, discardResumedAuthoritativeContext } from './context.js'
 import { exportSessionPage, readSessionTelemetry } from './observer.js'
 import type { Binding, Config, RetiredBinding } from './contracts.js'
 import { stopRuntimeActivity } from './events.js'
@@ -154,7 +154,7 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
           // every N ms. A missing or non-integral value keeps the disabled default.
           const reminderIntervalMs = Number.isSafeInteger(requestedReminderMs) && requestedReminderMs > 0
             ? requestedReminderMs : 0
-          const binding: Binding = { voiceSessionId: body.voice_session_id, dshSessionId: body.dsh_session_id, epoch: body.epoch, controlGeneration: Number(body.control_generation), revision: 0, state: 'active', protocolRecoveryAttempted: false, protocolRecoveryPending: false, handle: undefined, requests: new Map(), records: [], traceRevision: 0, agentState: 'idle', committedSteps: 0, pendingTools: new Map(), pendingToolActivations: new Map(), actionSeq: 0, actionQueue: Promise.resolve(), assistantStreamRevision: 0, pendingThinkingDelta: '', queuedMessages: new Map(), reminderIntervalMs, nextReminderMs: reminderIntervalMs, queuedRevision: 0, claimedRevision: 0 }
+          const binding: Binding = { voiceSessionId: body.voice_session_id, dshSessionId: body.dsh_session_id, epoch: body.epoch, controlGeneration: Number(body.control_generation), revision: 0, state: 'active', protocolRecoveryAttempted: false, protocolRecoveryPending: false, handle: undefined, requests: new Map(), records: [], traceRevision: 0, agentState: 'idle', committedSteps: 0, pendingTools: new Map(), pendingToolActivations: new Map(), actionSeq: 0, actionQueue: Promise.resolve(), assistantStreamRevision: 0, pendingThinkingDelta: '', queuedMessages: new Map(), reminderIntervalMs, nextReminderMs: reminderIntervalMs, claimedRevision: 0 }
           binding.voiceApprovalBatches = body.voice_approval_batches === true
           // 连接阶段准备的快照随既有上下文交付，不进入语音关键路径做探测。
           const preset = await ctx.agentPresets.resolve('shadow-agent')
@@ -363,11 +363,7 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
           else {
             await prepareContextImages(existing, (Array.isArray(body.frames) ? body.frames : []) as Json[])
             if (record(existing).state === 'retired' || existing.epoch !== body.epoch || Number(body.control_generation) !== existing.controlGeneration) { json(res, 409, result('stale')); return }
-            if (body.guidance_delivery === 'hold') holdAuthoritativeContext(existing, body, isSnapshot ? 'snapshot' : 'delta')
-            else {
-              if (!existing.heldContext) existing.gateObserved = false
-              enqueueAuthoritativeContext(existing, body, isSnapshot ? 'snapshot' : 'delta')
-            }
+            enqueueAuthoritativeContext(existing, body, isSnapshot ? 'snapshot' : 'delta')
             existing.revision = revision
             existing.contextDigest = contextDigest
             existing.traceRevision += 1
@@ -377,25 +373,6 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
               data: { source: 'Voice Terminal', epoch: existing.epoch, revision, update: isSnapshot ? 'snapshot' : 'delta' },
             })
             response = result('accepted', { context_revision: revision })
-          }
-        } else if (path === 'context.guidance') {
-          const revision = Number(body.context_revision)
-          const timing = String(body.timing ?? '')
-          if (!existing.activationId || body.activation_id !== existing.activationId
-              || !Number.isSafeInteger(revision) || revision > existing.revision
-              || !['inject_now', 'defer_once'].includes(timing)
-              || !existing.heldContext || existing.heldContext.fromRevision >= revision
-              || existing.heldContext.revision < revision) response = result('conflict')
-          else if (timing === 'defer_once') {
-            existing.deferredRevision = revision
-            console.info('[voice-shadow-bridge] context gate', {
-              action: 'deferred', activation_id: existing.activationId,
-              from_revision: existing.heldContext.fromRevision, context_revision: revision,
-            })
-            response = result('accepted', { queued_revision: existing.queuedRevision ?? 0, deferred_revision: revision })
-          } else {
-            const action = releaseHeldContext(existing, revision)
-            response = result('accepted', { queued_revision: existing.queuedRevision ?? 0, merge_action: action })
           }
         } else if (path === 'wake') {
           const revision = Number(body.context_revision)
@@ -415,13 +392,9 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
             existing.traceRevision += 1
             existing.records.push({ trace_revision: existing.traceRevision, type: 'voice/activation', data: { activation_id: existing.activationId } })
             if (existing.records.length > MAX_OBSERVER_RECORDS) existing.records.splice(0, existing.records.length - MAX_OBSERVER_RECORDS)
-            if (body.guidance_delivery === 'deferred_next_turn') {
-              if (!enqueueDeferredActivation(existing, existing.activationId)) throw new Error('deferred context missing')
-            } else {
-              const wake = createBridgeUserMessage([{ type: 'text', text: `VOICE SHADOW ACTIVATION\nActivation: ${existing.activationId}\nRevision: ${existing.revision}\nJudge and execute the current task. End only with a Voice Bridge terminal tool.` }])
-              if (existing.handle!.agent.status === 'idle') existing.handle!.agent.followup(wake)
-              else existing.handle!.agent.steer(wake)
-            }
+            const wake = createBridgeUserMessage([{ type: 'text', text: `VOICE SHADOW ACTIVATION\nActivation: ${existing.activationId}\nRevision: ${existing.revision}\nJudge and execute the current task. End only with a Voice Bridge terminal tool.` }])
+            if (existing.handle!.agent.status === 'idle') existing.handle!.agent.followup(wake)
+            else existing.handle!.agent.steer(wake)
             armRuntimeReminder(existing)
             response = result('accepted')
           }
@@ -459,7 +432,7 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
         } else if (path === 'session.cancel') {
           if (body.release_runtime === true) existing.state = 'resetting'
           stopRuntimeActivity(existing)
-          stopRuntimeReminder(existing, true); existing.handle!.agent.cancel({ kind: 'hook', reason: 'voice-terminal-cancel' }, { keepInbox: false }); existing.pendingContext = undefined; existing.queuedMessages?.clear(); existing.heldContext = undefined; existing.deferredRevision = undefined; existing.pendingReminder = undefined; delete existing.activationId
+          stopRuntimeReminder(existing, true); existing.handle!.agent.cancel({ kind: 'hook', reason: 'voice-terminal-cancel' }, { keepInbox: false }); existing.pendingContext = undefined; existing.queuedMessages?.clear(); existing.pendingReminder = undefined; delete existing.activationId
           // whenIdle（结算至空闲）包括工具取消与最终记录，不能只确认取消信号。
           await existing.handle!.agent.whenIdle()
           if (!existing.runtimeReopening && !await ctx.sessions.flush(existing.handle!.agent.session)) throw new Error('session cancel persistence failed')
@@ -483,7 +456,7 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
           // 先关闭准入再等待空闲和落盘；失败仍保留绑定，允许退役重试完成收尾。
           existing.state = 'retired'
           stopRuntimeActivity(existing)
-          stopRuntimeReminder(existing, true); existing.handle!.agent.cancel({ kind: 'hook', reason: 'voice-terminal-retire' }, { keepInbox: false }); existing.pendingContext = undefined; existing.queuedMessages?.clear(); existing.heldContext = undefined; existing.deferredRevision = undefined; existing.pendingReminder = undefined; delete existing.activationId
+          stopRuntimeReminder(existing, true); existing.handle!.agent.cancel({ kind: 'hook', reason: 'voice-terminal-retire' }, { keepInbox: false }); existing.pendingContext = undefined; existing.queuedMessages?.clear(); existing.pendingReminder = undefined; delete existing.activationId
           await existing.handle!.agent.whenIdle()
           if (!await ctx.sessions.flush(existing.handle!.agent.session)) throw new Error('session retire persistence failed')
           // Retire（解绑归档）后的后台回执不再属于活跃会话，取消并等待释放。
@@ -528,9 +501,6 @@ export function createBridgeRoute(ctx: Context, config: Config, bindings: Map<st
               && !hasRunningOwnedWork(ctx, bindings, existing),
             record_count: existing.handle!.agent.session.snapshotEvents().length - (existing.archiveStart ?? 0), // record_count（本轮归档记录数）。
             record_start: existing.archiveStart ?? 0, // record_start（本轮起始水位）。
-            queued_revision: existing.queuedRevision ?? 0,
-            claimed_revision: existing.claimedRevision ?? 0,
-            deferred_revision: existing.deferredRevision ?? 0,
           })
         } else if (path === 'session.export') {
           if (!await ctx.sessions.flush(existing.handle!.agent.session)) throw new Error('session export persistence failed')

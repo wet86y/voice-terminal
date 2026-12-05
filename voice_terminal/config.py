@@ -472,7 +472,6 @@ class ShadowAgentConfig:
     enabled: bool = True
     backend: Literal["dsh"] = field(default="dsh", init=False)
     debug_websocket_enabled: bool = False
-    experimental_context_gate_enabled: bool = False
     provider: AuxiliaryProviderConfig = field(default_factory=AuxiliaryProviderConfig)
     # 0 disables the periodic runtime reminder entirely (default: the one-time
     # convergence rule in the first system prompt is the only time guidance).
@@ -786,9 +785,6 @@ class AppConfig:
             shadow_agent=ShadowAgentConfig(
                 enabled=_bool(shadow.get("enabled"), True),
                 debug_websocket_enabled=_bool(shadow.get("debug_websocket_enabled"), False),
-                experimental_context_gate_enabled=_bool(
-                    shadow.get("experimental_context_gate_enabled"), False,
-                ),
                 provider=AuxiliaryProviderConfig(
                     base_url=_string(shadow_provider.get("base_url"), llm_base_url),
                     model=_string(shadow_provider.get("model"), llm_model),

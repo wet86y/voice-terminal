@@ -204,7 +204,7 @@ async def test_read_from_secondary_assessment_wakes_original_user_but_stopped_sc
     assert len(committed) == len(wakes) == 1, "异步阅读尚未开始时也要核对发起请求冻结的作用域"
 
 
-def test_monitor_snapshot_bypasses_root_visibility_gate():
+def test_monitor_and_root_snapshots_include_latest_source_facts():
     class Ledger:
         shadow_input_revision = 1
         shadow_context_epoch = 1
@@ -216,9 +216,8 @@ def test_monitor_snapshot_bypasses_root_visibility_gate():
 
     ledger = Ledger()
     projector = ShadowContextProjector(ledger)
-    projector.set_gate_enabled(True)
     ledger.shadow_input_revision = 3
-    assert projector.shadow_context_snapshot().revision == 1
+    assert projector.shadow_context_snapshot().revision == 3
     fresh = projector.research_context_snapshot()
     assert fresh.revision == 3
     assert [frame.content for frame in fresh.frames[1:]] == ["事实1", "事实2", "事实3"]
@@ -231,15 +230,15 @@ def test_monitor_and_root_share_committed_semantic_source_and_current_environmen
     ledger = SessionLedger()
     ledger.commit_input('turn-first', '核查官方接口')
     projector = ShadowContextProjector(ledger, user_profile='旧资料')
-    projector.set_gate_enabled(True)
     visible = projector.shadow_context_snapshot()
     ledger.update_input_refinement('turn-first', '核查官方接口是否支持联网')
     ledger.commit_input('turn-second', '保留新的限定条件')
     projector.set_product_context('', [])
     committed = ledger.shadow_context_snapshot()
     monitor = projector.research_context_snapshot()
-    assert projector.shadow_context_snapshot().revision == visible.revision
-    assert monitor.frames[1:] == committed.frames, '监控复用根代理的同一事实生产者，保留尚未侧载的精修及新条件'
+    assert projector.shadow_context_snapshot().revision == committed.revision
+    assert committed.revision > visible.revision
+    assert monitor.frames[1:] == committed.frames, '监控复用根代理的同一事实生产者，完整保留精修及新条件'
     assert monitor.frames[0].content['user_profile'] == ''
     assert any(frame.kind == 'asr_refinement' for frame in monitor.frames)
     port = SimpleNamespace(context_source=projector)
