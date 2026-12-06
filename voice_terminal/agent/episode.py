@@ -1821,7 +1821,18 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
             allow_output_settlement=not strict_match,
         )
 
-    async def observe(self, kind, *, turn_id=None, text=None, **payload):
+    def mark_input_finalized(self, turn_id, finished_at):
+        """Record a real microphone commit for admitted text without waking the scheduler."""
+        current = self.inputs.get(turn_id)
+        if current is None:
+            return
+        current["final"] = True
+        if isinstance(finished_at, (int, float)) and finished_at > 0:
+            self.input_finished_at[turn_id] = float(finished_at)
+            if len(self.input_finished_at) > 64:
+                self.input_finished_at.pop(next(iter(self.input_finished_at)), None)
+
+    async def observe(self, kind, *, turn_id=None, text=None, filtered_primary_finished=False, **payload):
         if kind == "USER_INPUT_RELEASED_BATCH":
             if self.closed: return
             entries = payload.get("entries", [])
@@ -1867,7 +1878,8 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
         if self.episode_id is None:
             if kind in {"USER_SEGMENT_UPDATED", "USER_INPUT_FINALIZED"} and (not text or not text.strip()):
                 return
-            await self.ensure_episode(turn_id=turn_id, text=text, **payload)
+            # A refinement can be the first useful evidence before the primary ASR has text.
+            await self.ensure_episode(turn_id=turn_id, text=None if kind == "USER_INPUT_REFINED" else text, **payload)
             # Let this observation pass through the normal change path so an
             # actual first utterance schedules a decision.  ``ensure_episode``
             # pre-populates input only for controller stop/error cleanup.
@@ -1992,13 +2004,8 @@ class AgentEpisodeRuntime(ScreenInputMixin, DeferredSpeechMixin, AgentContextMix
                         await self.log("SENTENCE_REVISED", turn_id=turn_id,
                                        sentence_id=sentence_id,
                                        sentence_revision=item.get("revision", 1))
-            if kind == "USER_INPUT_FINALIZED":
-                finished_at = payload.get("input_finished_at")
-                if isinstance(finished_at, (int, float)) and finished_at > 0:
-                    self.input_finished_at[turn_id] = float(finished_at)
-                    if len(self.input_finished_at) > 64:
-                        oldest = next(iter(self.input_finished_at))
-                        self.input_finished_at.pop(oldest, None)
+        if kind == "USER_INPUT_FINALIZED" or filtered_primary_finished:
+            self.mark_input_finalized(turn_id, payload.get("input_finished_at"))
         if changed and kind in {"USER_INPUT_FINALIZED", "USER_INPUT_REFINED"}:
             self.current_action = None
         valid_anchor = (

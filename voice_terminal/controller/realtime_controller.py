@@ -1088,7 +1088,7 @@ class RealtimeController(AudioEnhancementsMixin, InputOwnershipMixin, SpeechPipe
         }
         self._turn_cancel = asyncio.Event()
         self._active_input = True
-        keep_timings = {"turn_started", "first_segment", "asr_first_text"}
+        keep_timings = {"turn_started", "short_reply_in_window", "first_segment", "asr_first_text"}
         keep_timings.update(k for k in ws.timings if k.startswith("speaker_"))
         keep_timings.update(k for k in ws.timings if k.startswith("tts_prewarm"))
         ws.timings = {k: v for k, v in ws.timings.items() if k in keep_timings}

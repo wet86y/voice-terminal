@@ -23,6 +23,23 @@ from ..speaker.audit import audit as speaker_audit, transcript_audit
 
 logger = logging.getLogger(__name__)
 
+_FILLERS = frozenset(("嗯", "嗯嗯", "嗯嗯嗯", "啊", "啊啊", "哦", "哦哦"))
+
+
+def _filter_filler(text: str, timings: dict) -> bool:
+    """Only match an entire ASR update. Stop scanning as soon as it carries other content."""
+    if timings.get("short_reply_in_window"):
+        return False
+    syllables = []
+    for char in text:
+        if char in "嗯啊哦":
+            syllables.append(char)
+            if len(syllables) > 3:
+                return False
+        elif not char.isspace() and char not in "，。！？、；：…,.!?;:":
+            return False
+    return "".join(syllables) in _FILLERS
+
 
 class EpisodeController(RealtimeController):
     def __init__(self, *, agent_options, persona_config=None,
@@ -209,8 +226,13 @@ class EpisodeController(RealtimeController):
         if len(self._speaker_published) > 64:
             self._speaker_published = dict(list(self._speaker_published.items())[-64:])
         if changes:
-            await self.episode.observe("USER_INPUT_RELEASED_BATCH", entries=changes,
-                                       activation_id=self.speaker_policy.activation_id)
+            # A recovered transcript keeps its original onset even if a later turn is active.
+            timings = getattr(self, "_turn_timings", {})
+            entries = [item for item in changes
+                       if not _filter_filler(item["text"], timings.get(item["turn_id"], {}))]
+            if entries:
+                await self.episode.observe("USER_INPUT_RELEASED_BATCH", entries=entries,
+                                           activation_id=self.speaker_policy.activation_id)
             await self._detail("speaker.recovered", count=len(changes),
                                activation_id=self.speaker_policy.activation_id)
             for ws in {id(value["workspace"]): value["workspace"]
@@ -866,6 +888,9 @@ class EpisodeController(RealtimeController):
         pass
 
     async def _detail(self, kind, **payload):
+        if kind == "turn.started" and self.workspace is not None:
+            self.workspace.timings["short_reply_in_window"] = self.output.accepts_short_reply(
+                self.workspace.started_at, self._activation_generation)
         await super()._detail(kind, **payload)
         ws = self.workspace
         if not ws:
@@ -874,8 +899,11 @@ class EpisodeController(RealtimeController):
             if not self._speaker_admit_turn(ws.turn_id) or self._speaker_defer_turn(ws.turn_id):
                 # 待确认文本仅存于声纹账本，最终稿也不能绕过准入。
                 return
+            text = "".join(s["text"] for s in ws.segments)
+            if _filter_filler(text, ws.timings):
+                return
             await self.episode.observe("USER_SEGMENT_UPDATED", turn_id=ws.turn_id,
-                                       text="".join(s["text"] for s in ws.segments),
+                                       text=text,
                                        output_generation=ws.generation, sentences=list(ws.segments),
                                        sentence_ids=list(payload.get("changed_ids") or []))
         elif kind == "turn.endpoint_candidate":
@@ -1311,7 +1339,8 @@ class EpisodeController(RealtimeController):
                              turn.text_revision, generation=ws.generation,
                              settings_revision=self.speaker_policy.settings_revision,
                              speaker_summary=turn.summary(), raw_text=turn.text)
-        if ws.final_text:
+        filtered = _filter_filler(ws.final_text, ws.timings)
+        if ws.final_text and not filtered:
             if not any(item.get("kind") == "asr_final" for item in ws.transcript_updates):
                 ws.transcript_updates.append({
                     "kind": "asr_final", "source": "paraformer",
@@ -1331,17 +1360,22 @@ class EpisodeController(RealtimeController):
             if ws.token != token or self.workspace is not ws:
                 return True
             ws.episode_id = self.episode.episode_id
-            # 兼容尚未投递的精修稿；声学闭段精修通常已在业务确认之前投递。
-            if ws.refinement_available and ws.refined_text and not hasattr(ws, "_published_refinement"):
-                await self._refinement_completed(ws, {
-                    "text": ws.refined_text,
-                    "segments": list(ws.audio_cues),
-                })
-                if ws.token != token or self.workspace is not ws:
-                    return True
+        # 兼容尚未投递的精修稿；主稿命中过滤也不能丢掉同轮有效精修。
+        if ws.final_text and ws.refinement_available and ws.refined_text and not hasattr(ws, "_published_refinement"):
+            await self._refinement_completed(ws, {
+                "text": ws.refined_text,
+                "segments": list(ws.audio_cues),
+            })
+            if ws.token != token or self.workspace is not ws:
+                return True
         # Finalized input is not a completed dialogue turn.  Retire only the
         # capture workspace so ASR resources are released while Agent/TTS and
         # late Paraformer（离线识别）refinement retain the same turn correlation.
+        ws.filler_commit_deferred = filtered and ws.turn_id not in self.episode.inputs
+        if filtered:
+            ws.episode_id = self.episode.episode_id
+            if not ws.filler_commit_deferred:
+                self.episode.mark_input_finalized(ws.turn_id, ws.timings.get("commit"))
         await self._commit_input_workspace(ws)
         if ws.token != token or self.workspace is not ws:
             return True
@@ -1352,28 +1386,33 @@ class EpisodeController(RealtimeController):
         await self._retire_committed_input(ws)
         return True
 
-    async def _commit_input_workspace(self, ws):
-        """Persist the primary transcript once, without publishing a terminal state."""
-        generation = getattr(ws, "generation", None)
-        provisional = ws.final_text if ws.speaker_mode == "filter" else ws.paraformer_final
-        publish_text = bool(ws.final_text)
-
-        await self._ensure_workspace_episode(ws)
-        if getattr(ws, "generation", None) != generation:
-            return None
-        if ws.history_committed:
-            return next((item for item in self.history.records if item.turn_id == ws.turn_id), None)
+    def _commit_model_input(self, ws):
         self.history.commit_input(ws.turn_id, ws.final_text, details={
             "raw_text": getattr(ws, "raw_final_text", "") or ws.final_text, "hotwords": dict(getattr(ws, "hotword_final", {})),
             "segments": list(ws.segments), "audio_cues": list(ws.audio_cues),
             "analysis": dict(ws.analysis), "refined_text": ws.refined_text,
             "refinement_source": getattr(ws, "_published_refinement", ("paraformer_offline",))[0],
-            "raw_refined_text": getattr(ws, "raw_refined_text", "") if publish_text else "",
+            "raw_refined_text": getattr(ws, "raw_refined_text", "") if ws.final_text else "",
             "refinement_available": ws.refinement_available,
             "speaker_decision": dict(ws.speaker_decision),
             "speaker_summary": dict(getattr(ws, "speaker_summary", {}) or {}),
             "transcript_updates": [dict(item) for item in ws.transcript_updates],
         })
+
+    async def _commit_input_workspace(self, ws):
+        """Persist recognition diagnostics even when a filler does not enter model history."""
+        generation = getattr(ws, "generation", None)
+        provisional = ws.final_text if ws.speaker_mode == "filter" else ws.paraformer_final
+        publish_text = bool(ws.final_text)
+        commit_to_model = not getattr(ws, "filler_commit_deferred", False)
+        if commit_to_model:
+            await self._ensure_workspace_episode(ws)
+        if getattr(ws, "generation", None) != generation:
+            return None
+        if ws.history_committed:
+            return next((item for item in self.history.records if item.turn_id == ws.turn_id), None)
+        if commit_to_model:
+            self._commit_model_input(ws)
         record = self.history.append_record({
             "turn_id": ws.turn_id, "transcript": ws.final_text,
             "delivery": {"status": "pending", "termination": "pending"},
@@ -1454,6 +1493,24 @@ class EpisodeController(RealtimeController):
             self._vad_generation if bool(getattr(getattr(self, "output", None), "playback_hold_active", False)) else None
         )
         self._restore_tts_hold_after_vad_reset()
+
+    def _retire_enhancement_streams(self, ws):
+        released = super()._retire_enhancement_streams(ws)
+        if released:
+            self._settle_filtered_input(ws)
+        return released
+
+    def _settle_filtered_input(self, ws):
+        if ws.filler_commit_deferred and ws.history_committed:
+            ws.filler_commit_deferred = False
+            self._track(asyncio.create_task(
+                self._settle_committed_turn(ws.turn_id, outcome="filler_filtered")))
+
+    async def _invalidate_dual_refinements(self):
+        # Turning refinement off can retire a worker request before any result arrives.
+        for ws in getattr(self, "_committed_workspaces", {}).values():
+            self._settle_filtered_input(ws)
+        await super()._invalidate_dual_refinements()
 
     async def _settle_committed_turn(self, turn_id, *, outcome, speech_id=None, latency=None, request_timing=None):
         """Emit one terminal record for a committed turn after its true outcome."""
@@ -1604,7 +1661,7 @@ class EpisodeController(RealtimeController):
         else:
             await self._publish(event("transcript.refined", ws.turn_id, output_generation=ws.generation,
                                       text=text, source=source, revision=revision, workspace=ws.snapshot()))
-        if ws.speaker_blocked:
+        if ws.speaker_blocked or _filter_filler(text, ws.timings):
             return
         updater = getattr(self.history, "update_input_refinement", None)
         if callable(updater):
@@ -1614,12 +1671,17 @@ class EpisodeController(RealtimeController):
             return
         if ws.episode_id is None:
             await self._ensure_workspace_episode(ws)
-        if self.episode.episode_id is None or ws.episode_id != self.episode.episode_id:
+        if ws.episode_id is not None and ws.episode_id != self.episode.episode_id:
             return
         await self.episode.observe("USER_INPUT_REFINED", turn_id=ws.turn_id, text=text,
                                    source=source, source_revision=revision,
                                    analysis=dict(ws.analysis), output_generation=ws.generation,
+                                   filtered_primary_finished=ws.filler_commit_deferred,
                                    input_finished_at=ws.timings.get("commit"), sentences=list(ws.segments))
+        ws.episode_id = self.episode.episode_id
+        if ws.filler_commit_deferred:
+            self._commit_model_input(ws)
+            ws.filler_commit_deferred = False
 
     async def _ensure_workspace_episode(self, ws):
         if ws.episode_id:

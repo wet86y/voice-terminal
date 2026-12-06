@@ -43,9 +43,10 @@ def expire(handle):
     handle.continuation_signal.set()
 
 
-def test_closed_sender_accepts_empty_tail_and_plays_only_suffix_after_settlement():
+def test_closed_sender_accepts_empty_tail_and_plays_only_suffix_after_settlement(monkeypatch):
     async def scenario():
         harness = ContinuationHarness()
+        harness.output.controller._activation_generation = 12
         runtime = _agent(harness)
         try:
             first = await harness.first()
@@ -63,6 +64,7 @@ def test_closed_sender_accepts_empty_tail_and_plays_only_suffix_after_settlement
             harness.settlement_gate = asyncio.Event()
             harness.render()
             await asyncio.wait_for(harness.settlement_started.wait(), HANDOFF_TIMEOUT_SECONDS)
+            assert harness.output.short_reply_anchor == (12, first.workspace.timings["playback_output_completed_at"])
             assert len(harness.tts.sessions) == 1
             assert harness.records[0]["text"] == FIRST_TEXT
             assert harness.records[0]["delivery"]["heard_text"] == FIRST_TEXT
@@ -72,7 +74,12 @@ def test_closed_sender_accepts_empty_tail_and_plays_only_suffix_after_settlement
             second = await harness.wait_for_drain(timeout=HANDOFF_TIMEOUT_SECONDS)
             assert second.speech_id != first.speech_id
             assert harness.tts.sessions[1].sent == [SUFFIX_TEXT]
-            assert harness.render() == b"\x02\x00" * 80
+            first_end = first.workspace.timings["playback_output_completed_at"]
+            with monkeypatch.context() as clock:
+                clock.setattr(time, "monotonic", lambda: first_end + .2)
+                assert harness.render() == b"\x02\x00" * 80
+            assert not harness.output.accepts_short_reply(first_end + .2, 12)
+            assert harness.output.accepts_short_reply(first_end + .1, 12)
             await asyncio.wait_for(asyncio.shield(second.task), HANDOFF_TIMEOUT_SECONDS)
             assert [record["delivery"]["heard_text"] for record in harness.records] == [FIRST_TEXT, SUFFIX_TEXT]
             assert harness.output.delivered["text"] == FIRST_TEXT + SUFFIX_TEXT
@@ -657,6 +664,7 @@ def test_queue_drain_without_confirmed_device_output_does_not_open_grace_window(
             await harness.output._notify_playback_completed(first)
             assert first.continuation_deadline is None
             assert harness.output._continuation_handle is None
+            assert harness.output.short_reply_anchor is None
             assert completed == []
         finally:
             await harness.close()

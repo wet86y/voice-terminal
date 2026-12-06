@@ -1345,6 +1345,8 @@ class SpeechPipeline:
                                 "device_time_us": int(device_output["device_time_us"]),
                                 "precision": "device_time",
                             }
+                            ws.timings["tts_text_sent"] = int(tts_text_sent)
+                            self._record_playback_completion(handle)
                         consume_alignments(session)
                         resolver.complete_pending(int(playback_progress()["returned_ms"]))
                     except asyncio.CancelledError:
@@ -1411,6 +1413,8 @@ class SpeechPipeline:
                     await self.player.wait_until_output_complete(timeout_seconds=playback_timeout)
                     ws.timings["playback_output_complete"] = True
                     ws.timings["playback_output_completed_at"] = time.monotonic()
+                    if handle is not None and tts_failed is None:
+                        self._record_playback_completion(handle)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:

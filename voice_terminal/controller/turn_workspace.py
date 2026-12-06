@@ -131,6 +131,7 @@ class TurnWorkspace:
     # the optional source turn; input workspaces keep their turn-owned key.
     playback_id: str | None = None
     response_turn: ResponseTurn | None = field(default=None, repr=False, compare=False)
+    filler_commit_deferred: bool = False  # 窗外独立语气词暂不入账，同轮有效精修到达后正常提交。
 
     @property
     def token(self) -> tuple[str, int]:

@@ -102,6 +102,7 @@ def _pipe(*, enough_output: bool = True):
 def test_direct_pipeline_does_not_read_pcm_or_finish_before_device_receipt() -> None:
     async def scenario():
         output, handle, session, player = _pipe()
+        handle.input_activation = 7
 
         async def deltas():
             yield handle.text
@@ -115,6 +116,7 @@ def test_direct_pipeline_does_not_read_pcm_or_finish_before_device_receipt() -> 
             await asyncio.sleep(0.02)
             assert not running.done()
             assert player.buffered_ms == 0
+            assert output.short_reply_anchor is None
             assert session.closed is False
             session.progress.update({
                 "accepted_samples": 3_200, "played_samples": 3_200,
@@ -127,6 +129,7 @@ def test_direct_pipeline_does_not_read_pcm_or_finish_before_device_receipt() -> 
             assert handle.workspace.timings["tts_audio_bytes"] == 0
             assert handle.workspace.timings["tts_client_output_samples"] == 3_200
             assert handle.workspace.timings["playback_output_complete"] is True
+            assert output.short_reply_anchor == (7, handle.workspace.timings["playback_output_completed_at"])
             assert handle.workspace.playback_started is True
             assert handle.snapshot["precision"] == "device_time"
             assert output.state.current["tts_status"] == "FINISHED"
@@ -141,6 +144,7 @@ def test_direct_pipeline_does_not_read_pcm_or_finish_before_device_receipt() -> 
 def test_direct_pipeline_rejects_short_device_output() -> None:
     async def scenario():
         output, handle, session, _player = _pipe(enough_output=False)
+        handle.input_activation = 7
 
         async def deltas():
             yield handle.text
@@ -159,6 +163,7 @@ def test_direct_pipeline_rejects_short_device_output() -> None:
             await asyncio.wait_for(running, 2)
             assert handle.workspace.timings["tts_audio_bytes"] == 0
             assert handle.workspace.timings["playback_output_complete"] is False
+            assert output.short_reply_anchor is None
             assert output.state.current["tts_status"] == "DEGRADED"
         finally:
             if not running.done():

@@ -25,6 +25,7 @@ from .. import request_audit
 
 logger = logging.getLogger(__name__)
 _INTERRUPTION_FADE_MS = 120  # Software tail budget; the device settles its physical output separately.
+_SHORT_REPLY_WINDOW_SECONDS = 2.0
 
 # 输入时钟可在识别定稿时补齐；模型、合成、播放时钟必须由各自请求和播报持有。
 _INPUT_TIMING_KEYS = frozenset({
@@ -79,6 +80,8 @@ class SpeechHandle:
         self.response_text_at: float | None = None
         self.queue = asyncio.Queue(maxsize=32)
         self.output_generation = owner.generation
+        self.input_activation = getattr(owner.controller, "_activation_generation", None)
+        self.confirmed_playback_end: float | None = None
         self.workspace = TurnWorkspace(turn_id, generation=self.output_generation,
                                        phase="FINALIZING", committed=True,
                                        playback_id=self.speech_id)
@@ -234,6 +237,8 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
         # delivery from the preceding turn as a last-resort duplicate guard,
         # but it must not leak back into ``speak_snapshot`` as current speech.
         self.last_completed_speech = None
+        self.short_reply_anchor: tuple[int, float] | None = None
+        self._next_playback_start: float | None = None
         # Root cause of the duplicate-playback defect: ``speak_snapshot`` used
         # to expose only the queue head, so once an appended successor became
         # active the text already delivered by its predecessor vanished from
@@ -574,6 +579,15 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
                 h.speech_id, h.response_trigger, h.workspace.timings, speech_text=h.response_text_at,
                 first_audio=getattr(h.tts_session, "first_audio_ready_at", None), settled=settled)
 
+    def accepts_short_reply(self, onset, input_activation):
+        anchor = self.short_reply_anchor
+        if anchor is None:
+            return False
+        activation, completed_at = anchor
+        # VAD may report an onset just before a successor started playing.
+        return (activation == input_activation and 0 <= onset - completed_at <= _SHORT_REPLY_WINDOW_SECONDS
+                and (self._next_playback_start is None or onset < self._next_playback_start))
+
     def playback_started(self, key):
         h = self.handle
         if h and key == h.workspace.playback_key and not h.workspace.playback_started:
@@ -581,6 +595,8 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
             h.workspace.playback_started = True
             h.playback_occurred_at = utc_now_iso()
             started_at = time.monotonic()
+            if h.confirmed_playback_end is None:
+                self._next_playback_start = started_at
             h.workspace.timings.setdefault("playback", started_at)
             # PcmPlayer invokes this callback from the first callback that
             # consumes the new generation.  Keep the explicit name for the
@@ -1531,11 +1547,8 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
             and int(read("output_estimated_ms") or 0) >= int(read("enqueued_ms") or 0)
         )
 
-    async def _notify_playback_completed(self, h):
-        """在播放器输出完成时通知 Agent（代理），先于历史结算。"""
-
-        if h.reason or h.workspace.timings.get("playback_completion_notified"):
-            return
+    def _record_playback_completion(self, h):
+        """Publish the device fact before asynchronous stream/telemetry cleanup."""
         snapshot = h.snapshot
         progress = getattr(self.player, "progress", None)
         if snapshot is None and callable(progress):
@@ -1547,7 +1560,21 @@ class EpisodeSpeechOutput(SpeechControlMixin, SpeechContinuationMixin, SpeechFro
         if not isinstance(completed_at, (int, float)) or completed_at <= 0:
             completed_at = time.monotonic()
             timings["playback_output_completed_at"] = completed_at
-        timings["playback_completion_notified"] = completed_at
+        h.confirmed_playback_end = completed_at
+        if (self.handle is h and h.input_activation is not None
+                and self.state.current.get("tts_status") != "DEGRADED"):
+            self._next_playback_start = None
+            self.short_reply_anchor = (h.input_activation, completed_at)
+        return completed_at
+
+    async def _notify_playback_completed(self, h):
+        """在播放器输出完成时通知 Agent（代理），先于历史结算。"""
+        if h.reason or h.workspace.timings.get("playback_completion_notified"):
+            return
+        completed_at = h.confirmed_playback_end or self._record_playback_completion(h)
+        if completed_at is None:
+            return
+        h.workspace.timings["playback_completion_notified"] = completed_at
         self._open_revision_window(h, completed_at)
         callback = getattr(self.runtime, "playback_completed", None)
         if not callable(callback):

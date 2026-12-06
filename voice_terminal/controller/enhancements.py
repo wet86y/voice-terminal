@@ -225,23 +225,24 @@ class AudioEnhancementsMixin:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
-    def _retire_enhancement_streams(self, ws) -> None:
+    def _retire_enhancement_streams(self, ws) -> bool:
         """已完成精修的退休输入释放音频工作区；未回包段仍保留原归属。"""
         self._enhancement_streams = {key: row for key, row in getattr(self, "_enhancement_streams", {}).items()
                                     if row["epoch"] == self._dual_epoch
                                     and row.get("session_scope", self.perception["scope"]) == self.perception["scope"]}
         streams = [row for row in getattr(self, "_enhancement_streams", {}).values() if row["workspace"] is ws]
         if getattr(ws, "_punctuation_pending", 0):
-            return
+            return False
         if any(segment["text"] is None and not segment.get("failed")
                for row in streams for segment in row["segments"].values()):
-            return
+            return False
         if ws.speaker_mode == "filter":
             self._capture_refinement_admission(ws)
             if any(piece.status == "pending" for piece in ws._refinement_speaker_pieces):
-                return  # 身份待定片段仍可由同一会话稍后的声纹证据恢复；拒绝和过期片段释放。
+                return False  # 身份待定片段仍可由同一会话稍后的声纹证据恢复；拒绝和过期片段释放。
         self._enhancement_streams = {key: row for key, row in getattr(self, "_enhancement_streams", {}).items()
                                     if row["workspace"] is not ws}
+        return True
 
     def _perception_frame(self, frame, activity) -> None:
         """按采样时间投递最新窗口；写背景数据本身不唤醒推理。"""

@@ -390,3 +390,83 @@ async def test_repeated_same_turn_resumes_release_old_recognition_claims():
         assert sum(row["type"] == "stream.release" for row in value._asr_queue._queue) == 12
     finally:
         await value.episode.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text,onset,activation,allowed", [
+    ("嗯。", 9.9, 0, False), ("嗯。", 10.0, 0, True), ("啊！", 11.9, 0, True),
+    ("嗯 嗯。", 12.0, 0, True), ("嗯、嗯。", 12.01, 0, False),
+    ("哦。", 11.0, -1, False), ("停", 20.0, 0, True), ("不", 20.0, 0, True),
+    ("好", 20.0, 0, True), ("嗯，不知道呢。", 20.0, 0, True),
+])
+async def test_short_reply_uses_capture_onset_for_all_transcript_events(text, onset, activation, allowed):
+    value, _, events = controller()
+    try:
+        value.output.short_reply_anchor = (activation, 10.0)
+        await value._new_turn(AudioFrame(bytes(640), 0, onset + .02))
+        ws = value.workspace
+        value.output.short_reply_anchor = None  # The final and refinement can arrive after another playback.
+        ws.segments = [{"text": text}]
+        ws.final_text = ws.paraformer_final = text
+        value.episode.pending.add("SCREEN_OBSERVATION_READY")
+        await value._detail("transcript.segment", text=text)
+        await value._refinement_completed(ws, {"text": text})
+        await value._input_committed(ws, ws.token)
+        assert value.workspace is None
+        assert value.history.has_input(ws.turn_id) is allowed
+        assert "SCREEN_OBSERVATION_READY" in value.episode.pending
+        transcript_events = {"USER_SEGMENT_UPDATED", "USER_INPUT_FINALIZED", "USER_INPUT_REFINED"}
+        assert value.episode.pending & transcript_events == (transcript_events if allowed else set())
+        if not allowed:
+            await asyncio.gather(*tuple(value._background))
+            assert ws.turn_id not in value.episode.inputs
+            assert any(e.type == "turn.completed" and e.payload["output_status"] == "filler_filtered"
+                       for e in events)
+    finally:
+        await value.episode.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refine_first", [True, False])
+async def test_meaningful_refinement_of_filtered_filler_reaches_original_turn(refine_first):
+    value, _, _ = controller()
+    try:
+        await value.handle_frame(frame(0))
+        ws = value.workspace
+        stream = value._enhancement_streams[value._sub_id]
+        stream["segments"]["pending"] = {"text": None}
+        if refine_first:
+            await value._refinement_completed(ws, {"text": "没有。"})
+        ws.final_text = ws.paraformer_final = "嗯。"
+        ws.timings["commit"] = 42.0
+        await value._input_committed(ws, ws.token)
+        if not refine_first:
+            assert value.workspace is None and not value.history.has_input(ws.turn_id)
+            assert not value.episode.pending
+            await value._refinement_completed(ws, {"text": "没有。"})
+        assert value.episode.pending == {"USER_INPUT_REFINED"}
+        assert value.episode.inputs[ws.turn_id]["refined_text"] == "没有。"
+        assert value.episode.inputs[ws.turn_id]["final"]
+        assert value.episode.input_finished_at[ws.turn_id] == 42.0
+        assert value.history.input_refinement(ws.turn_id) == "没有。"
+        assert not ws.filler_commit_deferred
+    finally:
+        await value.episode.stop()
+
+
+@pytest.mark.asyncio
+async def test_delayed_speaker_release_filters_each_turn_before_batch_wake():
+    value, _, _ = controller()
+    try:
+        value.speaker_mode = "filter"
+        candidates = [{"turn_id": "outside", "text": "嗯。"}]
+        value.speaker_policy.admitted_turns = lambda: candidates
+        value._turn_timings["inside"] = {"short_reply_in_window": True}
+        await value._flush_speaker_admissions()
+        assert not value.episode.pending
+        candidates.extend([{"turn_id": "inside", "text": "嗯。"}, {"turn_id": "normal", "text": "停"}])
+        await value._flush_speaker_admissions()
+        assert value.episode.pending == {"USER_SEGMENT_UPDATED"}
+        assert list(value.episode.inputs) == ["inside", "normal"]
+    finally:
+        await value.episode.stop()
